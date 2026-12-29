@@ -326,4 +326,248 @@ mod tests {
         assert_eq!(result, None);
         Ok(())
     }
+
+    #[test]
+    fn test_convert_storage_and_buffer_copies() {
+        #[cfg(target_arch = "aarch64")]
+        let (stack_ty, in_gpr) = (2, 0);
+        #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
+        let (stack_ty, in_gpr) = (3, 7);
+        #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
+        let (stack_ty, in_gpr) = (3, 1);
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        let (stack_ty, in_gpr) = (2, 0);
+
+        let st = convert_jdk17_storage(Jdk17VMStorage {
+            storage_type: stack_ty,
+            index: 3,
+        });
+        assert_eq!(st.index_or_offset, 24);
+        let reg = convert_jdk17_storage(Jdk17VMStorage {
+            storage_type: 0,
+            index: in_gpr,
+        });
+        assert_eq!(reg.index_or_offset, in_gpr);
+
+        #[cfg(not(target_family = "wasm"))]
+        {
+            use crate::jdk::internal::foreign::abi::programmableinvoker::{
+                Jdk17AbiDescriptor, Jdk17BufferLayout,
+            };
+            let abi = Jdk17AbiDescriptor {
+                input_storage: vec![
+                    vec![Jdk17VMStorage {
+                        storage_type: 0,
+                        index: in_gpr,
+                    }],
+                    vec![Jdk17VMStorage {
+                        storage_type: 1,
+                        index: 0,
+                    }],
+                    vec![Jdk17VMStorage {
+                        storage_type: 9,
+                        index: 0,
+                    }],
+                    vec![Jdk17VMStorage {
+                        storage_type: 0,
+                        index: in_gpr,
+                    }],
+                ],
+                output_storage: vec![
+                    vec![Jdk17VMStorage {
+                        storage_type: 0,
+                        index: 0,
+                    }],
+                    vec![Jdk17VMStorage {
+                        storage_type: 1,
+                        index: 0,
+                    }],
+                    vec![Jdk17VMStorage {
+                        storage_type: 9,
+                        index: 0,
+                    }],
+                    vec![Jdk17VMStorage {
+                        storage_type: 0,
+                        index: 0,
+                    }],
+                ],
+                shadow_space: 0,
+            };
+            let layout = Jdk17BufferLayout {
+                size: 128,
+                arguments_next_pc: 0,
+                stack_args_bytes: 0,
+                stack_args: 0,
+                input_type_offsets: vec![16, 32, 64],
+                output_type_offsets: vec![16, 32, 64],
+            };
+            let mut frame = UpcallFrame::default();
+            frame.gpr_in[0] = 0x1122_3344_5566_7788;
+            frame.vec_in[0] = [0xAB; 16];
+            let mut buf = vec![0u8; 128];
+            copy_upcall_inputs_to_buffer(&abi, &layout, &frame, &mut buf);
+            assert_eq!(
+                buf.get(16..24),
+                Some(0x1122_3344_5566_7788u64.to_ne_bytes().as_slice())
+            );
+            assert_eq!(buf.get(32..48), Some([0xABu8; 16].as_slice()));
+
+            let mut out_frame = UpcallFrame::default();
+            copy_buffer_outputs_to_upcall(&abi, &layout, &buf, &mut out_frame);
+            assert_eq!(out_frame.gpr_out[0], 0x1122_3344_5566_7788);
+            assert_eq!(out_frame.vec_out[0], [0xAB; 16]);
+        }
+    }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_allocate_optimized_and_unoptimized_upcall_stubs() -> Result<()> {
+        use ristretto_classloader::{Object, Reference};
+        use ristretto_types::{JavaObject, VM};
+
+        let (vm, thread) = crate::test::java17_thread().await?;
+        let gc = vm.garbage_collector();
+
+        // Build minimal JDK 17 VMStorage, ABIDescriptor, CallRegs, BufferLayout.
+        let vms_cls = thread.class("jdk/internal/foreign/abi/VMStorage").await?;
+        let mut s_gpr = Object::new(vms_cls.clone())?;
+        s_gpr.set_value("type", Value::Int(0))?;
+        s_gpr.set_value("index", Value::Int(0))?;
+        let s_gpr_val = Value::from_object(gc, s_gpr);
+
+        let vms_arr_cls = thread
+            .class("[Ljdk/internal/foreign/abi/VMStorage;")
+            .await?;
+        let vms_mat_cls = thread
+            .class("[[Ljdk/internal/foreign/abi/VMStorage;")
+            .await?;
+        let one_row = Value::new_object(
+            gc,
+            Reference::try_from((vms_arr_cls.clone(), vec![s_gpr_val]))?,
+        );
+        let empty_row = Value::new_object(gc, Reference::try_from((vms_arr_cls, vec![]))?);
+        let matrix = Value::new_object(
+            gc,
+            Reference::try_from((vms_mat_cls, vec![one_row.clone()]))?,
+        );
+
+        let mut abi_obj = Object::new(
+            thread
+                .class("jdk/internal/foreign/abi/ABIDescriptor")
+                .await?,
+        )?;
+        abi_obj.set_value("inputStorage", matrix.clone())?;
+        abi_obj.set_value("outputStorage", matrix)?;
+        abi_obj.set_value("shadowSpace", Value::Int(0))?;
+        let abi_val = Value::from_object(gc, abi_obj);
+
+        let mut call_regs = Object::new(
+            thread
+                .class("jdk/internal/foreign/abi/ProgrammableUpcallHandler$CallRegs")
+                .await?,
+        )?;
+        call_regs.set_value("argRegs", empty_row.clone())?;
+        call_regs.set_value("retRegs", empty_row)?;
+        let call_regs_val = Value::from_object(gc, call_regs);
+
+        // Null MethodType on synthetic MethodHandle -> rejected by allocate_optimized_upcall_stub.
+        let mut null_mt_mh = Object::new(thread.class("java/lang/invoke/MethodHandle").await?)?;
+        null_mt_mh.set_value("type", Value::Object(None))?;
+        let null_mt_val = Value::from_object(gc, null_mt_mh);
+        assert!(
+            allocate_optimized_upcall_stub(
+                thread.clone(),
+                Parameters::new(vec![null_mt_val, abi_val.clone(), call_regs_val.clone()])
+            )
+            .is_err()
+        );
+
+        // Valid MethodHandle with MethodType -> allocates optimized stub!
+        let class_arr = thread.class("[Ljava/lang/Class;").await?;
+        let void_cls = thread.class("void").await?.to_object(&thread).await?;
+        let mut mt = Object::new(thread.class("java/lang/invoke/MethodType").await?)?;
+        mt.set_value(
+            "ptypes",
+            Value::new_object(gc, Reference::try_from((class_arr, vec![]))?),
+        )?;
+        mt.set_value("rtype", void_cls)?;
+        let mut valid_mh = Object::new(thread.class("java/lang/invoke/MethodHandle").await?)?;
+        valid_mh.set_value("type", Value::from_object(gc, mt))?;
+        let valid_mh_val = Value::from_object(gc, valid_mh);
+
+        let layout_cls = vm
+            .class_loader()
+            .read()
+            .await
+            .load(ristretto_classfile::JavaStr::try_from_str(
+                "jdk/internal/foreign/abi/BufferLayout",
+            )?)
+            .await?;
+        let mut layout = Object::new(layout_cls)?;
+        for (field, val) in [
+            ("size", 64),
+            ("arguments_next_pc", 0),
+            ("stack_args_bytes", 0),
+            ("stack_args", 0),
+        ] {
+            layout.set_value(field, Value::Long(val))?;
+        }
+        let offs = Value::new_object(gc, Reference::from(vec![16i64]));
+        layout.set_value("input_type_offsets", offs.clone())?;
+        layout.set_value("output_type_offsets", offs)?;
+        let layout_val = Value::from_object(gc, layout);
+
+        if FFM_SUPPORTED {
+            let opt_addr = allocate_optimized_upcall_stub(
+                thread.clone(),
+                Parameters::new(vec![valid_mh_val.clone(), abi_val.clone(), call_regs_val]),
+            )?
+            .expect("opt stub")
+            .as_i64()?;
+            assert_ne!(opt_addr, 0);
+            crate::jdk::internal::foreign::abi::native_call::free_upcall_stub(
+                vm.as_ref(),
+                opt_addr,
+            );
+
+            let unopt_addr = allocate_upcall_stub(
+                thread.clone(),
+                Parameters::new(vec![valid_mh_val, abi_val, layout_val]),
+            )?
+            .expect("unopt stub")
+            .as_i64()?;
+            assert_ne!(unopt_addr, 0);
+            let mut down_frame = crate::jdk::internal::foreign::abi::native_call::DowncallFrame {
+                target: unopt_addr.cast_unsigned(),
+                ..Default::default()
+            };
+            let _ = crate::jdk::internal::foreign::abi::native_call::invoke_raw_downcall(
+                &thread,
+                &mut down_frame,
+                false,
+                0,
+                0,
+            );
+            crate::jdk::internal::foreign::abi::native_call::free_upcall_stub(
+                vm.as_ref(),
+                unopt_addr,
+            );
+        } else {
+            assert_eq!(
+                allocate_optimized_upcall_stub(
+                    thread.clone(),
+                    Parameters::new(vec![valid_mh_val.clone(), abi_val.clone(), call_regs_val]),
+                )?,
+                Some(Value::Long(0))
+            );
+            assert_eq!(
+                allocate_upcall_stub(
+                    thread,
+                    Parameters::new(vec![valid_mh_val, abi_val, layout_val]),
+                )?,
+                Some(Value::Long(0))
+            );
+        }
+        Ok(())
+    }
 }

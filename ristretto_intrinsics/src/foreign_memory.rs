@@ -1094,4 +1094,80 @@ mod tests {
         assert!(try_write_bytes(&memory, foreign_addr, b"ABCDEFGH"));
         assert_eq!(&foreign, b"ABCDEFGH");
     }
+
+    #[test]
+    fn test_zero_len_negative_sentinel_registered_and_reserve_failure() {
+        let memory = NativeMemory::with_foreign_host_access(true);
+        let mut backing = Box::new([0x5Au8; 16]);
+        let foreign_addr =
+            i64::try_from(backing.as_mut_ptr().expose_provenance()).expect("host address");
+
+        // Zero-length read/write/set are immediate no-ops.
+        assert_eq!(
+            read_bytes(&memory, foreign_addr, 0).expect("len 0"),
+            Vec::<u8>::new()
+        );
+        write_bytes(&memory, foreign_addr, &[]).expect("empty write");
+        set_bytes(&memory, foreign_addr, 0, 0xFF).expect("zero set");
+
+        // Negative addresses return Ok(None) / no-op instead of erroring.
+        assert_eq!(read_i8(&memory, -1).expect("neg read"), None);
+        write_i8(&memory, -1, 1).expect("neg write");
+        assert_eq!(
+            compare_exchange(&memory, -1, [0], [1]).expect("neg cas"),
+            None
+        );
+
+        // Small sentinel addresses (< MIN_FOREIGN_HOST_ADDRESS) fall back cleanly.
+        assert_eq!(
+            read_bytes(&memory, 16, 4).expect("sentinel read_bytes"),
+            vec![0u8; 4]
+        );
+        write_bytes(&memory, 16, &[1, 2, 3, 4]).expect("sentinel write_bytes");
+        set_bytes(&memory, 16, 4, 0xCC).expect("sentinel set_bytes");
+        assert_eq!(
+            compare_exchange(&memory, 16, [0; 4], [1; 4]).expect("sentinel cas"),
+            None
+        );
+
+        // Overflowing read_bytes len is rejected by `addr.checked_add(len)`.
+        assert!(read_bytes(&memory, foreign_addr, usize::MAX).is_err());
+
+        // Huge non-overflowing read_bytes len triggers try_reserve_exact failure safely without dereferencing.
+        let reserve_fail_len = 1usize << (usize::BITS - 1);
+        if usize::try_from(foreign_addr)
+            .ok()
+            .and_then(|addr| addr.checked_add(reserve_fail_len))
+            .is_some()
+        {
+            assert_eq!(
+                read_bytes(&memory, foreign_addr, reserve_fail_len).expect("reserve fail"),
+                [] as [u8; 0]
+            );
+        }
+
+        // Registered foreign range permits access even when global foreign host access is disabled.
+        let restricted = NativeMemory::new();
+        let addr_usize = usize::try_from(foreign_addr).expect("addr usize");
+        restricted.register_foreign_range(addr_usize, 16);
+        assert_eq!(
+            read_i8(&restricted, foreign_addr).expect("registered read"),
+            Some(0x5A)
+        );
+        write_i8(&restricted, foreign_addr, 0x33).expect("registered write");
+        assert_eq!(
+            read_i8(&restricted, foreign_addr).expect("registered verify"),
+            Some(0x33)
+        );
+
+        // Non-power-of-two width CAS exercises the fallback locked branch.
+        assert_eq!(
+            compare_exchange(&memory, foreign_addr + 1, [0x5A; 3], [0x77; 3]).expect("cas 3"),
+            Some([0x5A; 3])
+        );
+        assert_eq!(
+            read_bytes(&memory, foreign_addr + 1, 3).expect("read 3"),
+            vec![0x77; 3]
+        );
+    }
 }

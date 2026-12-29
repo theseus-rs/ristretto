@@ -504,4 +504,180 @@ mod native_tests {
 
         Ok(())
     }
+
+    #[test]
+    fn test_write_upcall_return_values_modes() {
+        let (int_type, vec_type, _, _) = storage_classes_for_host();
+
+        // Direct write_upcall_return_values for both return-buffer (int + vec) and single-reg (int & vec).
+        let mut frame = UpcallFrame::default();
+        let ret_buf = [0x22u8; 32];
+        write_upcall_return_values(
+            &mut frame,
+            &[
+                storage(int_type, first_out_gpr_index(), 8),
+                storage(vec_type, 0, 16),
+            ],
+            "void",
+            true,
+            &ret_buf,
+            None,
+        );
+        assert_eq!(frame.gpr_out[0], u64::from_ne_bytes([0x22; 8]));
+        assert_eq!(frame.vec_out[0], [0x22; 16]);
+
+        let mut single_frame = UpcallFrame::default();
+        write_upcall_return_values(
+            &mut single_frame,
+            &[storage(int_type, first_out_gpr_index(), 8)],
+            "long",
+            false,
+            &[],
+            Some(Value::Long(123)),
+        );
+        assert_eq!(single_frame.gpr_out[0], 123);
+        write_upcall_return_values(
+            &mut single_frame,
+            &[storage(vec_type, 0, 8)],
+            "double",
+            false,
+            &[],
+            Some(Value::Double(2.5)),
+        );
+        assert_eq!(
+            single_frame.vec_out[0].get(..8),
+            Some(2.5f64.to_bits().to_ne_bytes().as_slice())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_upcall_linker_stub_all_storage_kinds() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let (int_type, vec_type, stack_type, placeholder_type) = storage_classes_for_host();
+
+        // Full create_upcall_linker_stub with all storage kinds invoked via invoke_raw_downcall.
+        let stub_addr = create_upcall_linker_stub(
+            &thread,
+            UpcallStubSpec {
+                target_mh: Value::Object(None),
+                target_type: MethodTypeDescriptor {
+                    parameters: vec![
+                        "long".to_string(),
+                        "long".to_string(),
+                        "long".to_string(),
+                        "long".to_string(),
+                        "double".to_string(),
+                        "double".to_string(),
+                        "long".to_string(),
+                        "long".to_string(),
+                    ],
+                    return_type: "void".to_string(),
+                },
+                arg_regs: vec![
+                    storage(placeholder_type, stub_locations::RETURN_BUFFER, 0),
+                    storage(placeholder_type, 99, 0),
+                    storage(int_type, first_in_gpr_index(), 8),
+                    storage(int_type, 99, 8),
+                    storage(vec_type, 0, 8),
+                    storage(vec_type, 99, 8),
+                    storage(stack_type, 0, 8),
+                    storage(99, 0, 8),
+                ],
+                ret_regs: vec![],
+                shadow_space: 0,
+                needs_return_buffer: true,
+                return_buffer_size: 32,
+            },
+        )?;
+        assert_ne!(stub_addr, 0);
+        let stack = [0u8; 16];
+        let mut call_frame = DowncallFrame {
+            target: stub_addr.cast_unsigned(),
+            stack_args_ptr: stack.as_ptr(),
+            stack_args_len: 16,
+            ..Default::default()
+        };
+        invoke_raw_downcall(&thread, &mut call_frame, false, 0, 0)?;
+        assert!(free_upcall_stub(vm.as_ref(), stub_addr));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_upcall_working_mh_foreign_static_and_vararg_rax() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let (int_type, _vec_type, _stack_type, placeholder_type) = storage_classes_for_host();
+        let _ = placeholder_type;
+
+        // Working MethodHandle upcall + foreign-thread invoke_upcall_static.
+        let obj_cls =
+            ristretto_types::JavaObject::to_object(&thread.class("long").await?, &thread).await?;
+        let mh = vm
+            .invoke(
+                "java.lang.invoke.MethodHandles",
+                "identity(Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;",
+                &[obj_cls],
+            )
+            .await?
+            .expect("identity long");
+        let ok_stub = create_upcall_linker_stub(
+            &thread,
+            UpcallStubSpec {
+                target_mh: mh,
+                target_type: MethodTypeDescriptor {
+                    parameters: vec!["long".to_string()],
+                    return_type: "long".to_string(),
+                },
+                arg_regs: vec![storage(int_type, first_in_gpr_index(), 8)],
+                ret_regs: vec![storage(int_type, first_out_gpr_index(), 8)],
+                shadow_space: 0,
+                needs_return_buffer: false,
+                return_buffer_size: 0,
+            },
+        )?;
+        let mut ok_frame = DowncallFrame {
+            target: ok_stub.cast_unsigned(),
+            ..Default::default()
+        };
+        ok_frame.gpr_in[0] = 77;
+        invoke_raw_downcall(&thread, &mut ok_frame, false, 0, 0)?;
+        assert_eq!(ok_frame.gpr_out[0], 77);
+        assert!(free_upcall_stub(vm.as_ref(), ok_stub));
+
+        // Foreign-thread invoke_upcall_static (no active downcall thread -> attach_foreign_java_thread).
+        let vm_key = std::sync::Arc::as_ptr(&vm).cast::<()>().addr();
+        let res = invoke_upcall_static::<ristretto_vm::Thread>(
+            &vm,
+            vm_key,
+            "java/lang/Integer",
+            "valueOf(I)Ljava/lang/Integer;",
+            &[Value::Int(5)],
+        )
+        .await?;
+        assert!(res.is_some());
+
+        // SysV x86_64 explicit rax (index_or_offset == 0) in invoke_downcall.
+        #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
+        {
+            let noop_addr = fn_addr_i64(noop_target as *const ())?;
+            let target_ph = storage(placeholder_type, stub_locations::TARGET_ADDRESS, 0);
+            let vararg_stub = DowncallStub {
+                method_type: MethodTypeDescriptor {
+                    parameters: vec!["long".to_string(), "int".to_string()],
+                    return_type: "void".to_string(),
+                },
+                abi: empty_abi(),
+                argument_moves: vec![Some(target_ph), Some(storage(int_type, 0, 8))],
+                return_moves: Vec::new(),
+                needs_return_buffer: false,
+                captured_state_mask: 0,
+                needs_transition: false,
+            };
+            invoke_downcall(
+                &thread,
+                &vararg_stub,
+                &[Value::Long(noop_addr), Value::Int(1)],
+            )?;
+        }
+        Ok(())
+    }
 }

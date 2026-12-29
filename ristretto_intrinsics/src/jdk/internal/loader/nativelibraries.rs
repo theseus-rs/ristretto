@@ -261,4 +261,45 @@ mod tests {
         assert_eq!(result, None);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_load_missing_library_throw_and_no_throw() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let unknown = "nonexistent_ristretto_builtin_xyz"
+            .to_object(&thread)
+            .await?;
+        assert_eq!(
+            find_builtin_lib(thread.clone(), Parameters::new(vec![unknown])).await?,
+            Some(Value::Object(None))
+        );
+
+        let class = thread
+            .class("jdk.internal.loader.NativeLibraries$NativeLibraryImpl")
+            .await?;
+        let lib = Value::new_object(
+            vm.garbage_collector(),
+            Reference::Object(ristretto_classloader::Object::new(class)?),
+        );
+        let missing = "/nonexistent/ristretto_missing.so"
+            .to_object(&thread)
+            .await?;
+        // throw_exception_if_fail = false => returns 0
+        let res_false = load_1(
+            thread.clone(),
+            Parameters::new(vec![
+                lib.clone(),
+                missing.clone(),
+                Value::Int(0),
+                Value::Int(0),
+            ]),
+        )?;
+        assert_eq!(res_false, Some(Value::Int(0)));
+        // throw_exception_if_fail = true => returns Err
+        let res_true = load_1(
+            thread,
+            Parameters::new(vec![lib, missing, Value::Int(0), Value::Int(1)]),
+        );
+        assert!(res_true.is_err());
+        Ok(())
+    }
 }

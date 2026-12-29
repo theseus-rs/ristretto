@@ -545,4 +545,62 @@ mod tests {
         assert!(start_time > 0);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_process_handle_edge_cases_and_soft_destroy() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+        let longs = || Value::new_object(gc, Reference::from(vec![0i64]));
+        let ints = || Value::new_object(gc, Reference::from(vec![0i32]));
+
+        // Null and non-long-array arguments to get_process_pids_0 return -1
+        let invalid_cases = [
+            vec![Value::Long(0), longs(), longs(), Value::Object(None)],
+            vec![Value::Long(0), longs(), Value::Object(None), longs()],
+            vec![Value::Long(0), Value::Object(None), longs(), longs()],
+            vec![Value::Long(0), longs(), longs(), ints()],
+            vec![Value::Long(0), longs(), ints(), longs()],
+            vec![Value::Long(0), ints(), longs(), longs()],
+            vec![Value::Long(i64::from(i32::MAX)), longs(), longs(), longs()],
+        ];
+        for args in invalid_cases {
+            assert_eq!(
+                get_process_pids_0(thread.clone(), Parameters::new(args))?,
+                Some(Value::Int(-1))
+            );
+        }
+
+        // Empty pids array with live pid returns 1 without indexing
+        let empty = Value::new_object(gc, Reference::from(Vec::<i64>::new()));
+        assert_eq!(
+            get_process_pids_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Long(i64::from(process::id())),
+                    empty.clone(),
+                    empty.clone(),
+                    empty,
+                ]),
+            )?,
+            Some(Value::Int(1))
+        );
+
+        #[cfg(unix)]
+        assert_eq!(wait_for_child(0, true).await?, -1);
+
+        // Soft destroy (force = false -> SIGTERM)
+        let mut child = waiting_child()?;
+        let child_pid = i64::from(child.id().expect("child pid"));
+        let res = destroy_0(
+            thread,
+            Parameters::new(vec![
+                Value::Long(child_pid),
+                Value::Long(0),
+                Value::from(false),
+            ]),
+        )?;
+        assert_eq!(res, Some(Value::from(true)));
+        let _ = child.wait().await;
+        Ok(())
+    }
 }

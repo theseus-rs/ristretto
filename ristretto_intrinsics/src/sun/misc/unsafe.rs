@@ -1508,4 +1508,301 @@ mod tests {
         monitor_exit(other_thread, Parameters::new(vec![object]))?;
         Ok(())
     }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_all_java8_unsafe_field_wrappers_and_monitors() -> Result<()> {
+        use ristretto_classloader::{Object, Reference};
+
+        let (vm, thread) = crate::test::java8_thread().await?;
+        let gc = vm.garbage_collector();
+        let arr = Value::try_new_object(gc, Reference::from(vec![0i8; 64]))?;
+
+        // Boolean
+        put_boolean(
+            thread.clone(),
+            Parameters::new(vec![arr.clone(), Value::Long(0), Value::Int(1)]),
+        )
+        .await?;
+        assert_eq!(
+            get_boolean(
+                thread.clone(),
+                Parameters::new(vec![arr.clone(), Value::Long(0)]),
+            )
+            .await?,
+            Some(Value::Int(1))
+        );
+        put_boolean_volatile(
+            thread.clone(),
+            Parameters::new(vec![arr.clone(), Value::Long(0), Value::Int(0)]),
+        )
+        .await?;
+        assert_eq!(
+            get_boolean_volatile(
+                thread.clone(),
+                Parameters::new(vec![arr.clone(), Value::Long(0)]),
+            )
+            .await?,
+            Some(Value::Int(0))
+        );
+
+        // Byte
+        put_byte_2(
+            thread.clone(),
+            Parameters::new(vec![arr.clone(), Value::Long(1), Value::Int(-9)]),
+        )
+        .await?;
+        assert_eq!(
+            get_byte_2(
+                thread.clone(),
+                Parameters::new(vec![arr.clone(), Value::Long(1)]),
+            )
+            .await?,
+            Some(Value::Int(-9))
+        );
+        put_byte_volatile(
+            thread.clone(),
+            Parameters::new(vec![arr.clone(), Value::Long(1), Value::Int(12)]),
+        )
+        .await?;
+        assert_eq!(
+            get_byte_volatile(
+                thread.clone(),
+                Parameters::new(vec![arr.clone(), Value::Long(1)]),
+            )
+            .await?,
+            Some(Value::Int(12))
+        );
+
+        // Char
+        put_char_2(
+            thread.clone(),
+            Parameters::new(vec![arr.clone(), Value::Long(2), Value::Int(65)]),
+        )
+        .await?;
+        assert_eq!(
+            get_char_2(
+                thread.clone(),
+                Parameters::new(vec![arr.clone(), Value::Long(2)]),
+            )
+            .await?,
+            Some(Value::Int(65))
+        );
+        put_char_volatile(
+            thread.clone(),
+            Parameters::new(vec![arr.clone(), Value::Long(2), Value::Int(66)]),
+        )
+        .await?;
+        assert_eq!(
+            get_char_volatile(
+                thread.clone(),
+                Parameters::new(vec![arr.clone(), Value::Long(2)]),
+            )
+            .await?,
+            Some(Value::Int(66))
+        );
+
+        // Short
+        put_short_2(
+            thread.clone(),
+            Parameters::new(vec![arr.clone(), Value::Long(4), Value::Int(-300)]),
+        )
+        .await?;
+        assert_eq!(
+            get_short_2(
+                thread.clone(),
+                Parameters::new(vec![arr.clone(), Value::Long(4)]),
+            )
+            .await?,
+            Some(Value::Int(-300))
+        );
+        put_short_volatile(
+            thread.clone(),
+            Parameters::new(vec![arr.clone(), Value::Long(4), Value::Int(300)]),
+        )
+        .await?;
+        assert_eq!(
+            get_short_volatile(
+                thread.clone(),
+                Parameters::new(vec![arr.clone(), Value::Long(4)]),
+            )
+            .await?,
+            Some(Value::Int(300))
+        );
+
+        // Int
+        put_int_2(
+            thread.clone(),
+            Parameters::new(vec![arr.clone(), Value::Long(8), Value::Int(1234)]),
+        )
+        .await?;
+        assert_eq!(
+            get_int_2(
+                thread.clone(),
+                Parameters::new(vec![arr.clone(), Value::Long(8)]),
+            )
+            .await?,
+            Some(Value::Int(1234))
+        );
+        put_int_volatile(
+            thread.clone(),
+            Parameters::new(vec![arr.clone(), Value::Long(8), Value::Int(5678)]),
+        )
+        .await?;
+        assert_eq!(
+            get_int_volatile(
+                thread.clone(),
+                Parameters::new(vec![arr.clone(), Value::Long(8)]),
+            )
+            .await?,
+            Some(Value::Int(5678))
+        );
+
+        // Long & putOrderedLong
+        put_long_2(
+            thread.clone(),
+            Parameters::new(vec![arr.clone(), Value::Long(16), Value::Long(1111)]),
+        )
+        .await?;
+        assert_eq!(
+            get_long_2(
+                thread.clone(),
+                Parameters::new(vec![arr.clone(), Value::Long(16)]),
+            )
+            .await?,
+            Some(Value::Long(1111))
+        );
+        put_long_volatile(
+            thread.clone(),
+            Parameters::new(vec![arr.clone(), Value::Long(16), Value::Long(2222)]),
+        )
+        .await?;
+        assert_eq!(
+            get_long_volatile(
+                thread.clone(),
+                Parameters::new(vec![arr.clone(), Value::Long(16)]),
+            )
+            .await?,
+            Some(Value::Long(2222))
+        );
+        put_ordered_long(
+            thread.clone(),
+            Parameters::new(vec![arr.clone(), Value::Long(16), Value::Long(3333)]),
+        )
+        .await?;
+        assert_eq!(
+            get_long_volatile(
+                thread.clone(),
+                Parameters::new(vec![arr.clone(), Value::Long(16)]),
+            )
+            .await?,
+            Some(Value::Long(3333))
+        );
+
+        // Float
+        put_float_2(
+            thread.clone(),
+            Parameters::new(vec![arr.clone(), Value::Long(24), Value::Float(1.5)]),
+        )
+        .await?;
+        assert_eq!(
+            get_float_2(
+                thread.clone(),
+                Parameters::new(vec![arr.clone(), Value::Long(24)]),
+            )
+            .await?,
+            Some(Value::Float(1.5))
+        );
+        put_float_volatile(
+            thread.clone(),
+            Parameters::new(vec![arr.clone(), Value::Long(24), Value::Float(2.5)]),
+        )
+        .await?;
+        assert_eq!(
+            get_float_volatile(
+                thread.clone(),
+                Parameters::new(vec![arr.clone(), Value::Long(24)]),
+            )
+            .await?,
+            Some(Value::Float(2.5))
+        );
+
+        // Double
+        put_double_2(
+            thread.clone(),
+            Parameters::new(vec![arr.clone(), Value::Long(32), Value::Double(3.5)]),
+        )
+        .await?;
+        assert_eq!(
+            get_double_2(
+                thread.clone(),
+                Parameters::new(vec![arr.clone(), Value::Long(32)]),
+            )
+            .await?,
+            Some(Value::Double(3.5))
+        );
+        put_double_volatile(
+            thread.clone(),
+            Parameters::new(vec![arr.clone(), Value::Long(32), Value::Double(4.5)]),
+        )
+        .await?;
+        assert_eq!(
+            get_double_volatile(thread.clone(), Parameters::new(vec![arr, Value::Long(32)]),)
+                .await?,
+            Some(Value::Double(4.5))
+        );
+
+        // Object / ObjectVolatile
+        let obj_cls = thread.class("java/lang/Object").await?;
+        let arr_cls = thread.class("[Ljava/lang/Object;").await?;
+        let elem = Value::from_object(gc, Object::new(obj_cls)?);
+        let obj_arr = Value::try_new_object(
+            gc,
+            Reference::try_from((arr_cls, vec![Value::Object(None); 2]))?,
+        )?;
+        put_object(
+            thread.clone(),
+            Parameters::new(vec![obj_arr.clone(), Value::Long(0), elem.clone()]),
+        )
+        .await?;
+        assert!(
+            get_object(
+                thread.clone(),
+                Parameters::new(vec![obj_arr.clone(), Value::Long(0)]),
+            )
+            .await?
+            .is_some()
+        );
+        put_object_volatile(
+            thread.clone(),
+            Parameters::new(vec![obj_arr.clone(), Value::Long(0), elem.clone()]),
+        )
+        .await?;
+        assert!(
+            get_object_volatile(
+                thread.clone(),
+                Parameters::new(vec![obj_arr, Value::Long(0)]),
+            )
+            .await?
+            .is_some()
+        );
+
+        // load_fence, store_fence, throw_exception, unpark, monitor_enter/exit null & valid
+        assert_eq!(load_fence(thread.clone(), Parameters::default())?, None);
+        assert_eq!(store_fence(thread.clone(), Parameters::default())?, None);
+        assert!(throw_exception(thread.clone(), Parameters::new(vec![elem.clone()])).is_err());
+        assert_eq!(
+            unpark(thread.clone(), Parameters::new(vec![Value::Object(None)])).await?,
+            None
+        );
+        assert!(
+            monitor_enter(thread.clone(), Parameters::new(vec![Value::Object(None)]))
+                .await
+                .is_err()
+        );
+        assert!(monitor_exit(thread.clone(), Parameters::new(vec![Value::Object(None)])).is_err());
+        monitor_enter(thread.clone(), Parameters::new(vec![elem.clone()])).await?;
+        monitor_exit(thread, Parameters::new(vec![elem]))?;
+        Ok(())
+    }
 }

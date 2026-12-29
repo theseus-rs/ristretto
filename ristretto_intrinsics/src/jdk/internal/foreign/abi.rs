@@ -243,6 +243,9 @@ pub mod fuzz {
             rich.resize(80, 0x01);
             rich.extend_from_slice(b"custom_type");
             assert!(fuzz_abi_descriptors(&rich));
+            let mut non_utf8 = vec![0x02; 80];
+            non_utf8.extend_from_slice(&[0xFF, 0xFE]);
+            assert!(fuzz_abi_descriptors(&non_utf8));
         }
 
         #[test]

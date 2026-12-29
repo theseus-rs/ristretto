@@ -376,4 +376,26 @@ mod tests {
         assert!(free_val <= total_val);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_initial_only_heap_memory_reporting() -> Result<()> {
+        let initial_bytes: usize = 8 * 1024 * 1024;
+        let configuration = ristretto_vm::ConfigurationBuilder::new()
+            .initial_heap_size(initial_bytes)
+            .interpreted(true)
+            .build()?;
+        let vm = ristretto_vm::VM::new(configuration).await?;
+        let thread = ristretto_vm::Thread::new(&Arc::downgrade(&vm), 3);
+
+        let total_val = total_memory(thread.clone(), Parameters::default())?
+            .expect("totalMemory")
+            .as_i64()?;
+        let free_val = free_memory(thread, Parameters::default())?
+            .expect("freeMemory")
+            .as_i64()?;
+        assert!(total_val >= i64::try_from(initial_bytes)?);
+        assert!(free_val >= 0);
+        assert!(free_val <= total_val);
+        Ok(())
+    }
 }

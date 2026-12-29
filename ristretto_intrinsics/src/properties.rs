@@ -974,4 +974,94 @@ mod tests {
         assert_ne!(name, "");
         Ok(())
     }
+
+    #[test]
+    fn test_parse_native_access_runtime_args_separate_and_empty_forms() {
+        let args = vec![
+            "--illegal-native-access=".to_string(),
+            "--illegal-native-access".to_string(),
+            "allow".to_string(),
+            "--illegal-native-access".to_string(),
+            String::new(),
+            "--enable-native-access=".to_string(),
+            "--enable-native-access".to_string(),
+            String::new(),
+            "--enable-native-access".to_string(),
+            "mod.a".to_string(),
+            "--illegal-native-access".to_string(),
+        ];
+        let (illegal, enables) = parse_native_access_runtime_args(&args);
+        assert_eq!(illegal.as_deref(), Some("allow"));
+        assert_eq!(enables, vec!["mod.a"]);
+        assert_eq!(
+            parse_native_access_runtime_args(&["--enable-native-access".to_string()]),
+            (None, Vec::new())
+        );
+
+        assert_ne!(host_temp_dir(), "");
+        assert_ne!(native_encoding().as_ref(), "");
+        assert_ne!(console_output_encoding().as_ref(), "");
+        assert_ne!(console_input_encoding().as_ref(), "");
+    }
+
+    #[tokio::test]
+    async fn test_serialized_and_system_properties_java8_and_runtime_args() -> Result<()> {
+        use ristretto_classfile::VerifyMode;
+        use ristretto_classloader::{ClassPath, DEFAULT_JAVA_VERSION};
+        use ristretto_gc::GarbageCollector;
+        use ristretto_vm::{ConfigurationBuilder, VM as RistrettoVm};
+        use std::path::PathBuf;
+
+        let (_vm8, thread8) = crate::test::java8_thread().await?;
+        let ser8 = serialized(&thread8, false).await?;
+        assert!(!ser8.is_null());
+        let agent8 = serialized(&thread8, true).await?;
+        assert!(!agent8.is_null());
+        let sys8 = system(&thread8).await?;
+        assert!(sys8.contains_key("java.home"));
+
+        // Configure VM with explicit --illegal-access, --illegal-native-access, --enable-native-access,
+        // and interpreted mode.
+        let cargo_manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let class_path = ClassPath::from(&[cargo_manifest.join("..").join("classes")]);
+        let gc = GarbageCollector::with_config(
+            ristretto_gc::ConfigurationBuilder::new().threads(1).build(),
+        );
+        let config = ConfigurationBuilder::new()
+            .class_path(class_path)
+            .java_version(DEFAULT_JAVA_VERSION)
+            .add_system_property("java.awt.headless", "true")
+            .add_system_property("jdk.module.enable.native.access.0", "preexisting")
+            .add_runtime_argument("--illegal-access=warn")
+            .add_runtime_argument("--illegal-native-access=deny")
+            .add_runtime_argument("--enable-native-access=ALL-UNNAMED")
+            .verify_mode(VerifyMode::None)
+            .garbage_collector(gc)
+            .interpreted(true)
+            .batch_compilation(false)
+            .build()?;
+        let vm = RistrettoVm::new(config).await?;
+        let merged = merged_system_properties(vm.as_ref())?;
+        assert_eq!(
+            merged.get("jdk.module.illegalAccess").map(String::as_str),
+            Some("warn")
+        );
+        assert_eq!(
+            merged
+                .get("jdk.module.illegal.native.access")
+                .map(String::as_str),
+            Some("deny")
+        );
+        assert_eq!(
+            merged
+                .get("jdk.module.enable.native.access.1")
+                .map(String::as_str),
+            Some("ALL-UNNAMED")
+        );
+        assert_eq!(
+            merged.get("java.vm.info").map(String::as_str),
+            Some("interpreted mode")
+        );
+        Ok(())
+    }
 }

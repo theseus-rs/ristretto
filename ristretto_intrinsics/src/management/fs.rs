@@ -221,3 +221,39 @@ mod windows_impl {
         Ok(true)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ristretto_types::JavaObject;
+
+    #[tokio::test]
+    async fn test_is_access_user_only_errors_and_paths() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        assert!(is_access_user_only_0(Parameters::new(vec![Value::Object(None)])).is_err());
+
+        let missing = "/nonexistent/ristretto_mgmt_fs_test_path"
+            .to_object(thread.as_ref())
+            .await?;
+        assert!(is_access_user_only_0(Parameters::new(vec![missing])).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file = tempfile::NamedTempFile::new().expect("temp file");
+            std::fs::set_permissions(file.path(), std::fs::Permissions::from_mode(0o600))
+                .expect("chmod 0600");
+            let path_val = file
+                .path()
+                .to_string_lossy()
+                .as_ref()
+                .to_object(thread.as_ref())
+                .await?;
+            let res = is_access_user_only_0(Parameters::new(vec![path_val]))?
+                .expect("bool")
+                .as_bool()?;
+            assert!(res);
+        }
+        Ok(())
+    }
+}

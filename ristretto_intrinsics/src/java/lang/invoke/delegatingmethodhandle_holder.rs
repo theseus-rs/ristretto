@@ -61,8 +61,12 @@ mod tests {
     #[tokio::test]
     async fn test_reinvoke_l_requires_method_handle() {
         let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = reinvoke_l(thread, Parameters::default()).await;
+        let result = reinvoke_l(thread.clone(), Parameters::default()).await;
         // With no arguments, dispatch_holder_method should return an error
         assert!(matches!(result, Err(Error::InternalError(_))));
+        let ok = delegate(thread, Parameters::new(vec![Value::Int(11)]))
+            .await
+            .expect("ok");
+        assert_eq!(ok, Some(Value::Int(11)));
     }
 }

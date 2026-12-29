@@ -656,4 +656,330 @@ mod tests {
         assert!(mgr.has_native_prefixes());
         assert_eq!(mgr.all_native_method_prefixes(), vec!["wrap_".to_string()]);
     }
+
+    #[tokio::test]
+    async fn test_resolve_mirror_class_registered_and_synthetic() -> Result<()> {
+        use ristretto_classloader::Object;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let str_class = thread.class("java/lang/String").await?;
+        let mirror = str_class.to_object(&thread).await?;
+        let resolved = resolve_mirror_class(&thread, &mirror).await?;
+        assert_eq!("java/lang/String", resolved.name());
+
+        // Synthetic java.lang.Class mirror not registered in ClassRegistry
+        let class_cls = thread.class("java/lang/Class").await?;
+        let mut synth = Object::new(class_cls)?;
+        let name_val = "java/lang/Object".to_object(&thread).await?;
+        let _ = synth.set_value("name", name_val);
+        let synth_val = Value::from_object(vm.garbage_collector(), synth);
+        let fallback = resolve_mirror_class(&thread, &synth_val).await?;
+        assert_eq!("java/lang/Object", fallback.name());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_append_to_class_loader_search_boot_and_system() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let temp_jar = tempfile::Builder::new()
+            .suffix(".jar")
+            .tempfile_in(crate::properties::host_temp_dir())?;
+        let jar_path = temp_jar.path().to_string_lossy().into_owned();
+
+        let boot_str = jar_path.clone().to_object(&thread).await?;
+        let res = append_to_class_loader_search_0(
+            thread.clone(),
+            Parameters::new(vec![Value::Long(0), boot_str, Value::from(true)]),
+        )
+        .await?;
+        assert!(res.is_none());
+
+        let sys_str = jar_path.to_object(&thread).await?;
+        let res = append_to_class_loader_search_0(
+            thread,
+            Parameters::new(vec![Value::Long(0), sys_str, Value::from(false)]),
+        )
+        .await?;
+        assert!(res.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_all_loaded_and_initiated_classes_with_custom_loader() -> Result<()> {
+        use ristretto_classfile::{ClassAccessFlags, ClassFile, ConstantPool, Version};
+        use ristretto_classloader::{Class, Object};
+
+        let (vm, thread) = crate::test::thread().await?;
+        let registry = ClassRegistry::for_vm(&*vm)?;
+
+        // Ensure an array mirror is present in registry.all_mirrors()
+        let arr_cls = thread.class("[I").await?;
+        let _ = arr_cls.to_object(&thread).await?;
+
+        // Create a custom Java ClassLoader instance and register a class in its native loader
+        let cl_cls = thread.class("java/lang/ClassLoader").await?;
+        let custom_cl_val = Value::from_object(vm.garbage_collector(), Object::new(cl_cls)?);
+        let custom_native = ClassRegistry::loader(&*thread, &custom_cl_val).await?;
+
+        let mut cp = ConstantPool::default();
+        let this_idx = cp.add_class("CustomInstrumentLoaded")?;
+        let super_idx = cp.add_class("java/lang/Object")?;
+        let cf = ClassFile {
+            version: Version::Java8 { minor: 0 },
+            constant_pool: cp,
+            access_flags: ClassAccessFlags::PUBLIC,
+            this_class: this_idx,
+            super_class: super_idx,
+            ..ClassFile::default()
+        };
+        let custom_class = Class::from(Some(Arc::downgrade(&custom_native)), cf)?;
+        custom_native.register(custom_class).await?;
+
+        // Record initiated classes on the custom loader: normal class, primitive class,
+        // and an unregistered synthetic mirror.
+        let obj_mirror = thread
+            .class("java/lang/Object")
+            .await?
+            .to_object(&thread)
+            .await?;
+        let int_mirror = thread.class("int").await?.to_object(&thread).await?;
+        let class_cls = thread.class("java/lang/Class").await?;
+        let unregistered_mirror =
+            Value::from_object(vm.garbage_collector(), Object::new(class_cls)?);
+
+        registry.register_initiated_class(
+            vm.garbage_collector(),
+            &custom_cl_val,
+            "java/lang/Object",
+            &obj_mirror,
+        );
+        registry.register_initiated_class(
+            vm.garbage_collector(),
+            &custom_cl_val,
+            "int",
+            &int_mirror,
+        );
+        registry.register_initiated_class(
+            vm.garbage_collector(),
+            &custom_cl_val,
+            "unregistered",
+            &unregistered_mirror,
+        );
+
+        let all = get_all_loaded_classes_0(thread.clone(), Parameters::new(vec![Value::Long(0)]))
+            .await?
+            .expect("Class[]");
+        assert!(!all.is_null());
+
+        let init =
+            get_initiated_classes_0(thread, Parameters::new(vec![Value::Long(0), custom_cl_val]))
+                .await?
+                .expect("Class[]");
+        assert!(!init.is_null());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_object_size_null_and_modifiable_synthetic_mirrors() -> Result<()> {
+        use ristretto_classloader::Object;
+
+        let (vm, thread) = crate::test::thread().await?;
+        assert!(
+            get_object_size_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(0), Value::Object(None)]),
+            )
+            .is_err()
+        );
+        assert!(
+            is_modifiable_class_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(0), Value::Object(None)]),
+            )
+            .is_err()
+        );
+
+        let class_cls = thread.class("java/lang/Class").await?;
+        for (name, expected) in [
+            ("java.lang.String", 1),
+            ("[Ljava.lang.Object;", 0),
+            ("int", 0),
+            ("", 0),
+        ] {
+            let mut synth = Object::new(class_cls.clone())?;
+            let name_val = name.to_object(&thread).await?;
+            let _ = synth.set_value("name", name_val);
+            let mirror = Value::from_object(vm.garbage_collector(), synth);
+            let res = is_modifiable_class_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(0), mirror]),
+            )?
+            .expect("bool");
+            assert_eq!(Value::Int(expected), res);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_jar_file_missing_load_agent_error_and_null_prefixes() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let missing = jar_file(thread.clone(), Parameters::new(vec![Value::Long(999_999)]))
+            .await?
+            .expect("value");
+        assert!(missing.is_null());
+
+        let bad_jar = "/nonexistent/agent-does-not-exist.jar"
+            .to_object(&thread)
+            .await?;
+        assert!(
+            load_agent_0(thread.clone(), Parameters::new(vec![bad_jar]))
+                .await
+                .is_err()
+        );
+
+        let mgr = InstrumentationManager::for_vm(&*vm)?;
+        let entry = mgr.register_agent("p.jar".to_string(), AgentCapabilities::default(), false);
+        set_native_method_prefixes(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Long(entry.handle()),
+                Value::Object(None),
+                Value::from(true),
+            ]),
+        )?;
+        let str_arr_class = thread.class("[Ljava/lang/String;").await?;
+        let arr = Reference::try_from((str_arr_class, vec![Value::Object(None)]))?;
+        let arr_val = Value::try_new_object_async(vm.garbage_collector(), arr).await?;
+        set_native_method_prefixes(
+            thread,
+            Parameters::new(vec![
+                Value::Long(entry.handle()),
+                arr_val,
+                Value::from(true),
+            ]),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_redefine_classes_paths() -> Result<()> {
+        use ristretto_classfile::{ClassAccessFlags, ClassFile, ConstantPool, Version};
+        use ristretto_classloader::{Class, Object};
+
+        let (vm, thread) = crate::test::thread().await?;
+        let mgr = InstrumentationManager::for_vm(&*vm)?;
+        let entry = mgr.register_agent(
+            "redef.jar".to_string(),
+            AgentCapabilities {
+                can_redefine_classes: true,
+                ..AgentCapabilities::default()
+            },
+            false,
+        );
+        let def_arr_cls = thread
+            .class("[Ljava/lang/instrument/ClassDefinition;")
+            .await?;
+        let def_cls = thread.class("java/lang/instrument/ClassDefinition").await?;
+        let gc = vm.garbage_collector();
+
+        // Null element and ClassDefinition with null fields both throw NPE
+        let null_fields_def = Value::from_object(gc, Object::new(def_cls.clone())?);
+        for elem in [Value::Object(None), null_fields_def] {
+            let arr = Value::try_new_object_async(
+                gc,
+                Reference::try_from((def_arr_cls.clone(), vec![elem]))?,
+            )
+            .await?;
+            assert!(
+                redefine_classes_0(
+                    thread.clone(),
+                    Parameters::new(vec![Value::Long(entry.handle()), arr])
+                )
+                .await
+                .is_err()
+            );
+        }
+
+        // Valid ClassDefinition with synthetic class bytes
+        let mut cp = ConstantPool::default();
+        let this_idx = cp.add_class("RedefineTarget")?;
+        let super_idx = cp.add_class("java/lang/Object")?;
+        let cf = ClassFile {
+            version: Version::Java8 { minor: 0 },
+            constant_pool: cp,
+            access_flags: ClassAccessFlags::PUBLIC,
+            this_class: this_idx,
+            super_class: super_idx,
+            ..ClassFile::default()
+        };
+        let mut raw_bytes = Vec::new();
+        cf.to_bytes(&mut raw_bytes)?;
+        let signed_bytes: Vec<i8> = raw_bytes.iter().map(|&b| i8::from_ne_bytes([b])).collect();
+        let loader = vm.class_loader().read().await.clone();
+        let target_cls = Class::from(Some(Arc::downgrade(&loader)), cf)?;
+        loader.register(target_cls.clone()).await?;
+
+        let mut valid_def = Object::new(def_cls)?;
+        let _ = valid_def.set_value("mClass", target_cls.to_object(&thread).await?);
+        let _ = valid_def.set_value(
+            "mClassFile",
+            Value::new_object(gc, Reference::from(signed_bytes)),
+        );
+        let valid_arr = Value::try_new_object_async(
+            gc,
+            Reference::try_from((def_arr_cls, vec![Value::from_object(gc, valid_def)]))?,
+        )
+        .await?;
+        redefine_classes_0(
+            thread,
+            Parameters::new(vec![Value::Long(entry.handle()), valid_arr]),
+        )
+        .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_retransform_classes_paths() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let mgr = InstrumentationManager::for_vm(&*vm)?;
+        let entry = mgr.register_agent(
+            "retrans.jar".to_string(),
+            AgentCapabilities {
+                can_retransform_classes: true,
+                ..AgentCapabilities::default()
+            },
+            false,
+        );
+        let cls_arr_cls = thread.class("[Ljava/lang/Class;").await?;
+        let null_cls_arr = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::try_from((cls_arr_cls.clone(), vec![Value::Object(None)]))?,
+        )
+        .await?;
+        assert!(
+            retransform_classes_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(entry.handle()), null_cls_arr]),
+            )
+            .await
+            .is_err()
+        );
+
+        let target_mirror = thread
+            .class("java/lang/String")
+            .await?
+            .to_object(&thread)
+            .await?;
+        let valid_cls_arr = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::try_from((cls_arr_cls, vec![target_mirror]))?,
+        )
+        .await?;
+        retransform_classes_0(
+            thread,
+            Parameters::new(vec![Value::Long(entry.handle()), valid_cls_arr]),
+        )
+        .await?;
+        Ok(())
+    }
 }

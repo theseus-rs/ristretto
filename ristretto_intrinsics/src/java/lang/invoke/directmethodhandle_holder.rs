@@ -142,4 +142,34 @@ mod tests {
         let result = invoke_virtual(thread, Parameters::default()).await;
         assert!(matches!(result, Err(Error::InternalError(_))));
     }
+
+    #[tokio::test]
+    async fn test_holder_method_stub_unwraps_object_array() -> Result<()> {
+        use ristretto_classloader::Reference;
+        use ristretto_types::{JavaObject, VM};
+        let (vm, thread) = crate::test::thread().await?;
+        let obj_arr_cls = thread.class("[Ljava/lang/Object;").await?;
+        let int_cls = thread.class("int").await?.to_object(&thread).await?;
+        let boxed = thread
+            .object("java/lang/Integer", "I", &[Value::Int(42)])
+            .await?;
+        let const_mh = thread
+            .try_invoke(
+                "java/lang/invoke/MethodHandles",
+                "constant(Ljava/lang/Class;Ljava/lang/Object;)Ljava/lang/invoke/MethodHandle;",
+                &[int_cls, boxed.clone()],
+            )
+            .await?;
+        let arr = Value::new_object(
+            vm.garbage_collector(),
+            Reference::try_from((obj_arr_cls, vec![const_mh]))?,
+        );
+        let res = invoke_static(thread.clone(), Parameters::new(vec![arr]))
+            .await?
+            .expect("result");
+        assert_eq!(res, Value::Int(42));
+        let non_array = invoke_static(thread, Parameters::new(vec![boxed])).await;
+        assert!(non_array.is_err());
+        Ok(())
+    }
 }

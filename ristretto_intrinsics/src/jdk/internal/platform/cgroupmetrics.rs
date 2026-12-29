@@ -518,4 +518,123 @@ mod tests {
             Err(error) => assert_eq!(expected_message, error.to_string()),
         }
     }
+
+    #[tokio::test]
+    async fn test_cgroupv1_is_use_container_support() -> Result<()> {
+        let (_vm, thread) = crate::test::java11_thread().await?;
+        let result = cgroupv1_is_use_container_support(thread, Parameters::default());
+        #[cfg(target_os = "linux")]
+        assert_eq!(result?, Some(Value::from(true)));
+        #[cfg(not(target_os = "linux"))]
+        assert_unsupported_operation_error(result, IS_USE_CONTAINER_SUPPORT);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_cgroup_helpers_v1_and_v2_limits() -> Result<()> {
+        // Malformed meminfo / cgroup / mountinfo lines
+        assert_eq!(
+            parse_meminfo_value_kib("NoColonLine\nMemTotal: 100 kB\n", "MemTotal"),
+            Some(100)
+        );
+        assert_eq!(
+            cgroup_path("malformed\n1:onlytwo\n0::/a\n", None),
+            Some("/a")
+        );
+        assert_eq!(cgroup_path("0::/a\n", Some("memory")), None);
+        assert!(parse_mountinfo_line("invalid line without separator").is_none());
+        assert_eq!(parse_limit("max 100000"), None);
+        assert_eq!(parse_limit("50000 100000"), Some(50_000));
+        assert_eq!(parse_limit(""), None);
+
+        // controllers_are_read_only for cgroup2 (ro, rw, missing mount)
+        let cg2 = "0::/test\n";
+        let mount_v2_readonly = "1 0 0:1 / /sys/fs/cgroup ro - cgroup2 cgroup2 rw\n";
+        let mount_v2_readwrite = "1 0 0:1 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n";
+        assert!(controllers_are_read_only(cg2, mount_v2_readonly));
+        assert!(!controllers_are_read_only(cg2, mount_v2_readwrite));
+        assert!(!controllers_are_read_only(cg2, "badline\n"));
+
+        // controllers_are_read_only for cgroup1 (all ro vs one missing vs one rw)
+        let cg1 = "2:memory:/c1\n3:cpu,cpuacct:/c1\n4:cpuset:/c1\n";
+        let mount_v1_readonly = "\
+1 0 0:1 / /sys/fs/cgroup/memory ro - cgroup cgroup rw,memory\n\
+2 0 0:2 / /sys/fs/cgroup/cpu ro - cgroup cgroup rw,cpu,cpuacct\n\
+3 0 0:3 / /sys/fs/cgroup/cpuset ro - cgroup cgroup rw,cpuset\n";
+        assert!(controllers_are_read_only(cg1, mount_v1_readonly));
+        let mount_v1_missing = "1 0 0:1 / /sys/fs/cgroup/memory ro - cgroup cgroup rw,memory\n";
+        assert!(!controllers_are_read_only(cg1, mount_v1_missing));
+        let mount_v1_readwrite = "\
+1 0 0:1 / /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory\n\
+2 0 0:2 / /sys/fs/cgroup/cpu ro - cgroup cgroup rw,cpu,cpuacct\n\
+3 0 0:3 / /sys/fs/cgroup/cpuset ro - cgroup cgroup rw,cpuset\n";
+        assert!(!controllers_are_read_only(cg1, mount_v1_readwrite));
+
+        // cgroup_file_path with non-root mount_info.root (stripped and non-stripped)
+        let non_root_mi = MountInfo {
+            root: "/hostsub",
+            mount_point: "/mnt/cg",
+            mount_options: "rw",
+            fs_type: "cgroup2",
+            super_options: "",
+        };
+        assert_eq!(
+            cgroup_file_path(non_root_mi, "/hostsub/app", "memory.max"),
+            PathBuf::from("/mnt/cg/app/memory.max")
+        );
+        assert_eq!(
+            cgroup_file_path(non_root_mi, "/other/app", "memory.max"),
+            PathBuf::from("/mnt/cg/other/app/memory.max")
+        );
+
+        // Temp directory acting as cgroup2 and cgroup1 mount points
+        let dir = tempfile::TempDir::new()?;
+        let mp = dir.path().to_string_lossy();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir_all(&sub)?;
+
+        // cgroup2 memory & cpu limits
+        let cg2_sub = "0::/sub\n";
+        let mi2_tmp = format!("1 0 0:1 / {mp} rw - cgroup2 cgroup2 rw\n");
+        assert!(!memory_limit_is_present(cg2_sub, &mi2_tmp).await);
+        assert!(!cpu_limit_is_present(cg2_sub, &mi2_tmp).await);
+
+        std::fs::write(sub.join("memory.low"), "1024\n")?;
+        assert!(memory_limit_is_present(cg2_sub, &mi2_tmp).await);
+        std::fs::write(sub.join("memory.high"), "2048\n")?;
+        assert!(memory_limit_is_present(cg2_sub, &mi2_tmp).await);
+        std::fs::write(sub.join("memory.max"), "4096\n")?;
+        assert!(memory_limit_is_present(cg2_sub, &mi2_tmp).await);
+
+        std::fs::write(sub.join("cpu.max"), "max 100000\n")?;
+        assert!(!cpu_limit_is_present(cg2_sub, &mi2_tmp).await);
+        std::fs::write(sub.join("cpu.max"), "50000 100000\n")?;
+        assert!(cpu_limit_is_present(cg2_sub, &mi2_tmp).await);
+
+        // cgroup1 memory & cpu limits
+        let cg1_sub = "2:memory:/sub\n3:cpu:/sub\n";
+        let mi1_tmp = format!(
+            "1 0 0:1 / {mp} rw - cgroup cgroup rw,memory\n2 0 0:2 / {mp} rw - cgroup cgroup rw,cpu\n"
+        );
+        assert!(!memory_limit_is_present(cg1_sub, &mi1_tmp).await);
+        assert!(!cpu_limit_is_present(cg1_sub, &mi1_tmp).await);
+
+        std::fs::write(sub.join("memory.soft_limit_in_bytes"), "4096\n")?;
+        assert!(memory_limit_is_present(cg1_sub, &mi1_tmp).await);
+        std::fs::write(sub.join("memory.limit_in_bytes"), "8192\n")?;
+        assert!(memory_limit_is_present(cg1_sub, &mi1_tmp).await);
+
+        std::fs::write(sub.join("cpu.cfs_quota_us"), "\n")?;
+        assert!(!cpu_limit_is_present(cg1_sub, &mi1_tmp).await);
+        std::fs::write(sub.join("cpu.cfs_quota_us"), "-1\n")?;
+        assert!(!cpu_limit_is_present(cg1_sub, &mi1_tmp).await);
+        std::fs::write(sub.join("cpu.cfs_quota_us"), "50000\n")?;
+        assert!(cpu_limit_is_present(cg1_sub, &mi1_tmp).await);
+
+        // No matching mount returns false
+        assert!(!memory_limit_is_present(cg1_sub, "bad\n").await);
+        assert!(!cpu_limit_is_present(cg1_sub, "bad\n").await);
+        Ok(())
+    }
 }

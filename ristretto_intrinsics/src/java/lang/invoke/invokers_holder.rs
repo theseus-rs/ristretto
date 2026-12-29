@@ -42,8 +42,12 @@ mod tests {
     #[tokio::test]
     async fn test_invoker_requires_method_handle() {
         let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = invoker(thread, Parameters::default()).await;
+        let result = invoker(thread.clone(), Parameters::default()).await;
         // With no arguments, dispatch_holder_method should return an error
         assert!(matches!(result, Err(Error::InternalError(_))));
+        let ok = invoker(thread, Parameters::new(vec![Value::Int(19)]))
+            .await
+            .expect("ok");
+        assert_eq!(ok, Some(Value::Int(19)));
     }
 }

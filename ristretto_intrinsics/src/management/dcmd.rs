@@ -494,3 +494,232 @@ pub(crate) fn set_notification_enabled<T: Thread + 'static>(
         .store(enabled, Ordering::Relaxed);
     Ok(None)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::management::state::{VmFlagEntry, VmFlagOrigin};
+    use ristretto_classfile::VerifyMode;
+    use ristretto_classloader::{ClassPath, DEFAULT_JAVA_VERSION};
+    use ristretto_gc::GarbageCollector;
+    use ristretto_vm::{ConfigurationBuilder, Thread as VmThread, VM as RistrettoVm};
+    use std::path::PathBuf;
+
+    #[tokio::test]
+    async fn test_get_diagnostic_commands_and_info_errors() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let cmds = get_diagnostic_commands(&thread).await?;
+        assert!(cmds.is_some());
+
+        // Null commands array -> NullPointerException
+        let err = get_diagnostic_command_info(
+            &thread,
+            Parameters::new(vec![Value::Object(None), Value::Object(None)]),
+            "com/sun/management/internal",
+        )
+        .await;
+        assert!(err.is_err());
+
+        // Array with null entry -> IllegalArgumentException
+        let str_arr_cls = thread.class("[Ljava/lang/String;").await?;
+        let arr_with_null = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::try_from((str_arr_cls.clone(), vec![Value::Object(None)]))?,
+        )
+        .await?;
+        let err = get_diagnostic_command_info(
+            &thread,
+            Parameters::new(vec![Value::Object(None), arr_with_null]),
+            "com/sun/management/internal",
+        )
+        .await;
+        assert!(err.is_err());
+
+        // Array with unknown command -> IllegalArgumentException
+        let bogus = "No.SuchCommand".to_object(thread.as_ref()).await?;
+        let arr_bogus = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::try_from((str_arr_cls.clone(), vec![bogus]))?,
+        )
+        .await?;
+        let err = get_diagnostic_command_info(
+            &thread,
+            Parameters::new(vec![Value::Object(None), arr_bogus]),
+            "com/sun/management/internal",
+        )
+        .await;
+        assert!(err.is_err());
+
+        // Valid commands covering None, PropertyPermission, ManagementPermission, and args with/without default
+        let mut names = Vec::new();
+        for name in ["help", "VM.version", "VM.flags", "VM.uptime"] {
+            names.push(name.to_object(thread.as_ref()).await?);
+        }
+        let arr_valid = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::try_from((str_arr_cls, names))?,
+        )
+        .await?;
+        let infos = get_diagnostic_command_info(
+            &thread,
+            Parameters::new(vec![Value::Object(None), arr_valid]),
+            "com/sun/management/internal",
+        )
+        .await?;
+        assert!(infos.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_get_diagnostic_command_info_java25() -> Result<()> {
+        let (vm, thread) = crate::test::java25_thread().await?;
+        let str_arr_cls = thread.class("[Ljava/lang/String;").await?;
+        let help = "help".to_object(thread.as_ref()).await?;
+        let arr = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::try_from((str_arr_cls, vec![help]))?,
+        )
+        .await?;
+        let infos = get_diagnostic_command_info(
+            &thread,
+            Parameters::new(vec![Value::Object(None), arr]),
+            "com/sun/management/internal",
+        )
+        .await?;
+        assert!(infos.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_execute_all_commands_and_errors() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let state = ManagementState::for_vm(vm.as_ref())?;
+        {
+            let mut flags = state.flags.write();
+            flags.insert(
+                "TestTrueFlag".to_string(),
+                VmFlagEntry {
+                    name: "TestTrueFlag".to_string(),
+                    value: VmFlagValue::Bool(true),
+                    writeable: true,
+                    external: true,
+                    origin: VmFlagOrigin::Management,
+                },
+            );
+            flags.insert(
+                "TestDoubleFlag".to_string(),
+                VmFlagEntry {
+                    name: "TestDoubleFlag".to_string(),
+                    value: VmFlagValue::Double(1.5),
+                    writeable: true,
+                    external: true,
+                    origin: VmFlagOrigin::Management,
+                },
+            );
+        }
+
+        assert!(execute_command_string(&thread, "   ").await.is_err());
+        assert!(
+            execute_command_string(&thread, "help nonexistent")
+                .await
+                .is_err()
+        );
+        assert!(
+            execute_command_string(&thread, "Unknown.command")
+                .await
+                .is_err()
+        );
+
+        let help_all = execute_command_string(&thread, "help -all").await?;
+        assert!(help_all.contains("VM.version"));
+        let help_help = execute_command_string(&thread, "help help").await?;
+        assert!(help_help.contains("Options:"));
+        let help_ver = execute_command_string(&thread, "help VM.version").await?;
+        assert!(help_ver.contains("VM.version"));
+
+        assert!(
+            execute_command_string(&thread, "VM.version")
+                .await?
+                .contains("Ristretto")
+        );
+        assert!(
+            execute_command_string(&thread, "VM.uptime")
+                .await?
+                .contains(" s")
+        );
+        let flags_out = execute_command_string(&thread, "VM.flags").await?;
+        assert!(flags_out.contains("-XX:+TestTrueFlag"));
+        assert!(flags_out.contains("-XX:TestDoubleFlag=1.5"));
+        let props_out = execute_command_string(&thread, "VM.system_properties").await?;
+        assert_ne!(props_out, "");
+        assert!(
+            execute_command_string(&thread, "VM.command_line")
+                .await?
+                .contains("jvm_args:")
+        );
+        assert_eq!(execute_command_string(&thread, "GC.run").await?, "");
+        assert!(
+            execute_command_string(&thread, "GC.heap_info")
+                .await?
+                .contains("Ristretto Heap:")
+        );
+        assert!(
+            execute_command_string(&thread, "Thread.print")
+                .await?
+                .contains("Full thread dump")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_execute_diagnostic_command_and_bounded_heap_info() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        // Null command -> NullPointerException
+        assert!(
+            execute_diagnostic_command(
+                &thread,
+                Parameters::new(vec![Value::Object(None), Value::Object(None)]),
+            )
+            .await
+            .is_err()
+        );
+        let cmd = "VM.version".to_object(thread.as_ref()).await?;
+        let out =
+            execute_diagnostic_command(&thread, Parameters::new(vec![Value::Object(None), cmd]))
+                .await?;
+        assert!(out.is_some());
+
+        let _ = set_notification_enabled(
+            &thread,
+            Parameters::new(vec![Value::Object(None), Value::from(true)]),
+        )?;
+
+        // Bounded heap exercises finite `stats.max_heap_bytes` in `GC.heap_info`
+        let cargo_manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let class_path = ClassPath::from(&[cargo_manifest.join("..").join("classes")]);
+        let gc = GarbageCollector::with_config(
+            ristretto_gc::ConfigurationBuilder::new()
+                .threads(1)
+                .max_heap_bytes(32 * 1024 * 1024)
+                .build(),
+        );
+        let config = ConfigurationBuilder::new()
+            .class_path(class_path)
+            .java_version(DEFAULT_JAVA_VERSION)
+            .add_system_property("java.awt.headless", "true")
+            .verify_mode(VerifyMode::None)
+            .garbage_collector(gc)
+            .batch_compilation(false)
+            .build()?;
+        let bvm = RistrettoVm::new(config).await?;
+        let bthread = if let Some(handle) = VM::thread_handles(bvm.as_ref()).get(&1).await {
+            handle.thread.clone()
+        } else {
+            let weak_vm = Arc::downgrade(&bvm);
+            VmThread::new(&weak_vm, 3)
+        };
+        let info = execute_command_string(&bthread, "GC.heap_info").await?;
+        assert!(info.contains("max=32768K"));
+        Ok(())
+    }
+}

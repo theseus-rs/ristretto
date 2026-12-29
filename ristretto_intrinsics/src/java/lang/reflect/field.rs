@@ -78,11 +78,133 @@ pub async fn get_type_annotation_bytes_0<T: Thread + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ristretto_classfile::attributes::{
+        AnnotationElement, AnnotationValuePair, TargetPath, TargetType, TypeAnnotation,
+    };
+    use ristretto_classfile::{
+        BaseType, ClassAccessFlags, ClassFile, ConstantPool, Field as ClassFileField,
+        FieldAccessFlags, FieldType,
+    };
+    use ristretto_classloader::Object;
+    use ristretto_types::JavaObject;
+
+    async fn build_synthetic_field_class<T: Thread + 'static>(
+        thread: &Arc<T>,
+    ) -> Result<(Arc<Class>, Value)> {
+        let mut constant_pool = ConstantPool::default();
+        let this_class = constant_pool.add_class("TestFieldTypeAnnos")?;
+        let super_class = constant_pool.add_class("java/lang/Object")?;
+        let f0_name = constant_pool.add_utf8("annotated")?;
+        let f1_name = constant_pool.add_utf8("plain")?;
+        let int_desc = constant_pool.add_utf8("I")?;
+        let rvta_attr = constant_pool.add_utf8("RuntimeVisibleTypeAnnotations")?;
+        let anno_type = constant_pool.add_utf8("Ljava/lang/Deprecated;")?;
+        let anno_elem_name = constant_pool.add_utf8("value")?;
+        let anno_const = constant_pool.add_integer(7)?;
+
+        let type_annotation = TypeAnnotation {
+            target_type: TargetType::Empty { target_type: 19 },
+            type_path: vec![TargetPath {
+                type_path_kind: 3,
+                type_argument_index: 0,
+            }],
+            type_index: anno_type,
+            elements: vec![AnnotationValuePair {
+                name_index: anno_elem_name,
+                value: AnnotationElement::Byte {
+                    const_value_index: anno_const,
+                },
+            }],
+        };
+
+        let fields = vec![
+            ClassFileField {
+                access_flags: FieldAccessFlags::PUBLIC,
+                name_index: f0_name,
+                descriptor_index: int_desc,
+                field_type: FieldType::Base(BaseType::Int),
+                attributes: vec![Attribute::RuntimeVisibleTypeAnnotations {
+                    name_index: rvta_attr,
+                    type_annotations: vec![type_annotation],
+                }],
+            },
+            ClassFileField {
+                access_flags: FieldAccessFlags::PUBLIC,
+                name_index: f1_name,
+                descriptor_index: int_desc,
+                field_type: FieldType::Base(BaseType::Int),
+                attributes: Vec::new(),
+            },
+        ];
+
+        let class_file = ClassFile {
+            access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+            constant_pool,
+            this_class,
+            super_class,
+            fields,
+            ..Default::default()
+        };
+        let class = Class::from(None, class_file)?;
+        let object_class = thread.class("java/lang/Object").await?;
+        class.set_parent(Some(object_class))?;
+        class.finalize_field_layout()?;
+        thread.register_class(class.clone()).await?;
+        let class_obj = class.to_object(thread).await?;
+        Ok((class, class_obj))
+    }
+
+    async fn make_field_mirror<T: Thread + 'static>(
+        thread: &Arc<T>,
+        class_obj: Value,
+        slot: i32,
+    ) -> Result<Value> {
+        let field_class = thread.class("java/lang/reflect/Field").await?;
+        let mut obj = Object::new(field_class)?;
+        obj.set_value("clazz", class_obj)?;
+        obj.set_value("slot", Value::Int(slot))?;
+        Ok(Value::from_object(thread.vm()?.garbage_collector(), obj))
+    }
 
     #[tokio::test]
-    async fn test_get_type_annotation_bytes_0() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = get_type_annotation_bytes_0(thread, Parameters::default()).await;
-        assert!(result.is_err());
+    async fn test_get_type_annotation_bytes_0() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        assert!(
+            get_type_annotation_bytes_0(thread.clone(), Parameters::default())
+                .await
+                .is_err()
+        );
+
+        let (class, class_obj) = build_synthetic_field_class(&thread).await?;
+        let annotated_slot = i32::from(class.declared_field("annotated")?.offset());
+        let plain_slot = i32::from(class.declared_field("plain")?.offset());
+
+        // Annotated field returns serialized byte array
+        let field0 = make_field_mirror(&thread, class_obj.clone(), annotated_slot).await?;
+        let bytes_val = get_type_annotation_bytes_0(thread.clone(), Parameters::new(vec![field0]))
+            .await?
+            .expect("byte[]");
+        {
+            let bytes = bytes_val.as_byte_vec_ref()?;
+            assert!(bytes.len() > 2);
+            assert_eq!(bytes.first().copied(), Some(0));
+            assert_eq!(bytes.get(1).copied(), Some(1));
+        }
+
+        // Plain field returns null
+        let field1 = make_field_mirror(&thread, class_obj.clone(), plain_slot).await?;
+        let null_val = get_type_annotation_bytes_0(thread.clone(), Parameters::new(vec![field1]))
+            .await?
+            .expect("null");
+        assert!(null_val.is_null());
+
+        // Invalid slot returns InternalError
+        let bad_field = make_field_mirror(&thread, class_obj, 999).await?;
+        assert!(
+            get_type_annotation_bytes_0(thread, Parameters::new(vec![bad_field]))
+                .await
+                .is_err()
+        );
+        Ok(())
     }
 }

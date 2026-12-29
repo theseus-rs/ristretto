@@ -676,3 +676,49 @@ pub fn epoch_nanos_now() -> i64 {
         0
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_constant_pools_deduplication_and_empty_loader() {
+        let mut pools = ConstantPools::default();
+        let cl_empty1 = pools.intern_class_loader(0, "");
+        let cl_empty2 = pools.intern_class_loader(0, "");
+        assert_eq!(cl_empty1, cl_empty2);
+        assert_eq!(
+            pools
+                .class_loaders
+                .get(&cl_empty1)
+                .map(|c| c.name_symbol_id),
+            Some(0)
+        );
+
+        let cl_named = pools.intern_class_loader(1, "app");
+        assert_eq!(cl_named, pools.intern_class_loader(1, "app"));
+        let grp = pools.intern_thread_group(0, "main".to_string());
+        assert_eq!(grp, pools.intern_thread_group(0, "main".to_string()));
+        let m = pools.intern_module("java.base", Some("21"), None, cl_empty1);
+        assert_eq!(
+            m,
+            pools.intern_module("java.base", Some("21"), None, cl_empty1)
+        );
+        let p = pools.intern_package("java/lang", m, true);
+        assert_eq!(p, pools.intern_package("java/lang", m, true));
+        let meth = pools.intern_method(501, "run", "()V", 1, false);
+        assert_eq!(meth, pools.intern_method(501, "run", "()V", 1, false));
+        let trace = StackTraceEntry {
+            truncated: false,
+            frames: vec![StackFrameEntry {
+                method_id: meth,
+                line_number: 1,
+                bytecode_index: 0,
+                frame_type_id: 1,
+            }],
+        };
+        let t1 = pools.intern_stack_trace(trace.clone());
+        let t2 = pools.intern_stack_trace(trace);
+        assert_eq!(t1, t2);
+    }
+}

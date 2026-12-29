@@ -720,3 +720,128 @@ pub(super) fn execute_fallback_downcall<T: Thread + 'static>(
 
     write_fallback_downcall_return(native_mem, &cif.rtype, args.rvalue_addr, &frame)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_read_scalar_and_write_return_all_types() -> Result<()> {
+        let mem = NativeMemory::new();
+        let addr = mem.allocate(32).expect("mem");
+        mem.write_i64(addr, 0x0102_0304_0506_0708);
+
+        for ty in [
+            FfiTypeDesc::U8,
+            FfiTypeDesc::S8,
+            FfiTypeDesc::U16,
+            FfiTypeDesc::S16,
+            FfiTypeDesc::U32,
+            FfiTypeDesc::S32,
+            FfiTypeDesc::U64,
+            FfiTypeDesc::S64,
+            FfiTypeDesc::Pointer,
+            FfiTypeDesc::F32,
+            FfiTypeDesc::F64,
+        ] {
+            let _ = read_scalar_u64(&mem, &ty, addr)?;
+        }
+        assert!(read_scalar_u64(&mem, &FfiTypeDesc::Void, addr).is_err());
+        assert!(
+            read_scalar_u64(
+                &mem,
+                &FfiTypeDesc::Struct {
+                    size: 8,
+                    alignment: 8,
+                    fields: vec![],
+                },
+                addr,
+            )
+            .is_err()
+        );
+
+        let mut frame = DowncallFrame::default();
+        frame.gpr_out[0] = 0x1122_3344_5566_7788;
+        frame.vec_out[0] = [0x55; 16];
+        let mixed_struct = FfiTypeDesc::Struct {
+            size: 16,
+            alignment: 8,
+            fields: vec![(0, FfiTypeDesc::S64), (8, FfiTypeDesc::F64)],
+        };
+        for ty in [
+            FfiTypeDesc::Void,
+            FfiTypeDesc::U8,
+            FfiTypeDesc::U16,
+            FfiTypeDesc::U32,
+            FfiTypeDesc::U64,
+            FfiTypeDesc::F32,
+            FfiTypeDesc::F64,
+            mixed_struct,
+        ] {
+            write_fallback_downcall_return(&mem, &ty, addr, &frame)?;
+        }
+        mem.free(addr);
+        Ok(())
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
+    #[test]
+    fn test_marshal_downcall_sysv_spills_and_structs() -> Result<()> {
+        let mem = NativeMemory::new();
+        let val_buf = mem.allocate(64).expect("val");
+        let avals = mem.allocate(32 * 8).expect("avals");
+        for i in 0..32i64 {
+            mem.write_i64(avals + i * 8, val_buf);
+        }
+        let mixed16 = FfiTypeDesc::Struct {
+            size: 16,
+            alignment: 8,
+            fields: vec![(0, FfiTypeDesc::S64), (8, FfiTypeDesc::F64)],
+        };
+        let big24 = FfiTypeDesc::Struct {
+            size: 24,
+            alignment: 8,
+            fields: vec![
+                (0, FfiTypeDesc::S64),
+                (8, FfiTypeDesc::S64),
+                (16, FfiTypeDesc::S64),
+            ],
+        };
+        let mut arg_types = vec![FfiTypeDesc::Void, mixed16.clone(), big24.clone()];
+        arg_types.extend(std::iter::repeat_n(FfiTypeDesc::F32, 9));
+        arg_types.extend(std::iter::repeat_n(FfiTypeDesc::F64, 2));
+        arg_types.extend(std::iter::repeat_n(FfiTypeDesc::S64, 7));
+        arg_types.push(mixed16); // spills because gpr+vec full
+
+        let cif = PreparedCif {
+            rtype: big24,
+            arg_types,
+            nfixedargs: None,
+        };
+        let args = FallbackDowncallArgs {
+            cif_addr: 0,
+            fn_addr: 0,
+            rvalue_addr: 0,
+            avalues_addr: avals,
+            captured_state_addr: 0,
+            captured_state_mask: 0,
+            heap_bases: None,
+        };
+        let mut frame = DowncallFrame::default();
+        let mut stack = Vec::new();
+        let mut ind_ret = Vec::new();
+        assert!(marshal_downcall_sysv(
+            &cif,
+            &mem,
+            &args,
+            &mut frame,
+            &mut stack,
+            &mut ind_ret
+        )?);
+        assert_ne!(stack, [] as [u8; 0]);
+        assert_eq!(ind_ret.len(), 24);
+        mem.free(val_buf);
+        mem.free(avals);
+        Ok(())
+    }
+}

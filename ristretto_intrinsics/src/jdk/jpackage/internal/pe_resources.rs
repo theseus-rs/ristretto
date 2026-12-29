@@ -473,5 +473,71 @@ mod tests {
         assert!(paths_equal_windows(r"C:\", r"c:\"));
         assert!(paths_equal_windows("C:/Foo/Bar/", r"C:\foo\bar"));
         assert!(!paths_equal_windows(r"C:\Foo", r"C:\Bar"));
+        assert_eq!(normalize_windows_path("\\"), "\\");
+        assert_eq!(normalize_windows_path(""), "");
+        assert_eq!(normalize_windows_path("C:/"), r"c:\");
+    }
+
+    #[test]
+    fn test_parse_ico_truncated_entries_and_fixed_version_non_numeric() {
+        // Header claims 2 entries (needs 6 + 32 = 38 bytes), but payload is only 10 bytes.
+        let short_entries = [0, 0, 1, 0, 2, 0, 0, 0, 0, 0];
+        assert!(parse_ico(&short_entries).is_none());
+        // Non-numeric segments fall back to 0.
+        assert_eq!(
+            parse_fixed_version("1.bad.3.nope"),
+            (0x0001_0000, 0x0003_0000)
+        );
+    }
+
+    #[test]
+    fn test_build_version_info_all_fixed_fields_and_fallbacks() {
+        let pairs = vec![
+            ("FIXEDFILEINFO_FileFlagsMask".to_string(), "63".to_string()),
+            ("FIXEDFILEINFO_FileFlags".to_string(), "3".to_string()),
+            ("FIXEDFILEINFO_FileOS".to_string(), "4".to_string()),
+            ("FIXEDFILEINFO_FileType".to_string(), "2".to_string()),
+            ("FIXEDFILEINFO_FileSubtype".to_string(), "1".to_string()),
+            ("FIXEDFILEINFO_FileDateMS".to_string(), "10".to_string()),
+            ("FIXEDFILEINFO_FileDateLS".to_string(), "20".to_string()),
+            (
+                "FIXEDFILEINFO_UnknownKey".to_string(),
+                "ignored".to_string(),
+            ),
+            ("FileVersion".to_string(), "2.3.4.5".to_string()),
+            ("ProductVersion".to_string(), "6.7.8.9".to_string()),
+        ];
+        let blob = build_version_info(&pairs).expect("version info");
+        let read_u32 = |offset: usize| -> u32 {
+            let slice = blob.get(offset..offset + 4).expect("u32 bounds");
+            let bytes: [u8; 4] = slice.try_into().expect("u32 array");
+            u32::from_le_bytes(bytes)
+        };
+        assert_eq!((read_u32(48), read_u32(52)), (0x0002_0003, 0x0004_0005));
+        assert_eq!((read_u32(56), read_u32(60)), (0x0006_0007, 0x0008_0009));
+        assert_eq!(read_u32(64), 63);
+        assert_eq!(read_u32(68), 3);
+        assert_eq!(read_u32(72), 4);
+        assert_eq!(read_u32(76), 2);
+        assert_eq!(read_u32(80), 1);
+        assert_eq!(read_u32(84), 10);
+        assert_eq!(read_u32(88), 20);
+
+        // Invalid numeric values keep defaults, empty pairs omit StringFileInfo.
+        let invalid_pairs = vec![
+            ("FIXEDFILEINFO_FileFlagsMask".to_string(), "x".to_string()),
+            ("FIXEDFILEINFO_FileFlags".to_string(), "x".to_string()),
+            ("FIXEDFILEINFO_FileOS".to_string(), "x".to_string()),
+            ("FIXEDFILEINFO_FileType".to_string(), "x".to_string()),
+            ("FIXEDFILEINFO_FileSubtype".to_string(), "x".to_string()),
+            ("FIXEDFILEINFO_FileDateMS".to_string(), "x".to_string()),
+            ("FIXEDFILEINFO_FileDateLS".to_string(), "x".to_string()),
+        ];
+        assert!(build_version_info(&invalid_pairs).is_some());
+        assert!(build_version_info(&[]).is_some());
+
+        // Block exceeding 64 KiB returns None.
+        let huge = vec![("Huge".to_string(), "A".repeat(40_000))];
+        assert!(build_version_info(&huge).is_none());
     }
 }

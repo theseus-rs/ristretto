@@ -132,4 +132,16 @@ mod tests {
             Err(ristretto_types::Error::JavaError(NullPointerException(_)))
         ));
     }
+
+    #[tokio::test]
+    async fn test_vm_temporary_directory_uses_system_property() -> Result<()> {
+        let mut props = ahash::AHashMap::default();
+        props.insert("java.io.tmpdir".to_string(), "/custom/tmp/dir".to_string());
+        let config = ristretto_vm::ConfigurationBuilder::new()
+            .system_properties(props)
+            .build()?;
+        let vm = ristretto_vm::VM::new(config).await?;
+        assert_eq!(vm_temporary_directory(&*vm), "/custom/tmp/dir");
+        Ok(())
+    }
 }

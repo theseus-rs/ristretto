@@ -384,4 +384,38 @@ mod tests {
         assert_eq!(result, None);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_bootloader_missing_package_resource_and_module_cache() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+
+        // Missing package location => null
+        let missing_pkg = "com.nonexistent.ristretto.pkg".to_object(&thread).await?;
+        let loc =
+            get_system_package_location(thread.clone(), Parameters::new(vec![missing_pkg])).await?;
+        assert_eq!(loc, Some(Value::Object(None)));
+
+        // Missing resource as stream => null
+        let mod_name = "java.base".to_object(&thread).await?;
+        let missing_res = "does/not/exist.txt".to_object(&thread).await?;
+        let stream =
+            find_resource_as_stream(thread.clone(), Parameters::new(vec![mod_name, missing_res]))
+                .await?;
+        assert_eq!(stream, Some(Value::Object(None)));
+
+        // find_resource with null module name + missing resource
+        let res_name = "no/such/resource".to_object(&thread).await?;
+        let url = find_resource(
+            thread.clone(),
+            Parameters::new(vec![Value::Object(None), res_name]),
+        )
+        .await?;
+        assert_eq!(url, Some(Value::Object(None)));
+
+        // ensure_boot_module_reference: twice for same module (hits cache) and unknown module
+        ensure_boot_module_reference(&thread, "java.logging").await?;
+        ensure_boot_module_reference(&thread, "java.logging").await?;
+        ensure_boot_module_reference(&thread, "nonexistent.module.xyz").await?;
+        Ok(())
+    }
 }

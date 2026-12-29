@@ -724,4 +724,300 @@ mod tests {
         assert_eq!(missed, Some(Value::Object(None)));
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_describe_helpers_and_snapshot_methods() -> Result<()> {
+        use ristretto_classloader::{Object, Reference};
+
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+        let int_mirror = thread.class("int").await?.to_object(&thread).await?;
+        let str_mirror = thread
+            .class("java/lang/String")
+            .await?
+            .to_object(&thread)
+            .await?;
+        let obj_arr_cls = thread.class("[Ljava/lang/Object;").await?;
+        let cls_arr_cls = thread.class("[Ljava/lang/Class;").await?;
+
+        // describe_class: None, non-class object (no `name` field), array
+        assert_eq!(describe_class(None), "<null>");
+        let plain_obj = thread
+            .object("java/lang/Object", "", &[] as &[Value])
+            .await?;
+        let Value::Object(Some(plain_ref)) = &plain_obj else {
+            return Err(ristretto_types::Error::InternalError("expected obj".into()));
+        };
+        assert!(describe_class(Some(plain_ref)).starts_with("class#"));
+
+        let empty_arr = Value::new_object(
+            gc,
+            Reference::try_from((obj_arr_cls.clone(), Vec::<Value>::new()))?,
+        );
+        let Value::Object(Some(arr_ref)) = &empty_arr else {
+            return Err(ristretto_types::Error::InternalError("expected arr".into()));
+        };
+        assert!(describe_method_type(Some(arr_ref)).starts_with("mt#"));
+        assert!(describe_member_name(Some(arr_ref)).starts_with("mn#"));
+
+        // describe_member_type: None, String, Class, nested Object[], flat Class[], empty array, other object
+        assert_eq!(describe_member_type(None), "");
+        let desc_str = "(I)V".to_object(&thread).await?;
+        let Value::Object(Some(desc_ref)) = &desc_str else {
+            return Err(ristretto_types::Error::InternalError("expected str".into()));
+        };
+        assert_eq!(describe_member_type(Some(desc_ref)), "(I)V");
+        let Value::Object(Some(int_ref)) = &int_mirror else {
+            return Err(ristretto_types::Error::InternalError("expected cls".into()));
+        };
+        assert_eq!(describe_member_type(Some(int_ref)), "I");
+
+        let ptypes = Value::new_object(
+            gc,
+            Reference::try_from((cls_arr_cls.clone(), vec![int_mirror.clone()]))?,
+        );
+        let nested = Value::new_object(
+            gc,
+            Reference::try_from((obj_arr_cls.clone(), vec![str_mirror.clone(), ptypes]))?,
+        );
+        let Value::Object(Some(nested_ref)) = &nested else {
+            return Err(ristretto_types::Error::InternalError(
+                "expected nested".into(),
+            ));
+        };
+        assert_eq!(
+            describe_member_type(Some(nested_ref)),
+            "(I)Ljava/lang/String;"
+        );
+
+        let flat = Value::new_object(
+            gc,
+            Reference::try_from((cls_arr_cls, vec![int_mirror, str_mirror]))?,
+        );
+        let Value::Object(Some(flat_ref)) = &flat else {
+            return Err(ristretto_types::Error::InternalError(
+                "expected flat".into(),
+            ));
+        };
+        assert_eq!(
+            describe_member_type(Some(flat_ref)),
+            "(Ljava/lang/String;)I"
+        );
+
+        // Empty array falls through to describe_method_type
+        assert!(describe_member_type(Some(arr_ref)).starts_with("mt#"));
+        assert_eq!(describe_member_type(Some(plain_ref)), "()V");
+
+        // MemberName with null/string type
+        let mut mn = Object::new(thread.class("java/lang/invoke/MemberName").await?)?;
+        mn.set_value("name", "m".to_object(&thread).await?)?;
+        mn.set_value("type", desc_str)?;
+        let mn_val = Value::new_object(gc, Reference::Object(mn));
+        let Value::Object(Some(mn_ref)) = &mn_val else {
+            return Err(ristretto_types::Error::InternalError("expected mn".into()));
+        };
+        assert_eq!(describe_member_name(Some(mn_ref)), "<null>.m:(I)V#0");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_cds_dumping_staging_and_snapshots() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let archive = LambdaProxyArchive::for_vm(&*vm)?;
+        CdsState::for_vm(&*vm)?.set_dumping_archive(true);
+
+        let caller_cls = thread.class("java/lang/Object").await?;
+        let caller_val = caller_cls.to_object(&thread).await?;
+        let proxy_cls = thread.class("java/lang/Runnable").await?;
+        let proxy_val = proxy_cls.to_object(&thread).await?;
+
+        // 1. Staged bytes path + non-staged fallback to class_file().to_bytes()
+        archive.stage_hidden_class_bytes(&proxy_cls, vec![0xCA, 0xFE, 0xBA, 0xBE]);
+        let run1 = "runStaged".to_object(&thread).await?;
+        add_to_archive(
+            thread.clone(),
+            Parameters::new(vec![
+                caller_val.clone(),
+                run1,
+                Value::Object(None),
+                Value::Object(None),
+                Value::Object(None),
+                Value::Object(None),
+                proxy_val.clone(),
+            ]),
+        )
+        .await?;
+
+        let run2 = "runSerialized".to_object(&thread).await?;
+        add_to_archive(
+            thread.clone(),
+            Parameters::new(vec![
+                caller_val.clone(),
+                run2,
+                Value::Object(None),
+                Value::Object(None),
+                Value::Object(None),
+                Value::Object(None),
+                proxy_val,
+            ]),
+        )
+        .await?;
+
+        assert!(archive.snapshot_archived_proxies(true).len() >= 2);
+        assert!(archive.snapshot_archived_proxies(false).len() >= 2);
+        #[cfg(not(target_family = "wasm"))]
+        assert!(archive.snapshot_descriptions().len() >= 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_find_from_archive_null_caller_and_transformer_guards() -> Result<()> {
+        use ristretto_types::AgentCapabilities;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let archive = LambdaProxyArchive::for_vm(&*vm)?;
+        let caller_val = thread
+            .class("java/lang/Object")
+            .await?
+            .to_object(&thread)
+            .await?;
+
+        // Null caller returns null even when archived entry exists
+        archive.seed_archived_proxies(vec![ArchivedLambdaProxy {
+            caller: "<null>".to_string(),
+            interface_method_name: "nullCaller".to_string(),
+            factory_type: "<null>".to_string(),
+            interface_method_type: "<null>".to_string(),
+            implementation_member: "<null>".to_string(),
+            dynamic_method_type: "<null>".to_string(),
+            caller_fingerprint: 0,
+            is_bootstrap_caller: true,
+            class_bytes: vec![1, 2, 3],
+        }]);
+        assert_eq!(
+            find_from_archive(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Object(None),
+                    "nullCaller".to_object(&thread).await?,
+                    Value::Object(None),
+                    Value::Object(None),
+                    Value::Object(None),
+                    Value::Object(None),
+                ]),
+            )
+            .await?,
+            Some(Value::Object(None))
+        );
+
+        // Active instrumentation transformer causes find_from_archive to return null
+        archive.seed_archived_proxies(vec![ArchivedLambdaProxy {
+            caller: "java.lang.Object".to_string(),
+            interface_method_name: "xform".to_string(),
+            factory_type: "<null>".to_string(),
+            interface_method_type: "<null>".to_string(),
+            implementation_member: "<null>".to_string(),
+            dynamic_method_type: "<null>".to_string(),
+            caller_fingerprint: 0,
+            is_bootstrap_caller: true,
+            class_bytes: vec![1, 2, 3],
+        }]);
+        let mgr = InstrumentationManager::for_vm(&*vm)?;
+        let entry = mgr.register_agent("lpa.jar".to_string(), AgentCapabilities::default(), false);
+        mgr.set_has_transformers(entry.handle(), true);
+        let xform_name = "xform".to_object(&thread).await?;
+        assert_eq!(
+            find_from_archive(
+                thread,
+                Parameters::new(vec![
+                    caller_val,
+                    xform_name,
+                    Value::Object(None),
+                    Value::Object(None),
+                    Value::Object(None),
+                    Value::Object(None),
+                ]),
+            )
+            .await?,
+            Some(Value::Object(None))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_archive_non_bootstrap_fingerprint_and_bad_caller() -> Result<()> {
+        use ristretto_classfile::{ClassAccessFlags, ClassFile, ConstantPool, JAVA_17};
+        use ristretto_classloader::{ClassLoader, ClassPath};
+
+        let (vm, thread) = crate::test::thread().await?;
+        let archive = LambdaProxyArchive::for_vm(&*vm)?;
+        let custom_loader = ClassLoader::new("custom-lpa", ClassPath::from(&[] as &[&str]));
+        let mut cp = ConstantPool::default();
+        let this_cls = cp.add_class("com/example/CustomLpaCaller")?;
+        let super_cls = cp.add_class("java/lang/Object")?;
+        let cf = ClassFile {
+            version: JAVA_17,
+            constant_pool: cp,
+            access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+            this_class: this_cls,
+            super_class: super_cls,
+            ..Default::default()
+        };
+        let custom_cls = Class::from(Some(Arc::downgrade(&custom_loader)), cf)?;
+        thread.register_class(custom_cls.clone()).await?;
+        let custom_val = custom_cls.to_object(&thread).await?;
+
+        let seed = |caller: String, method: &str, fp: u64, boot: bool| ArchivedLambdaProxy {
+            caller,
+            interface_method_name: method.to_string(),
+            factory_type: "<null>".to_string(),
+            interface_method_type: "<null>".to_string(),
+            implementation_member: "<null>".to_string(),
+            dynamic_method_type: "<null>".to_string(),
+            caller_fingerprint: fp,
+            is_bootstrap_caller: boot,
+            class_bytes: vec![1, 2, 3],
+        };
+        let mut missing_cls_obj =
+            ristretto_classloader::Object::new(thread.class("java/lang/Class").await?)?;
+        missing_cls_obj.set_value(
+            "name",
+            "com.example.NonExistentLpaCaller"
+                .to_object(&thread)
+                .await?,
+        )?;
+        let missing_cls_val = Value::from_object(vm.garbage_collector(), missing_cls_obj);
+        archive.seed_archived_proxies(vec![
+            seed(
+                "com.example.CustomLpaCaller".to_string(),
+                "fpCheck",
+                custom_cls.classfile_checksum().wrapping_add(1),
+                false,
+            ),
+            seed(
+                "com.example.NonExistentLpaCaller".to_string(),
+                "badCaller",
+                0,
+                true,
+            ),
+        ]);
+
+        for (caller_v, name) in [(custom_val, "fpCheck"), (missing_cls_val, "badCaller")] {
+            let mname = name.to_object(&thread).await?;
+            let out = find_from_archive(
+                thread.clone(),
+                Parameters::new(vec![
+                    caller_v,
+                    mname,
+                    Value::Object(None),
+                    Value::Object(None),
+                    Value::Object(None),
+                    Value::Object(None),
+                ]),
+            )
+            .await?;
+            assert_eq!(out, Some(Value::Object(None)));
+        }
+        Ok(())
+    }
 }

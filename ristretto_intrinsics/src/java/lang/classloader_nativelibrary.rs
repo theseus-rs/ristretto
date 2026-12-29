@@ -365,4 +365,36 @@ mod tests {
         assert_eq!(result, None);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_load_and_load_0_early_java_11_non_intrinsic_missing() -> Result<()> {
+        let (vm8, thread8) = crate::test::java8_thread().await?;
+        let nl_cls8 = thread8.class("java.lang.ClassLoader$NativeLibrary").await?;
+        let nl8 = Value::new_object(
+            vm8.garbage_collector(),
+            Reference::Object(ristretto_classloader::Object::new(nl_cls8)?),
+        );
+        let p8 = Parameters::new(vec![
+            nl8,
+            "ristretto-missing-lib-j8".to_object(&thread8).await?,
+            Value::from(false),
+        ]);
+        assert!(load(thread8, p8).is_err());
+
+        let (vm11, thread11) = crate::test::java11_thread().await?;
+        let nl_cls11 = thread11
+            .class("java.lang.ClassLoader$NativeLibrary")
+            .await?;
+        let nl11 = Value::new_object(
+            vm11.garbage_collector(),
+            Reference::Object(ristretto_classloader::Object::new(nl_cls11)?),
+        );
+        let p11 = Parameters::new(vec![
+            nl11,
+            "ristretto-missing-lib-j11".to_object(&thread11).await?,
+            Value::from(false),
+        ]);
+        assert!(load_0_early_java_11(thread11, p11).is_err());
+        Ok(())
+    }
 }

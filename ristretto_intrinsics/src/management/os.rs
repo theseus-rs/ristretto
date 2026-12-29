@@ -560,3 +560,89 @@ pub(crate) fn current_thread_user_cpu_time_ns() -> i64 {
         -1
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(not(target_family = "wasm"))]
+    use ristretto_types::Result;
+
+    #[test]
+    fn test_memory_and_fd_and_cpu_queries() {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            assert_eq!(clamp_u64_to_i64(42), 42);
+            assert_eq!(clamp_u64_to_i64(u64::MAX), i64::MAX);
+        }
+        assert!(total_physical_memory_size() >= -1);
+        assert!(free_physical_memory_size() >= -1);
+        assert!(total_swap_space_size() >= -1);
+        assert!(free_swap_space_size() >= -1);
+        assert!(committed_virtual_memory_size() >= -1);
+        assert!(process_cpu_time_ns() >= -1);
+        assert!(max_file_descriptor_count() >= -1);
+        assert!(open_file_descriptor_count() >= -1);
+        assert!(host_configured_cpu_count() >= 1);
+        assert!(host_online_cpu_count() >= 1);
+        assert!(host_total_cpu_ticks() >= -1);
+        assert!(current_thread_total_cpu_time_ns() >= -1);
+        assert!(current_thread_user_cpu_time_ns() >= -1);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_system_and_single_cpu_load_samplers() -> Result<()> {
+        let (vm, _thread) = crate::test::thread().await?;
+        let state = ManagementState::for_vm(vm.as_ref())?;
+
+        // System CPU load: initial sample returns -1.0, cached sample returns [0, 1],
+        // refreshed sample after backdated timestamp returns [0, 1].
+        let first = system_cpu_load(vm.as_ref());
+        assert_eq!(first.to_bits(), (-1.0f64).to_bits());
+        let cached = system_cpu_load(vm.as_ref());
+        assert!((0.0..=1.0).contains(&cached));
+        state.os_sampler.lock().last_cpu_refresh =
+            Instant::now().checked_sub(Duration::from_millis(200));
+        let refreshed = system_cpu_load(vm.as_ref());
+        assert!((0.0..=1.0).contains(&refreshed));
+
+        // Single CPU load: negative index, uninitialized sampler, valid CPU 0 (cached & refreshed), out-of-range CPU.
+        assert_eq!(
+            single_cpu_load(vm.as_ref(), -1).to_bits(),
+            (-1.0f64).to_bits()
+        );
+        state.os_sampler.lock().system = None;
+        assert_eq!(
+            single_cpu_load(vm.as_ref(), 0).to_bits(),
+            (-1.0f64).to_bits()
+        );
+        let cpu0 = single_cpu_load(vm.as_ref(), 0);
+        assert!((0.0..=1.0).contains(&cpu0));
+        state.os_sampler.lock().last_cpu_refresh =
+            Instant::now().checked_sub(Duration::from_millis(200));
+        let cpu0_refreshed = single_cpu_load(vm.as_ref(), 0);
+        assert!((0.0..=1.0).contains(&cpu0_refreshed));
+        assert_eq!(
+            single_cpu_load(vm.as_ref(), 999_999).to_bits(),
+            (-1.0f64).to_bits()
+        );
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_process_cpu_load_sampler() -> Result<()> {
+        let (vm, _thread) = crate::test::thread().await?;
+        let state = ManagementState::for_vm(vm.as_ref())?;
+
+        let p_first = process_cpu_load(vm.as_ref());
+        assert_eq!(p_first.to_bits(), (-1.0f64).to_bits());
+        let p_imm = process_cpu_load(vm.as_ref());
+        assert!((-1.0..=1.0).contains(&p_imm));
+        state.os_sampler.lock().last_proc_wall =
+            Instant::now().checked_sub(Duration::from_millis(50));
+        let p_elapsed = process_cpu_load(vm.as_ref());
+        assert!((0.0..=1.0).contains(&p_elapsed));
+        Ok(())
+    }
+}

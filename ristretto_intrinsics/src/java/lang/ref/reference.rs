@@ -323,4 +323,37 @@ mod tests {
         );
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_reference_fast_paths_and_java8_try_handle_pending() -> Result<()> {
+        let (vm, thread) = crate::test::java25_thread().await?;
+        let val = "ref".to_object(&thread).await?;
+        let weak = vm
+            .object(
+                "java/lang/ref/WeakReference",
+                "Ljava/lang/Object;",
+                std::slice::from_ref(&val),
+            )
+            .await?;
+
+        assert!(get_0_fast(&thread, &[])?.is_none());
+        assert!(refers_to_0_fast(&thread, &[])?.is_none());
+        if let (Value::Object(Some(ref_obj)), Value::Object(Some(target))) = (&weak, &val) {
+            let ref_bo = ristretto_classloader::BorrowedObject::from_gc_object(ref_obj);
+            let tgt_bo = ristretto_classloader::BorrowedObject::from_gc_object(target);
+            let _ = get_0_fast(&thread, &[BorrowedValue::Object(Some(ref_bo))])?;
+            let _ = refers_to_0_fast(
+                &thread,
+                &[
+                    BorrowedValue::Object(Some(ref_bo)),
+                    BorrowedValue::Object(Some(tgt_bo)),
+                ],
+            )?;
+        }
+
+        let (_vm8, thread8) = crate::test::java8_thread().await?;
+        let res = try_handle_pending(thread8, Parameters::new(vec![Value::from(false)])).await?;
+        assert_eq!(res, Some(Value::from(false)));
+        Ok(())
+    }
 }

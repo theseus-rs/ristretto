@@ -665,6 +665,308 @@ mod tests {
         assert!(is_hidden_stack_frame(&class, m0));
         assert!(is_hidden_stack_frame(&class, m1));
         assert!(!is_hidden_stack_frame(&class, m2));
+        let hidden_class =
+            Class::from_hidden_with_options(None, class.class_file().clone(), 1, false)?;
+        assert!(is_hidden_stack_frame(&hidden_class, m2));
+        Ok(())
+    }
+
+    #[test]
+    fn test_stack_walk_registry_and_predicates() {
+        assert!(is_stack_walker_impl_frame("java/lang/StackWalker"));
+        assert!(is_stack_walker_impl_frame("java/lang/StackWalker$Option"));
+        assert!(is_stack_walker_impl_frame("java/lang/StackStreamFactory"));
+        assert!(is_stack_walker_impl_frame(
+            "java/lang/StackStreamFactory$AbstractStackWalker"
+        ));
+        assert!(!is_stack_walker_impl_frame("java/lang/String"));
+
+        let reg = Arc::new(StackWalkRegistry::default());
+        let sample = |bci| FrameData {
+            class_mirror: Value::Object(None),
+            member: Value::Object(None),
+            method_name: Value::Object(None),
+            descriptor: Value::Object(None),
+            bytecode_index: bci,
+        };
+        let anchor = reg.insert(vec![sample(1), sample(2), sample(3)], 0, true, false);
+        assert_eq!(reg.session_flags(anchor), Some((true, false)));
+        assert_eq!(reg.session_flags(999), None);
+        assert!(reg.take_batch(999, 2).is_empty());
+        assert!(reg.take_batch(anchor, 0).is_empty());
+        assert_eq!(reg.take_batch(anchor, 2).len(), 2);
+        assert_eq!(reg.take_batch(anchor, 2).len(), 1);
+        assert!(reg.take_batch(anchor, 2).is_empty());
+
+        reg.replace_frames(anchor, vec![sample(10)]);
+        assert_eq!(reg.take_batch(anchor, 5).len(), 1);
+        reg.replace_frames(999, vec![sample(20)]);
+
+        {
+            let _guard = AnchorGuard {
+                registry: reg.clone(),
+                anchor,
+            };
+        }
+        assert_eq!(reg.session_flags(anchor), None);
+    }
+
+    #[tokio::test]
+    async fn test_populate_frames_and_fetch_java21() -> Result<()> {
+        let (vm, thread) = crate::test::java21_thread().await?;
+        let gc = vm.garbage_collector();
+        let str_mirror = thread
+            .class("java/lang/String")
+            .await?
+            .to_object(&thread)
+            .await?;
+        let mn_class = thread.class("java/lang/invoke/MemberName").await?;
+        let mn =
+            Value::try_from_object_async(gc, Object::new_in_async(gc, mn_class).await?).await?;
+        let fd = FrameData {
+            class_mirror: str_mirror.clone(),
+            member: mn,
+            method_name: "length".to_object(&thread).await?,
+            descriptor: "()I".to_object(&thread).await?,
+            bytecode_index: 7,
+        };
+
+        // Non-array errors
+        let plain = thread
+            .object("java/lang/Object", "", &[] as &[Value])
+            .await?;
+        assert!(frame_buffer_capacity(&plain, 0, 4).is_err());
+        assert!(populate_frames(std::slice::from_ref(&fd), &plain, 0, false).is_err());
+
+        // Class[] array + overflow truncation
+        let cls_arr_cls = thread.class("[Ljava/lang/Class;").await?;
+        let cls_arr = Value::try_new_object_async(
+            gc,
+            ristretto_classloader::Reference::try_from((cls_arr_cls, vec![Value::Object(None)]))?,
+        )
+        .await?;
+        assert_eq!(
+            populate_frames(&[fd.clone(), fd.clone()], &cls_arr, 0, false)?,
+            (1, 1)
+        );
+
+        // Object[] with StackFrameInfo + null slot on Java 21 (legacy layout)
+        let sfi_class = thread.class("java/lang/StackFrameInfo").await?;
+        let sfi =
+            Value::try_from_object_async(gc, Object::new_in_async(gc, sfi_class).await?).await?;
+        let obj_arr_cls = thread.class("[Ljava/lang/Object;").await?;
+        let frames_arr = Value::try_new_object_async(
+            gc,
+            ristretto_classloader::Reference::try_from((
+                obj_arr_cls,
+                vec![sfi.clone(), Value::Object(None)],
+            ))?,
+        )
+        .await?;
+        let reg = registry(vm.as_ref())?;
+        let anchor = reg.insert(vec![fd.clone(), fd], 0, false, false);
+        let params = Parameters::new(vec![
+            Value::Object(None),
+            Value::Long(0),
+            Value::Long(anchor),
+            Value::Int(2),
+            Value::Int(0),
+            frames_arr.clone(),
+        ]);
+        assert_eq!(
+            fetch_stack_frames_0(thread.clone(), params)?,
+            Some(Value::Int(2))
+        );
+        assert_eq!(sfi.as_object_ref()?.value("bci")?.as_i32()?, 7);
+
+        // Second fetch returns start_index when exhausted
+        let params2 = Parameters::new(vec![
+            Value::Object(None),
+            Value::Long(0),
+            Value::Long(anchor),
+            Value::Int(2),
+            Value::Int(1),
+            frames_arr,
+        ]);
+        assert_eq!(fetch_stack_frames_0(thread, params2)?, Some(Value::Int(1)));
+        reg.remove(anchor);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_populate_frames_fetch_and_set_continuation_java25() -> Result<()> {
+        let (vm, thread) = crate::test::java25_thread().await?;
+        let gc = vm.garbage_collector();
+        let str_mirror = thread
+            .class("java/lang/String")
+            .await?
+            .to_object(&thread)
+            .await?;
+        let rmn_class = thread.class("java/lang/invoke/ResolvedMethodName").await?;
+        let rmn =
+            Value::try_from_object_async(gc, Object::new_in_async(gc, rmn_class).await?).await?;
+        let fd = FrameData {
+            class_mirror: str_mirror,
+            member: rmn,
+            method_name: "trim".to_object(&thread).await?,
+            descriptor: "()Ljava/lang/String;".to_object(&thread).await?,
+            bytecode_index: 12,
+        };
+
+        let sfi_class = thread.class("java/lang/StackFrameInfo").await?;
+        let sfi =
+            Value::try_from_object_async(gc, Object::new_in_async(gc, sfi_class).await?).await?;
+        let cfi_class = thread.class("java/lang/ClassFrameInfo").await?;
+        let cfi =
+            Value::try_from_object_async(gc, Object::new_in_async(gc, cfi_class).await?).await?;
+        let obj_arr_cls = thread.class("[Ljava/lang/Object;").await?;
+        let frames_arr = Value::try_new_object_async(
+            gc,
+            ristretto_classloader::Reference::try_from((obj_arr_cls, vec![sfi.clone(), cfi]))?,
+        )
+        .await?;
+
+        let reg = registry(vm.as_ref())?;
+        let anchor = reg.insert(vec![fd.clone(), fd], 0, true, true);
+        let params = Parameters::new(vec![
+            Value::Object(None),
+            Value::Int(0),
+            Value::Long(anchor),
+            Value::Int(0),
+            Value::Int(2),
+            Value::Int(0),
+            frames_arr.clone(),
+        ]);
+        assert_eq!(
+            fetch_stack_frames_1(thread.clone(), params)?,
+            Some(Value::Int(2))
+        );
+        assert_eq!(sfi.as_object_ref()?.value("bci")?.as_i32()?, 12);
+
+        // Exhausted batch returns 0
+        let params_empty = Parameters::new(vec![
+            Value::Object(None),
+            Value::Int(0),
+            Value::Long(anchor),
+            Value::Int(2),
+            Value::Int(2),
+            Value::Int(0),
+            frames_arr,
+        ]);
+        assert_eq!(
+            fetch_stack_frames_1(thread.clone(), params_empty)?,
+            Some(Value::Int(0))
+        );
+
+        // set_continuation: unknown anchor, null continuation, and non-null continuation
+        for (a, cont) in [
+            (99_999, Value::Object(None)),
+            (anchor, Value::Object(None)),
+            (
+                anchor,
+                thread
+                    .object("java/lang/Object", "", &[] as &[Value])
+                    .await?,
+            ),
+        ] {
+            let p = Parameters::new(vec![
+                Value::Object(None),
+                Value::Long(a),
+                Value::Object(None),
+                cont,
+            ]);
+            assert_eq!(set_continuation(thread.clone(), p).await?, None);
+        }
+        reg.remove(anchor);
+        Ok(())
+    }
+
+    async fn run_stack_walker_caller<T: Thread + 'static>(thread: &Arc<T>) -> Result<Value> {
+        use ristretto_classfile::attributes::Instruction;
+
+        let vm = thread.vm()?;
+        let boot = vm.class_loader().read().await.clone();
+        let mut cp = ristretto_classfile::ConstantPool::default();
+        let this_cls = cp.add_class("com/test/WalkCaller")?;
+        let super_cls = cp.add_class("java/lang/Object")?;
+        let sw_cls = cp.add_class("java/lang/StackWalker")?;
+        let opt_cls = cp.add_class("java/lang/StackWalker$Option")?;
+        let f_retain = cp.add_field_ref(
+            opt_cls,
+            "RETAIN_CLASS_REFERENCE",
+            "Ljava/lang/StackWalker$Option;",
+        )?;
+        let m_get_inst = cp.add_method_ref(
+            sw_cls,
+            "getInstance",
+            "(Ljava/lang/StackWalker$Option;)Ljava/lang/StackWalker;",
+        )?;
+        let m_get_caller = cp.add_method_ref(sw_cls, "getCallerClass", "()Ljava/lang/Class;")?;
+        let code_name = cp.add_utf8("Code")?;
+        let outer_name = cp.add_utf8("outer")?;
+        let inner_name = cp.add_utf8("inner")?;
+        let desc = cp.add_utf8("()Ljava/lang/Class;")?;
+        let m_inner_ref = cp.add_method_ref(this_cls, "inner", "()Ljava/lang/Class;")?;
+
+        let code_attr = |code| Attribute::Code {
+            name_index: code_name,
+            max_stack: 4,
+            max_locals: 2,
+            code,
+            exception_table: Vec::new(),
+            attributes: Vec::new(),
+        };
+        let pub_static = ristretto_classfile::MethodAccessFlags::PUBLIC
+            | ristretto_classfile::MethodAccessFlags::STATIC;
+        let class_file = ristretto_classfile::ClassFile {
+            version: JAVA_17,
+            constant_pool: cp,
+            access_flags: ristretto_classfile::ClassAccessFlags::PUBLIC,
+            this_class: this_cls,
+            super_class: super_cls,
+            methods: vec![
+                ristretto_classfile::Method {
+                    access_flags: pub_static,
+                    name_index: outer_name,
+                    descriptor_index: desc,
+                    attributes: vec![code_attr(vec![
+                        Instruction::Invokestatic(m_inner_ref),
+                        Instruction::Areturn,
+                    ])],
+                },
+                ristretto_classfile::Method {
+                    access_flags: pub_static,
+                    name_index: inner_name,
+                    descriptor_index: desc,
+                    attributes: vec![code_attr(vec![
+                        Instruction::Getstatic(f_retain),
+                        Instruction::Invokestatic(m_get_inst),
+                        Instruction::Invokevirtual(m_get_caller),
+                        Instruction::Areturn,
+                    ])],
+                },
+            ],
+            ..Default::default()
+        };
+        let cls = Class::from(Some(Arc::downgrade(&boot)), class_file)?;
+        boot.register(cls.clone()).await?;
+        let outer = cls.method("outer", "()Ljava/lang/Class;").expect("outer");
+        Ok(thread
+            .execute(&cls, &outer, &[] as &[Value])
+            .await?
+            .expect("caller class"))
+    }
+
+    #[tokio::test]
+    async fn test_call_stack_walk_java17_java21_and_java25() -> Result<()> {
+        let (_vm17, thread17) = crate::test::java17_thread().await?;
+        assert!(!run_stack_walker_caller(&thread17).await?.is_null());
+
+        let (_vm21, thread21) = crate::test::java21_thread().await?;
+        assert!(!run_stack_walker_caller(&thread21).await?.is_null());
+
+        let (_vm25, thread25) = crate::test::java25_thread().await?;
+        assert!(!run_stack_walker_caller(&thread25).await?.is_null());
         Ok(())
     }
 }

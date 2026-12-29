@@ -1317,4 +1317,730 @@ mod tests {
         let source = Source::Field("field".to_string(), Some(Box::new(constant)));
         assert_eq!(analyzer.describe_source(&source), "\"null.field\"");
     }
+
+    struct TestPool {
+        cp: ristretto_classfile::ConstantPool<'static>,
+        this_class: u16,
+        super_class: u16,
+        code_name: u16,
+        obj_field: u16,
+        long_field: u16,
+        double_field: u16,
+        static_obj_field: u16,
+        static_long_field: u16,
+        method_void: u16,
+        method_obj: u16,
+        method_long: u16,
+        method_double: u16,
+        iface_method: u16,
+        bad_field_nat: u16,
+        bad_field_class: u16,
+        bad_method_nat: u16,
+        bad_method_class: u16,
+        non_ref: u16,
+    }
+
+    impl TestPool {
+        fn new() -> Result<Self> {
+            let mut cp = ristretto_classfile::ConstantPool::default();
+            let this_class = cp.add_class("com/example/Test")?;
+            let super_class = cp.add_class("java/lang/Object")?;
+            let str_class = cp.add_class("java/lang/String")?;
+            let iface_class = cp.add_class("com/example/Iface")?;
+            let code_name = cp.add_utf8("Code")?;
+            let obj_field = cp.add_field_ref(this_class, "obj", "Ljava/lang/Object;")?;
+            let long_field = cp.add_field_ref(this_class, "lng", "J")?;
+            let double_field = cp.add_field_ref(this_class, "dbl", "D")?;
+            let static_obj_field = cp.add_field_ref(str_class, "EMPTY", "Ljava/lang/String;")?;
+            let static_long_field = cp.add_field_ref(this_class, "SL", "J")?;
+            let method_void = cp.add_method_ref(this_class, "run", "(I)V")?;
+            let method_obj = cp.add_method_ref(super_class, "toString", "()Ljava/lang/String;")?;
+            let method_long = cp.add_method_ref(this_class, "getLong", "()J")?;
+            let method_double = cp.add_method_ref(this_class, "getDouble", "()D")?;
+            let iface_method = cp.add_interface_method_ref(iface_class, "call", "(I)V")?;
+            let non_ref = cp.add_integer(7)?;
+            let valid_nat = cp.add_name_and_type("broken", "I")?;
+            let bad_field_nat = cp.add(Constant::FieldRef {
+                class_index: this_class,
+                name_and_type_index: non_ref,
+            })?;
+            let bad_field_class = cp.add(Constant::FieldRef {
+                class_index: non_ref,
+                name_and_type_index: valid_nat,
+            })?;
+            let bad_method_nat = cp.add(Constant::MethodRef {
+                class_index: this_class,
+                name_and_type_index: non_ref,
+            })?;
+            let bad_method_class = cp.add(Constant::MethodRef {
+                class_index: non_ref,
+                name_and_type_index: valid_nat,
+            })?;
+            Ok(Self {
+                cp,
+                this_class,
+                super_class,
+                code_name,
+                obj_field,
+                long_field,
+                double_field,
+                static_obj_field,
+                static_long_field,
+                method_void,
+                method_obj,
+                method_long,
+                method_double,
+                iface_method,
+                bad_field_nat,
+                bad_field_class,
+                bad_method_nat,
+                bad_method_class,
+                non_ref,
+            })
+        }
+
+        fn build_class(
+            &self,
+            is_static: bool,
+            descriptor: &str,
+            code: Vec<Instruction>,
+        ) -> Result<(
+            Arc<ristretto_classloader::Class>,
+            Arc<ristretto_classloader::Method>,
+            usize,
+        )> {
+            let mut cp = self.cp.clone();
+            let name_index = cp.add_utf8("target")?;
+            let descriptor_index = cp.add_utf8(descriptor)?;
+            let mut access_flags = ristretto_classfile::MethodAccessFlags::PUBLIC;
+            if is_static {
+                access_flags |= ristretto_classfile::MethodAccessFlags::STATIC;
+            }
+            let mut target_bci = 0usize;
+            if let Some((_, prefix)) = code.split_last() {
+                for ins in prefix {
+                    target_bci += ins.byte_len(target_bci);
+                }
+            }
+            let method = ristretto_classfile::Method {
+                access_flags,
+                name_index,
+                descriptor_index,
+                attributes: vec![ristretto_classfile::attributes::Attribute::Code {
+                    name_index: self.code_name,
+                    max_stack: 32,
+                    max_locals: 32,
+                    code,
+                    exception_table: Vec::new(),
+                    attributes: Vec::new(),
+                }],
+            };
+            let class_file = ristretto_classfile::ClassFile {
+                version: JAVA_17,
+                constant_pool: cp,
+                access_flags: ristretto_classfile::ClassAccessFlags::PUBLIC,
+                this_class: self.this_class,
+                super_class: self.super_class,
+                methods: vec![method],
+                ..Default::default()
+            };
+            let class = ristretto_classloader::Class::from(None, class_file)?;
+            let method = class.method("target", descriptor).expect("target method");
+            Ok((class, method, target_bci))
+        }
+
+        fn analyze(
+            &self,
+            is_static: bool,
+            descriptor: &str,
+            code: Vec<Instruction>,
+        ) -> Result<Option<String>> {
+            let (class, method, bci) = self.build_class(is_static, descriptor, code)?;
+            let analyzer = NpeAnalyzer::new(Arc::new(()), class, method);
+            Ok(analyzer.analyze(bci))
+        }
+    }
+
+    #[test]
+    fn test_display_class_field_type_and_method_signature() {
+        assert_eq!(display_class("java/lang/Object"), "Object");
+        assert_eq!(display_class("java/lang/String"), "String");
+        assert_eq!(display_class("com/example/Foo"), "com.example.Foo");
+
+        let int_type = FieldType::Base(ristretto_classfile::BaseType::Int);
+        assert_eq!(field_type_to_name(&int_type), "int");
+        let str_type = FieldType::Object(JavaString::from("java/lang/String"));
+        assert_eq!(field_type_to_name(&str_type), "String");
+        let arr_type = FieldType::Array(Box::new(int_type));
+        assert_eq!(field_type_to_name(&arr_type), "int[]");
+
+        assert_eq!(
+            method_signature("com/example/Foo", "bar", "(I[Ljava/lang/String;)V"),
+            "com.example.Foo.bar(int, String[])"
+        );
+        assert_eq!(
+            method_signature("java/lang/Object", "bad", "not-a-descriptor"),
+            "Object.bad(?)"
+        );
+    }
+
+    #[test]
+    fn test_stack_helpers_and_resolve_edge_cases() -> Result<()> {
+        let mut stack = vec![Source::Local(1), Source::Local(2), Source::Local(3)];
+        assert!(matches!(
+            NpeAnalyzer::<()>::stack_from_top(&stack, 0),
+            Some(Source::Local(3))
+        ));
+        assert!(NpeAnalyzer::<()>::stack_from_top(&stack, 3).is_none());
+        assert!(NpeAnalyzer::<()>::duplicate_slots(&mut stack, 1, 1).is_some());
+        assert_eq!(stack.len(), 4);
+        let mut tiny = vec![Source::Null];
+        assert!(NpeAnalyzer::<()>::duplicate_slots(&mut tiny, 2, 0).is_none());
+        assert!(NpeAnalyzer::<()>::duplicate_slots(&mut tiny, 1, 1).is_none());
+
+        let pool = TestPool::new()?;
+        let (class, method, _) = pool.build_class(false, "()V", vec![Instruction::Return])?;
+        let analyzer = NpeAnalyzer::new(Arc::new(()), class, method);
+        assert_eq!(
+            analyzer.resolve_field(pool.non_ref),
+            ("?".to_string(), "?".to_string(), "?".to_string())
+        );
+        assert_eq!(
+            analyzer.resolve_field(pool.bad_field_nat),
+            ("?".to_string(), "?".to_string(), "?".to_string())
+        );
+        assert_eq!(
+            analyzer.resolve_field(pool.bad_field_class),
+            ("?".to_string(), "broken".to_string(), "I".to_string())
+        );
+        assert_eq!(
+            analyzer.resolve_method_ref(pool.non_ref),
+            ("?".to_string(), "?".to_string(), "?".to_string())
+        );
+        assert_eq!(
+            analyzer.resolve_method_ref(pool.bad_method_nat),
+            ("?".to_string(), "?".to_string(), "?".to_string())
+        );
+        assert_eq!(
+            analyzer.resolve_method_ref(pool.bad_method_class),
+            ("?".to_string(), "broken".to_string(), "I".to_string())
+        );
+        assert_eq!(
+            analyzer.resolve_method_ref(pool.iface_method),
+            (
+                "com/example/Iface".to_string(),
+                "call".to_string(),
+                "(I)V".to_string()
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_analyze_field_targets() -> Result<()> {
+        let pool = TestPool::new()?;
+        assert_eq!(
+            pool.analyze(
+                false,
+                "()V",
+                vec![
+                    Instruction::Aconst_null,
+                    Instruction::Getfield(pool.obj_field),
+                ],
+            )?
+            .as_deref(),
+            Some("Cannot read field \"obj\" because \"null\" is null")
+        );
+        assert!(
+            pool.analyze(false, "()V", vec![Instruction::Getfield(pool.obj_field)])?
+                .is_none()
+        );
+        assert_eq!(
+            pool.analyze(
+                false,
+                "()V",
+                vec![
+                    Instruction::Aload_0,
+                    Instruction::Aconst_null,
+                    Instruction::Putfield(pool.obj_field),
+                ],
+            )?
+            .as_deref(),
+            Some("Cannot assign field \"obj\" because \"this\" is null")
+        );
+        assert_eq!(
+            pool.analyze(
+                false,
+                "()V",
+                vec![
+                    Instruction::Aconst_null,
+                    Instruction::Lconst_0,
+                    Instruction::Putfield(pool.long_field),
+                ],
+            )?
+            .as_deref(),
+            Some("Cannot assign field \"lng\" because \"null\" is null")
+        );
+        assert_eq!(
+            pool.analyze(
+                false,
+                "()V",
+                vec![
+                    Instruction::Aconst_null,
+                    Instruction::Dconst_0,
+                    Instruction::Putfield(pool.double_field),
+                ],
+            )?
+            .as_deref(),
+            Some("Cannot assign field \"dbl\" because \"null\" is null")
+        );
+        assert!(
+            pool.analyze(false, "()V", vec![Instruction::Putfield(pool.obj_field)])?
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_analyze_invoke_monitor_and_athrow_targets() -> Result<()> {
+        let pool = TestPool::new()?;
+        assert_eq!(
+            pool.analyze(
+                false,
+                "()V",
+                vec![
+                    Instruction::Aconst_null,
+                    Instruction::Iconst_1,
+                    Instruction::Invokevirtual(pool.method_void),
+                ],
+            )?
+            .as_deref(),
+            Some("Cannot invoke \"com.example.Test.run(int)\" because \"null\" is null")
+        );
+        assert_eq!(
+            pool.analyze(
+                false,
+                "()V",
+                vec![
+                    Instruction::Aconst_null,
+                    Instruction::Iconst_1,
+                    Instruction::Invokeinterface(pool.iface_method, 2),
+                ],
+            )?
+            .as_deref(),
+            Some("Cannot invoke \"com.example.Iface.call(int)\" because \"null\" is null")
+        );
+        assert!(
+            pool.analyze(
+                false,
+                "()V",
+                vec![Instruction::Invokevirtual(pool.method_void)],
+            )?
+            .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_analyze_arraylength_athrow_and_monitor_targets() -> Result<()> {
+        let pool = TestPool::new()?;
+        assert_eq!(
+            pool.analyze(
+                false,
+                "()V",
+                vec![Instruction::Aconst_null, Instruction::Arraylength],
+            )?
+            .as_deref(),
+            Some("Cannot read the array length because \"null\" is null")
+        );
+        assert!(
+            pool.analyze(false, "()V", vec![Instruction::Arraylength])?
+                .is_none()
+        );
+        assert_eq!(
+            pool.analyze(
+                false,
+                "()V",
+                vec![Instruction::Aconst_null, Instruction::Athrow],
+            )?
+            .as_deref(),
+            Some("Cannot throw exception because \"null\" is null")
+        );
+        assert!(
+            pool.analyze(false, "()V", vec![Instruction::Athrow])?
+                .is_none()
+        );
+        assert_eq!(
+            pool.analyze(
+                false,
+                "()V",
+                vec![Instruction::Aconst_null, Instruction::Monitorenter],
+            )?
+            .as_deref(),
+            Some("Cannot enter synchronized block because \"null\" is null")
+        );
+        assert_eq!(
+            pool.analyze(
+                false,
+                "()V",
+                vec![Instruction::Aconst_null, Instruction::Monitorexit],
+            )?
+            .as_deref(),
+            Some("Cannot exit synchronized block because \"null\" is null")
+        );
+        assert!(
+            pool.analyze(false, "()V", vec![Instruction::Monitorenter])?
+                .is_none()
+        );
+        assert!(
+            pool.analyze(false, "()V", vec![Instruction::Nop])?
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_analyze_all_array_load_and_store_targets() -> Result<()> {
+        let pool = TestPool::new()?;
+        let load_cases = [
+            (Instruction::Iaload, "load from int array"),
+            (Instruction::Laload, "load from long array"),
+            (Instruction::Faload, "load from float array"),
+            (Instruction::Daload, "load from double array"),
+            (Instruction::Aaload, "load from object array"),
+            (Instruction::Baload, "load from byte/boolean array"),
+            (Instruction::Caload, "load from char array"),
+            (Instruction::Saload, "load from short array"),
+        ];
+        for (op, expected) in load_cases {
+            let msg = pool.analyze(
+                false,
+                "()V",
+                vec![Instruction::Aconst_null, Instruction::Iconst_0, op],
+            )?;
+            assert_eq!(
+                msg.as_deref(),
+                Some(format!("Cannot {expected} because \"null\" is null").as_str())
+            );
+        }
+        let store_1 = [
+            (Instruction::Iastore, "store to int array"),
+            (Instruction::Fastore, "store to float array"),
+            (Instruction::Aastore, "store to object array"),
+            (Instruction::Bastore, "store to byte/boolean array"),
+            (Instruction::Castore, "store to char array"),
+            (Instruction::Sastore, "store to short array"),
+        ];
+        for (op, expected) in store_1 {
+            let msg = pool.analyze(
+                false,
+                "()V",
+                vec![
+                    Instruction::Aconst_null,
+                    Instruction::Iconst_0,
+                    Instruction::Iconst_1,
+                    op,
+                ],
+            )?;
+            assert_eq!(
+                msg.as_deref(),
+                Some(format!("Cannot {expected} because \"null\" is null").as_str())
+            );
+        }
+        for (op, val, expected) in [
+            (
+                Instruction::Lastore,
+                Instruction::Lconst_0,
+                "store to long array",
+            ),
+            (
+                Instruction::Dastore,
+                Instruction::Dconst_0,
+                "store to double array",
+            ),
+        ] {
+            let msg = pool.analyze(
+                false,
+                "()V",
+                vec![Instruction::Aconst_null, Instruction::Iconst_0, val, op],
+            )?;
+            assert_eq!(
+                msg.as_deref(),
+                Some(format!("Cannot {expected} because \"null\" is null").as_str())
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_analyze_intermediate_loads_constants_fields_and_invokes() -> Result<()> {
+        let pool = TestPool::new()?;
+        let code = vec![
+            Instruction::Iconst_m1,
+            Instruction::Iconst_0,
+            Instruction::Bipush(5),
+            Instruction::Sipush(100),
+            Instruction::Fconst_0,
+            Instruction::Ldc(1),
+            Instruction::Lconst_0,
+            Instruction::Dconst_0,
+            Instruction::Ldc2_w(1),
+            Instruction::Iload_0,
+            Instruction::Aload_1,
+            Instruction::Aload_2,
+            Instruction::Aload_3,
+            Instruction::Aload(0),
+            Instruction::Aload(4),
+            Instruction::Aload_w(0),
+            Instruction::Aload_w(5),
+            Instruction::Fload_0,
+            Instruction::Lload_0,
+            Instruction::Dload_0,
+            Instruction::Astore_1,
+            Instruction::Istore_1,
+            Instruction::Lstore_1,
+            Instruction::Dstore_1,
+            Instruction::Aload_0,
+            Instruction::Getfield(pool.long_field),
+            Instruction::Pop2,
+            Instruction::Getstatic(pool.static_long_field),
+            Instruction::Pop2,
+            Instruction::Getstatic(pool.static_obj_field),
+            Instruction::Putstatic(pool.static_obj_field),
+            Instruction::Lconst_0,
+            Instruction::Putstatic(pool.static_long_field),
+            Instruction::Aload_0,
+            Instruction::Lconst_0,
+            Instruction::Putfield(pool.long_field),
+            Instruction::Aload_0,
+            Instruction::Iconst_1,
+            Instruction::Invokespecial(pool.method_void),
+            Instruction::Invokestatic(pool.method_long),
+            Instruction::Pop2,
+            Instruction::Aload_0,
+            Instruction::Invokevirtual(pool.method_double),
+            Instruction::Pop2,
+            Instruction::Aload_0,
+            Instruction::Invokevirtual(pool.method_obj),
+            Instruction::Arraylength,
+        ];
+        let msg = pool.analyze(false, "(Ljava/lang/Object;)V", code)?;
+        assert_eq!(
+            msg.as_deref(),
+            Some(
+                "Cannot read the array length because the return value of \"Object.toString()\" is null"
+            )
+        );
+        let static_msg = pool.analyze(
+            true,
+            "(Ljava/lang/Object;)V",
+            vec![Instruction::Aload_0, Instruction::Arraylength],
+        )?;
+        assert_eq!(
+            static_msg.as_deref(),
+            Some("Cannot read the array length because \"<parameter1>\" is null")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_analyze_intermediate_arrays_stack_arith_conversions_and_objects() -> Result<()> {
+        let pool = TestPool::new()?;
+        let code = vec![
+            Instruction::Aload_1,
+            Instruction::Iconst_2,
+            Instruction::Aaload,
+            Instruction::Dup,
+            Instruction::Pop,
+            Instruction::Aload_1,
+            Instruction::Iconst_0,
+            Instruction::Laload,
+            Instruction::Pop2,
+            Instruction::Aload_1,
+            Instruction::Iconst_0,
+            Instruction::Faload,
+            Instruction::Pop,
+            Instruction::Aload_1,
+            Instruction::Iconst_0,
+            Instruction::Iconst_1,
+            Instruction::Iastore,
+            Instruction::Aload_1,
+            Instruction::Iconst_0,
+            Instruction::Lconst_0,
+            Instruction::Lastore,
+            Instruction::Iconst_1,
+            Instruction::Iconst_2,
+            Instruction::Iadd,
+            Instruction::Ineg,
+            Instruction::I2f,
+            Instruction::I2l,
+            Instruction::Lneg,
+            Instruction::L2d,
+            Instruction::Dconst_1,
+            Instruction::Dadd,
+            Instruction::Dconst_1,
+            Instruction::Dcmpl,
+            Instruction::Pop,
+            Instruction::Lconst_1,
+            Instruction::Iconst_1,
+            Instruction::Lshl,
+            Instruction::L2i,
+            Instruction::Newarray(ristretto_classfile::attributes::ArrayType::Int),
+            Instruction::Checkcast(pool.this_class),
+            Instruction::Instanceof(pool.this_class),
+            Instruction::Pop,
+            Instruction::New(pool.this_class),
+            Instruction::Dup,
+            Instruction::Swap,
+            Instruction::Dup_x1,
+            Instruction::Dup_x2,
+            Instruction::Dup2,
+            Instruction::Dup2_x1,
+            Instruction::Dup2_x2,
+            Instruction::Nop,
+            Instruction::Return,
+            Instruction::Aload_1,
+            Instruction::Bipush(3),
+            Instruction::Aaload,
+            Instruction::Getfield(pool.obj_field),
+            Instruction::Arraylength,
+        ];
+        let msg = pool.analyze(false, "([Ljava/lang/Object;)V", code)?;
+        assert_eq!(
+            msg.as_deref(),
+            Some("Cannot read the array length because \"<parameter1>[3].obj\" is null")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_local_names_and_source_expression_depth_limit() -> Result<()> {
+        let pool = TestPool::new()?;
+        let (class, method, _) =
+            pool.build_class(false, "(IJDLjava/lang/String;)V", vec![Instruction::Return])?;
+        let analyzer = NpeAnalyzer::new(Arc::new(()), class, method);
+        assert_eq!(analyzer.get_local_name(0), None);
+        assert_eq!(analyzer.get_local_name(1).as_deref(), Some("<parameter1>"));
+        assert_eq!(analyzer.get_local_name(2).as_deref(), Some("<parameter2>"));
+        assert_eq!(analyzer.get_local_name(3).as_deref(), Some("<parameter2>"));
+        assert_eq!(analyzer.get_local_name(4).as_deref(), Some("<parameter3>"));
+        assert_eq!(analyzer.get_local_name(5).as_deref(), Some("<parameter3>"));
+        assert_eq!(analyzer.get_local_name(6).as_deref(), Some("<parameter4>"));
+        assert_eq!(analyzer.get_local_name(7), None);
+
+        let mut deep = Source::This;
+        for idx in 0..7 {
+            deep = Source::Field(format!("f{idx}"), Some(Box::new(deep)));
+        }
+        assert_eq!(analyzer.describe_source(&deep), "\"f2.f3.f4.f5.f6\"");
+        assert!(analyzer.source_expression(&Source::This, 0).is_none());
+        assert_eq!(analyzer.describe_source(&Source::Integer(42)), "\"42\"");
+        Ok(())
+    }
+
+    async fn make_obj_array(
+        gc: &Arc<ristretto_gc::GarbageCollector>,
+        arr_class: &Arc<ristretto_classloader::Class>,
+        elements: Vec<Value>,
+    ) -> Result<Value> {
+        let reference = ristretto_classloader::Reference::try_from((arr_class.clone(), elements))?;
+        Ok(Value::try_new_object_async(gc, reference).await?)
+    }
+
+    #[tokio::test]
+    async fn test_get_extended_npe_message_invalid_backtraces() -> Result<()> {
+        let (vm, thread) = crate::test::java17_thread().await?;
+        let gc = vm.garbage_collector();
+
+        let plain_obj = thread
+            .object("java/lang/Object", "", &[] as &[Value])
+            .await?;
+        let res =
+            get_extended_npe_message(thread.clone(), Parameters::new(vec![plain_obj])).await?;
+        assert_eq!(res, Some(Value::Object(None)));
+
+        let npe_class = thread.class("java/lang/NullPointerException").await?;
+        let obj_arr = thread.class("[Ljava/lang/Object;").await?;
+        let npe_val = Value::from_object(gc, ristretto_classloader::Object::new(npe_class)?);
+
+        // Null backtrace, empty frames, non-array top frame, short frame
+        let bad_top = "not-array".to_object(&thread).await?;
+        let short_frame = make_obj_array(gc, &obj_arr, vec![Value::Object(None)]).await?;
+        let cases = [
+            Value::Object(None),
+            make_obj_array(gc, &obj_arr, Vec::new()).await?,
+            make_obj_array(gc, &obj_arr, vec![bad_top]).await?,
+            make_obj_array(gc, &obj_arr, vec![short_frame]).await?,
+        ];
+        for bt in cases {
+            npe_val.as_object_mut()?.set_value("backtrace", bt)?;
+            assert_eq!(
+                get_extended_npe_message(thread.clone(), Parameters::new(vec![npe_val.clone()]))
+                    .await?,
+                Some(Value::Object(None))
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_get_extended_npe_message_frame_resolution_and_success() -> Result<()> {
+        let (vm, thread) = crate::test::java17_thread().await?;
+        let gc = vm.garbage_collector();
+        let npe_class = thread.class("java/lang/NullPointerException").await?;
+        let obj_arr = thread.class("[Ljava/lang/Object;").await?;
+        let npe_val = Value::from_object(gc, ristretto_classloader::Object::new(npe_class)?);
+
+        let pool = TestPool::new()?;
+        let (syn_class, _method, bci) = pool.build_class(
+            false,
+            "()V",
+            vec![Instruction::Aconst_null, Instruction::Arraylength],
+        )?;
+        let syn_cls_obj = syn_class.to_object(&thread).await?;
+        let bad_cls = "bad".to_object(&thread).await?;
+        let m_name = "target".to_object(&thread).await?;
+        let missing = "noSuchMethod".to_object(&thread).await?;
+        let m_desc = "()V".to_object(&thread).await?;
+        let bci_zero = 0i32.to_object(&thread).await?;
+        let bci_ok = i32::try_from(bci)?.to_object(&thread).await?;
+
+        for frame_elems in [
+            vec![bad_cls, m_name.clone(), m_desc.clone(), bci_zero.clone()],
+            vec![
+                syn_cls_obj.clone(),
+                missing,
+                m_desc.clone(),
+                bci_zero.clone(),
+            ],
+            vec![
+                syn_cls_obj.clone(),
+                m_name.clone(),
+                m_desc.clone(),
+                bci_zero,
+            ],
+        ] {
+            let frame = make_obj_array(gc, &obj_arr, frame_elems).await?;
+            let bt = make_obj_array(gc, &obj_arr, vec![frame]).await?;
+            npe_val.as_object_mut()?.set_value("backtrace", bt)?;
+            assert_eq!(
+                get_extended_npe_message(thread.clone(), Parameters::new(vec![npe_val.clone()]))
+                    .await?,
+                Some(Value::Object(None))
+            );
+        }
+
+        let frame_ok =
+            make_obj_array(gc, &obj_arr, vec![syn_cls_obj, m_name, m_desc, bci_ok]).await?;
+        let bt_ok = make_obj_array(gc, &obj_arr, vec![frame_ok]).await?;
+        npe_val.as_object_mut()?.set_value("backtrace", bt_ok)?;
+        let msg_val = get_extended_npe_message(thread, Parameters::new(vec![npe_val]))
+            .await?
+            .expect("message value");
+        assert_eq!(
+            msg_val.as_string()?,
+            "Cannot read the array length because \"null\" is null"
+        );
+        Ok(())
+    }
 }

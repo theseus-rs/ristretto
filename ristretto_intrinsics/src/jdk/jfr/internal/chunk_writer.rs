@@ -835,4 +835,294 @@ mod tests {
         assert_eq!(mreader.read_u64()?, 0); // typeId = Metadata
         Ok(())
     }
+
+    fn field(name: &str, is_constant_pool: bool, is_array: bool) -> FieldSchema {
+        FieldSchema {
+            name: name.to_string(),
+            type_id: 1,
+            is_constant_pool,
+            is_array,
+        }
+    }
+
+    #[expect(clippy::too_many_lines)]
+    fn full_schema_and_pools() -> (MetadataSchema, ConstantPools) {
+        let mut schema = MetadataSchema::default();
+        let types: &[(&str, i64, Vec<FieldSchema>)] = &[
+            ("java.lang.String", 321, vec![]),
+            (
+                "jdk.types.Symbol",
+                322,
+                vec![field("string", false, false), field("extra", false, false)],
+            ),
+            (
+                "jdk.types.ThreadGroup",
+                323,
+                vec![
+                    field("parent", true, false),
+                    field("name", false, false),
+                    field("extra", true, false),
+                ],
+            ),
+            (
+                "java.lang.Thread",
+                324,
+                vec![
+                    field("osName", false, false),
+                    field("osThreadId", false, false),
+                    field("javaName", false, false),
+                    field("javaThreadId", false, false),
+                    field("group", true, false),
+                    field("virtual", false, false),
+                    field("extra", false, true),
+                ],
+            ),
+            (
+                "jdk.types.ClassLoader",
+                325,
+                vec![
+                    field("type", true, false),
+                    field("name", true, false),
+                    field("extra", false, false),
+                ],
+            ),
+            (
+                "jdk.types.Module",
+                326,
+                vec![
+                    field("name", true, false),
+                    field("version", true, false),
+                    field("location", true, false),
+                    field("classLoader", true, false),
+                    field("extra", false, false),
+                ],
+            ),
+            (
+                "jdk.types.Package",
+                327,
+                vec![
+                    field("name", true, false),
+                    field("module", true, false),
+                    field("exported", false, false),
+                    field("extra", false, false),
+                ],
+            ),
+            (
+                "java.lang.Class",
+                328,
+                vec![
+                    field("classLoader", true, false),
+                    field("name", true, false),
+                    field("package", true, false),
+                    field("modifiers", false, false),
+                    field("hidden", false, false),
+                    field("extra", false, false),
+                ],
+            ),
+            (
+                "jdk.types.Method",
+                329,
+                vec![
+                    field("type", true, false),
+                    field("name", true, false),
+                    field("descriptor", true, false),
+                    field("modifiers", false, false),
+                    field("hidden", false, false),
+                    field("extra", false, false),
+                ],
+            ),
+            (
+                "jdk.types.FrameType",
+                330,
+                vec![
+                    field("description", false, false),
+                    field("extra", false, false),
+                ],
+            ),
+            (
+                "jdk.types.StackFrame",
+                331,
+                vec![
+                    field("method", true, false),
+                    field("lineNumber", false, false),
+                    field("bytecodeIndex", false, false),
+                    field("type", true, false),
+                    field("extra", false, false),
+                ],
+            ),
+            (
+                "jdk.types.StackTrace",
+                332,
+                vec![
+                    field("truncated", false, false),
+                    field("frames", false, true),
+                    field("extra", false, false),
+                ],
+            ),
+        ];
+        for (name, id, fields) in types {
+            schema.types_by_name.insert(
+                (*name).to_string(),
+                TypeSchema {
+                    id: *id,
+                    name: (*name).to_string(),
+                    super_type: None,
+                    fields: fields.clone(),
+                },
+            );
+        }
+
+        let mut pools = ConstantPools::default();
+        pools.strings.insert(1, "s1".to_string());
+        let sym = pools.intern_symbol("sym1");
+        let grp = pools.intern_thread_group(0, "main".to_string());
+        pools.threads.insert(
+            1,
+            ThreadEntry {
+                os_name: "main".to_string(),
+                os_thread_id: 1,
+                java_name: "main".to_string(),
+                java_thread_id: 1,
+                group_id: grp,
+                is_virtual: false,
+            },
+        );
+        let cl = pools.intern_class_loader(0, "app");
+        let module = pools.intern_module("java.base", Some("21"), Some("jrt:/java.base"), cl);
+        let pkg = pools.intern_package("java/lang", module, true);
+        pools.classes.insert(
+            501,
+            ClassEntry {
+                class_loader_id: cl,
+                name_symbol_id: sym,
+                package_id: pkg,
+                modifiers: 1,
+                hidden: false,
+            },
+        );
+        let method = pools.intern_method(501, "run", "()V", 1, false);
+        pools.intern_stack_trace(StackTraceEntry {
+            truncated: false,
+            frames: vec![StackFrameEntry {
+                method_id: method,
+                line_number: 10,
+                bytecode_index: 2,
+                frame_type_id: 1,
+            }],
+        });
+        (schema, pools)
+    }
+
+    #[test]
+    fn test_all_pools_compressed_uncompressed_and_data_loss() {
+        let (mut schema, pools) = full_schema_and_pools();
+        let cp_comp = encode_checkpoint_event(10, 0, 0, &schema, &pools, true);
+        assert_ne!(cp_comp, [] as [u8; 0]);
+        let cp_uncomp =
+            encode_checkpoint_event(10, -50, CHECKPOINT_FLAG_FLUSH, &schema, &pools, false);
+        assert!(cp_uncomp.len() > 4);
+        let meta_uncomp = encode_metadata_event(10, 1, &[1, 2, 3], false);
+        assert!(meta_uncomp.len() > 4);
+
+        // Empty-field Symbol / FrameType and missing StackFrame schema fallbacks.
+        schema
+            .types_by_name
+            .get_mut("jdk.types.Symbol")
+            .expect("sym")
+            .fields
+            .clear();
+        schema
+            .types_by_name
+            .get_mut("jdk.types.FrameType")
+            .expect("ft")
+            .fields
+            .clear();
+        schema.types_by_name.remove("jdk.types.StackFrame");
+        let cp_fallback = encode_checkpoint_event(20, 0, 0, &schema, &pools, true);
+        assert_ne!(cp_fallback, [] as [u8; 0]);
+
+        // encode_data_loss_event (both compressed and uncompressed + unknown field).
+        let dl_schema = TypeSchema {
+            id: 77,
+            name: "jdk.DataLoss".to_string(),
+            super_type: None,
+            fields: vec![
+                field("startTime", false, false),
+                field("amount", false, false),
+                field("total", false, false),
+                field("extra", false, false),
+            ],
+        };
+        let dl_c = encode_data_loss_event(&dl_schema, 100, 256, true);
+        let dl_u = encode_data_loss_event(&dl_schema, 100, 256, false);
+        assert_ne!(dl_c, [] as [u8; 0]);
+        assert!(dl_u.len() > 4);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn test_disk_chunk_lifecycle_drain_flush_and_finalize() -> Result<()> {
+        let dir = tempfile::tempdir_in(crate::properties::host_temp_dir())?;
+        let nested_path = dir.path().join("sub").join("recording.jfr");
+        let path_str = nested_path.to_str().expect("utf8 path");
+        let native_memory = NativeMemory::new();
+        let (schema, pools) = full_schema_and_pools();
+
+        let mut inner = JfrInner {
+            metadata_schema: schema,
+            pools,
+            metadata_bytes: Some(vec![1, 2, 3, 4]),
+            ..Default::default()
+        };
+        let epoch_addr = native_memory.allocate(8).expect("epoch");
+        inner.epoch_address = Some(epoch_addr);
+
+        // flush_chunk with no open file is a no-op.
+        flush_chunk(&mut inner, &native_memory)?;
+
+        // Register a legacy thread buffer (with start_pos_slot_addr) to exercise drain_all_thread_buffers.
+        let buf_addr = native_memory.allocate(64).expect("buf");
+        let slot_addr = native_memory.allocate(8).expect("slot");
+        native_memory.write_bytes(buf_addr, b"EVTS");
+        native_memory.write_i64(slot_addr, buf_addr + 4);
+        inner.thread_buffers.insert(
+            1,
+            crate::jdk::jfr::internal::state::ThreadEventBuffer {
+                buffer_addr: buf_addr,
+                capacity: 64,
+                committed_pos: buf_addr,
+                drained_pos: buf_addr,
+                start_pos_slot_addr: Some(slot_addr),
+                writer_object: ristretto_classloader::Value::Object(None),
+                java_tid: 1,
+            },
+        );
+
+        open_chunk_file(&mut inner, path_str)?;
+        // First streaming flush (delta_to_next == 0) + wrap file_state_gen at 126 -> 1.
+        inner.chunk.file_state_gen = 126;
+        flush_chunk(&mut inner, &native_memory)?;
+        assert_eq!(inner.chunk.file_state_gen, 1);
+
+        // Second streaming flush (delta_to_next < 0).
+        inner.chunk.pending_events.extend_from_slice(b"MORE");
+        flush_chunk(&mut inner, &native_memory)?;
+        assert_eq!(inner.chunk.file_state_gen, 2);
+
+        // Finalize with final_chunk = true and verify epoch flipped.
+        inner.final_chunk = true;
+        finalize_chunk(&mut inner, &native_memory)?;
+        assert_eq!(inner.epoch, 1);
+        assert_eq!(native_memory.read_i8(epoch_addr), Some(1));
+        assert!(std::fs::metadata(&nested_path)?.len() > CHUNK_HEADER_SIZE);
+
+        // Opening a directory as chunk file returns error.
+        let dir_str = dir.path().to_str().expect("dir path");
+        assert!(open_chunk_file(&mut inner, dir_str).is_err());
+
+        native_memory.free(buf_addr);
+        native_memory.free(slot_addr);
+        native_memory.free(epoch_addr);
+        Ok(())
+    }
 }

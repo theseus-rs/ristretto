@@ -95,12 +95,141 @@ pub async fn define_class_0<T: Thread + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ristretto_classfile::{ClassAccessFlags, ConstantPool};
+    use ristretto_classloader::Reference;
+    use ristretto_types::{AgentCapabilities, InstrumentationManager, VM};
+
+    fn synthetic_class_bytes(class_name: &str) -> Result<Vec<i8>> {
+        let mut constant_pool = ConstantPool::default();
+        let this_class = constant_pool.add_class(class_name)?;
+        let super_class = constant_pool.add_class("java/lang/Object")?;
+        let class_file = ClassFile {
+            access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+            constant_pool,
+            this_class,
+            super_class,
+            ..Default::default()
+        };
+        let mut raw = Vec::new();
+        class_file.to_bytes(&mut raw)?;
+        Ok(raw.into_iter().map(u8::cast_signed).collect())
+    }
 
     #[tokio::test]
-    async fn test_define_class_0() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        // Test with empty parameters should return an error (not panic)
-        let result = define_class_0(thread, Parameters::default()).await;
-        assert!(result.is_err());
+    async fn test_define_class_0() -> Result<()> {
+        let (vm, thread) = crate::test::java8_thread().await?;
+        // Empty parameters -> error
+        assert!(
+            define_class_0(thread.clone(), Parameters::default())
+                .await
+                .is_err()
+        );
+
+        // Valid class with null classLoader
+        let bytes = synthetic_class_bytes("com/example/SyntheticProxyA")?;
+        let len = i32::try_from(bytes.len())?;
+        let bytes_val = Value::new_object(vm.garbage_collector(), Reference::from(bytes));
+        let params = Parameters::new(vec![
+            Value::Object(None),
+            Value::Object(None),
+            bytes_val,
+            Value::Int(0),
+            Value::Int(len),
+        ]);
+        let defined = define_class_0(thread.clone(), params)
+            .await?
+            .expect("class");
+        assert!(!defined.is_null());
+
+        // Valid class with non-null classLoader
+        let sys_loader = thread
+            .try_invoke(
+                "java.lang.ClassLoader",
+                "getSystemClassLoader()Ljava/lang/ClassLoader;",
+                &[] as &[Value],
+            )
+            .await?;
+        let bytes2 = synthetic_class_bytes("com/example/SyntheticProxyB")?;
+        let len2 = i32::try_from(bytes2.len())?;
+        let second_bytes_val = Value::new_object(vm.garbage_collector(), Reference::from(bytes2));
+        let params2 = Parameters::new(vec![
+            sys_loader,
+            Value::Object(None),
+            second_bytes_val,
+            Value::Int(0),
+            Value::Int(len2),
+        ]);
+        let defined2 = define_class_0(thread, params2).await?.expect("class");
+        let obj = defined2.as_object_ref()?;
+        assert!(!obj.value("classLoader")?.is_null());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_define_class_0_errors_and_transformer() -> Result<()> {
+        let (vm, thread) = crate::test::java8_thread().await?;
+        let bad_bytes =
+            Value::new_object(vm.garbage_collector(), Reference::from(vec![0i8, 1, 2, 3]));
+
+        // Range overflow (i32::MAX + 1)
+        let overflow_params = Parameters::new(vec![
+            Value::Object(None),
+            Value::Object(None),
+            bad_bytes.clone(),
+            Value::Int(i32::MAX),
+            Value::Int(1),
+        ]);
+        assert!(
+            define_class_0(thread.clone(), overflow_params)
+                .await
+                .is_err()
+        );
+
+        // Invalid class bytes -> ClassFormatError
+        let bad_params = Parameters::new(vec![
+            Value::Object(None),
+            Value::Object(None),
+            bad_bytes.clone(),
+            Value::Int(0),
+            Value::Int(4),
+        ]);
+        assert!(matches!(
+            define_class_0(thread.clone(), bad_params).await,
+            Err(ristretto_types::Error::JavaError(ClassFormatError(_)))
+        ));
+
+        // Activate instrumentation transformer and exercise both valid and invalid class bytes
+        let mgr = InstrumentationManager::for_vm(&*vm)?;
+        let entry =
+            mgr.register_agent("proxy.jar".to_string(), AgentCapabilities::default(), false);
+        mgr.set_has_transformers(entry.handle(), true);
+
+        let valid_bytes = synthetic_class_bytes("com/example/SyntheticProxyTransformed")?;
+        let valid_len = i32::try_from(valid_bytes.len())?;
+        let valid_val = Value::new_object(vm.garbage_collector(), Reference::from(valid_bytes));
+        let xform_params = Parameters::new(vec![
+            Value::Object(None),
+            Value::Object(None),
+            valid_val,
+            Value::Int(0),
+            Value::Int(valid_len),
+        ]);
+        let defined = define_class_0(thread.clone(), xform_params)
+            .await?
+            .expect("class");
+        assert!(!defined.is_null());
+
+        let bad_xform_params = Parameters::new(vec![
+            Value::Object(None),
+            Value::Object(None),
+            bad_bytes,
+            Value::Int(0),
+            Value::Int(4),
+        ]);
+        assert!(matches!(
+            define_class_0(thread, bad_xform_params).await,
+            Err(ristretto_types::Error::JavaError(ClassFormatError(_)))
+        ));
+        Ok(())
     }
 }

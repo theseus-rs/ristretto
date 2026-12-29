@@ -193,4 +193,22 @@ mod tests {
         assert_eq!(second, Some(Value::Long(head)));
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_read_system_properties_info_short_offsets_array() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let short_offsets =
+            Value::new_object(vm.garbage_collector(), Reference::from(vec![0i32; 2]));
+        let result = read_system_properties_info(thread, Parameters::new(vec![short_offsets]));
+        assert!(matches!(
+            result,
+            Err(ristretto_types::Error::JavaError(
+                ArrayIndexOutOfBoundsException {
+                    index: 2,
+                    length: 2
+                }
+            ))
+        ));
+        Ok(())
+    }
 }

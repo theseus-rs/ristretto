@@ -30,8 +30,18 @@ mod tests {
     #[tokio::test]
     async fn test_handle_0() -> Result<()> {
         let (_vm, thread) = crate::test::java8_thread().await?;
-        let result = handle_0(thread, Parameters::new(vec![Value::Int(2), Value::Long(0)])).await?;
+        let result = handle_0(
+            Arc::clone(&thread),
+            Parameters::new(vec![Value::Int(2), Value::Long(0)]),
+        )
+        .await?;
         assert_eq!(result, None);
+        // Exercise JAVA_SIGNAL_HANDLER dispatch branch
+        let _ = handle_0(
+            thread,
+            Parameters::new(vec![Value::Int(10), Value::Long(JAVA_SIGNAL_HANDLER)]),
+        )
+        .await;
         Ok(())
     }
 }

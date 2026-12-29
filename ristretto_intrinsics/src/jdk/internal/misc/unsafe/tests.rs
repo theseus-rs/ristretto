@@ -1320,3 +1320,1188 @@ async fn test_unsafe_ordered_primitive_and_reference_array_access() -> Result<()
     );
     Ok(())
 }
+
+#[test]
+fn test_reinterpret_and_read_field_as_helpers() {
+    use ristretto_classfile::BaseType;
+
+    // Float <-> Int bit reinterpretation
+    let f = 3.25f32;
+    let f_bits = i32::from_ne_bytes(f.to_ne_bytes());
+    assert_eq!(
+        reinterpret_field_word(Value::Float(f), BaseType::Int),
+        Value::Int(f_bits)
+    );
+    assert_eq!(
+        reinterpret_field_word(Value::Int(f_bits), BaseType::Float),
+        Value::Float(f)
+    );
+
+    // Double <-> Long bit reinterpretation
+    let d = -7.5f64;
+    let d_bits = i64::from_ne_bytes(d.to_ne_bytes());
+    assert_eq!(
+        reinterpret_field_word(Value::Double(d), BaseType::Long),
+        Value::Long(d_bits)
+    );
+    assert_eq!(
+        reinterpret_field_word(Value::Long(d_bits), BaseType::Double),
+        Value::Double(d)
+    );
+    assert_eq!(
+        reinterpret_field_word(Value::Int(42), BaseType::Int),
+        Value::Int(42)
+    );
+
+    // read_field_as conversions
+    assert_eq!(
+        read_field_as(Value::Int(5), Some(BaseType::Boolean)),
+        Value::from(true)
+    );
+    assert_eq!(
+        read_field_as(Value::Int(0), Some(BaseType::Boolean)),
+        Value::from(false)
+    );
+    assert_eq!(
+        read_field_as(Value::Int(255), Some(BaseType::Byte)),
+        Value::from(-1i8)
+    );
+    assert_eq!(
+        read_field_as(Value::Int(0x1_0000 - 2), Some(BaseType::Short)),
+        Value::from(-2i16)
+    );
+    assert_eq!(
+        read_field_as(Value::Int(65), Some(BaseType::Char)),
+        Value::from(65u16)
+    );
+    assert_eq!(
+        read_field_as(Value::Object(None), Some(BaseType::Long)),
+        Value::Long(0)
+    );
+    assert_eq!(
+        read_field_as(Value::Object(None), Some(BaseType::Float)),
+        Value::Float(0.0)
+    );
+    assert_eq!(
+        read_field_as(Value::Object(None), Some(BaseType::Double)),
+        Value::Double(0.0)
+    );
+    assert_eq!(
+        read_field_as(Value::Object(None), Some(BaseType::Int)),
+        Value::Int(0)
+    );
+    assert_eq!(
+        read_field_as(Value::Float(f), Some(BaseType::Int)),
+        Value::Int(f_bits)
+    );
+    assert_eq!(
+        read_field_as(Value::Object(None), None),
+        Value::Object(None)
+    );
+}
+
+#[tokio::test]
+#[expect(clippy::too_many_lines)]
+async fn test_class_ops_edge_cases_and_anonymous_cp_patches() -> Result<()> {
+    use ristretto_classfile::{ClassFile, ConstantPool, JAVA_11};
+    use ristretto_classloader::{BorrowedObject, BorrowedValue};
+
+    let (vm, thread) = crate::test::java11_thread().await?;
+    let gc = vm.garbage_collector();
+
+    // array_index_scale_0 with non-array class => InternalError
+    let obj_cls = thread.class("java/lang/Object").await?;
+    let obj_mirror = obj_cls.to_object(&thread).await?;
+    assert!(matches!(
+        array_index_scale_0(thread.clone(), Parameters::new(vec![obj_mirror.clone()])).await,
+        Err(InternalError(_))
+    ));
+
+    // ensure_class_initialized_0_fast: wrong args, initialized class
+    assert!(ensure_class_initialized_0_fast(&thread, &[])?.is_none());
+    let Value::Object(Some(mirror_gc)) = &obj_mirror else {
+        return Err(InternalError("expected mirror".into()));
+    };
+    let fast_init = ensure_class_initialized_0_fast(
+        &thread,
+        &[
+            BorrowedValue::Object(None),
+            BorrowedValue::Object(Some(BorrowedObject::from_gc_object(mirror_gc))),
+        ],
+    )?;
+    assert!(fast_init.is_some());
+
+    // object_field_offset_0 on STATIC field => IllegalArgumentException
+    let int_cls = thread.class("java/lang/Integer").await?;
+    let static_field = thread
+        .try_invoke(
+            "java/lang/Class",
+            "getDeclaredField(Ljava/lang/String;)Ljava/lang/reflect/Field;",
+            &[
+                int_cls.to_object(&thread).await?,
+                "MAX_VALUE".to_object(&thread).await?,
+            ],
+        )
+        .await?;
+    assert!(matches!(
+        object_field_offset_0(thread.clone(), Parameters::new(vec![static_field])).await,
+        Err(ristretto_types::Error::JavaError(
+            ristretto_types::JavaError::IllegalArgumentException(_)
+        ))
+    ));
+
+    // static_field_offset_0 on INSTANCE field => IllegalArgumentException
+    let inst_field = thread
+        .try_invoke(
+            "java/lang/Class",
+            "getDeclaredField(Ljava/lang/String;)Ljava/lang/reflect/Field;",
+            &[
+                int_cls.to_object(&thread).await?,
+                "value".to_object(&thread).await?,
+            ],
+        )
+        .await?;
+    assert!(matches!(
+        static_field_offset_0(thread.clone(), Parameters::new(vec![inst_field])).await,
+        Err(ristretto_types::Error::JavaError(
+            ristretto_types::JavaError::IllegalArgumentException(_)
+        ))
+    ));
+
+    // define_class_0 with null bytes => NPE
+    assert!(matches!(
+        define_class_0(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Object(None),
+                Value::Object(None),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Object(None),
+                Value::Object(None),
+            ]),
+        )
+        .await,
+        Err(ristretto_types::Error::JavaError(
+            ristretto_types::JavaError::NullPointerException(_)
+        ))
+    ));
+
+    // define_anonymous_class_0 error paths: null host, null bytes, invalid bytes
+    assert!(matches!(
+        define_anonymous_class_0(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Object(None),
+                Value::Object(None),
+                Value::Object(None),
+            ]),
+        )
+        .await,
+        Err(ristretto_types::Error::JavaError(
+            ristretto_types::JavaError::NullPointerException(_)
+        ))
+    ));
+    assert!(matches!(
+        define_anonymous_class_0(
+            thread.clone(),
+            Parameters::new(vec![
+                obj_mirror.clone(),
+                Value::Object(None),
+                Value::Object(None),
+            ]),
+        )
+        .await,
+        Err(ristretto_types::Error::JavaError(
+            ristretto_types::JavaError::NullPointerException(_)
+        ))
+    ));
+    let bad_bytes = Value::try_new_object(gc, Reference::from(vec![1i8, 2, 3, 4]))?;
+    assert!(matches!(
+        define_anonymous_class_0(
+            thread.clone(),
+            Parameters::new(vec![obj_mirror.clone(), bad_bytes, Value::Object(None),]),
+        )
+        .await,
+        Err(ristretto_types::Error::JavaError(
+            ristretto_types::JavaError::ClassFormatError(_)
+        ))
+    ));
+
+    // Build a valid minimal ClassFile with all patchable CP constant types
+    let mut cp = ConstantPool::default();
+    let this_class = cp.add_class("TestAnonPatch")?;
+    let super_class = cp.add_class("java/lang/Object")?;
+    let utf8_idx = cp.add_utf8("orig_utf8")?;
+    let int_idx = cp.add_integer(1)?;
+    let float_idx = cp.add_float(1.0)?;
+    let long_idx = cp.add_long(1)?;
+    let double_idx = cp.add_double(1.0)?;
+    let cls_str_idx = cp.add_class("java/lang/Number")?;
+    let cls_mirror_idx = cp.add_class("java/lang/Integer")?;
+    let str_idx = cp.add_string("orig_str")?;
+    let nat_idx = cp.add_name_and_type("f", "I")?;
+    let cf = ClassFile {
+        version: JAVA_11,
+        constant_pool: cp,
+        this_class,
+        super_class,
+        ..Default::default()
+    };
+    let mut raw_bytes = Vec::new();
+    cf.to_bytes(&mut raw_bytes)?;
+    let signed_bytes: Vec<i8> = raw_bytes.iter().map(|b| b.cast_signed()).collect();
+    let bytes_val = Value::try_new_object(gc, Reference::from(signed_bytes))?;
+
+    let obj_arr_cls = thread.class("[Ljava/lang/Object;").await?;
+    let max_idx = usize::from(nat_idx) + 2;
+    let mut patches = vec![Value::Object(None); max_idx];
+    let boxed_int = thread
+        .object("java/lang/Integer", "I", &[Value::Int(99)])
+        .await?;
+    let boxed_float = thread
+        .object("java/lang/Float", "F", &[Value::Float(2.5)])
+        .await?;
+    let boxed_long = thread
+        .object("java/lang/Long", "J", &[Value::Long(777)])
+        .await?;
+    let boxed_double = thread
+        .object("java/lang/Double", "D", &[Value::Double(4.5)])
+        .await?;
+    if let Some(slot) = patches.get_mut(usize::from(utf8_idx)) {
+        *slot = "patched_utf8".to_object(&thread).await?;
+    }
+    if let Some(slot) = patches.get_mut(usize::from(int_idx)) {
+        *slot = boxed_int;
+    }
+    if let Some(slot) = patches.get_mut(usize::from(float_idx)) {
+        *slot = boxed_float;
+    }
+    if let Some(slot) = patches.get_mut(usize::from(long_idx)) {
+        *slot = boxed_long;
+    }
+    if let Some(slot) = patches.get_mut(usize::from(double_idx)) {
+        *slot = boxed_double;
+    }
+    if let Some(slot) = patches.get_mut(usize::from(cls_str_idx)) {
+        *slot = "java.lang.String".to_object(&thread).await?;
+    }
+    if let Some(slot) = patches.get_mut(usize::from(cls_mirror_idx)) {
+        *slot = thread
+            .class("java/lang/Long")
+            .await?
+            .to_object(&thread)
+            .await?;
+    }
+    if let Some(slot) = patches.get_mut(usize::from(str_idx)) {
+        *slot = "live_string".to_object(&thread).await?;
+    }
+    let patches_val =
+        Value::try_new_object(gc, Reference::try_from((obj_arr_cls.clone(), patches))?)?;
+
+    let anon = define_anonymous_class_0(
+        thread.clone(),
+        Parameters::new(vec![obj_mirror.clone(), bytes_val.clone(), patches_val]),
+    )
+    .await?;
+    assert!(anon.is_some());
+
+    // Unsupported Class CP patch object type => IllegalArgumentException
+    let mut bad_cls_patches = vec![Value::Object(None); max_idx];
+    if let Some(slot) = bad_cls_patches.get_mut(usize::from(cls_str_idx)) {
+        *slot = Value::from_object(gc, Object::new(obj_cls.clone())?);
+    }
+    let bad_cls_val = Value::try_new_object(
+        gc,
+        Reference::try_from((obj_arr_cls.clone(), bad_cls_patches))?,
+    )?;
+    assert!(matches!(
+        define_anonymous_class_0(
+            thread.clone(),
+            Parameters::new(vec![obj_mirror.clone(), bytes_val.clone(), bad_cls_val]),
+        )
+        .await,
+        Err(ristretto_types::Error::JavaError(
+            ristretto_types::JavaError::IllegalArgumentException(_)
+        ))
+    ));
+
+    // Unsupported constant target (NameAndType) => IllegalArgumentException
+    let mut bad_target = vec![Value::Object(None); max_idx];
+    if let Some(slot) = bad_target.get_mut(usize::from(nat_idx)) {
+        *slot = Value::from_object(gc, Object::new(obj_cls.clone())?);
+    }
+    let bad_target_val =
+        Value::try_new_object(gc, Reference::try_from((obj_arr_cls.clone(), bad_target))?)?;
+    assert!(matches!(
+        define_anonymous_class_0(
+            thread.clone(),
+            Parameters::new(vec![obj_mirror.clone(), bytes_val.clone(), bad_target_val]),
+        )
+        .await,
+        Err(ristretto_types::Error::JavaError(
+            ristretto_types::JavaError::IllegalArgumentException(_)
+        ))
+    ));
+
+    // OOB constant pool patch index => IllegalArgumentException
+    let mut oob_patches = vec![Value::Object(None); max_idx + 20];
+    if let Some(slot) = oob_patches.last_mut() {
+        *slot = Value::from_object(gc, Object::new(obj_cls)?);
+    }
+    let oob_val = Value::try_new_object(gc, Reference::try_from((obj_arr_cls, oob_patches))?)?;
+    assert!(matches!(
+        define_anonymous_class_0(
+            thread,
+            Parameters::new(vec![obj_mirror, bytes_val, oob_val]),
+        )
+        .await,
+        Err(ristretto_types::Error::JavaError(
+            ristretto_types::JavaError::IllegalArgumentException(_)
+        ))
+    ));
+
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(clippy::too_many_lines)]
+async fn test_cas_fast_paths_subword_static_and_error_branches() -> Result<()> {
+    use ristretto_classloader::{BorrowedObject, BorrowedValue};
+
+    let (vm, thread) = crate::test::thread().await?;
+    let gc = vm.garbage_collector();
+    let byte_arr = Value::try_new_object(gc, Reference::from(vec![0i8; 16]))?;
+    let Value::Object(Some(arr_gc)) = &byte_arr else {
+        return Err(InternalError("expected byte array".into()));
+    };
+    let b_arr = BorrowedValue::Object(Some(BorrowedObject::from_gc_object(arr_gc)));
+    let r = BorrowedValue::Object(None);
+
+    // Subword async compare_and_exchange_byte & compare_and_exchange_short
+    assert_eq!(
+        compare_and_exchange_byte(
+            thread.clone(),
+            Parameters::new(vec![
+                byte_arr.clone(),
+                Value::Long(0),
+                Value::Int(0),
+                Value::Int(42),
+            ]),
+        )
+        .await?,
+        Some(Value::Int(0))
+    );
+    assert_eq!(
+        compare_and_exchange_short(
+            thread.clone(),
+            Parameters::new(vec![
+                byte_arr.clone(),
+                Value::Long(2),
+                Value::Int(0),
+                Value::Int(1234),
+            ]),
+        )
+        .await?,
+        Some(Value::Int(0))
+    );
+    // Word-spanning short CAS (offset & 3 == 3) => IllegalArgumentException
+    assert!(matches!(
+        compare_and_exchange_short(
+            thread.clone(),
+            Parameters::new(vec![
+                byte_arr.clone(),
+                Value::Long(3),
+                Value::Int(0),
+                Value::Int(1),
+            ]),
+        )
+        .await,
+        Err(ristretto_types::Error::JavaError(
+            ristretto_types::JavaError::IllegalArgumentException(_)
+        ))
+    ));
+
+    // Fast CAS paths: wrong arity, static offset mask, valid operations
+    assert!(compare_and_exchange_byte_fast(&thread, &[])?.is_none());
+    assert!(compare_and_exchange_long_fast(&thread, &[])?.is_none());
+    assert!(compare_and_exchange_reference_fast(&thread, &[])?.is_none());
+    assert!(
+        compare_and_exchange_byte_fast(
+            &thread,
+            &[
+                r,
+                b_arr,
+                BorrowedValue::Long(STATIC_FIELD_OFFSET_MASK),
+                BorrowedValue::Int(0),
+                BorrowedValue::Int(1),
+            ],
+        )?
+        .is_none()
+    );
+    assert!(
+        compare_and_exchange_long_fast(
+            &thread,
+            &[
+                r,
+                b_arr,
+                BorrowedValue::Long(STATIC_FIELD_OFFSET_MASK),
+                BorrowedValue::Long(0),
+                BorrowedValue::Long(1),
+            ],
+        )?
+        .is_none()
+    );
+    assert!(
+        compare_and_exchange_reference_fast(&thread, &[r, r, BorrowedValue::Long(0), r, r,],)
+            .is_err()
+    );
+    assert!(
+        compare_and_exchange_reference_fast(
+            &thread,
+            &[
+                r,
+                b_arr,
+                BorrowedValue::Long(STATIC_FIELD_OFFSET_MASK),
+                r,
+                r,
+            ],
+        )?
+        .is_none()
+    );
+
+    assert!(
+        compare_and_exchange_byte_fast(
+            &thread,
+            &[
+                r,
+                b_arr,
+                BorrowedValue::Long(0),
+                BorrowedValue::Int(42),
+                BorrowedValue::Int(55)
+            ],
+        )?
+        .is_some()
+    );
+    assert!(
+        compare_and_exchange_short_fast(
+            &thread,
+            &[
+                r,
+                b_arr,
+                BorrowedValue::Long(2),
+                BorrowedValue::Int(1234),
+                BorrowedValue::Int(5678)
+            ],
+        )?
+        .is_some()
+    );
+    assert!(
+        compare_and_exchange_int_fast(
+            &thread,
+            &[
+                r,
+                b_arr,
+                BorrowedValue::Long(4),
+                BorrowedValue::Int(0),
+                BorrowedValue::Int(99)
+            ],
+        )?
+        .is_some()
+    );
+    assert!(
+        compare_and_set_int_fast(
+            &thread,
+            &[
+                r,
+                b_arr,
+                BorrowedValue::Long(4),
+                BorrowedValue::Int(99),
+                BorrowedValue::Int(100)
+            ],
+        )?
+        .is_some()
+    );
+    assert!(
+        compare_and_exchange_long_fast(
+            &thread,
+            &[
+                r,
+                b_arr,
+                BorrowedValue::Long(8),
+                BorrowedValue::Long(0),
+                BorrowedValue::Long(77)
+            ],
+        )?
+        .is_some()
+    );
+    assert!(
+        compare_and_set_long_fast(
+            &thread,
+            &[
+                r,
+                b_arr,
+                BorrowedValue::Long(8),
+                BorrowedValue::Long(77),
+                BorrowedValue::Long(88)
+            ],
+        )?
+        .is_some()
+    );
+
+    // Invalid target (Object[]) for int/long atomic exchange => InternalError
+    let obj_arr_cls = thread.class("[Ljava/lang/Object;").await?;
+    let obj_arr = Value::try_new_object(
+        gc,
+        Reference::try_from((obj_arr_cls, vec![Value::Object(None); 2]))?,
+    )?;
+    assert!(matches!(
+        compare_and_exchange_int(
+            thread.clone(),
+            Parameters::new(vec![
+                obj_arr.clone(),
+                Value::Long(0),
+                Value::Int(0),
+                Value::Int(1)
+            ]),
+        )
+        .await,
+        Err(InternalError(_))
+    ));
+    assert!(matches!(
+        compare_and_exchange_long(
+            thread.clone(),
+            Parameters::new(vec![
+                obj_arr.clone(),
+                Value::Long(0),
+                Value::Long(0),
+                Value::Long(1)
+            ]),
+        )
+        .await,
+        Err(InternalError(_))
+    ));
+
+    // Reference fast CAS on Object[]
+    let Value::Object(Some(obj_arr_gc)) = &obj_arr else {
+        return Err(InternalError("expected obj array".into()));
+    };
+    let b_obj_arr = BorrowedValue::Object(Some(BorrowedObject::from_gc_object(obj_arr_gc)));
+    assert!(
+        compare_and_exchange_reference_fast(
+            &thread,
+            &[r, b_obj_arr, BorrowedValue::Long(0), r, r]
+        )?
+        .is_some()
+    );
+    assert!(
+        compare_and_set_reference_fast(&thread, &[r, b_obj_arr, BorrowedValue::Long(0), r, r])?
+            .is_some()
+    );
+
+    // Static field CAS (int, long, reference)
+    let int_cls = thread.class("java/lang/Integer").await?;
+    let int_mirror = int_cls.to_object(&thread).await?;
+    let min_slot = i64::try_from(int_cls.field_storage_slot(&int_cls.static_field("MIN_VALUE")?)?)?;
+    assert_eq!(
+        compare_and_exchange_int(
+            thread.clone(),
+            Parameters::new(vec![
+                int_mirror,
+                Value::Long(min_slot | STATIC_FIELD_OFFSET_MASK),
+                Value::Int(i32::MIN),
+                Value::Int(i32::MIN),
+            ]),
+        )
+        .await?,
+        Some(Value::Int(i32::MIN))
+    );
+    let long_cls = thread.class("java/lang/Long").await?;
+    let long_mirror = long_cls.to_object(&thread).await?;
+    let lmin_slot =
+        i64::try_from(long_cls.field_storage_slot(&long_cls.static_field("MIN_VALUE")?)?)?;
+    assert_eq!(
+        compare_and_exchange_long(
+            thread.clone(),
+            Parameters::new(vec![
+                long_mirror,
+                Value::Long(lmin_slot | STATIC_FIELD_OFFSET_MASK),
+                Value::Long(i64::MIN),
+                Value::Long(i64::MIN),
+            ]),
+        )
+        .await?,
+        Some(Value::Long(i64::MIN))
+    );
+
+    // Static reference CAS (e.g., java/lang/Integer.TYPE)
+    let type_slot = i64::try_from(int_cls.field_storage_slot(&int_cls.static_field("TYPE")?)?)?;
+    let type_val = int_cls.static_value("TYPE")?;
+    let int_mirror2 = int_cls.to_object(&thread).await?;
+    let _ = compare_and_set_reference(
+        thread.clone(),
+        Parameters::new(vec![
+            int_mirror2,
+            Value::Long(type_slot | STATIC_FIELD_OFFSET_MASK),
+            type_val.clone(),
+            type_val,
+        ]),
+    )
+    .await?;
+
+    // exchange_reference error branches: null base, non-object replacement, non-object expected on
+    // Object, Object[], and primitive array
+    assert!(
+        compare_and_set_reference(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Object(None),
+                Value::Long(0),
+                Value::Object(None),
+                Value::Object(None),
+            ]),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        compare_and_set_reference(
+            thread.clone(),
+            Parameters::new(vec![
+                obj_arr.clone(),
+                Value::Long(0),
+                Value::Object(None),
+                Value::Int(1),
+            ]),
+        )
+        .await
+        .is_err()
+    );
+    // non-object expected on Object[] (valid and OOB), on instance Object (valid & invalid), on byte[]
+    let _ = compare_and_exchange_reference(
+        thread.clone(),
+        Parameters::new(vec![
+            obj_arr.clone(),
+            Value::Long(0),
+            Value::Int(1),
+            Value::Object(None),
+        ]),
+    )
+    .await?;
+    assert!(
+        compare_and_exchange_reference(
+            thread.clone(),
+            Parameters::new(vec![
+                obj_arr,
+                Value::Long(i64::try_from(100 * REFERENCE_SIZE)?),
+                Value::Int(1),
+                Value::Object(None),
+            ]),
+        )
+        .await
+        .is_err()
+    );
+    let holder_cls = thread
+        .class("java/util/concurrent/atomic/AtomicReference")
+        .await?;
+    let ref_off = i64::try_from(holder_cls.object_field_byte_offset("value")?)?;
+    let holder = Value::from_object(gc, Object::new(holder_cls)?);
+    let _ = compare_and_exchange_reference(
+        thread.clone(),
+        Parameters::new(vec![
+            holder.clone(),
+            Value::Long(ref_off),
+            Value::Int(1),
+            Value::Object(None),
+        ]),
+    )
+    .await?;
+    assert!(
+        compare_and_exchange_reference(
+            thread.clone(),
+            Parameters::new(vec![
+                holder,
+                Value::Long(9999),
+                Value::Int(1),
+                Value::Object(None),
+            ]),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        compare_and_exchange_reference(
+            thread,
+            Parameters::new(vec![
+                byte_arr,
+                Value::Long(0),
+                Value::Int(1),
+                Value::Object(None),
+            ]),
+        )
+        .await
+        .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(clippy::too_many_lines)]
+async fn test_memory_ops_edge_cases() -> Result<()> {
+    let (vm, thread) = crate::test::thread().await?;
+    let gc = vm.garbage_collector();
+
+    // allocate_memory_0 negative & 0
+    assert!(matches!(
+        allocate_memory_0(thread.clone(), Parameters::new(vec![Value::Long(-1)])),
+        Err(ristretto_types::Error::JavaError(
+            ristretto_types::JavaError::IllegalArgumentException(_)
+        ))
+    ));
+    assert_eq!(
+        allocate_memory_0(thread.clone(), Parameters::new(vec![Value::Long(0)]))?,
+        Some(Value::Long(0))
+    );
+
+    // free_memory_0(0) no-op
+    assert_eq!(
+        free_memory_0(thread.clone(), Parameters::new(vec![Value::Long(0)]))?,
+        None
+    );
+
+    // reallocate_memory_0 negative, huge, and valid
+    assert!(matches!(
+        reallocate_memory_0(
+            thread.clone(),
+            Parameters::new(vec![Value::Long(0), Value::Long(-5)])
+        ),
+        Err(ristretto_types::Error::JavaError(
+            ristretto_types::JavaError::IllegalArgumentException(_)
+        ))
+    ));
+    assert!(matches!(
+        reallocate_memory_0(
+            thread.clone(),
+            Parameters::new(vec![Value::Long(0), Value::Long(512 * 1024 * 1024 + 1)])
+        ),
+        Err(ristretto_types::Error::JavaError(OutOfMemoryError(_)))
+    ));
+    let addr = allocate_memory_0(thread.clone(), Parameters::new(vec![Value::Long(16)]))?
+        .expect("addr")
+        .as_i64()?;
+    let addr2 = reallocate_memory_0(
+        thread.clone(),
+        Parameters::new(vec![Value::Long(addr), Value::Long(32)]),
+    )?
+    .expect("addr2")
+    .as_i64()?;
+
+    // copy_memory_0: 0 bytes, array->native, native->array, native->native, non-object bases
+    let arr = Value::try_new_object(gc, Reference::from(vec![1i8, 2, 3, 4, 5, 6, 7, 8]))?;
+    assert_eq!(
+        copy_memory_0(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Object(None),
+                Value::Long(addr2),
+                Value::Object(None),
+                Value::Long(addr2),
+                Value::Long(0),
+            ]),
+        )?,
+        None
+    );
+    assert_eq!(
+        copy_memory_0(
+            thread.clone(),
+            Parameters::new(vec![
+                arr.clone(),
+                Value::Long(0),
+                Value::Object(None),
+                Value::Long(addr2),
+                Value::Long(8),
+            ]),
+        )?,
+        None
+    );
+    assert_eq!(
+        copy_memory_0(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Object(None),
+                Value::Long(addr2),
+                Value::Object(None),
+                Value::Long(addr2 + 8),
+                Value::Long(8),
+            ]),
+        )?,
+        None
+    );
+    let dst = Value::try_new_object(gc, Reference::from(vec![0i8; 8]))?;
+    assert_eq!(
+        copy_memory_0(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Object(None),
+                Value::Long(addr2 + 8),
+                dst.clone(),
+                Value::Long(0),
+                Value::Long(8),
+            ]),
+        )?,
+        None
+    );
+    // Non-object value in array-to-native and native-to-array returns Ok(None)
+    assert_eq!(
+        copy_memory_0(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Int(1),
+                Value::Long(0),
+                Value::Object(None),
+                Value::Long(addr2),
+                Value::Long(4),
+            ]),
+        )?,
+        None
+    );
+    assert_eq!(
+        copy_memory_0(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Object(None),
+                Value::Long(addr2),
+                Value::Int(1),
+                Value::Long(0),
+                Value::Long(4),
+            ]),
+        )?,
+        None
+    );
+
+    // copy_swap_memory_0: invalid element_size, bytes==0, native<->native, native->array,
+    // array->native, invalid object types, and OOB errors
+    assert!(
+        copy_swap_memory_0(
+            thread.clone(),
+            Parameters::new(vec![
+                arr.clone(),
+                Value::Long(0),
+                dst.clone(),
+                Value::Long(0),
+                Value::Long(4),
+                Value::Long(3),
+            ]),
+        )
+        .is_err()
+    );
+    assert_eq!(
+        copy_swap_memory_0(
+            thread.clone(),
+            Parameters::new(vec![
+                arr.clone(),
+                Value::Long(0),
+                dst.clone(),
+                Value::Long(0),
+                Value::Long(0),
+                Value::Long(4),
+            ]),
+        )?,
+        None
+    );
+    assert_eq!(
+        copy_swap_memory_0(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Object(None),
+                Value::Long(addr2),
+                Value::Object(None),
+                Value::Long(addr2 + 16),
+                Value::Long(8),
+                Value::Long(8),
+            ]),
+        )?,
+        None
+    );
+    assert_eq!(
+        copy_swap_memory_0(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Object(None),
+                Value::Long(addr2),
+                dst.clone(),
+                Value::Long(0),
+                Value::Long(8),
+                Value::Long(4),
+            ]),
+        )?,
+        None
+    );
+    assert_eq!(
+        copy_swap_memory_0(
+            thread.clone(),
+            Parameters::new(vec![
+                arr.clone(),
+                Value::Long(0),
+                Value::Object(None),
+                Value::Long(addr2),
+                Value::Long(8),
+                Value::Long(2),
+            ]),
+        )?,
+        None
+    );
+    let plain_obj = Value::from_object(gc, Object::new(thread.class("java/lang/Object").await?)?);
+    assert!(
+        copy_swap_memory_0(
+            thread.clone(),
+            Parameters::new(vec![
+                plain_obj.clone(),
+                Value::Long(0),
+                dst.clone(),
+                Value::Long(0),
+                Value::Long(2),
+                Value::Long(2),
+            ]),
+        )
+        .is_err()
+    );
+    assert!(
+        copy_swap_memory_0(
+            thread.clone(),
+            Parameters::new(vec![
+                arr.clone(),
+                Value::Long(0),
+                plain_obj.clone(),
+                Value::Long(0),
+                Value::Long(2),
+                Value::Long(2),
+            ]),
+        )
+        .is_err()
+    );
+    // OOB src and dest
+    assert!(
+        copy_swap_memory_0(
+            thread.clone(),
+            Parameters::new(vec![
+                arr.clone(),
+                Value::Long(6),
+                dst.clone(),
+                Value::Long(0),
+                Value::Long(4),
+                Value::Long(2),
+            ]),
+        )
+        .is_err()
+    );
+    assert!(
+        copy_swap_memory_0(
+            thread.clone(),
+            Parameters::new(vec![
+                arr.clone(),
+                Value::Long(0),
+                dst.clone(),
+                Value::Long(6),
+                Value::Long(4),
+                Value::Long(2),
+            ]),
+        )
+        .is_err()
+    );
+
+    // set_memory_0: bytes==0, non-byte object error, OOB error
+    assert_eq!(
+        set_memory_0(
+            thread.clone(),
+            Parameters::new(vec![
+                dst.clone(),
+                Value::Long(0),
+                Value::Long(0),
+                Value::Int(1)
+            ]),
+        )?,
+        None
+    );
+    assert!(
+        set_memory_0(
+            thread.clone(),
+            Parameters::new(vec![
+                plain_obj,
+                Value::Long(0),
+                Value::Long(1),
+                Value::Int(1)
+            ]),
+        )
+        .is_err()
+    );
+    assert!(
+        set_memory_0(
+            thread.clone(),
+            Parameters::new(vec![dst, Value::Long(6), Value::Long(4), Value::Int(1)]),
+        )
+        .is_err()
+    );
+
+    // get_uncompressed_object: 0, native memory address, raw non-managed address
+    assert_eq!(
+        get_uncompressed_object(thread.clone(), Parameters::new(vec![Value::Long(0)]))?,
+        Some(Value::Object(None))
+    );
+    vm.native_memory().write_i64(addr2, 0);
+    assert_eq!(
+        get_uncompressed_object(thread.clone(), Parameters::new(vec![Value::Long(addr2)]))?,
+        Some(Value::Object(None))
+    );
+    assert_eq!(
+        get_uncompressed_object(thread.clone(), Parameters::new(vec![Value::Long(16)]))?,
+        Some(Value::Object(None))
+    );
+
+    // writeback_0 (addr == 0 and addr > 0)
+    assert_eq!(
+        writeback_0(thread.clone(), Parameters::new(vec![Value::Long(0)]))?,
+        None
+    );
+    assert_eq!(
+        writeback_0(thread.clone(), Parameters::new(vec![Value::Long(addr2)]))?,
+        None
+    );
+    free_memory_0(thread, Parameters::new(vec![Value::Long(addr2)]))?;
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(clippy::too_many_lines)]
+async fn test_system_ops_load_average_park_and_unpark_paths() -> Result<()> {
+    use ristretto_classloader::{BorrowedObject, BorrowedValue};
+    use std::sync::atomic::Ordering;
+
+    let (vm, thread) = crate::test::thread().await?;
+    let gc = vm.garbage_collector();
+
+    // get_load_average_0: null array => -1, non-double array => -1, negative nelems => 0
+    assert_eq!(
+        get_load_average_0(
+            thread.clone(),
+            Parameters::new(vec![Value::Object(None), Value::Int(3)]),
+        )?,
+        Some(Value::Int(-1))
+    );
+    let int_arr = Value::try_new_object(gc, Reference::from(vec![0i32; 3]))?;
+    assert_eq!(
+        get_load_average_0(
+            thread.clone(),
+            Parameters::new(vec![int_arr, Value::Int(3)]),
+        )?,
+        Some(Value::Int(-1))
+    );
+    let dbl_arr = Value::try_new_object(gc, Reference::from(vec![0.0f64; 3]))?;
+    assert_eq!(
+        get_load_average_0(
+            thread.clone(),
+            Parameters::new(vec![dbl_arr, Value::Int(-1)]),
+        )?,
+        Some(Value::Int(0))
+    );
+
+    // park with negative raw_time => immediate return; with contention monitoring enabled + 1ns timed park
+    assert_eq!(
+        park(
+            thread.clone(),
+            Parameters::new(vec![Value::from(false), Value::Long(-5)]),
+        )
+        .await?,
+        None
+    );
+    vm.metrics()
+        .thread_contention_monitoring_enabled
+        .store(true, Ordering::Relaxed);
+    assert_eq!(
+        park(
+            thread.clone(),
+            Parameters::new(vec![Value::from(false), Value::Long(1)]),
+        )
+        .await?,
+        None
+    );
+    // Unpark self then park(false, 0) to hit ThreadState::WAITING path without blocking
+    thread.unpark();
+    assert_eq!(
+        park(
+            thread.clone(),
+            Parameters::new(vec![Value::from(false), Value::Long(0)]),
+        )
+        .await?,
+        None
+    );
+
+    // unpark_fast & unpark (async): wrong arity, null, non-thread object, eetop==0, live thread
+    assert!(unpark_fast(&thread, &[])?.is_none());
+    let r = BorrowedValue::Object(None);
+    assert!(unpark_fast(&thread, &[r, r])?.is_some());
+
+    let plain_obj = Value::from_object(gc, Object::new(thread.class("java/lang/Object").await?)?);
+    let Value::Object(Some(plain_gc)) = &plain_obj else {
+        return Err(InternalError("expected obj".into()));
+    };
+    assert!(
+        unpark_fast(
+            &thread,
+            &[
+                r,
+                BorrowedValue::Object(Some(BorrowedObject::from_gc_object(plain_gc)))
+            ],
+        )?
+        .is_none()
+    );
+    assert_eq!(
+        unpark(thread.clone(), Parameters::new(vec![Value::Object(None)])).await?,
+        None
+    );
+    assert_eq!(
+        unpark(thread.clone(), Parameters::new(vec![plain_obj])).await?,
+        None
+    );
+
+    let thread_cls = thread.class("java/lang/Thread").await?;
+    let mut zero_thread = Object::new(thread_cls.clone())?;
+    zero_thread.set_value("eetop", Value::Long(0))?;
+    let zero_thread_val = Value::from_object(gc, zero_thread);
+    let Value::Object(Some(zt_gc)) = &zero_thread_val else {
+        return Err(InternalError("expected thread".into()));
+    };
+    assert!(
+        unpark_fast(
+            &thread,
+            &[
+                r,
+                BorrowedValue::Object(Some(BorrowedObject::from_gc_object(zt_gc)))
+            ],
+        )?
+        .is_some()
+    );
+    assert_eq!(
+        unpark(thread.clone(), Parameters::new(vec![zero_thread_val])).await?,
+        None
+    );
+
+    let mut live_thread = Object::new(thread_cls)?;
+    live_thread.set_value("eetop", Value::Long(i64::try_from(thread.id())?))?;
+    let live_thread_val = Value::from_object(gc, live_thread);
+    let Value::Object(Some(lt_gc)) = &live_thread_val else {
+        return Err(InternalError("expected live thread".into()));
+    };
+    let _ = unpark_fast(
+        &thread,
+        &[
+            r,
+            BorrowedValue::Object(Some(BorrowedObject::from_gc_object(lt_gc))),
+        ],
+    )?;
+    assert_eq!(
+        unpark(thread, Parameters::new(vec![live_thread_val])).await?,
+        None
+    );
+    Ok(())
+}

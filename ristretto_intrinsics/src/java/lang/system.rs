@@ -1575,4 +1575,335 @@ mod tests {
         assert_eq!(array.get(7), Some(&3)); // Copied from position 2
         Ok(())
     }
+
+    #[test]
+    fn test_arraycopy_helpers_and_bounds_errors() {
+        let src = [1, 2, 3];
+        let mut dst = [0, 0, 0];
+        assert!(arraycopy_helper(&src, usize::MAX, &mut dst, 0, 1).is_err());
+        assert!(arraycopy_helper(&src, 0, &mut dst, usize::MAX, 1).is_err());
+        assert!(arraycopy_helper(&src, 2, &mut dst, 0, 2).is_err());
+        assert!(arraycopy_helper(&src, 0, &mut dst, 2, 2).is_err());
+
+        let mut arr = [1, 2, 3];
+        assert!(arraycopy_within_helper(&mut arr, usize::MAX, 0, 1).is_err());
+        assert!(arraycopy_within_helper(&mut arr, 0, usize::MAX, 1).is_err());
+        assert!(arraycopy_within_helper(&mut arr, 2, 0, 2).is_err());
+        assert!(arraycopy_within_helper(&mut arr, 0, 2, 2).is_err());
+
+        assert!(check_arraycopy_bounds(-1, 5, 0, 5, 1).is_err());
+        assert!(check_arraycopy_bounds(0, 5, -1, 5, 1).is_err());
+        assert!(check_arraycopy_bounds(0, 5, 0, 5, -1).is_err());
+        assert!(check_arraycopy_bounds(3, 5, 0, 5, 3).is_err());
+        assert!(check_arraycopy_bounds(0, 5, 3, 5, 3).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_array_assignability_matrix() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+        let int_arr_2d = thread.class("[[I").await?;
+        let long_arr_2d = thread.class("[[J").await?;
+        let obj_arr_2d = thread.class("[[Ljava/lang/Object;").await?;
+        let cs_arr_2d = thread.class("[[Ljava/lang/CharSequence;").await?;
+        let str_arr_2d = thread.class("[[Ljava/lang/String;").await?;
+        let clone_arr_1d = thread.class("[Ljava/lang/Cloneable;").await?;
+        let str_arr_1d = thread.class("[Ljava/lang/String;").await?;
+        let int_arr_3d = thread.class("[[[I").await?;
+        let clone_arr_2d = thread.class("[[Ljava/lang/Cloneable;").await?;
+
+        // is_ref_array_assignable_sync
+        assert!(is_ref_array_assignable_sync(&int_arr_2d, &int_arr_2d)?);
+        assert!(!is_ref_array_assignable_sync(&int_arr_2d, &long_arr_2d)?);
+        assert!(!is_ref_array_assignable_sync(&int_arr_2d, &obj_arr_2d)?);
+        assert!(is_ref_array_assignable_sync(&cs_arr_2d, &str_arr_2d)?);
+        assert!(is_ref_array_assignable_sync(&clone_arr_1d, &int_arr_2d)?);
+        assert!(!is_ref_array_assignable_sync(&str_arr_1d, &str_arr_2d)?);
+        assert!(!is_ref_array_assignable_sync(&obj_arr_2d, &str_arr_1d)?);
+
+        // is_element_assignable_to_component
+        let prim_int =
+            GcObject::try_from_primitive_slice(gc, ristretto_gc::TYPE_ID_INT_ARRAY, &[1i32])?;
+        assert!(is_element_assignable_to_component(
+            &clone_arr_1d,
+            &prim_int
+        )?);
+        assert!(!is_element_assignable_to_component(&str_arr_1d, &prim_int)?);
+        assert!(is_element_assignable_to_component(&int_arr_2d, &prim_int)?);
+        assert!(!is_element_assignable_to_component(
+            &long_arr_2d,
+            &prim_int
+        )?);
+        assert!(!is_element_assignable_to_component(&int_arr_3d, &prim_int)?);
+
+        let str_arr_obj = GcObject::try_from_reference_values(gc, &str_arr_1d, &[])?;
+        assert!(is_element_assignable_to_component(
+            &cs_arr_2d,
+            &str_arr_obj
+        )?);
+        assert!(!is_element_assignable_to_component(
+            &int_arr_2d,
+            &str_arr_obj
+        )?);
+        assert!(!is_element_assignable_to_component(
+            &str_arr_1d,
+            &str_arr_obj
+        )?);
+
+        let nested_2d = GcObject::try_from_reference_values(gc, &int_arr_2d, &[])?;
+        assert!(is_element_assignable_to_component(
+            &clone_arr_2d,
+            &nested_2d
+        )?);
+        assert!(!is_element_assignable_to_component(
+            &str_arr_2d,
+            &nested_2d
+        )?);
+
+        let s_val = "hello".to_object(&thread).await?;
+        let Value::Object(Some(s_obj)) = s_val else {
+            return Err(InternalError("expected string object".to_string()));
+        };
+        assert!(!is_element_assignable_to_component(&obj_arr_2d, &s_obj)?);
+        let obj_arr_1d = thread.class("[Ljava/lang/Object;").await?;
+        assert!(is_element_assignable_to_component(&obj_arr_1d, &s_obj)?);
+        assert!(is_element_assignable_to_component(&str_arr_1d, &s_obj)?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_arraycopy_fast_and_slow_edge_cases() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+        let src_i =
+            GcObject::try_from_primitive_slice(gc, ristretto_gc::TYPE_ID_INT_ARRAY, &[1i32, 2])?;
+        let dst_i =
+            GcObject::try_from_primitive_slice(gc, ristretto_gc::TYPE_ID_INT_ARRAY, &[0i32, 0])?;
+        let dst_j =
+            GcObject::try_from_primitive_slice(gc, ristretto_gc::TYPE_ID_LONG_ARRAY, &[0i64, 0])?;
+
+        let src_i_bo = ristretto_classloader::BorrowedObject::from_gc_object(&src_i);
+        let dst_i_bo = ristretto_classloader::BorrowedObject::from_gc_object(&dst_i);
+        let long_dst_bo = ristretto_classloader::BorrowedObject::from_gc_object(&dst_j);
+
+        // Malformed args -> Ok(None)
+        assert!(arraycopy_fast(&thread, &[])?.is_none());
+        // Null src / null dst -> NPE
+        assert!(
+            arraycopy_fast(
+                &thread,
+                &[
+                    BorrowedValue::Object(None),
+                    BorrowedValue::Int(0),
+                    BorrowedValue::Object(Some(dst_i_bo)),
+                    BorrowedValue::Int(0),
+                    BorrowedValue::Int(1),
+                ],
+            )
+            .is_err()
+        );
+        assert!(
+            arraycopy_fast(
+                &thread,
+                &[
+                    BorrowedValue::Object(Some(src_i_bo)),
+                    BorrowedValue::Int(0),
+                    BorrowedValue::Object(None),
+                    BorrowedValue::Int(0),
+                    BorrowedValue::Int(1),
+                ],
+            )
+            .is_err()
+        );
+        // Mismatched primitive arrays -> ArrayStoreException
+        assert!(
+            arraycopy_fast(
+                &thread,
+                &[
+                    BorrowedValue::Object(Some(src_i_bo)),
+                    BorrowedValue::Int(0),
+                    BorrowedValue::Object(Some(long_dst_bo)),
+                    BorrowedValue::Int(0),
+                    BorrowedValue::Int(1),
+                ],
+            )
+            .is_err()
+        );
+        // Matching primitive array fast path
+        assert!(
+            arraycopy_fast(
+                &thread,
+                &[
+                    BorrowedValue::Object(Some(src_i_bo)),
+                    BorrowedValue::Int(0),
+                    BorrowedValue::Object(Some(dst_i_bo)),
+                    BorrowedValue::Int(0),
+                    BorrowedValue::Int(2),
+                ],
+            )?
+            .is_some()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_arraycopy_fast_reference_arrays() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+        // Matching reference array fast path & narrowing fallback -> Ok(None)
+        let str_arr_cls = thread.class("[Ljava/lang/String;").await?;
+        let obj_arr_cls = thread.class("[Ljava/lang/Object;").await?;
+        let s1 = "a".to_object(&thread).await?;
+        let s_arr =
+            GcObject::try_from_reference_values(gc, &str_arr_cls, std::slice::from_ref(&s1))?;
+        let o_arr = GcObject::try_from_reference_values(gc, &obj_arr_cls, &[s1])?;
+        let s_bo = ristretto_classloader::BorrowedObject::from_gc_object(&s_arr);
+        let o_bo = ristretto_classloader::BorrowedObject::from_gc_object(&o_arr);
+        assert!(
+            arraycopy_fast(
+                &thread,
+                &[
+                    BorrowedValue::Object(Some(s_bo)),
+                    BorrowedValue::Int(0),
+                    BorrowedValue::Object(Some(o_bo)),
+                    BorrowedValue::Int(0),
+                    BorrowedValue::Int(1),
+                ],
+            )?
+            .is_some()
+        );
+        assert!(
+            arraycopy_fast(
+                &thread,
+                &[
+                    BorrowedValue::Object(Some(o_bo)),
+                    BorrowedValue::Int(0),
+                    BorrowedValue::Object(Some(s_bo)),
+                    BorrowedValue::Int(0),
+                    BorrowedValue::Int(1),
+                ],
+            )?
+            .is_none()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_arraycopy_slow_path_mismatches_and_narrowing() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+        let src_i =
+            GcObject::try_from_primitive_slice(gc, ristretto_gc::TYPE_ID_INT_ARRAY, &[1i32, 2])?;
+        let dst_i =
+            GcObject::try_from_primitive_slice(gc, ristretto_gc::TYPE_ID_INT_ARRAY, &[0i32, 0])?;
+        let str_arr_cls = thread.class("[Ljava/lang/String;").await?;
+        let obj_arr_cls = thread.class("[Ljava/lang/Object;").await?;
+        let s1 = "a".to_object(&thread).await?;
+        let s_arr =
+            GcObject::try_from_reference_values(gc, &str_arr_cls, std::slice::from_ref(&s1))?;
+        let o_arr = GcObject::try_from_reference_values(gc, &obj_arr_cls, &[s1])?;
+
+        // Slow path: non-array, primitive vs ref mismatch, zero length, narrowing success
+        let plain = thread
+            .object("java/lang/Object", "", &[] as &[Value])
+            .await?;
+        assert!(
+            arraycopy(
+                thread.clone(),
+                Parameters::new(vec![
+                    plain,
+                    Value::Int(0),
+                    Value::Object(Some(dst_i.clone())),
+                    Value::Int(0),
+                    Value::Int(1),
+                ]),
+            )
+            .is_err()
+        );
+        assert!(
+            arraycopy(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Object(Some(src_i)),
+                    Value::Int(0),
+                    Value::Object(Some(s_arr.clone())),
+                    Value::Int(0),
+                    Value::Int(1),
+                ]),
+            )
+            .is_err()
+        );
+        assert_eq!(
+            arraycopy(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Object(Some(o_arr.clone())),
+                    Value::Int(0),
+                    Value::Object(Some(s_arr.clone())),
+                    Value::Int(0),
+                    Value::Int(0),
+                ]),
+            )?,
+            None
+        );
+        assert_eq!(
+            arraycopy(
+                thread,
+                Parameters::new(vec![
+                    Value::Object(Some(o_arr)),
+                    Value::Int(0),
+                    Value::Object(Some(s_arr)),
+                    Value::Int(0),
+                    Value::Int(1),
+                ]),
+            )?,
+            None
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_fast_time_hash_map_lib_and_init_properties() -> Result<()> {
+        let (_vm, thread) = crate::test::java11_thread().await?;
+        assert!(current_time_millis_fast(&thread, &[BorrowedValue::Int(1)])?.is_none());
+        assert!(current_time_millis_fast(&thread, &[])?.is_some());
+        assert!(nano_time_fast(&thread, &[BorrowedValue::Int(1)])?.is_none());
+        assert!(nano_time_fast(&thread, &[])?.is_some());
+
+        assert!(matches!(
+            identity_hash_code_fast(&thread, &[BorrowedValue::Object(None)])?,
+            Some(BorrowedReturn::Int(0))
+        ));
+        assert!(identity_hash_code_fast(&thread, &[])?.is_none());
+        let obj = thread
+            .object("java/lang/Object", "", &[] as &[Value])
+            .await?;
+        if let Value::Object(Some(gc_obj)) = &obj {
+            let bo = ristretto_classloader::BorrowedObject::from_gc_object(gc_obj);
+            assert!(
+                identity_hash_code_fast(&thread, &[BorrowedValue::Object(Some(bo))])?.is_some()
+            );
+        }
+        assert_eq!(
+            identity_hash_code(thread.clone(), Parameters::new(vec![Value::Object(None)]))?,
+            Some(Value::Int(0))
+        );
+        let mapped = map_library_name(
+            thread.clone(),
+            Parameters::new(vec!["demo".to_object(&thread).await?]),
+        )
+        .await?
+        .expect("mapped")
+        .as_string()?;
+        assert!(mapped.contains("demo"));
+
+        let props = thread
+            .object("java/util/Properties", "", &[] as &[Value])
+            .await?;
+        let initialized = init_properties(thread, Parameters::new(vec![props]))
+            .await?
+            .expect("props");
+        assert!(!initialized.is_null());
+        Ok(())
+    }
 }

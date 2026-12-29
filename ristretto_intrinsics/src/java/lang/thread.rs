@@ -1660,4 +1660,319 @@ mod tests {
         assert_eq!(result, None);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_thread_helpers_and_fast_paths() -> Result<()> {
+        let (vm, thread) = crate::test::java25_thread().await?;
+        // Non-object / null checks
+        assert!(!is_java_thread_alive(&Value::Int(0)));
+        assert!(!is_java_thread_alive(&Value::Object(None)));
+        clear_thread_interrupted_flag(&Value::Int(0));
+        let (live, _daemon) = live_thread_counts(vm.as_ref()).await;
+        assert!(live >= 1);
+
+        // get_thread error paths (eetop == 0 and unknown id)
+        let fresh = vm.object("java/lang/Thread", "", &[] as &[Value]).await?;
+        assert!(!is_java_thread_alive(&fresh));
+        assert!(get_thread(&thread, &fresh).await.is_err());
+        fresh
+            .as_object_mut()?
+            .set_value("eetop", Value::Long(999_999))?;
+        assert!(get_thread(&thread, &fresh).await.is_err());
+
+        // is_hidden_continuation_frame
+        let cont_cls = thread.class("jdk/internal/vm/Continuation").await?;
+        let any_m = cont_cls.methods().into_iter().next().expect("method");
+        assert!(is_hidden_continuation_frame(&cont_cls, &any_m));
+        let vt_cls = thread.class("java/lang/VirtualThread").await?;
+        if let Some(m) = vt_cls.methods().into_iter().find(|m| m.name() == "mount") {
+            assert!(is_hidden_continuation_frame(&vt_cls, &m));
+        }
+        let str_cls = thread.class("java/lang/String").await?;
+        let str_m = str_cls.method("length", "()I").expect("length");
+        assert!(!is_hidden_continuation_frame(&str_cls, &str_m));
+
+        // Fast paths + set_native_name null + holds_lock owned/null + set_priority_0 ranges
+        let _ = current_carrier_thread_fast(&thread, &[])?;
+        let _ = current_thread_fast(&thread, &[])?;
+        let _ = scoped_value_cache_fast(&thread, &[])?;
+        assert!(
+            set_native_name(thread.clone(), Parameters::new(vec![Value::Object(None)]))
+                .await
+                .is_err()
+        );
+        assert!(holds_lock(thread.clone(), Parameters::new(vec![Value::Object(None)])).is_err());
+        let lock_obj = thread
+            .object("java/lang/Object", "", &[] as &[Value])
+            .await?;
+        let Value::Object(Some(r)) = &lock_obj else {
+            return Err(ristretto_types::Error::InternalError(
+                "expected obj".to_string(),
+            ));
+        };
+        let monitor_id = crate::get_monitor_id(r).expect("monitor id");
+        let mon = vm.monitor_registry().monitor(monitor_id);
+        mon.acquire(thread.logical_thread_id()).await?;
+        assert_eq!(
+            holds_lock(thread.clone(), Parameters::new(vec![lock_obj.clone()]))?,
+            Some(Value::from(true))
+        );
+        mon.release(thread.logical_thread_id())?;
+        for prio in [1, 5, 10] {
+            set_priority_0(thread.clone(), Parameters::new(vec![Value::Int(prio)]))?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_build_thread_stack_trace_platform_and_virtual() -> Result<()> {
+        let (vm, thread) = crate::test::java25_thread().await?;
+
+        // Null target & get_stack_trace_0 empty params & dump_threads null
+        assert_eq!(
+            build_thread_stack_trace(&thread, &Value::Object(None)).await?,
+            Value::Object(None)
+        );
+        assert_eq!(
+            get_stack_trace_0(thread.clone(), Parameters::default()).await?,
+            Some(Value::Object(None))
+        );
+        assert!(
+            dump_threads(thread.clone(), Parameters::new(vec![Value::Object(None)]))
+                .await
+                .is_err()
+        );
+
+        // Platform thread: eetop=0, unknown eetop, and live thread
+        let unstarted = vm.object("java/lang/Thread", "", &[] as &[Value]).await?;
+        assert_eq!(
+            build_thread_stack_trace(&thread, &unstarted).await?,
+            Value::Object(None)
+        );
+        unstarted
+            .as_object_mut()?
+            .set_value("eetop", Value::Long(888_888))?;
+        assert_eq!(
+            build_thread_stack_trace(&thread, &unstarted).await?,
+            Value::Object(None)
+        );
+
+        // VirtualThread branches: NEW (0), TERMINATED (99), carrier==self, carrier==other,
+        // carrier==unknown, unmounted with cont, unmounted without cont
+        let vt_cls = thread.class("java/lang/VirtualThread").await?;
+        let vt = Value::from_object(
+            vm.garbage_collector(),
+            ristretto_classloader::Object::new(vt_cls)?,
+        );
+        for state in [0, 99] {
+            vt.as_object_mut()?.set_value("state", Value::Int(state))?;
+            assert_eq!(
+                build_thread_stack_trace(&thread, &vt).await?,
+                Value::Object(None)
+            );
+        }
+        vt.as_object_mut()?.set_value("state", Value::Int(2))?;
+        // Unmounted with null cont -> null
+        assert_eq!(
+            build_thread_stack_trace(&thread, &vt).await?,
+            Value::Object(None)
+        );
+        // Unmounted with non-null cont -> empty array
+        let dummy_cont = thread
+            .object("java/lang/Object", "", &[] as &[Value])
+            .await?;
+        vt.as_object_mut()?.set_value("cont", dummy_cont)?;
+        assert!(!build_thread_stack_trace(&thread, &vt).await?.is_null());
+        // Mounted on current carrier
+        let carrier = thread.carrier_object().await;
+        vt.as_object_mut()?.set_value("carrierThread", carrier)?;
+        assert!(!build_thread_stack_trace(&thread, &vt).await?.is_null());
+        // Mounted on another registered carrier
+        let other_carrier = create_thread(&vm).await?;
+        vt.as_object_mut()?
+            .set_value("carrierThread", other_carrier)?;
+        assert!(!build_thread_stack_trace(&thread, &vt).await?.is_null());
+        // Mounted on unknown carrier id
+        vt.as_object_mut()?.set_value("carrierThread", unstarted)?;
+        assert_eq!(
+            build_thread_stack_trace(&thread, &vt).await?,
+            Value::Object(None)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_live_stack_trace_and_dump_threads_with_frames() -> Result<()> {
+        use ristretto_classfile::attributes::{Attribute, Instruction, LineNumber};
+        use ristretto_classfile::{
+            ClassAccessFlags, ClassFile, ConstantPool, Method, MethodAccessFlags,
+        };
+
+        let (vm, thread) = crate::test::java25_thread().await?;
+        let boot = vm.class_loader().read().await.clone();
+        let mut cp = ConstantPool::default();
+        let this_c = cp.add_class("com/test/TraceFrame")?;
+        let sup_c = cp.add_class("java/lang/Object")?;
+        let t_cls = cp.add_class("java/lang/Thread")?;
+        let m_cur = cp.add_method_ref(t_cls, "currentThread", "()Ljava/lang/Thread;")?;
+        let m_st = cp.add_method_ref(t_cls, "getStackTrace", "()[Ljava/lang/StackTraceElement;")?;
+        let code_name = cp.add_utf8("Code")?;
+        let lnt_name = cp.add_utf8("LineNumberTable")?;
+        let sf_name = cp.add_utf8("SourceFile")?;
+        let sf_val = cp.add_utf8("TraceFrame.java")?;
+        let fn_name = cp.add_utf8("capture")?;
+        let fn_desc = cp.add_utf8("()[Ljava/lang/StackTraceElement;")?;
+        let cf = ClassFile {
+            version: JAVA_21,
+            constant_pool: cp,
+            access_flags: ClassAccessFlags::PUBLIC,
+            this_class: this_c,
+            super_class: sup_c,
+            methods: vec![Method {
+                access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                name_index: fn_name,
+                descriptor_index: fn_desc,
+                attributes: vec![Attribute::Code {
+                    name_index: code_name,
+                    max_stack: 4,
+                    max_locals: 2,
+                    code: vec![
+                        Instruction::Invokestatic(m_cur),
+                        Instruction::Invokevirtual(m_st),
+                        Instruction::Areturn,
+                    ],
+                    exception_table: Vec::new(),
+                    attributes: vec![Attribute::LineNumberTable {
+                        name_index: lnt_name,
+                        line_numbers: vec![LineNumber {
+                            start_pc: 0,
+                            line_number: 42,
+                        }],
+                    }],
+                }],
+            }],
+            attributes: vec![Attribute::SourceFile {
+                name_index: sf_name,
+                source_file_index: sf_val,
+            }],
+            ..Default::default()
+        };
+        let cls = ristretto_classloader::Class::from(Some(Arc::downgrade(&boot)), cf)?;
+        boot.register(cls.clone()).await?;
+        let method = cls
+            .method("capture", "()[Ljava/lang/StackTraceElement;")
+            .expect("capture");
+        let trace = thread
+            .execute(&cls, &method, &[] as &[Value])
+            .await?
+            .expect("trace");
+        assert_ne!(trace.as_class_vec_ref()?.1, [] as [Value; 0]);
+
+        let t_arr_cls = thread.class("[Ljava/lang/Thread;").await?;
+        let cur_t = thread.carrier_object().await;
+        let t_arr = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::try_from((t_arr_cls, vec![cur_t, Value::Object(None)]))?,
+        )
+        .await?;
+        let dumped = dump_threads(thread, Parameters::new(vec![t_arr]))
+            .await?
+            .expect("dumped");
+        assert_eq!(dumped.as_class_vec_ref()?.1.len(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_sleep_negative_contention_and_stop_suspend_other() -> Result<()> {
+        let (vm17, thread17) = crate::test::java17_thread().await?;
+        // Negative sleep millis -> IllegalArgumentException
+        assert!(
+            sleep(thread17.clone(), Parameters::new(vec![Value::Long(-1)]))
+                .await
+                .is_err()
+        );
+        // Contention monitoring enabled on Java 17 sleep
+        vm17.metrics()
+            .thread_contention_monitoring_enabled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            sleep(thread17.clone(), Parameters::new(vec![Value::Long(1)])).await?,
+            None
+        );
+
+        // Stop & suspend & resume another registered thread on Java 17
+        let other = create_thread(&vm17).await?;
+        let custom_err = thread17
+            .object("java/lang/RuntimeException", "", &[] as &[Value])
+            .await?;
+        assert_eq!(
+            stop_0(
+                thread17.clone(),
+                Parameters::new(vec![other.clone(), custom_err])
+            )
+            .await?,
+            None
+        );
+        assert_eq!(
+            suspend_0(thread17.clone(), Parameters::new(vec![other.clone()])).await?,
+            None
+        );
+        assert_eq!(
+            resume_0(thread17, Parameters::new(vec![other])).await?,
+            None
+        );
+
+        // Negative nanos + contention monitoring + interrupted sleep_nanos_0 on Java 25
+        let (vm25, thread25) = crate::test::java25_thread().await?;
+        assert!(
+            sleep_nanos_0(thread25.clone(), Parameters::new(vec![Value::Long(-5)]))
+                .await
+                .is_err()
+        );
+        vm25.metrics()
+            .thread_contention_monitoring_enabled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            sleep_nanos_0(thread25.clone(), Parameters::new(vec![Value::Long(100)])).await?,
+            None
+        );
+        thread25.interrupt();
+        assert!(
+            sleep_nanos_0(thread25, Parameters::new(vec![Value::Long(1_000_000)]))
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_start_0_already_started_and_daemon_run() -> Result<()> {
+        let (vm, thread) = crate::test::java17_thread().await?;
+        let t_obj = vm.object("java/lang/Thread", "", &[] as &[Value]).await?;
+        // Already started (eetop != 0) is a no-op
+        t_obj.as_object_mut()?.set_value("eetop", Value::Long(42))?;
+        assert_eq!(
+            start_0(thread.clone(), Parameters::new(vec![t_obj])).await?,
+            None
+        );
+
+        // Start a real daemon thread (default Thread.run() returns immediately)
+        let real_t = vm.object("java/lang/Thread", "", &[] as &[Value]).await?;
+        real_t
+            .as_object_mut()?
+            .set_value("daemon", Value::from(true))?;
+        assert_eq!(
+            start_0(thread.clone(), Parameters::new(vec![real_t.clone()])).await?,
+            None
+        );
+        // Wait briefly for completion
+        for _ in 0..50 {
+            if !is_java_thread_alive(&real_t) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!is_java_thread_alive(&real_t));
+        Ok(())
+    }
 }

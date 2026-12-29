@@ -61,8 +61,14 @@ mod tests {
         assert_eq!(result, Some(Value::Int(2)));
 
         let unknown = "UNKNOWN_SIGNAL".to_object(&thread).await?;
-        let result = find_signal(thread, Parameters::new(vec![unknown]))?;
+        let result = find_signal(thread.clone(), Parameters::new(vec![unknown]))?;
         assert_eq!(result, Some(Value::Int(-1)));
+
+        let null_res = find_signal(thread, Parameters::new(vec![Value::Object(None)]));
+        assert!(matches!(
+            null_res,
+            Err(ristretto_types::Error::JavaError(NullPointerException(_)))
+        ));
         Ok(())
     }
 

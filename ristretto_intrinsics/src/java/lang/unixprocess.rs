@@ -169,4 +169,19 @@ mod tests {
         assert_eq!(result, Some(Value::Int(23)));
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_destroy_process_live_child() -> Result<()> {
+        let (_vm, thread) = crate::test::java8_thread().await?;
+        for force in [false, true] {
+            let mut child = std::process::Command::new("/bin/sh")
+                .args(["-c", "sleep 30"])
+                .spawn()?;
+            let pid = i32::try_from(child.id())?;
+            let params = Parameters::new(vec![Value::Int(pid), Value::from(force)]);
+            assert_eq!(destroy_process(thread.clone(), params)?, None);
+            let _ = child.wait();
+        }
+        Ok(())
+    }
 }

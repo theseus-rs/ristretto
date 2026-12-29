@@ -389,4 +389,354 @@ pub(crate) mod tests {
     async fn test_invoke_0() -> Result<()> {
         invoke_test(invoke_0).await
     }
+
+    async fn get_declared_method(
+        vm: &ristretto_vm::VM,
+        thread: &Arc<ristretto_vm::Thread>,
+        owner: &str,
+        name: &str,
+        param_classes: &[&str],
+    ) -> Result<Value> {
+        let owner_obj = thread.class(owner).await?.to_object(thread).await?;
+        let name_obj = name.to_object(thread).await?;
+        let class_array = thread.class("[Ljava/lang/Class;").await?;
+        let mut params = Vec::with_capacity(param_classes.len());
+        for param_name in param_classes {
+            params.push(thread.class(param_name).await?.to_object(thread).await?);
+        }
+        let param_array = Value::new_object(
+            vm.garbage_collector(),
+            Reference::try_from((class_array, params))?,
+        );
+        Ok(vm
+            .invoke(
+                "java.lang.Class",
+                "getDeclaredMethod(Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;",
+                &[owner_obj, name_obj, param_array],
+            )
+            .await?
+            .expect("declared method"))
+    }
+
+    #[tokio::test]
+    async fn test_invoke_0_slot_fallbacks_void_and_uninitialized_class() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+
+        // 1. Slot present with matching arity but mismatched name -> slow-path fallback.
+        let str_len_method =
+            get_declared_method(&vm, &thread, "java/lang/String", "length", &[]).await?;
+        let str_class = thread.class("java/lang/String").await?;
+        let mut alt_slot = None;
+        for idx in 0..str_class.methods().len() {
+            if let Some(m) = str_class.method_at(idx)
+                && m.parameters().is_empty()
+                && m.name() != "length"
+            {
+                alt_slot = i32::try_from(idx).ok();
+                break;
+            }
+        }
+        let mismatched_slot = alt_slot.expect("alternative 0-arg method on String");
+        str_len_method
+            .as_object_mut()?
+            .set_value("slot", Value::Int(mismatched_slot))?;
+        let hello = "hello".to_object(&thread).await?;
+        let len_res = invoke_0(
+            thread.clone(),
+            Parameters::new(vec![
+                str_len_method.clone(),
+                hello.clone(),
+                Value::Object(None),
+            ]),
+        )
+        .await?
+        .expect("boxed length");
+        assert_eq!(len_res.as_i32()?, 5);
+
+        // 2. Negative slot (slot_method == None) -> descriptor lookup fallback.
+        str_len_method
+            .as_object_mut()?
+            .set_value("slot", Value::Int(-1))?;
+        let len_res2 = invoke_0(
+            thread.clone(),
+            Parameters::new(vec![str_len_method, hello, Value::Object(None)]),
+        )
+        .await?
+        .expect("boxed length via descriptor");
+        assert_eq!(len_res2.as_i32()?, 5);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_invoke_0_void_and_uninitialized_class() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+        let obj_array_cls = thread.class("[Ljava/lang/Object;").await?;
+
+        // Void return method -> returns Some(Value::Object(None)).
+        let sb = thread.object("java/lang/StringBuilder", "", &[]).await?;
+        let set_len = get_declared_method(
+            &vm,
+            &thread,
+            "java/lang/StringBuilder",
+            "setLength",
+            &["int"],
+        )
+        .await?;
+        let boxed_zero = thread
+            .try_invoke(
+                "java.lang.Integer",
+                "valueOf(I)Ljava/lang/Integer;",
+                &[Value::Int(0)],
+            )
+            .await?;
+        let args = Value::new_object(gc, Reference::try_from((obj_array_cls, vec![boxed_zero]))?);
+        let void_res = invoke_0(thread.clone(), Parameters::new(vec![set_len, sb, args])).await?;
+        assert_eq!(void_res, Some(Value::Object(None)));
+
+        // Uninitialized declaring class triggers `class::get_class` initialization path.
+        let uninit_class = thread
+            .load_and_link_class(&ristretto_classfile::JavaStr::cow_from_str(
+                "java/util/Currency",
+            ))
+            .await?;
+        if !uninit_class.is_initialized()? {
+            let class_arr = thread.class("[Ljava/lang/Class;").await?;
+            let empty_params = Value::new_object(gc, Reference::try_from((class_arr, vec![]))?);
+            let m = vm
+                .invoke(
+                    "java.lang.Class",
+                    "getDeclaredMethod(Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;",
+                    &[
+                        uninit_class.to_object(&thread).await?,
+                        "getAvailableCurrencies".to_object(&thread).await?,
+                        empty_params,
+                    ],
+                )
+                .await?
+                .expect("getAvailableCurrencies");
+            let res = invoke_0(
+                thread.clone(),
+                Parameters::new(vec![m, Value::Object(None), Value::Object(None)]),
+            )
+            .await?;
+            assert!(res.is_some());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_box_return_value_all_types() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let bool_val = box_return_value(thread.as_ref(), "boolean", Value::Int(1)).await?;
+        assert_eq!(bool_val.as_object_ref()?.value("value")?.as_i32()?, 1);
+        let byte_val = box_return_value(thread.as_ref(), "byte", Value::Int(7)).await?;
+        assert_eq!(byte_val.as_object_ref()?.value("value")?.as_i32()?, 7);
+        let char_val = box_return_value(thread.as_ref(), "char", Value::Int(65)).await?;
+        assert_eq!(char_val.as_object_ref()?.value("value")?.as_i32()?, 65);
+        let short_val = box_return_value(thread.as_ref(), "short", Value::Int(12)).await?;
+        assert_eq!(short_val.as_object_ref()?.value("value")?.as_i32()?, 12);
+        let int_val = box_return_value(thread.as_ref(), "int", Value::Int(42)).await?;
+        assert_eq!(int_val.as_object_ref()?.value("value")?.as_i32()?, 42);
+        let long_val = box_return_value(thread.as_ref(), "long", Value::Long(99)).await?;
+        assert_eq!(long_val.as_object_ref()?.value("value")?.as_i64()?, 99);
+        let float_val = box_return_value(thread.as_ref(), "float", Value::Float(1.5)).await?;
+        assert_eq!(
+            float_val
+                .as_object_ref()?
+                .value("value")?
+                .as_f32()?
+                .to_bits(),
+            1.5f32.to_bits()
+        );
+        let double_val = box_return_value(thread.as_ref(), "double", Value::Double(2.5)).await?;
+        assert_eq!(
+            double_val
+                .as_object_ref()?
+                .value("value")?
+                .as_f64()?
+                .to_bits(),
+            2.5f64.to_bits()
+        );
+        let str_val = "plain".to_object(&thread).await?;
+        let ref_val = box_return_value(thread.as_ref(), "java/lang/String", str_val).await?;
+        assert_eq!(ref_val.as_string()?, "plain");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_execute_and_wrap_exceptions() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+        let obj_array_cls = thread.class("[Ljava/lang/Object;").await?;
+
+        // 1. Java Throwable thrown by invoked method -> wrapped in InvocationTargetException.
+        let parse_int = get_declared_method(
+            &vm,
+            &thread,
+            "java/lang/Integer",
+            "parseInt",
+            &["java/lang/String"],
+        )
+        .await?;
+        let bad_arg = "not_an_int".to_object(&thread).await?;
+        let args = Value::new_object(gc, Reference::try_from((obj_array_cls, vec![bad_arg]))?);
+        let err = invoke_0(
+            thread.clone(),
+            Parameters::new(vec![parse_int, Value::Object(None), args]),
+        )
+        .await
+        .expect_err("parseInt should throw");
+        let Error::Throwable(wrapper) = err else {
+            return Err(Error::InternalError(format!(
+                "expected Throwable, got {err:?}"
+            )));
+        };
+        assert_eq!(
+            wrapper.as_object_ref()?.class().name(),
+            "java/lang/reflect/InvocationTargetException"
+        );
+
+        // 2. JavaError with non-empty message (System.arraycopy with null src).
+        let sys_class = thread.class("java/lang/System").await?;
+        let arraycopy =
+            sys_class.try_get_method("arraycopy", "(Ljava/lang/Object;ILjava/lang/Object;II)V")?;
+        let resolved_ac = ResolvedMethod {
+            declaring_class: sys_class,
+            method: arraycopy,
+        };
+        let err_msg = execute_and_wrap(
+            thread.as_ref(),
+            &resolved_ac,
+            &[
+                Value::Object(None),
+                Value::Int(0),
+                Value::Object(None),
+                Value::Int(0),
+                Value::Int(0),
+            ],
+        )
+        .await
+        .expect_err("arraycopy with null should wrap JavaError");
+        assert!(matches!(err_msg, Error::Throwable(_)));
+
+        // 3. JavaError with empty message (Object.notify without holding monitor).
+        let obj_class = thread.class("java/lang/Object").await?;
+        let notify = obj_class.try_get_method("notify", "()V")?;
+        let resolved_notify = ResolvedMethod {
+            declaring_class: obj_class,
+            method: notify,
+        };
+        let target_obj = thread.object("java/lang/Object", "", &[]).await?;
+        let err_empty = execute_and_wrap(thread.as_ref(), &resolved_notify, &[target_obj])
+            .await
+            .expect_err("notify without monitor should wrap JavaError");
+        assert!(matches!(err_empty, Error::Throwable(_)));
+
+        // 4. Non-JavaError (missing argument / internal error) passes through.
+        let passthrough = execute_and_wrap(thread.as_ref(), &resolved_notify, &[]).await;
+        assert!(passthrough.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_invoke_polymorphic_placeholder_paths() -> Result<()> {
+        let (vm, thread) = crate::test::java21_thread().await?;
+        let gc = vm.garbage_collector();
+        let obj_array_cls = thread.class("[Ljava/lang/Object;").await?;
+
+        // Wrong number of arguments.
+        let wrong_cnt = invoke_polymorphic_placeholder(
+            thread.as_ref(),
+            "java/lang/invoke/MethodHandle",
+            "invoke",
+            "java/lang/Object",
+            &[],
+        )
+        .await
+        .expect_err("wrong count");
+        assert!(matches!(
+            wrong_cnt,
+            Error::JavaError(JavaError::IllegalArgumentException(_))
+        ));
+
+        // Non-array non-null argument.
+        let str_val = "bad".to_object(&thread).await?;
+        let bad_type = invoke_polymorphic_placeholder(
+            thread.as_ref(),
+            "java/lang/invoke/MethodHandle",
+            "invoke",
+            "java/lang/Object",
+            &[str_val],
+        )
+        .await
+        .expect_err("non-array arg");
+        assert!(matches!(
+            bad_type,
+            Error::JavaError(JavaError::IllegalArgumentException(_))
+        ));
+
+        // MethodHandle via invoke_0 (hits lines 138-145 and MethodHandle branch).
+        let obj_cls_obj = thread
+            .class("java/lang/Object")
+            .await?
+            .to_object(&thread)
+            .await?;
+        let mh = vm
+            .invoke(
+                "java.lang.invoke.MethodHandles",
+                "identity(Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;",
+                &[obj_cls_obj],
+            )
+            .await?
+            .expect("identity MethodHandle");
+        let mh_invoke = get_declared_method(
+            &vm,
+            &thread,
+            "java/lang/invoke/MethodHandle",
+            "invoke",
+            &["[Ljava/lang/Object;"],
+        )
+        .await?;
+        let inner_arr =
+            Value::new_object(gc, Reference::try_from((obj_array_cls.clone(), vec![]))?);
+        let outer_args =
+            Value::new_object(gc, Reference::try_from((obj_array_cls, vec![inner_arr]))?);
+        let mh_err = invoke_0(
+            thread.clone(),
+            Parameters::new(vec![mh_invoke, mh, outer_args]),
+        )
+        .await
+        .expect_err("MethodHandle.invoke reflectively fails");
+        assert!(matches!(mh_err, Error::Throwable(_)));
+
+        // VarHandle on Java 21 (< JAVA_24 -> UnsatisfiedLinkError wrapped in ITE).
+        let vh_err_21 = invoke_polymorphic_placeholder(
+            thread.as_ref(),
+            "java/lang/invoke/VarHandle",
+            "get",
+            "java/lang/Object",
+            &[Value::Object(None)],
+        )
+        .await
+        .expect_err("VarHandle on Java 21");
+        assert!(matches!(vh_err_21, Error::Throwable(_)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_invoke_polymorphic_placeholder_varhandle_java25() -> Result<()> {
+        let (_vm25, thread25) = crate::test::java25_thread().await?;
+        let vh_err_25 = invoke_polymorphic_placeholder(
+            thread25.as_ref(),
+            "java/lang/invoke/VarHandle",
+            "get",
+            "java/lang/Object",
+            &[Value::Object(None)],
+        )
+        .await
+        .expect_err("VarHandle on Java 25");
+        assert!(matches!(vh_err_25, Error::Throwable(_)));
+        Ok(())
+    }
 }

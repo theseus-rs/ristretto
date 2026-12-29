@@ -565,3 +565,95 @@ fn read_caller_stack(caller_sp: *const u8, offset: usize, len: usize) -> Vec<u8>
     }
     out
 }
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_fallback_upcall_return_and_stack_read() {
+        assert_eq!(read_caller_stack(std::ptr::null(), 0, 4), vec![0; 4]);
+        let src = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        assert_eq!(read_caller_stack(src.as_ptr(), 0, 0), [] as [u8; 0]);
+        assert_eq!(read_caller_stack(src.as_ptr(), 0, 4), vec![1, 2, 3, 4]);
+
+        let mut frame = UpcallFrame::default();
+        let mixed = FfiTypeDesc::Struct {
+            size: 16,
+            alignment: 8,
+            fields: vec![(0, FfiTypeDesc::S64), (8, FfiTypeDesc::F64)],
+        };
+        for ty in [
+            FfiTypeDesc::Void,
+            FfiTypeDesc::U8,
+            FfiTypeDesc::S8,
+            FfiTypeDesc::U16,
+            FfiTypeDesc::S16,
+            FfiTypeDesc::U32,
+            FfiTypeDesc::S32,
+            FfiTypeDesc::U64,
+            FfiTypeDesc::S64,
+            FfiTypeDesc::Pointer,
+            FfiTypeDesc::F32,
+            FfiTypeDesc::F64,
+            mixed,
+        ] {
+            write_fallback_upcall_return(&ty, &src, &mut frame);
+        }
+        assert_eq!(frame.vec_out[0].get(..8), src.get(8..16));
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
+    #[test]
+    fn test_marshal_upcall_args_sysv_spills_and_structs() {
+        let mixed16 = FfiTypeDesc::Struct {
+            size: 16,
+            alignment: 8,
+            fields: vec![(0, FfiTypeDesc::S64), (8, FfiTypeDesc::F64)],
+        };
+        let big24 = FfiTypeDesc::Struct {
+            size: 24,
+            alignment: 8,
+            fields: vec![
+                (0, FfiTypeDesc::S64),
+                (8, FfiTypeDesc::S64),
+                (16, FfiTypeDesc::S64),
+            ],
+        };
+        let mut arg_types = vec![FfiTypeDesc::Void, mixed16.clone(), big24.clone()];
+        arg_types.extend(std::iter::repeat_n(FfiTypeDesc::F32, 9));
+        arg_types.extend(std::iter::repeat_n(FfiTypeDesc::F64, 2));
+        arg_types.extend(std::iter::repeat_n(FfiTypeDesc::S64, 7));
+        arg_types.push(mixed16);
+
+        let cif = PreparedCif {
+            rtype: big24,
+            arg_types,
+            nfixedargs: None,
+        };
+        let stack = [0x33u8; 256];
+        let mut frame = UpcallFrame {
+            caller_sp: stack.as_ptr(),
+            ..Default::default()
+        };
+        frame.gpr_in[0] = 0x1000;
+        let (args, ind_ret) = marshal_upcall_args_sysv(&cif, &frame);
+        assert_eq!(ind_ret, 0x1000);
+        assert_eq!(args.len(), cif.arg_types.len());
+    }
+
+    #[tokio::test]
+    async fn test_build_fallback_closure_callback_direct() -> ristretto_types::Result<()> {
+        let (vm, _thread) = crate::test::thread().await?;
+        let cif = PreparedCif {
+            rtype: FfiTypeDesc::S32,
+            arg_types: vec![FfiTypeDesc::Void, FfiTypeDesc::S32],
+            nfixedargs: None,
+        };
+        let cb =
+            build_fallback_closure_callback::<ristretto_vm::Thread>(&vm, cif, Value::Object(None));
+        let mut frame = UpcallFrame::default();
+        cb(&mut frame);
+        Ok(())
+    }
+}

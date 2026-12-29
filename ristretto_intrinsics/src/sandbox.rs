@@ -90,3 +90,69 @@ pub(crate) fn check_print<V: VM + ?Sized>(vm: &V) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ristretto_classfile::VerifyMode;
+    use ristretto_classloader::{ClassPath, DEFAULT_JAVA_VERSION};
+    use ristretto_gc::GarbageCollector;
+    use ristretto_types::SandboxPolicy;
+    use ristretto_vm::{ConfigurationBuilder, VM as RistrettoVm};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    async fn vm_with_policy(policy: SandboxPolicy) -> Result<Arc<RistrettoVm>> {
+        let cargo_manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let class_path = ClassPath::from(&[cargo_manifest.join("..").join("classes")]);
+        let gc = GarbageCollector::with_config(
+            ristretto_gc::ConfigurationBuilder::new().threads(1).build(),
+        );
+        let config = ConfigurationBuilder::new()
+            .class_path(class_path)
+            .java_version(DEFAULT_JAVA_VERSION)
+            .add_system_property("java.awt.headless", "true")
+            .verify_mode(VerifyMode::None)
+            .garbage_collector(gc)
+            .sandbox_policy(Arc::new(policy))
+            .batch_compilation(false)
+            .build()?;
+        RistrettoVm::new(config).await
+    }
+
+    #[tokio::test]
+    async fn test_sandbox_unrestricted_allows_all() -> Result<()> {
+        let vm = vm_with_policy(SandboxPolicy::unrestricted()).await?;
+        let path = Path::new("/tmp/ristretto_sandbox_test");
+        check_exit(vm.as_ref(), 0)?;
+        check_exec(vm.as_ref(), "/bin/true")?;
+        check_native_library(vm.as_ref(), "foo")?;
+        check_file_read(vm.as_ref(), path)?;
+        check_file_write(vm.as_ref(), path)?;
+        check_file_delete(vm.as_ref(), path)?;
+        check_network_connect(vm.as_ref(), "example.com", 443)?;
+        check_network_listen(vm.as_ref(), 8080)?;
+        check_robot(vm.as_ref())?;
+        check_clipboard(vm.as_ref())?;
+        check_print(vm.as_ref())?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_sandbox_restricted_denies_operations() -> Result<()> {
+        let vm = vm_with_policy(SandboxPolicy::sandboxed(None, None)).await?;
+        let path = Path::new("/tmp/ristretto_sandbox_test");
+        assert!(check_exit(vm.as_ref(), 0).is_err());
+        assert!(check_exec(vm.as_ref(), "/bin/true").is_err());
+        assert!(check_native_library(vm.as_ref(), "foo").is_err());
+        assert!(check_file_read(vm.as_ref(), path).is_err());
+        assert!(check_file_write(vm.as_ref(), path).is_err());
+        assert!(check_file_delete(vm.as_ref(), path).is_err());
+        assert!(check_network_connect(vm.as_ref(), "example.com", 443).is_err());
+        assert!(check_network_listen(vm.as_ref(), 8080).is_err());
+        assert!(check_robot(vm.as_ref()).is_err());
+        assert!(check_clipboard(vm.as_ref()).is_err());
+        check_print(vm.as_ref())?;
+        Ok(())
+    }
+}

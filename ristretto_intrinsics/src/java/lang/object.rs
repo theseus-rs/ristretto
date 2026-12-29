@@ -457,4 +457,144 @@ mod tests {
         assert_eq!(result, None);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_object_fast_paths_and_errors() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+        let obj = thread
+            .object("java/lang/Object", "", &[] as &[Value])
+            .await?;
+        let prim_arr = Value::Object(Some(GcObject::try_from_primitive_slice(
+            gc,
+            ristretto_gc::TYPE_ID_INT_ARRAY,
+            &[1i32, 2],
+        )?));
+
+        // Malformed args -> Ok(None) on fast paths
+        assert!(init_fast(&thread, &[])?.is_none());
+        assert!(clone_fast(&thread, &[])?.is_none());
+        assert!(get_class_fast(&thread, &[])?.is_none());
+        assert!(hash_code_fast(&thread, &[])?.is_none());
+
+        if let (Value::Object(Some(obj_gc)), Value::Object(Some(arr_gc))) = (&obj, &prim_arr) {
+            let obj_bo = ristretto_classloader::BorrowedObject::from_gc_object(obj_gc);
+            let arr_bo = ristretto_classloader::BorrowedObject::from_gc_object(arr_gc);
+            assert!(init_fast(&thread, &[BorrowedValue::Object(Some(obj_bo))])?.is_some());
+            assert!(clone_fast(&thread, &[BorrowedValue::Object(Some(arr_bo))])?.is_some());
+            let _ = get_class_fast(&thread, &[BorrowedValue::Object(Some(arr_bo))])?;
+            let _ = get_class_fast(&thread, &[BorrowedValue::Object(Some(obj_bo))])?;
+            assert!(hash_code_fast(&thread, &[BorrowedValue::Object(Some(obj_bo))])?.is_some());
+        }
+
+        // Slow paths: init, clone (null error, array ok, Cloneable ArrayList ok), getClass, hashCode
+        assert_eq!(
+            init(thread.clone(), Parameters::new(vec![obj.clone()])).await?,
+            None
+        );
+        assert!(
+            clone(thread.clone(), Parameters::new(vec![Value::Object(None)]))
+                .await
+                .is_err()
+        );
+        assert!(
+            clone(thread.clone(), Parameters::new(vec![prim_arr.clone()]))
+                .await?
+                .is_some()
+        );
+        let list = thread
+            .object("java/util/ArrayList", "", &[] as &[Value])
+            .await?;
+        assert!(
+            clone(thread.clone(), Parameters::new(vec![list]))
+                .await?
+                .is_some()
+        );
+
+        assert!(
+            get_class(thread.clone(), Parameters::new(vec![Value::Object(None)]))
+                .await
+                .is_err()
+        );
+        assert!(
+            get_class(thread.clone(), Parameters::new(vec![prim_arr]))
+                .await?
+                .is_some()
+        );
+        assert!(
+            get_class(thread.clone(), Parameters::new(vec![obj.clone()]))
+                .await?
+                .is_some()
+        );
+
+        assert!(hash_code(thread.clone(), Parameters::new(vec![Value::Object(None)])).is_err());
+        assert!(hash_code(thread.clone(), Parameters::new(vec![obj])).is_ok());
+
+        // notify / notifyAll null errors
+        assert!(notify(thread.clone(), Parameters::new(vec![Value::Object(None)])).is_err());
+        assert!(notify_all(thread, Parameters::new(vec![Value::Object(None)])).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_notify_and_wait_paths() -> Result<()> {
+        let (vm, thread) = crate::test::java17_thread().await?;
+        let obj = thread
+            .object("java/lang/Object", "", &[] as &[Value])
+            .await?;
+
+        // wait null & negative timeout errors
+        assert!(
+            wait(
+                thread.clone(),
+                Parameters::new(vec![Value::Object(None), Value::Long(0)]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            wait(
+                thread.clone(),
+                Parameters::new(vec![obj.clone(), Value::Long(-1)]),
+            )
+            .await
+            .is_err()
+        );
+
+        let Value::Object(Some(r)) = &obj else {
+            return Err(InternalError("expected object".to_string()));
+        };
+        let monitor_id = get_monitor_id(r).expect("monitor id");
+        let mon = vm.monitor_registry().monitor(monitor_id);
+        mon.acquire(thread.logical_thread_id()).await?;
+
+        // notify on owned monitor
+        assert_eq!(
+            notify(thread.clone(), Parameters::new(vec![obj.clone()]))?,
+            None
+        );
+
+        // Timed wait with contention monitoring enabled
+        vm.metrics()
+            .thread_contention_monitoring_enabled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            wait(
+                thread.clone(),
+                Parameters::new(vec![obj.clone(), Value::Long(2)]),
+            )
+            .await?,
+            None
+        );
+
+        // Interrupted wait(0) throws InterruptedException and clears flag
+        thread.interrupt();
+        let res = wait(thread.clone(), Parameters::new(vec![obj, Value::Long(0)])).await;
+        assert!(matches!(
+            res,
+            Err(ristretto_types::Error::JavaError(InterruptedException(_)))
+        ));
+        mon.release(thread.logical_thread_id())?;
+        Ok(())
+    }
 }

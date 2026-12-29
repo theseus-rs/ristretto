@@ -583,4 +583,58 @@ mod tests {
         assert_eq!(result, Some(Value::from(false)));
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_cds_state_flags_and_runtime_args_and_io_errors() -> Result<()> {
+        let config = ristretto_vm::ConfigurationBuilder::new()
+            .runtime_arguments(vec![
+                "-Xshare:dump".to_string(),
+                "-XX:DumpLoadedClassList=/tmp/list".to_string(),
+                "-XX:ArchiveClassesAtExit=/tmp/arch".to_string(),
+            ])
+            .build()?;
+        let vm = ristretto_vm::VM::new(config).await?;
+        let thread = ristretto_vm::Thread::new(&Arc::downgrade(&vm), 1);
+        let state = CdsState::for_vm(&*vm)?;
+        assert!(state.is_dumping_archive());
+        assert!(!state.is_using_archive());
+
+        // While dumping_archive is true, set_using_archive(true) keeps sharing disabled
+        state.set_using_archive(true);
+        assert!(!state.is_using_archive());
+
+        state.set_dumping_archive(false);
+        assert!(!state.is_dumping_archive());
+        state.set_using_archive(true);
+        assert!(state.is_using_archive());
+        state.set_dumping_archive(true);
+        assert!(!state.is_using_archive());
+        state.set_dumping_archive(false);
+        state.set_using_archive(false);
+
+        // Log duplicate invoker and '@' prefixed invoker
+        let at_line = "@lambda-form-invoker ALREADY_PREFIXED"
+            .to_object(&thread)
+            .await?;
+        log_lambda_form_invoker(thread.clone(), Parameters::new(vec![at_line.clone()]))?;
+        log_lambda_form_invoker(thread.clone(), Parameters::new(vec![at_line]))?;
+
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let bad_path = "/nonexistent_ristretto_cds_dir_xyz/file"
+                .to_object(&thread)
+                .await?;
+            assert!(
+                dump_class_list(thread.clone(), Parameters::new(vec![bad_path.clone()]))
+                    .await
+                    .is_err()
+            );
+            assert!(
+                dump_dynamic_archive(thread, Parameters::new(vec![bad_path]))
+                    .await
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
 }
