@@ -643,8 +643,8 @@ type ReoptCandidateEntry = (
     Arc<Class>,
     Arc<Method>,
     bool,
-    std::sync::atomic::AtomicU64,
-    std::sync::atomic::AtomicU64,
+    portable_atomic::AtomicU64,
+    portable_atomic::AtomicU64,
 );
 
 #[cfg(any(
@@ -1231,7 +1231,7 @@ pub struct Compiler {
             ))
         )
     ))]
-    observed_receivers_gen: std::sync::atomic::AtomicU64,
+    observed_receivers_gen: portable_atomic::AtomicU64,
     /// Number of Tier-2 compilations attempted per `method_ptr` in the current generation (max 2).
     #[cfg(any(
         target_family = "wasm",
@@ -1642,7 +1642,7 @@ impl Compiler {
                 non_finalizable_assumed_classes: std::sync::Mutex::new(ahash::AHashSet::default()),
                 cha: parking_lot::RwLock::new(cha::ChaRegistry::default()),
                 observed_call_receivers: fast_dash_map(),
-                observed_receivers_gen: std::sync::atomic::AtomicU64::new(0),
+                observed_receivers_gen: portable_atomic::AtomicU64::new(0),
                 tier2_attempts: fast_dash_map(),
                 tier1_in_flight: CompactGenMap::new(),
                 osr_in_flight: CompactSet::new(),
@@ -1721,6 +1721,19 @@ impl Compiler {
     /// Invalidates all compiled JNI trampolines belonging to `class_ptr` (`RegisterNatives` /
     /// `UnregisterNatives`).
     #[cfg(not(target_family = "wasm"))]
+    #[cfg_attr(
+        not(all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )),
+        allow(clippy::unused_self)
+    )]
     pub(crate) fn invalidate_jni_trampolines_for_class(&self, class_ptr: usize) {
         #[cfg(all(
             target_endian = "little",
@@ -1761,6 +1774,19 @@ impl Compiler {
 
     /// Invalidates all compiled JNI trampolines across all classes (on native library unload).
     #[cfg(not(target_family = "wasm"))]
+    #[cfg_attr(
+        not(all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )),
+        allow(clippy::unused_self)
+    )]
     pub(crate) fn invalidate_all_jni_trampolines(&self) {
         #[cfg(all(
             target_endian = "little",
@@ -1886,7 +1912,7 @@ impl Compiler {
             non_finalizable_assumed_classes: std::sync::Mutex::new(ahash::AHashSet::default()),
             cha: parking_lot::RwLock::new(cha::ChaRegistry::default()),
             observed_call_receivers: FastDashMap::default(),
-            observed_receivers_gen: std::sync::atomic::AtomicU64::new(0),
+            observed_receivers_gen: portable_atomic::AtomicU64::new(0),
             tier2_attempts: FastDashMap::default(),
             tier1_in_flight: CompactGenMap::new(),
             osr_in_flight: CompactSet::new(),

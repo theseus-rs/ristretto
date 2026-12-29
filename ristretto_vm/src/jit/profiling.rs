@@ -16,7 +16,7 @@ pub(super) enum ReoptActivityState {
 }
 
 pub(super) fn poll_reopt_activity(
-    slot: &std::sync::atomic::AtomicU64,
+    slot: &portable_atomic::AtomicU64,
     cur_raw: u32,
     min_delta: u32,
     max_polls: u16,
@@ -491,8 +491,8 @@ impl Compiler {
                     class.clone(),
                     method.clone(),
                     has_loop,
-                    std::sync::atomic::AtomicU64::new(0),
-                    std::sync::atomic::AtomicU64::new(0),
+                    portable_atomic::AtomicU64::new(0),
+                    portable_atomic::AtomicU64::new(0),
                 ),
             );
         }
@@ -522,8 +522,8 @@ impl Compiler {
         class: &Arc<Class>,
         method: &Arc<Method>,
         has_loop: bool,
-        t1_last_inv: &std::sync::atomic::AtomicU64,
-        pic_last_miss: &std::sync::atomic::AtomicU64,
+        t1_last_inv: &portable_atomic::AtomicU64,
+        pic_last_miss: &portable_atomic::AtomicU64,
         func: Arc<ristretto_jit::fast::FastFunction>,
         compiled_recv_gen: u64,
         attempts: u8,

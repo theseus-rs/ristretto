@@ -147,9 +147,9 @@ pub struct VM {
     vector_type_ids: Box<ristretto_jit::fast::FastVectorTypeIds>,
     /// Monotonic counter incremented after any `jdk/incubator/vector/` or
     /// `jdk/internal/vm/vector/` class is registered in its class loader.
-    vector_type_ids_gen: std::sync::atomic::AtomicU64,
+    vector_type_ids_gen: AtomicU64,
     /// Last `vector_type_ids_gen` fully published into `vector_type_ids`.
-    vector_type_ids_synced_gen: std::sync::atomic::AtomicU64,
+    vector_type_ids_synced_gen: AtomicU64,
     /// Cached `VmExitState` handle avoiding per-slow-path `ResourceManager` `RwLock` lookups.
     exit_state: OnceLock<Arc<ristretto_types::VmExitState>>,
     /// Cached `ClassRegistry` handle avoiding per-lookup `ResourceManager` `RwLock` + `TypeId` hashing.

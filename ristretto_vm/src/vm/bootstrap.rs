@@ -289,8 +289,8 @@ impl VM {
                         )
                     ))]
                     vector_type_ids: Box::default(),
-                    vector_type_ids_gen: std::sync::atomic::AtomicU64::new(0),
-                    vector_type_ids_synced_gen: std::sync::atomic::AtomicU64::new(0),
+                    vector_type_ids_gen: AtomicU64::new(0),
+                    vector_type_ids_synced_gen: AtomicU64::new(0),
                     exit_state: OnceLock::new(),
                     class_registry: OnceLock::new(),
                     system_class: OnceLock::new(),

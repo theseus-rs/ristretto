@@ -389,6 +389,21 @@ async fn test_policy_helpers_and_logging() -> crate::Result<()> {
         assert!(is_stack_sensitive_method(&ac_class, m));
     }
 
+    if let Ok(sma_class) = thread.class("jdk/internal/misc/ScopedMemoryAccess").await {
+        let all_methods = sma_class.methods();
+        let scoped_methods: Vec<_> = all_methods
+            .iter()
+            .filter(|m| m.is_scoped_memory_access())
+            .collect();
+        assert!(
+            !scoped_methods.is_empty(),
+            "expected at least one @Scoped method on ScopedMemoryAccess"
+        );
+        for m in scoped_methods {
+            assert!(is_stack_sensitive_method(&sma_class, m));
+        }
+    }
+
     log_fast_jit_outcome(&object_class, &hash_method, None);
     log_fast_jit_outcome(&object_class, &hash_method, Some(&"unsupported opcode"));
     Ok(())
@@ -413,7 +428,7 @@ async fn test_policy_helpers_and_logging() -> crate::Result<()> {
 )]
 #[test]
 fn test_poll_reopt_activity_and_merge_mega_profile() {
-    use std::sync::atomic::AtomicU64;
+    use portable_atomic::AtomicU64;
 
     // 1. poll_reopt_activity: initial pending -> idle polls -> IdleExpired.
     let slot = AtomicU64::new(0);
@@ -519,7 +534,8 @@ fn test_poll_reopt_activity_and_merge_mega_profile() {
 )]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_poll_wasm_reopt_entry_states() -> crate::Result<()> {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use portable_atomic::AtomicU64;
+    use std::sync::atomic::Ordering;
 
     let (vm, thread) = crate::test::thread().await?;
     let compiler = vm.compiler().expect("compiler");

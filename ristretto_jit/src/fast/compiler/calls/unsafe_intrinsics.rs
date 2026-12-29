@@ -1536,8 +1536,7 @@ pub(super) fn emit_unsafe_inline_fast_path(
             let ty = elem.mem_type();
             let narrowed = if elem == UnsafeElem::Boolean {
                 let i32_v = builder.ins().ireduce(types::I32, val_raw);
-                let nz = builder.ins().icmp_imm_s(IntCC::NotEqual, i32_v, 0);
-                builder.ins().uextend(types::I8, nz)
+                builder.ins().icmp_imm_s(IntCC::NotEqual, i32_v, 0)
             } else if ty == types::I64 {
                 val_raw
             } else {

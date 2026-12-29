@@ -966,8 +966,7 @@ impl FastCompiler {
                         let c_val = match pk {
                             JniPrimitiveKind::Boolean => {
                                 let i32_v = builder.ins().ireduce(types::I32, raw);
-                                let nz = builder.ins().icmp_imm_s(IntCC::NotEqual, i32_v, 0);
-                                builder.ins().uextend(types::I8, nz)
+                                builder.ins().icmp_imm_s(IntCC::NotEqual, i32_v, 0)
                             }
                             JniPrimitiveKind::Byte => builder.ins().ireduce(types::I8, raw),
                             JniPrimitiveKind::Char | JniPrimitiveKind::Short => {
