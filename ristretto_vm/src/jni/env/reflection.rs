@@ -602,6 +602,10 @@ mod tests {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers reflected method/field signature, annotation, primitive, and null-guard paths"
+    )]
     #[tokio::test]
     async fn reflection_encodes_signature_and_annotation_attributes() -> crate::Result<()> {
         let vm = VM::new(ConfigurationBuilder::default().build()?).await?;
@@ -700,6 +704,108 @@ mod tests {
         unsafe {
             assert!(!to_reflected_method(env, synth_ref, method_id, 0).is_null());
             assert!(!to_reflected_field(env, synth_ref, field_id, 0).is_null());
+
+            // Null env, null IDs, and wrong object types for all 4 reflection entry points.
+            assert!(from_reflected_method(null_mut(), null_mut()).is_null());
+            assert!(from_reflected_field(null_mut(), null_mut()).is_null());
+            assert!(to_reflected_method(null_mut(), null_mut(), null_mut(), 0).is_null());
+            assert!(to_reflected_field(null_mut(), null_mut(), null_mut(), 0).is_null());
+
+            assert!(from_reflected_method(env, null_mut()).is_null());
+            assert!(from_reflected_field(env, null_mut()).is_null());
+            assert!(to_reflected_method(env, synth_ref, null_mut(), 0).is_null());
+            let _ = env_box.take_pending_exception();
+            assert!(to_reflected_field(env, synth_ref, null_mut(), 0).is_null());
+            let _ = env_box.take_pending_exception();
+            assert!(from_reflected_method(env, synth_ref).is_null());
+            let _ = env_box.take_pending_exception();
+            assert!(from_reflected_field(env, synth_ref).is_null());
+            let _ = env_box.take_pending_exception();
+        }
+
+        // Cover `to_reflected_field` across all 8 primitive field types + array field!
+        let mut prim_cf = ristretto_classfile::ClassFile {
+            version: ristretto_classfile::JAVA_21,
+            access_flags: ristretto_classfile::ClassAccessFlags::PUBLIC
+                | ristretto_classfile::ClassAccessFlags::SUPER,
+            ..Default::default()
+        };
+        let prim_this = prim_cf.constant_pool.add_class("JniReflPrimFields")?;
+        let prim_super = prim_cf.constant_pool.add_class("java/lang/Object")?;
+        prim_cf.this_class = prim_this;
+        prim_cf.super_class = prim_super;
+        let prim_defs = [
+            (
+                "fz",
+                "Z",
+                ristretto_classfile::FieldType::Base(ristretto_classfile::BaseType::Boolean),
+            ),
+            (
+                "fb",
+                "B",
+                ristretto_classfile::FieldType::Base(ristretto_classfile::BaseType::Byte),
+            ),
+            (
+                "fc",
+                "C",
+                ristretto_classfile::FieldType::Base(ristretto_classfile::BaseType::Char),
+            ),
+            (
+                "fs",
+                "S",
+                ristretto_classfile::FieldType::Base(ristretto_classfile::BaseType::Short),
+            ),
+            (
+                "fi",
+                "I",
+                ristretto_classfile::FieldType::Base(ristretto_classfile::BaseType::Int),
+            ),
+            (
+                "fj",
+                "J",
+                ristretto_classfile::FieldType::Base(ristretto_classfile::BaseType::Long),
+            ),
+            (
+                "ff",
+                "F",
+                ristretto_classfile::FieldType::Base(ristretto_classfile::BaseType::Float),
+            ),
+            (
+                "fd",
+                "D",
+                ristretto_classfile::FieldType::Base(ristretto_classfile::BaseType::Double),
+            ),
+            (
+                "fa",
+                "[I",
+                ristretto_classfile::FieldType::Array(Box::new(
+                    ristretto_classfile::FieldType::Base(ristretto_classfile::BaseType::Int),
+                )),
+            ),
+        ];
+        for (fname, fdesc, ftype) in &prim_defs {
+            let ni = prim_cf.constant_pool.add_utf8(fname)?;
+            let di = prim_cf.constant_pool.add_utf8(fdesc)?;
+            prim_cf.fields.push(ristretto_classfile::Field {
+                access_flags: FieldAccessFlags::PUBLIC,
+                name_index: ni,
+                descriptor_index: di,
+                field_type: ftype.clone(),
+                attributes: Vec::new(),
+            });
+        }
+        let prim_cls = ristretto_classloader::Class::from(None, prim_cf)?;
+        let prim_cls_obj = prim_cls.to_object(&*env_box.thread).await?;
+        let prim_cls_ref = env_box.new_local_ref(&prim_cls_obj);
+        for (fname, _, _) in &prim_defs {
+            let f = prim_cls.declared_field(*fname)?;
+            let fid = runtime.ids.intern_field(Arc::clone(&prim_cls), f);
+            // SAFETY: `env`, `prim_cls_ref`, and `fid` are valid within this guard.
+            let refl = unsafe { to_reflected_field(env, prim_cls_ref, fid, 0) };
+            assert!(!refl.is_null(), "to_reflected_field failed for {fname}");
+            // SAFETY: `refl` is a valid `java.lang.reflect.Field` local reference.
+            let back = unsafe { from_reflected_field(env, refl) };
+            assert!(!back.is_null());
         }
 
         drop(guard);

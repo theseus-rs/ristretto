@@ -916,4 +916,525 @@ mod tests {
         );
         Ok(())
     }
+
+    fn crc32_ieee(data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if (crc & 1) != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "test JAR entries are small (<64 KiB)"
+    )]
+    fn build_store_jar(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for (name, data) in entries {
+            let offset = out.len() as u32;
+            let crc = crc32_ieee(data);
+            let len = data.len() as u32;
+            let name_bytes = name.as_bytes();
+            let name_len = name_bytes.len() as u16;
+            // Local file header.
+            out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // STORE
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&name_len.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(data);
+            // Central directory header.
+            central.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&name_len.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name_bytes);
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = central.len() as u32;
+        let count = entries.len() as u16;
+        out.extend_from_slice(&central);
+        // End of central directory record.
+        out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    fn build_simple_target_class(name: &str, ret_const: i32, extra_field: bool) -> Result<Vec<u8>> {
+        use ristretto_classfile::attributes::{Attribute, Instruction};
+        use ristretto_classfile::{
+            BaseType, ClassAccessFlags, ConstantPool, Field, FieldAccessFlags, FieldType, Method,
+            MethodAccessFlags,
+        };
+        let mut cp = ConstantPool::new();
+        let this_cls = cp.add_class(name)?;
+        let super_cls = cp.add_class("java/lang/Object")?;
+        let code_name = cp.add_utf8("Code")?;
+        let push_instr = if ret_const == 1 {
+            Instruction::Iconst_1
+        } else {
+            Instruction::Iconst_2
+        };
+        let methods = vec![Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            name_index: cp.add_utf8("val")?,
+            descriptor_index: cp.add_utf8("()I")?,
+            attributes: vec![Attribute::Code {
+                name_index: code_name,
+                max_stack: 1,
+                max_locals: 0,
+                code: vec![push_instr, Instruction::Ireturn],
+                exception_table: Vec::new(),
+                attributes: Vec::new(),
+            }],
+        }];
+        let mut fields = Vec::new();
+        if extra_field {
+            fields.push(Field {
+                access_flags: FieldAccessFlags::PUBLIC,
+                name_index: cp.add_utf8("added")?,
+                descriptor_index: cp.add_utf8("I")?,
+                field_type: FieldType::Base(BaseType::Int),
+                attributes: Vec::new(),
+            });
+        }
+        let cf = ClassFile {
+            version: JAVA_8,
+            constant_pool: cp,
+            access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+            this_class: this_cls,
+            super_class: super_cls,
+            fields,
+            methods,
+            ..Default::default()
+        };
+        let mut bytes = Vec::new();
+        cf.to_bytes(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "constructs synthetic TestAgent and TestTransformer classfile bytes"
+    )]
+    fn build_agent_and_transformer_classes() -> Result<(Vec<u8>, Vec<u8>)> {
+        use ristretto_classfile::attributes::{Attribute, Instruction};
+        use ristretto_classfile::{ClassAccessFlags, ConstantPool, Method, MethodAccessFlags};
+
+        // Pass-through `TestTransformer implements java/lang/instrument/ClassFileTransformer`
+        // returning the supplied `classfileBuffer` (slot 5) unchanged.
+        let mut tcp = ConstantPool::new();
+        let t_this = tcp.add_class("TestTransformer")?;
+        let obj_cls = tcp.add_class("java/lang/Object")?;
+        let obj_init = tcp.add_method_ref(obj_cls, "<init>", "()V")?;
+        let cft_iface = tcp.add_class("java/lang/instrument/ClassFileTransformer")?;
+        let t_code = tcp.add_utf8("Code")?;
+        let t_init_name = tcp.add_utf8("<init>")?;
+        let t_init_desc = tcp.add_utf8("()V")?;
+        let t_tr_name = tcp.add_utf8("transform")?;
+        let t_tr_desc = tcp.add_utf8(
+            "(Ljava/lang/ClassLoader;Ljava/lang/String;Ljava/lang/Class;Ljava/security/ProtectionDomain;[B)[B",
+        )?;
+        let t_cf = ClassFile {
+            version: JAVA_8,
+            constant_pool: tcp,
+            access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+            this_class: t_this,
+            super_class: obj_cls,
+            interfaces: vec![cft_iface],
+            methods: vec![
+                Method {
+                    access_flags: MethodAccessFlags::PUBLIC,
+                    name_index: t_init_name,
+                    descriptor_index: t_init_desc,
+                    attributes: vec![Attribute::Code {
+                        name_index: t_code,
+                        max_stack: 2,
+                        max_locals: 1,
+                        code: vec![
+                            Instruction::Aload_0,
+                            Instruction::Invokespecial(obj_init),
+                            Instruction::Return,
+                        ],
+                        exception_table: Vec::new(),
+                        attributes: Vec::new(),
+                    }],
+                },
+                Method {
+                    access_flags: MethodAccessFlags::PUBLIC,
+                    name_index: t_tr_name,
+                    descriptor_index: t_tr_desc,
+                    attributes: vec![Attribute::Code {
+                        name_index: t_code,
+                        max_stack: 2,
+                        max_locals: 6,
+                        code: vec![Instruction::Aload(5), Instruction::Areturn],
+                        exception_table: Vec::new(),
+                        attributes: Vec::new(),
+                    }],
+                },
+            ],
+            ..Default::default()
+        };
+        let mut t_bytes = Vec::new();
+        t_cf.to_bytes(&mut t_bytes)?;
+
+        // `TestAgent` with `premain(String, Instrumentation)` and `agentmain(String, Instrumentation)`
+        // that registers both a non-retransformable and a retransformable `TestTransformer`.
+        let mut acp = ConstantPool::new();
+        let a_this = acp.add_class("TestAgent")?;
+        let a_obj = acp.add_class("java/lang/Object")?;
+        let a_t = acp.add_class("TestTransformer")?;
+        let a_t_init = acp.add_method_ref(a_t, "<init>", "()V")?;
+        let instr_iface = acp.add_class("java/lang/instrument/Instrumentation")?;
+        let add_transformer = acp.add_interface_method_ref(
+            instr_iface,
+            "addTransformer",
+            "(Ljava/lang/instrument/ClassFileTransformer;Z)V",
+        )?;
+        let a_code = acp.add_utf8("Code")?;
+        let a_premain = acp.add_utf8("premain")?;
+        let a_agentmain = acp.add_utf8("agentmain")?;
+        let a_desc = acp.add_utf8("(Ljava/lang/String;Ljava/lang/instrument/Instrumentation;)V")?;
+        let register_body = vec![
+            Instruction::Aload_1,
+            Instruction::New(a_t),
+            Instruction::Dup,
+            Instruction::Invokespecial(a_t_init),
+            Instruction::Iconst_0,
+            Instruction::Invokeinterface(add_transformer, 3),
+            Instruction::Aload_1,
+            Instruction::New(a_t),
+            Instruction::Dup,
+            Instruction::Invokespecial(a_t_init),
+            Instruction::Iconst_1,
+            Instruction::Invokeinterface(add_transformer, 3),
+            Instruction::Return,
+        ];
+        let a_cf = ClassFile {
+            version: JAVA_8,
+            constant_pool: acp,
+            access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+            this_class: a_this,
+            super_class: a_obj,
+            methods: vec![
+                Method {
+                    access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                    name_index: a_premain,
+                    descriptor_index: a_desc,
+                    attributes: vec![Attribute::Code {
+                        name_index: a_code,
+                        max_stack: 4,
+                        max_locals: 2,
+                        code: register_body.clone(),
+                        exception_table: Vec::new(),
+                        attributes: Vec::new(),
+                    }],
+                },
+                Method {
+                    access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                    name_index: a_agentmain,
+                    descriptor_index: a_desc,
+                    attributes: vec![Attribute::Code {
+                        name_index: a_code,
+                        max_stack: 4,
+                        max_locals: 2,
+                        code: register_body,
+                        exception_table: Vec::new(),
+                        attributes: Vec::new(),
+                    }],
+                },
+            ],
+            ..Default::default()
+        };
+        let mut a_bytes = Vec::new();
+        a_cf.to_bytes(&mut a_bytes)?;
+        Ok((a_bytes, t_bytes))
+    }
+
+    #[test]
+    fn test_instrumentation_helpers() {
+        assert!(is_primitive_name("int"));
+        assert!(!is_primitive_name("java/lang/Object"));
+        assert!(is_instrumentation_internal(
+            "sun/instrument/InstrumentationImpl"
+        ));
+        assert!(is_instrumentation_internal(
+            "java/lang/instrument/Instrumentation"
+        ));
+        assert!(!is_instrumentation_internal("java/lang/String"));
+        assert!(parse_manifest_bool(Some(" true ")));
+        assert!(!parse_manifest_bool(Some("false")));
+        assert!(!parse_manifest_bool(None));
+        assert_eq!(
+            resolve_relative_entry(Path::new("/tmp/a/agent.jar"), "/abs.jar"),
+            PathBuf::from("/abs.jar")
+        );
+        assert_eq!(
+            resolve_relative_entry(Path::new("/tmp/a/agent.jar"), "dep.jar"),
+            PathBuf::from("/tmp/a/dep.jar")
+        );
+        assert_eq!(
+            resolve_relative_entry(Path::new("agent.jar"), "dep.jar"),
+            PathBuf::from("dep.jar")
+        );
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises agent JAR loading, transformers, class loading with instrumentation, redefinition, and retransformation"
+    )]
+    #[tokio::test]
+    async fn test_agent_loading_transformers_redefine_and_retransform() -> Result<()> {
+        #[cfg(target_family = "wasm")]
+        let tmp = tempfile::tempdir_in("/tmp").map_err(|e| InternalError(e.to_string()))?;
+        #[cfg(not(target_family = "wasm"))]
+        let tmp = tempfile::tempdir().map_err(|e| InternalError(e.to_string()))?;
+        let (agent_bytes, trans_bytes) = build_agent_and_transformer_classes()?;
+        let target_v1 = build_simple_target_class("InstrTarget", 1, false)?;
+        let target_v2 = build_simple_target_class("InstrTarget", 2, false)?;
+        let target_bad_schema = build_simple_target_class("InstrTarget", 1, true)?;
+        let other_name = build_simple_target_class("OtherTarget", 1, false)?;
+
+        // Build empty-manifest JAR, valid agent JAR, and extra dep JAR.
+        let bad_jar_path = tmp.path().join("bad.jar");
+        let bad_jar =
+            build_store_jar(&[("META-INF/MANIFEST.MF", b"Manifest-Version: 1.0\r\n\r\n")]);
+        std::fs::write(&bad_jar_path, bad_jar).map_err(|e| InternalError(e.to_string()))?;
+
+        let dep_jar_path = tmp.path().join("dep.jar");
+        let dep_jar =
+            build_store_jar(&[("META-INF/MANIFEST.MF", b"Manifest-Version: 1.0\r\n\r\n")]);
+        std::fs::write(&dep_jar_path, dep_jar).map_err(|e| InternalError(e.to_string()))?;
+
+        let agent_jar_path = tmp.path().join("agent.jar");
+        let manifest = b"Manifest-Version: 1.0\r\nPremain-Class: TestAgent\r\nAgent-Class: TestAgent\r\nCan-Redefine-Classes: true\r\nCan-Retransform-Classes: true\r\nCan-Set-Native-Method-Prefix: true\r\nBoot-Class-Path: dep.jar\r\nClass-Path: dep.jar\r\n\r\n";
+        let agent_jar = build_store_jar(&[
+            ("META-INF/MANIFEST.MF", manifest),
+            ("TestAgent.class", &agent_bytes),
+            ("TestTransformer.class", &trans_bytes),
+        ]);
+        std::fs::write(&agent_jar_path, agent_jar).map_err(|e| InternalError(e.to_string()))?;
+
+        let memory = ristretto_classloader::Memory::new("instr-target");
+        memory.add_class(&target_v1).await?;
+
+        let vm = VM::new(
+            ConfigurationBuilder::new()
+                .class_path(ristretto_classloader::ClassPath::new(vec![
+                    ClassPathEntry::Memory(memory),
+                    ClassPathEntry::new(&agent_jar_path),
+                ]))
+                .interpreted(true)
+                .build()?,
+        )
+        .await?;
+        let thread = vm.primordial_thread().await?;
+        let agent_path_str = agent_jar_path.to_string_lossy().into_owned();
+        let bad_path_str = bad_jar_path.to_string_lossy().into_owned();
+
+        // Error paths on `load_agent`: non-JAR directory, missing Premain-Class, missing Agent-Class.
+        assert!(
+            thread
+                .load_agent(&tmp.path().to_string_lossy(), None, false)
+                .await
+                .is_err()
+        );
+        assert!(thread.load_agent(&bad_path_str, None, false).await.is_err());
+        assert!(thread.load_agent(&bad_path_str, None, true).await.is_err());
+
+        // Valid static (`premain`) and dynamic (`agentmain` with `=options`) agent loading!
+        thread
+            .load_agent(&agent_path_str, Some("staticOpt"), false)
+            .await?;
+        thread
+            .load_agent(&format!("{agent_path_str}=dynOpt"), None, true)
+            .await?;
+
+        // Load a brand-new class through `load_class_with_instrumentation` while transformers are active!
+        let loader = vm.class_loader().read().await.clone();
+        let target_cls = thread
+            .load_class_with_instrumentation(&loader, &JavaStr::cow_from_str("InstrTarget"))
+            .await?;
+        // Already-loaded fast path, array bypass, primitive bypass, and internal class bypass.
+        let _ = thread
+            .load_class_with_instrumentation(&loader, &JavaStr::cow_from_str("InstrTarget"))
+            .await?;
+        let _ = thread
+            .load_class_with_instrumentation(&loader, &JavaStr::cow_from_str("[I"))
+            .await?;
+        let _ = thread
+            .load_class_with_instrumentation(&loader, &JavaStr::cow_from_str("int"))
+            .await?;
+        let _ = thread
+            .load_class_with_instrumentation(
+                &loader,
+                &JavaStr::cow_from_str("sun/instrument/InstrumentationImpl"),
+            )
+            .await?;
+
+        // `find_system_loader` on bootstrap fallback.
+        let boot = vm.root_class_loader().bootstrap().await?;
+        let _ = find_system_loader(&boot).await;
+
+        // `redefine_classes` & `retransform_classes` error + success paths.
+        let mgr = InstrumentationManager::for_vm(&*vm)?;
+        let no_cap_agent =
+            mgr.register_agent("nocap.jar".to_owned(), AgentCapabilities::default(), false);
+        let full_cap_agent = mgr.register_agent(
+            "fullcap.jar".to_owned(),
+            AgentCapabilities {
+                can_redefine_classes: true,
+                can_retransform_classes: true,
+                can_set_native_method_prefix: true,
+            },
+            false,
+        );
+
+        assert!(thread.redefine_classes(999_999, vec![]).await.is_err());
+        assert!(
+            thread
+                .redefine_classes(no_cap_agent.handle(), vec![])
+                .await
+                .is_err()
+        );
+        thread
+            .redefine_classes(full_cap_agent.handle(), vec![])
+            .await?;
+        let int_cls = thread.class("int").await?;
+        assert!(
+            thread
+                .redefine_classes(
+                    full_cap_agent.handle(),
+                    vec![(Arc::clone(&int_cls), vec![])]
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            thread
+                .redefine_classes(
+                    full_cap_agent.handle(),
+                    vec![(Arc::clone(&target_cls), vec![0, 1, 2])]
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            thread
+                .redefine_classes(
+                    full_cap_agent.handle(),
+                    vec![(Arc::clone(&target_cls), other_name)]
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            thread
+                .redefine_classes(
+                    full_cap_agent.handle(),
+                    vec![(Arc::clone(&target_cls), target_bad_schema)]
+                )
+                .await
+                .is_err()
+        );
+
+        // Valid redefinition updates behavior from 1 -> 2.
+        assert_eq!(
+            thread
+                .invoke("InstrTarget", "val()I", &[] as &[Value])
+                .await?,
+            Some(Value::Int(1))
+        );
+        thread
+            .redefine_classes(
+                full_cap_agent.handle(),
+                vec![(Arc::clone(&target_cls), target_v2)],
+            )
+            .await?;
+        assert_eq!(
+            thread
+                .invoke("InstrTarget", "val()I", &[] as &[Value])
+                .await?,
+            Some(Value::Int(2))
+        );
+
+        // `retransform_classes`: invalid handle, missing cap, empty, primitive, valid (saved base & fallback).
+        assert!(thread.retransform_classes(999_999, vec![]).await.is_err());
+        assert!(
+            thread
+                .retransform_classes(no_cap_agent.handle(), vec![])
+                .await
+                .is_err()
+        );
+        thread
+            .retransform_classes(full_cap_agent.handle(), vec![])
+            .await?;
+        assert!(
+            thread
+                .retransform_classes(full_cap_agent.handle(), vec![int_cls])
+                .await
+                .is_err()
+        );
+        thread
+            .retransform_classes(full_cap_agent.handle(), vec![Arc::clone(&target_cls)])
+            .await?;
+        let obj_cls = thread.class("java/lang/Object").await?;
+        thread
+            .retransform_classes(full_cap_agent.handle(), vec![obj_cls])
+            .await?;
+
+        // Cover `java_loader_for` across Bootstrap, System (unmaterialized), and Custom loaders!
+        let boot_cl = ClassLoader::new_builtin(
+            ClassLoaderType::Bootstrap,
+            ristretto_classloader::ClassPath::new(Vec::new()),
+        );
+        assert!(thread.java_loader_for(&vm, &boot_cl).await.is_null());
+        let sys_cl = ClassLoader::new_builtin(
+            ClassLoaderType::System,
+            ristretto_classloader::ClassPath::new(Vec::new()),
+        );
+        assert!(!thread.java_loader_for(&vm, &sys_cl).await.is_null());
+        let custom_cl = ClassLoader::new_custom(
+            "instr-empty-cl",
+            ristretto_classloader::ClassPath::new(Vec::new()),
+        );
+        assert!(thread.java_loader_for(&vm, &custom_cl).await.is_null());
+        Ok(())
+    }
 }

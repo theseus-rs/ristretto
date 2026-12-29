@@ -663,3 +663,82 @@ impl Thread {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ristretto_classloader::Value;
+    #[cfg(not(target_family = "wasm"))]
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn test_explicit_monitors_pinned_raw_try_enter_exit_and_release_all() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+        let obj1 = thread
+            .object("java/lang/Object", "", &[] as &[Value])
+            .await?;
+        let obj2 = thread
+            .object("java/lang/Object", "", &[] as &[Value])
+            .await?;
+        let Value::Object(Some(gc1)) = obj1 else {
+            panic!("expected obj1");
+        };
+        let Value::Object(Some(gc2)) = obj2 else {
+            panic!("expected obj2");
+        };
+
+        let cp0 = thread.explicit_monitors.checkpoint();
+        assert!(!thread.explicit_monitors.has_held_since(cp0));
+
+        // 1. try_enter_monitor_raw + exit_monitor_raw (fast uncontended + cache hit + non-LIFO + deflation)
+        assert!(thread.try_enter_monitor_raw(&vm, gc, gc1.heap_ref())?);
+        assert!(thread.try_enter_monitor_raw(&vm, gc, gc1.heap_ref())?);
+        assert!(thread.try_enter_monitor_raw(&vm, gc, gc2.heap_ref())?);
+        assert!(thread.explicit_monitors.has_held_since(cp0));
+        let mut rooted_count = 0usize;
+        thread
+            .explicit_monitors
+            .visit_roots(&mut |_| rooted_count += 1);
+        assert_eq!(rooted_count, 3);
+        // Non-LIFO exit of `gc1` while `gc2` is on top, then LIFO exits for `gc2` and `gc1`.
+        thread.exit_monitor_raw(&vm, gc, gc1.heap_ref())?;
+        thread.exit_monitor_raw(&vm, gc, gc2.heap_ref())?;
+        thread.exit_monitor_raw(&vm, gc, gc1.heap_ref())?;
+        assert!(!thread.explicit_monitors.has_held_since(cp0));
+        // Unheld `exit_monitor_raw` fails cleanly with IllegalMonitorStateException.
+        assert!(thread.exit_monitor_raw(&vm, gc, gc1.heap_ref()).is_err());
+
+        // 2. try_enter_monitor + exit_monitor + acquire_inflated_monitor_for_thin_lock (depth 2)
+        assert!(thread.try_enter_monitor(&gc1)?);
+        thread.exit_monitor(&gc1)?;
+        thread.acquire_inflated_monitor_for_thin_lock(&gc1, 2)?;
+        thread.exit_monitor(&gc1)?;
+        thread.exit_monitor(&gc1)?;
+
+        // 3. enter_monitor_pinned (uncontended & contended across two threads) + release_all_explicit_monitors
+        #[cfg(not(target_family = "wasm"))]
+        {
+            thread.enter_monitor_pinned(&gc2).await?;
+            assert!(thread.explicit_monitors.has_held_since(cp0));
+
+            // Contended try_enter & try_enter_monitor_raw from a second thread fail cleanly, then
+            // enter_monitor_pinned blocks until released.
+            let thread2 = Arc::new(Thread::new(&Arc::downgrade(&vm), 99));
+            assert!(!thread2.try_enter_monitor(&gc2)?);
+            assert!(!thread2.try_enter_monitor_raw(&vm, gc, gc2.heap_ref())?);
+            let gc2_clone = gc2.clone();
+            let t2 = thread2.clone();
+            let waiter = tokio::spawn(async move {
+                t2.enter_monitor_pinned(&gc2_clone).await?;
+                t2.release_all_explicit_monitors();
+                Ok::<_, crate::Error>(())
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            thread.release_all_explicit_monitors();
+            waiter.await.expect("waiter join")?;
+            assert!(!thread.explicit_monitors.has_held_since(cp0));
+        }
+        Ok(())
+    }
+}

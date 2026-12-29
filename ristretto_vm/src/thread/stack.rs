@@ -1372,3 +1372,287 @@ pub(super) struct PrivilegedFrame {
     pub(super) caller_class: Option<Arc<Class>>,
     pub(super) context: Option<Value>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ConfigurationBuilder, VM};
+    use ristretto_classfile::attributes::{Attribute, Instruction};
+    use ristretto_classfile::{
+        ClassAccessFlags, ClassFile, ConstantPool, JAVA_8, MethodAccessFlags,
+    };
+    use ristretto_classloader::{ClassPath, ClassPathEntry, Memory};
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises all push_inline_call validation/overflow arms and frame recycling eviction"
+    )]
+    #[tokio::test]
+    async fn push_inline_call_errors_and_frame_recycle_eviction() -> Result<()> {
+        // Synthetic class with:
+        // - `caller()V` (max_stack=4, max_locals=4)
+        // - `needsTwo(II)V` (max_stack=1, max_locals=1 -> param_slots=2 > max_locals=1)
+        // - `okOne(I)V` (max_stack=1, max_locals=2)
+        let mut cp = ConstantPool::new();
+        let this_cls = cp.add_class("StackEdgeTest")?;
+        let super_cls = cp.add_class("java/lang/Object")?;
+        let code_name = cp.add_utf8("Code")?;
+        let ok_mref = cp.add_method_ref(this_cls, "okOne", "(I)V")?;
+        let bad_mref = cp.add_method_ref(this_cls, "needsTwo", "(II)V")?;
+        let m_caller = ristretto_classfile::Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            name_index: cp.add_utf8("caller")?,
+            descriptor_index: cp.add_utf8("()V")?,
+            attributes: vec![Attribute::Code {
+                name_index: code_name,
+                max_stack: 4,
+                max_locals: 4,
+                code: vec![Instruction::Return],
+                exception_table: Vec::new(),
+                attributes: Vec::new(),
+            }],
+        };
+        let m_bad = ristretto_classfile::Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            name_index: cp.add_utf8("needsTwo")?,
+            descriptor_index: cp.add_utf8("(II)V")?,
+            attributes: vec![Attribute::Code {
+                name_index: code_name,
+                max_stack: 1,
+                max_locals: 1,
+                code: vec![Instruction::Return],
+                exception_table: Vec::new(),
+                attributes: Vec::new(),
+            }],
+        };
+        let m_ok = ristretto_classfile::Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            name_index: cp.add_utf8("okOne")?,
+            descriptor_index: cp.add_utf8("(I)V")?,
+            attributes: vec![Attribute::Code {
+                name_index: code_name,
+                max_stack: 1,
+                max_locals: 2,
+                code: vec![Instruction::Return],
+                exception_table: Vec::new(),
+                attributes: Vec::new(),
+            }],
+        };
+        let cf = ClassFile {
+            version: JAVA_8,
+            constant_pool: cp,
+            access_flags: ClassAccessFlags::PUBLIC,
+            this_class: this_cls,
+            super_class: super_cls,
+            methods: vec![m_caller, m_bad, m_ok],
+            ..Default::default()
+        };
+        let mut bytes = Vec::new();
+        cf.to_bytes(&mut bytes)?;
+        let memory = Memory::new("stack-edge");
+        memory.add_class(&bytes).await?;
+
+        let vm = VM::new(
+            ConfigurationBuilder::new()
+                .class_path(ClassPath::new(vec![ClassPathEntry::Memory(memory)]))
+                .verify_mode(crate::VerifyMode::None)
+                .interpreted(true)
+                .build()?,
+        )
+        .await?;
+        let thread = vm.primordial_thread().await?;
+        let gc = vm.garbage_collector();
+        let cls = thread.class("StackEdgeTest").await?;
+        let caller_m = cls.try_get_method("caller", "()V")?;
+        let ok_m = cls.try_get_method("okOne", "(I)V")?;
+
+        let caller_frame = Arc::new(Frame::new(&thread.thread, &cls, &caller_m));
+        // Populate resolved method refs for `ok_mref` and `bad_mref`.
+        let _ = crate::instruction::resolve_method_ref(&caller_frame, ok_mref, InvokeKind::Static)
+            .await?;
+        let _ = crate::instruction::resolve_method_ref(&caller_frame, bad_mref, InvokeKind::Static)
+            .await?;
+
+        let mut stack = JavaStack::new(16);
+        // 1. Missing cached class refs -> error
+        assert!(
+            stack
+                .push_inline_call(
+                    &thread,
+                    &vm,
+                    gc,
+                    999,
+                    ok_mref,
+                    InvokeKind::Static,
+                    InlineTargetKind::Static,
+                    1,
+                    false,
+                    false,
+                )
+                .is_err()
+        );
+
+        let refs_slot = stack.class_refs.ensure(&vm, &cls, &caller_m);
+        // 2. Missing cached inline call target (invalid cp_idx) -> error
+        assert!(
+            stack
+                .push_inline_call(
+                    &thread,
+                    &vm,
+                    gc,
+                    refs_slot,
+                    0,
+                    InvokeKind::Static,
+                    InlineTargetKind::Static,
+                    1,
+                    false,
+                    false,
+                )
+                .is_err()
+        );
+
+        // 3. Missing caller frame -> error
+        assert!(
+            stack
+                .push_inline_call(
+                    &thread,
+                    &vm,
+                    gc,
+                    refs_slot,
+                    ok_mref,
+                    InvokeKind::Static,
+                    InlineTargetKind::Static,
+                    1,
+                    false,
+                    false,
+                )
+                .is_err()
+        );
+
+        // Push a real caller frame with empty operand stack.
+        let mut caller_state = FrameState::default();
+        let _ = caller_state.unpin_for_sync(gc);
+        caller_state.stack.reset_unpinned(4);
+        caller_state.locals.reset_from_slice_unpinned(&[], 4, false);
+        stack.entries.push(StackEntry {
+            frame: caller_frame,
+            state: Some(caller_state),
+            slots: 8,
+            has_return_type: false,
+            is_jit: false,
+            monitor: MonitorGuard::default(),
+            _scoped_access: None,
+            pop_frame_args: None,
+        });
+        stack.used_slots = 8;
+
+        // 4. OperandStackUnderflow when caller stack has 0 items but callee wants 1 arg.
+        let err = stack
+            .push_inline_call(
+                &thread,
+                &vm,
+                gc,
+                refs_slot,
+                ok_mref,
+                InvokeKind::Static,
+                InlineTargetKind::Static,
+                1,
+                false,
+                false,
+            )
+            .unwrap_err();
+        assert!(matches!(err, crate::Error::OperandStackUnderflow));
+
+        // 5. `param_slots > max_locals` error after pushing 2 int args onto caller stack.
+        {
+            let st = stack
+                .entries
+                .last_mut()
+                .and_then(|e| e.state.as_mut())
+                .expect("caller state");
+            st.stack.push_int(1)?;
+            st.stack.push_int(2)?;
+        }
+        assert!(
+            stack
+                .push_inline_call(
+                    &thread,
+                    &vm,
+                    gc,
+                    refs_slot,
+                    bad_mref,
+                    InvokeKind::Static,
+                    InlineTargetKind::Static,
+                    2,
+                    false,
+                    false,
+                )
+                .is_err()
+        );
+
+        // 6. StackOverflowError (reserve_depth == 0) and emergency reserve exhausted (reserve_depth > 0).
+        stack.used_slots = stack.max_slots;
+        assert!(
+            stack
+                .push_inline_call(
+                    &thread,
+                    &vm,
+                    gc,
+                    refs_slot,
+                    ok_mref,
+                    InvokeKind::Static,
+                    InlineTargetKind::Static,
+                    1,
+                    false,
+                    false,
+                )
+                .is_err()
+        );
+        stack.overflow_reserve_depth = 1;
+        stack.used_slots = stack.max_slots + STACK_OVERFLOW_RESERVE_SLOTS;
+        assert!(
+            stack
+                .push_inline_call(
+                    &thread,
+                    &vm,
+                    gc,
+                    refs_slot,
+                    ok_mref,
+                    InvokeKind::Static,
+                    InlineTargetKind::Static,
+                    1,
+                    false,
+                    false,
+                )
+                .is_err()
+        );
+        stack.overflow_reserve_depth = 0;
+        stack.used_slots = 8;
+
+        // 7. Successful `push_inline_call` + 3-way `recycle` eviction into `free_frames`.
+        assert!(
+            stack
+                .push_inline_call(
+                    &thread,
+                    &vm,
+                    gc,
+                    refs_slot,
+                    ok_mref,
+                    InvokeKind::Static,
+                    InlineTargetKind::Static,
+                    1,
+                    false,
+                    false,
+                )?
+                .is_none()
+        );
+        let popped = stack.pop().expect("popped inline frame");
+        stack.recycle(popped.frame, popped.state);
+        let f1 = Arc::new(Frame::new(&thread.thread, &cls, &ok_m));
+        let f2 = Arc::new(Frame::new(&thread.thread, &cls, &ok_m));
+        stack.recycle(f1, Some(FrameState::default()));
+        stack.recycle(f2, Some(FrameState::default()));
+        assert!(!stack.free_frames.is_empty());
+        Ok(())
+    }
+}

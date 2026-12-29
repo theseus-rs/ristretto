@@ -1280,4 +1280,77 @@ mod tests {
         assert!(!original.should_suspend());
         assert_eq!(original.frame_generation(), initial_generation + 1);
     }
+
+    #[tokio::test]
+    async fn manager_tags_breakpoints_hooks_and_debug() -> crate::Result<()> {
+        let (vm, _thread, class) = crate::test::class().await?;
+        let method = class.try_get_method("test", "()V")?;
+        let manager = Arc::new(JvmtiManager::new());
+
+        assert!(format!("{manager:?}").contains("JvmtiManager"));
+        assert!(!manager.has_breakpoints());
+
+        let bp = BreakpointKey::new(&class, &method, 0);
+        assert!(manager.set_breakpoint(bp.clone()).is_ok());
+        assert!(manager.has_breakpoints());
+        assert_eq!(
+            manager.set_breakpoint(bp.clone()),
+            Err(JvmtiError::Duplicate)
+        );
+        assert!(manager.clear_breakpoint(&bp).is_ok());
+        assert_eq!(manager.clear_breakpoint(&bp), Err(JvmtiError::NotFound));
+        assert!(!manager.has_breakpoints());
+
+        // Object tags: null error, set/get/query/clear.
+        assert_eq!(manager.get_tag(&Value::Object(None)), 0);
+        assert_eq!(
+            manager.set_tag(&Value::Object(None), 1),
+            Err(JvmtiError::InvalidObject)
+        );
+        let arr = Value::new_object(
+            vm.garbage_collector(),
+            ristretto_classloader::Reference::from(vec![1i32]),
+        );
+        assert!(manager.set_tag(&arr, 77).is_ok());
+        assert_eq!(manager.get_tag(&arr), 77);
+        assert_eq!(manager.get_objects_with_tags(&[77]).len(), 1);
+        assert!(manager.set_tag(&arr, 0).is_ok());
+        assert_eq!(manager.get_tag(&arr), 0);
+
+        // `remove_thread_state`, `set_jdwp_task` replacement, Debug impls, and `JvmtiDebugHook` events.
+        let def_mgr = JvmtiManager::default();
+        assert!(!def_mgr.is_shutting_down());
+        let env_state = manager.create_env_state();
+        assert!(format!("{env_state:?}").contains("JvmtiEnvState"));
+        let ts = manager.thread_state(55);
+        assert!(format!("{ts:?}").contains("ThreadDebugState"));
+        let _notified = ts.parked_notified();
+        ts.add_frame_pop(1);
+        ts.clear_frame_pops();
+        manager.remove_thread_state(55);
+        let fw = FieldWatchKey::new(class.name(), "dummyField");
+        assert!(manager.set_field_access_watch(fw).is_ok());
+        assert!(any_field_watches_active());
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let t1 = tokio::spawn(async { std::future::pending::<()>().await });
+            let t2 = tokio::spawn(async { std::future::pending::<()>().await });
+            manager.set_jdwp_task(t1.abort_handle());
+            manager.set_jdwp_task(t2.abort_handle());
+        }
+
+        let hook = ManagerHookAdapter {
+            manager: Arc::downgrade(&manager),
+        };
+        hook.on_thread_end(55, Value::Object(None));
+        hook.on_virtual_thread_start(1, Value::Object(None));
+        hook.on_virtual_thread_end(1, Value::Object(None));
+        hook.on_virtual_thread_mount(1, Value::Object(None), false);
+        hook.on_virtual_thread_unmount(1, Value::Object(None), false);
+        hook.on_virtual_thread_disable_suspend(1, true);
+        hook.on_virtual_thread_disable_suspend(1, false);
+        hook.on_virtual_thread_hide_frames(1, true);
+        manager.shutdown();
+        Ok(())
+    }
 }

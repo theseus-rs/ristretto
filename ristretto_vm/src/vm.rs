@@ -1739,3 +1739,113 @@ impl ClassUnloadingHook for VmClassUnloadingHook {
         vm.on_full_sweep_complete(collector);
     }
 }
+
+#[cfg(test)]
+mod vm_extra_tests {
+    use super::*;
+    #[cfg(not(target_family = "wasm"))]
+    use crate::configuration::ConfigurationBuilder;
+    #[cfg(not(target_family = "wasm"))]
+    use ristretto_classloader::JAVA_17_VERSION;
+    use ristretto_classloader::{Reference, Value};
+    use ristretto_types::VM as _;
+
+    #[tokio::test]
+    async fn test_vm_accessors_native_thread_attach_detach_and_lifecycle() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+
+        // Simple VM accessors and caches
+        assert!(vm.system_properties().contains_key("java.awt.headless"));
+        assert_eq!(vm.verify_mode(), crate::VerifyMode::None);
+        let _ = vm.sandbox_policy();
+        let _ = vm.member_handles();
+        assert!(!vm.has_field_watches());
+        assert!(vm.display_backend().is_none());
+        let _ = vm.jvmti_env();
+        assert!(!vm.has_active_security_manager_sync());
+        let s1 = vm.next_hidden_class_suffix()?;
+        let s2 = vm.next_hidden_class_suffix()?;
+        assert!(s2 > s1);
+
+        // intern_string
+        let interned = vm.intern_string(&thread, "vm-extra-interned").await?;
+        assert!(!interned.is_null());
+
+        // cache_fast_throw_exception & fast_throw_exception_ptr
+        let exc_val = Value::new_object(gc, Reference::from(vec![1i8]));
+        if let Value::Object(Some(exc_gc)) = exc_val {
+            let ptr = vm.cache_fast_throw_exception(0, exc_gc);
+            assert_eq!(vm.fast_throw_exception_ptr(0), Some(ptr));
+            assert!(vm.fast_throw_exception_ptr(99).is_none());
+        }
+
+        // primordial_thread & thread lookup
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let primordial = vm.primordial_thread().await?;
+            assert!(vm.thread(primordial.id()).await.is_some());
+            assert!(vm.thread(999_999).await.is_none());
+
+            // attach_native_thread (default name & group, daemon = false) + detach_native_thread
+            let attached1 = vm.attach_native_thread(None, None, false).await?;
+            let id1 = attached1.id();
+            assert!(vm.thread(id1).await.is_some());
+            // Hold an explicit monitor on the attached thread to exercise release on detach
+            let mon_obj = thread
+                .object("java/lang/Object", "", &[] as &[Value])
+                .await?;
+            if let Value::Object(Some(mon_gc)) = &mon_obj {
+                attached1.enter_monitor(mon_gc).await?;
+            }
+            vm.detach_native_thread(id1).await;
+            assert!(vm.thread(id1).await.is_none());
+            // Detaching nonexistent thread is a no-op
+            vm.detach_native_thread(id1).await;
+
+            // attach_native_thread with explicit name, explicit ThreadGroup, daemon = true
+            let custom_group = thread
+                .object("java/lang/ThreadGroup", "", &[] as &[Value])
+                .await?;
+            let attached2 = vm
+                .attach_native_thread(Some("NativeWorker".to_owned()), Some(custom_group), true)
+                .await?;
+            let id2 = attached2.id();
+            vm.detach_native_thread(id2).await;
+        }
+
+        // request_jdwp_exit without JDWP agent & pump/cancel/shutdown lifecycle
+        vm.request_jdwp_exit(0);
+        vm.pump_background_tasks(std::time::Duration::from_millis(1))
+            .await;
+        vm.cancel_background_tasks();
+        #[cfg(not(target_family = "wasm"))]
+        {
+            assert!(matches!(vm.shutdown(0).await, Err(crate::Error::Exit(0))));
+            // Second shutdown hits early exit_code() branch
+            assert!(matches!(vm.shutdown(7).await, Err(crate::Error::Exit(0))));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_vm_attach_detach_native_thread_java17_if_available() -> Result<()> {
+        let Ok(config) = ConfigurationBuilder::new()
+            .java_version(JAVA_17_VERSION)
+            .verify_mode(crate::VerifyMode::None)
+            .interpreted(true)
+            .build()
+        else {
+            return Ok(());
+        };
+        let Ok(vm) = VM::new(config).await else {
+            return Ok(());
+        };
+        let attached = vm
+            .attach_native_thread(Some("J17Native".to_owned()), None, false)
+            .await?;
+        vm.detach_native_thread(attached.id()).await;
+        Ok(())
+    }
+}

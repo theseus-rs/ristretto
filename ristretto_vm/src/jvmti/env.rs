@@ -1370,3 +1370,336 @@ fn map_redefinition_error(msg: &str) -> JvmtiError {
         JvmtiError::UnsupportedRedefinitionSchemaChanged
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ConfigurationBuilder, VM};
+    use ristretto_classfile::attributes::{
+        Attribute, Instruction, LocalVariableTable, LocalVariableTypeTable,
+    };
+    use ristretto_classfile::{
+        ClassAccessFlags, ClassFile, ConstantPool, JAVA_8, MethodAccessFlags,
+    };
+    use ristretto_classloader::{ClassPath, ClassPathEntry, Memory};
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises JvmtiEnv inspection, metadata, redefinition, thread, and property paths"
+    )]
+    #[tokio::test]
+    async fn jvmti_env_metadata_threads_redefinition_and_errors() -> crate::Result<()> {
+        // Build a synthetic class with SourceDebugExtension, LocalVariableTable, LocalVariableTypeTable,
+        // a native method, an abstract method, and a concrete method.
+        let mut cp = ConstantPool::new();
+        let this_cls = cp.add_class("JvmtiMetaTest")?;
+        let super_cls = cp.add_class("java/lang/Object")?;
+        let code_name = cp.add_utf8("Code")?;
+        let lvt_name = cp.add_utf8("LocalVariableTable")?;
+        let generic_var_table_name = cp.add_utf8("LocalVariableTypeTable")?;
+        let sde_name = cp.add_utf8("SourceDebugExtension")?;
+        let var_name = cp.add_utf8("list")?;
+        let var_desc = cp.add_utf8("Ljava/util/List;")?;
+        let var_sig = cp.add_utf8("Ljava/util/List<Ljava/lang/String;>;")?;
+
+        let concrete = ristretto_classfile::Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            name_index: cp.add_utf8("foo")?,
+            descriptor_index: cp.add_utf8("()V")?,
+            attributes: vec![Attribute::Code {
+                name_index: code_name,
+                max_stack: 1,
+                max_locals: 1,
+                code: vec![Instruction::Return],
+                exception_table: Vec::new(),
+                attributes: vec![
+                    Attribute::LocalVariableTable {
+                        name_index: lvt_name,
+                        variables: vec![LocalVariableTable {
+                            start_pc: 0,
+                            length: 1,
+                            name_index: var_name,
+                            descriptor_index: var_desc,
+                            index: 0,
+                        }],
+                    },
+                    Attribute::LocalVariableTypeTable {
+                        name_index: generic_var_table_name,
+                        variable_types: vec![LocalVariableTypeTable {
+                            start_pc: 0,
+                            length: 1,
+                            name_index: var_name,
+                            signature_index: var_sig,
+                            index: 0,
+                        }],
+                    },
+                ],
+            }],
+        };
+        let native_m = ristretto_classfile::Method {
+            access_flags: MethodAccessFlags::PUBLIC
+                | MethodAccessFlags::STATIC
+                | MethodAccessFlags::NATIVE,
+            name_index: cp.add_utf8("nat")?,
+            descriptor_index: cp.add_utf8("()V")?,
+            attributes: Vec::new(),
+        };
+        let abstract_m = ristretto_classfile::Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::ABSTRACT,
+            name_index: cp.add_utf8("abs")?,
+            descriptor_index: cp.add_utf8("()V")?,
+            attributes: Vec::new(),
+        };
+        let cf = ClassFile {
+            version: JAVA_8,
+            constant_pool: cp,
+            access_flags: ClassAccessFlags::PUBLIC
+                | ClassAccessFlags::SUPER
+                | ClassAccessFlags::ABSTRACT,
+            this_class: this_cls,
+            super_class: super_cls,
+            methods: vec![concrete, native_m, abstract_m],
+            attributes: vec![Attribute::SourceDebugExtension {
+                name_index: sde_name,
+                debug_extension: "SMAP\nJvmtiMetaTest.kt".to_owned(),
+            }],
+            ..Default::default()
+        };
+        let mut class_bytes = Vec::new();
+        cf.to_bytes(&mut class_bytes)?;
+        let memory = Memory::new("jvmti-meta");
+        memory.add_class(&class_bytes).await?;
+
+        let vm = VM::new(
+            ConfigurationBuilder::new()
+                .class_path(ClassPath::new(vec![ClassPathEntry::Memory(memory)]))
+                .add_system_property("vm.fallback.prop", "ok")
+                .interpreted(true)
+                .build()?,
+        )
+        .await?;
+        let thread = vm.primordial_thread().await?;
+        let meta_cls = thread.class("JvmtiMetaTest").await?;
+        let int_prim = thread.class("int").await?;
+        let env = vm.jvmti_env();
+
+        assert!(env.id() > 0);
+        assert!(Arc::ptr_eq(env.manager(), vm.jvmti_manager()));
+
+        // Per-thread event notification enable/disable.
+        assert!(
+            env.set_event_notification_mode(true, JvmtiEvent::SingleStep, Some(1))
+                .is_ok()
+        );
+        assert!(
+            env.set_event_notification_mode(false, JvmtiEvent::SingleStep, Some(1))
+                .is_ok()
+        );
+
+        // Breakpoint & field watch validation errors.
+        let nat = meta_cls.try_get_method("nat", "()V")?;
+        let abs = meta_cls.try_get_method("abs", "()V")?;
+        let foo = meta_cls.try_get_method("foo", "()V")?;
+        assert_eq!(
+            env.set_breakpoint(&meta_cls, &nat, 0),
+            Err(JvmtiError::InvalidLocation)
+        );
+        assert_eq!(
+            env.set_field_access_watch(&meta_cls, "missing"),
+            Err(JvmtiError::InvalidFieldId)
+        );
+        assert_eq!(
+            env.set_field_modification_watch(&meta_cls, "missing"),
+            Err(JvmtiError::InvalidFieldId)
+        );
+
+        // Thread state / suspend / resume / cpu_time / loaded_classes / local frames / pop / force_early_return errors.
+        assert_eq!(
+            env.get_thread_state(999_999).await,
+            Ok(JVMTI_THREAD_STATE_TERMINATED)
+        );
+        assert!(env.get_thread_state(1).await.is_ok());
+        assert!(env.get_thread_cpu_time(1).await.is_ok());
+        assert!(env.get_loaded_classes().await.is_ok_and(|c| !c.is_empty()));
+        assert_eq!(env.resume_thread(1), Err(JvmtiError::ThreadNotSuspended));
+        assert_eq!(
+            env.pop_frames(1, 1).await,
+            Err(JvmtiError::ThreadNotSuspended)
+        );
+        assert_eq!(
+            env.force_early_return(1, None).await,
+            Err(JvmtiError::ThreadNotSuspended)
+        );
+        assert_eq!(
+            env.get_local_value(1, 0, 0).await,
+            Err(JvmtiError::NoMoreFrames)
+        );
+        assert_eq!(
+            env.set_local_value(1, 0, 0, Value::Int(1)).await,
+            Err(JvmtiError::NoMoreFrames)
+        );
+        assert!(env.suspend_all_threads().await.is_ok());
+        assert_eq!(env.suspend_thread(1), Err(JvmtiError::ThreadSuspended));
+        assert_eq!(env.pop_frames(1, 1).await, Err(JvmtiError::NoMoreFrames));
+        assert_eq!(
+            env.force_early_return(1, None).await,
+            Err(JvmtiError::NoMoreFrames)
+        );
+        assert_eq!(
+            env.get_local_value(1, 99, 0).await,
+            Err(JvmtiError::NoMoreFrames)
+        );
+        assert_eq!(
+            env.set_local_value(1, 99, 0, Value::Int(1)).await,
+            Err(JvmtiError::NoMoreFrames)
+        );
+        assert!(env.resume_all_threads().await.is_ok());
+
+        // Class & method metadata inspection.
+        assert_eq!(
+            JvmtiEnv::get_class_status(&int_prim),
+            JVMTI_CLASS_STATUS_PRIMITIVE
+        );
+        assert_eq!(
+            JvmtiEnv::get_source_debug_extension(&meta_cls).as_deref(),
+            Ok("SMAP\nJvmtiMetaTest.kt")
+        );
+        assert_eq!(
+            JvmtiEnv::get_constant_pool(&int_prim),
+            Err(JvmtiError::AbsentInformation)
+        );
+        assert!(JvmtiEnv::get_constant_pool(&meta_cls).is_ok());
+        assert_eq!(
+            JvmtiEnv::get_line_number_table(&nat),
+            Err(JvmtiError::NativeMethod)
+        );
+        assert_eq!(
+            JvmtiEnv::get_local_variable_table(&meta_cls, &nat),
+            Err(JvmtiError::NativeMethod)
+        );
+        let lvt = JvmtiEnv::get_local_variable_table(&meta_cls, &foo)
+            .map_err(|e| crate::Error::InternalError(e.to_string()))?;
+        assert_eq!(lvt.len(), 1);
+        assert_eq!(
+            lvt.first().and_then(|e| e.generic_signature.as_deref()),
+            Some("Ljava/util/List<Ljava/lang/String;>;")
+        );
+        assert_eq!(JvmtiEnv::get_bytecodes(&nat), Err(JvmtiError::NativeMethod));
+        assert_eq!(
+            JvmtiEnv::get_bytecodes(&abs),
+            Err(JvmtiError::AbsentInformation)
+        );
+        assert!(JvmtiEnv::get_bytecodes(&foo).is_ok_and(|b| !b.is_empty()));
+
+        // Redefine classes: empty, primitive, bad bytes, wrong name, valid.
+        assert!(env.redefine_classes(Vec::new()).is_ok());
+        assert_eq!(
+            env.redefine_classes(vec![(Arc::clone(&int_prim), vec![])]),
+            Err(JvmtiError::UnmodifiableClass)
+        );
+        assert_eq!(
+            env.redefine_classes(vec![(Arc::clone(&meta_cls), vec![0, 1, 2])]),
+            Err(JvmtiError::InvalidClassFormat)
+        );
+        let other_cls = thread.class("java/lang/Object").await?;
+        assert_eq!(
+            env.redefine_classes(vec![(other_cls, class_bytes.clone())]),
+            Err(JvmtiError::NamesDontMatch)
+        );
+        assert!(env.redefine_classes(vec![(meta_cls, class_bytes)]).is_ok());
+
+        // Class signatures for all primitives + helper error mapper.
+        for (prim, expected) in [
+            ("boolean", "Z"),
+            ("byte", "B"),
+            ("char", "C"),
+            ("short", "S"),
+            ("int", "I"),
+            ("long", "J"),
+            ("float", "F"),
+            ("double", "D"),
+            ("void", "V"),
+        ] {
+            let c = thread.class(prim).await?;
+            assert_eq!(class_signature(&c), expected);
+        }
+        assert_eq!(
+            map_redefinition_error("class name changed"),
+            JvmtiError::NamesDontMatch
+        );
+        assert_eq!(
+            map_redefinition_error("superclass changed"),
+            JvmtiError::UnsupportedRedefinitionHierarchyChanged
+        );
+        assert_eq!(
+            map_redefinition_error("method added"),
+            JvmtiError::UnsupportedRedefinitionMethodAdded
+        );
+        assert_eq!(
+            map_redefinition_error("method deleted"),
+            JvmtiError::UnsupportedRedefinitionMethodDeleted
+        );
+        assert_eq!(
+            map_redefinition_error("class modifiers changed"),
+            JvmtiError::UnsupportedRedefinitionClassModifiersChanged
+        );
+        assert_eq!(
+            map_redefinition_error("method modifiers changed"),
+            JvmtiError::UnsupportedRedefinitionMethodModifiersChanged
+        );
+        assert_eq!(
+            map_redefinition_error("field added"),
+            JvmtiError::UnsupportedRedefinitionSchemaChanged
+        );
+
+        // System properties override/remove + dispose error path.
+        assert!(
+            env.set_system_property("custom.jvmti.prop", Some("123"))
+                .is_ok()
+        );
+        assert_eq!(
+            env.get_system_property("custom.jvmti.prop").as_deref(),
+            Ok("123")
+        );
+        assert!(
+            env.get_system_properties()
+                .is_ok_and(|p| p.iter().any(|k| k == "custom.jvmti.prop"))
+        );
+        assert!(env.set_system_property("custom.jvmti.prop", None).is_ok());
+        assert_eq!(
+            env.get_system_property("custom.jvmti.prop"),
+            Err(JvmtiError::NotAvailable)
+        );
+        assert!(
+            env.get_system_properties()
+                .is_ok_and(|p| !p.iter().any(|k| k == "custom.jvmti.prop"))
+        );
+        // Fallback lookup in `vm.system_properties()` + `id()` / `manager()` / per-thread event toggle / step request.
+        assert!(env.id() > 0);
+        assert!(!env.manager().is_shutting_down());
+        assert_eq!(
+            env.get_system_property("vm.fallback.prop"),
+            Ok("ok".to_owned())
+        );
+        assert_eq!(
+            env.get_system_property("definitely.missing.prop"),
+            Err(JvmtiError::NotAvailable)
+        );
+        assert!(
+            env.set_event_notification_mode(true, JvmtiEvent::SingleStep, Some(thread.id()))
+                .is_ok()
+        );
+        assert!(
+            env.set_event_notification_mode(false, JvmtiEvent::SingleStep, Some(thread.id()))
+                .is_ok()
+        );
+        env.clear_step_request(thread.id());
+
+        env.dispose();
+        assert_eq!(
+            env.set_system_property("x", Some("y")),
+            Err(JvmtiError::InvalidEnvironment)
+        );
+        Ok(())
+    }
+}

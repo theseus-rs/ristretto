@@ -383,4 +383,13 @@ mod tests {
             assert!(check_entry().is_ok());
         }
     }
+
+    #[test]
+    fn with_compiled_stack_rejects_overflow_and_handles_nested_call() -> Result<()> {
+        assert!(with_compiled_stack(usize::MAX, || Ok(())).is_err());
+        let out = with_compiled_stack(0, || with_compiled_stack(0, || Ok(42)))?;
+        assert_eq!(out, 42);
+        assert!(!in_compiled_stack());
+        Ok(())
+    }
 }

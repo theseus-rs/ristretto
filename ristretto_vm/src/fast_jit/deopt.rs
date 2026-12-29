@@ -187,3 +187,47 @@ pub(super) extern "C" fn jit_fast_deopt_trap(
         }),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ristretto_classloader::Reference;
+
+    #[test]
+    fn decode_deopt_value_covers_all_kinds() {
+        let gc = Arc::new(GarbageCollector::new());
+        assert_eq!(
+            decode_deopt_value(&gc, FastValueKind::Void, 0),
+            Value::Unused
+        );
+        assert_eq!(
+            decode_deopt_value(&gc, FastValueKind::Int, 42),
+            Value::Int(42)
+        );
+        assert_eq!(
+            decode_deopt_value(&gc, FastValueKind::Long, 123_456_789),
+            Value::Long(123_456_789)
+        );
+        assert_eq!(
+            decode_deopt_value(&gc, FastValueKind::Float, u64::from(1.5f32.to_bits())),
+            Value::Float(1.5)
+        );
+        assert_eq!(
+            decode_deopt_value(&gc, FastValueKind::Double, 2.5f64.to_bits()),
+            Value::Double(2.5)
+        );
+        assert_eq!(
+            decode_deopt_value(&gc, FastValueKind::Object, 0),
+            Value::Object(None)
+        );
+        let obj = Value::new_object(&gc, Reference::from(vec![1i8]));
+        if let Value::Object(Some(gc_obj)) = &obj {
+            let decoded = decode_deopt_value(
+                &gc,
+                FastValueKind::Object,
+                gc_obj.header_ptr() as usize as u64,
+            );
+            assert!(!decoded.is_null());
+        }
+    }
+}

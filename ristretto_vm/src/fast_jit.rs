@@ -1543,4 +1543,274 @@ mod tests {
         assert!(visited.len() >= 4);
         Ok(())
     }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers encode/decode helpers across all FastValueKind and FieldType variants"
+    )]
+    #[test]
+    fn test_value_encoding_decoding_flat_kind_and_guard_ffi() -> Result<()> {
+        let gc = GarbageCollector::new();
+        let arr = GcObject::try_new_primitive_array(&gc, &BaseType::Int, 2)?;
+        let raw_ptr = arr.header_ptr() as usize as u64;
+
+        // encode_value: all 6 valid combinations + mismatch error
+        assert_eq!(
+            encode_value(&Value::Int(-7), FastValueKind::Int)?,
+            (-7i64) as u64
+        );
+        assert_eq!(encode_value(&Value::Long(99), FastValueKind::Long)?, 99u64);
+        assert_eq!(
+            encode_value(&Value::Float(1.5), FastValueKind::Float)?,
+            u64::from(1.5f32.to_bits())
+        );
+        assert_eq!(
+            encode_value(&Value::Double(2.25), FastValueKind::Double)?,
+            2.25f64.to_bits()
+        );
+        assert_eq!(
+            encode_value(&Value::Object(None), FastValueKind::Object)?,
+            0
+        );
+        assert_eq!(
+            encode_value(&Value::Object(Some(arr.clone())), FastValueKind::Object)?,
+            raw_ptr
+        );
+        assert!(encode_value(&Value::Long(1), FastValueKind::Int).is_err());
+
+        // decode_return_value: all 6 FastValueKind variants
+        assert!(decode_return_value(&gc, FastValueKind::Void, 0).is_none());
+        assert_eq!(
+            decode_return_value(&gc, FastValueKind::Int, (-5i64) as u64),
+            Some(Value::Int(-5))
+        );
+        assert_eq!(
+            decode_return_value(&gc, FastValueKind::Long, 12345),
+            Some(Value::Long(12345))
+        );
+        assert_eq!(
+            decode_return_value(&gc, FastValueKind::Float, u64::from(3.25f32.to_bits())),
+            Some(Value::Float(3.25))
+        );
+        assert_eq!(
+            decode_return_value(&gc, FastValueKind::Double, 4.5f64.to_bits()),
+            Some(Value::Double(4.5))
+        );
+        assert!(matches!(
+            decode_return_value(&gc, FastValueKind::Object, 0),
+            Some(Value::Object(None))
+        ));
+        assert!(matches!(
+            decode_return_value(&gc, FastValueKind::Object, raw_ptr),
+            Some(Value::Object(Some(_)))
+        ));
+
+        // encode_opt_value across all FieldType kinds
+        assert_eq!(
+            encode_opt_value(
+                Some(Value::Long(77)),
+                Some(&FieldType::Base(BaseType::Long))
+            ),
+            77
+        );
+        assert_eq!(
+            encode_opt_value(
+                Some(Value::Double(6.5)),
+                Some(&FieldType::Base(BaseType::Double))
+            ),
+            6.5f64.to_bits()
+        );
+        assert_eq!(
+            encode_opt_value(
+                Some(Value::Float(2.5)),
+                Some(&FieldType::Base(BaseType::Float))
+            ),
+            u64::from(2.5f32.to_bits())
+        );
+        assert_eq!(
+            encode_opt_value(Some(Value::Int(-3)), Some(&FieldType::Base(BaseType::Int))),
+            (-3i64) as u64
+        );
+        let obj_ft = FieldType::Object(ristretto_classfile::JavaString::from("java/lang/Object"));
+        assert_eq!(
+            encode_opt_value(Some(Value::Object(Some(arr))), Some(&obj_ft)),
+            raw_ptr
+        );
+        assert_eq!(encode_opt_value(None, None), 0);
+
+        // decode_field_bits across all FieldType kinds
+        assert_eq!(
+            decode_field_bits(&gc, &FieldType::Base(BaseType::Long), 88),
+            Value::Long(88)
+        );
+        assert_eq!(
+            decode_field_bits(
+                &gc,
+                &FieldType::Base(BaseType::Double),
+                1.5f64.to_bits() as i64
+            ),
+            Value::Double(1.5)
+        );
+        assert_eq!(
+            decode_field_bits(
+                &gc,
+                &FieldType::Base(BaseType::Float),
+                i64::from(2.5f32.to_bits())
+            ),
+            Value::Float(2.5)
+        );
+        assert_eq!(
+            decode_field_bits(&gc, &FieldType::Base(BaseType::Int), -9),
+            Value::Int(-9)
+        );
+        assert!(matches!(
+            decode_field_bits(&gc, &obj_ft, 0),
+            Value::Object(None)
+        ));
+        assert!(matches!(
+            decode_field_bits(&gc, &obj_ft, raw_ptr as i64),
+            Value::Object(Some(_))
+        ));
+
+        // flat_kind_to_fast: all 9 variants
+        for (flat, fast) in [
+            (FlatFieldKind::Boolean, FastFieldKind::Boolean),
+            (FlatFieldKind::Byte, FastFieldKind::Byte),
+            (FlatFieldKind::Char, FastFieldKind::Char),
+            (FlatFieldKind::Short, FastFieldKind::Short),
+            (FlatFieldKind::Int, FastFieldKind::Int),
+            (FlatFieldKind::Long, FastFieldKind::Long),
+            (FlatFieldKind::Float, FastFieldKind::Float),
+            (FlatFieldKind::Double, FastFieldKind::Double),
+            (FlatFieldKind::Reference, FastFieldKind::Reference),
+        ] {
+            assert_eq!(flat_kind_to_fast(flat), fast);
+        }
+
+        // guard_ffi normal and panic-catching with null ctx (wasm builds with panic=abort)
+        assert_eq!(guard_ffi(std::ptr::null_mut(), "ok_test", || 42i64), 42);
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let panicked: i64 = guard_ffi(std::ptr::null_mut(), "panic_test", || {
+                panic!("synthetic ffi panic")
+            });
+            assert_eq!(panicked, 0);
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fast_jit_card_mark_guard_ffi_nonnull_arg_mismatch_and_exceptions() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+        let gc_ctx = thread.gc_context().expect("gc context");
+        let obj_cls = thread.class("java/lang/Object").await?;
+        let obj_val = Value::from_object(gc, ristretto_classloader::Object::new(obj_cls.clone())?);
+        let Value::Object(Some(gc_obj)) = &obj_val else {
+            panic!("expected object");
+        };
+        let hdr_addr = gc_obj.header_ptr() as usize as i64;
+
+        let mut vm_ctx = FastVmContext {
+            gc,
+            gc_ctx,
+            vm: &vm,
+            thread: &thread,
+            entry_shadow_frame_top: std::ptr::null(),
+            pending_exception_root: None,
+            pending_host_error: None,
+            #[cfg(not(target_family = "wasm"))]
+            fast_jni_pin: None,
+        };
+        let mut jit_ctx = FastJitContext {
+            tlab_cursor: std::ptr::null_mut(),
+            tlab_limit: std::ptr::null_mut(),
+            tlab_span_start: std::ptr::null_mut(),
+            alloc_mark_word: 0,
+            local_alloc_objects: 0,
+            safepoint_flag: std::ptr::null(),
+            satb_active: std::ptr::null(),
+            card_table_bias: std::ptr::null_mut(),
+            arena_base: 0,
+            arena_len: 0,
+            shadow_frame_top: std::ptr::null(),
+            pending_exception: 0,
+            vm_ctx: (&raw mut vm_ctx).cast::<u8>(),
+            object_array_type_id: 0,
+            call_depth: 0,
+            vector_tids: std::ptr::from_ref(vm.vector_type_ids()),
+            thin_lock_obj: 0,
+            thin_lock_depth: 0,
+            thin_lock_prev_len: 0,
+            thin_lock_prev_objs: [0; FastJitContext::THIN_LOCK_PREV_SLOTS],
+            thin_lock_prev_depths: [0; FastJitContext::THIN_LOCK_PREV_SLOTS],
+            thin_lock_pad: 0,
+            jit_stack_ptr: std::ptr::null_mut(),
+            coop_budget: 0,
+            coop_yield_pending: 0,
+            bias_mark_pattern: 0,
+            class_mirrors: std::ptr::null(),
+            native_mem_occupancy: std::ptr::null(),
+            cached_jni_env: std::ptr::null_mut(),
+            gc_slot_state: std::ptr::null_mut(),
+            gc_slot_shadow_frame_top: std::ptr::null_mut(),
+            gc_slot_tlab_epoch: std::ptr::null(),
+            instance_meta: std::ptr::null(),
+            primary_displays: std::ptr::null(),
+        };
+        let ctx_ptr: *mut FastJitContext = &raw mut jit_ctx;
+
+        // 1. `jit_fast_card_mark_slow` marks card dirty without error.
+        jit_fast_card_mark_slow(ctx_ptr, hdr_addr, hdr_addr + 8);
+        assert_eq!(jit_ctx.pending_exception, 0);
+
+        // 2. `guard_ffi` with non-null ctx catches panic and sets HOST_ERROR_SENTINEL.
+        let res: i64 = guard_ffi(ctx_ptr, "panic_nonnull", || panic!("boom"));
+        assert_eq!(res, 0);
+        assert_eq!(
+            jit_ctx.pending_exception,
+            FastJitContext::HOST_ERROR_SENTINEL
+        );
+        assert!(vm_ctx.pending_host_error.is_some());
+
+        // 3. `jit_fast_exception_matches` and `jit_fast_take_exception` with HOST_ERROR_SENTINEL
+        //    and with zero pending exception.
+        assert_eq!(
+            exceptions::jit_fast_exception_matches(ctx_ptr, std::ptr::null(), 0),
+            -1
+        );
+        assert_eq!(exceptions::jit_fast_take_exception(ctx_ptr), 0);
+        // SAFETY: `ctx_ptr` points to `jit_ctx` on this stack frame.
+        unsafe {
+            (*ctx_ptr).pending_exception = 0;
+        }
+        vm_ctx.pending_host_error = None;
+        assert_eq!(
+            exceptions::jit_fast_exception_matches(ctx_ptr, std::ptr::null(), 0),
+            0
+        );
+        // Catch-all (`catch_type_idx == 0`) with live exception returns 1.
+        // SAFETY: `ctx_ptr` points to `jit_ctx` on this stack frame.
+        unsafe {
+            (*ctx_ptr).pending_exception = hdr_addr as u64;
+        }
+        assert_eq!(
+            exceptions::jit_fast_exception_matches(ctx_ptr, std::ptr::null(), 0),
+            1
+        );
+        assert_eq!(exceptions::jit_fast_take_exception(ctx_ptr), hdr_addr);
+
+        // 4. `execute_fast` argument count mismatch returns InternalError.
+        let compiler = vm.compiler().expect("JIT compiler enabled");
+        let str_cls = thread.class("java/lang/String").await?;
+        let len_m = str_cls.try_get_method("length", "()I")?;
+        if let Some(len_fn) = compiler
+            .compile_fast_eager(&vm, &thread, &str_cls, &len_m)
+            .await
+        {
+            assert!(execute_fast(&len_fn, &[], gc, &vm, &thread).await.is_err());
+        }
+        Ok(())
+    }
 }

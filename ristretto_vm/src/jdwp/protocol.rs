@@ -861,6 +861,33 @@ mod tests {
         let reply_bytes = reply.encode();
         assert_eq!(reply_bytes.len(), HEADER_SIZE + 3);
         assert_eq!(reply_bytes.get(8).copied(), Some(FLAGS_REPLY));
+        assert_eq!(ReplyPacket::decode(&reply_bytes)?, reply);
+
+        let err_reply = ReplyPacket::error(9, error_code::INVALID_OBJECT);
+        assert_eq!(ReplyPacket::decode(&err_reply.encode())?, err_reply);
+
+        // Decode error paths for CommandPacket and ReplyPacket.
+        assert!(CommandPacket::decode(&[0u8; 4]).is_err());
+        assert!(CommandPacket::decode(&reply_bytes).is_err());
+        assert!(ReplyPacket::decode(&[0u8; 4]).is_err());
+        assert!(ReplyPacket::decode(&encoded).is_err());
+        let mut bad_len = reply_bytes;
+        if let Some(first_four) = bad_len.get_mut(0..4) {
+            first_four.copy_from_slice(&99u32.to_be_bytes());
+        }
+        assert!(ReplyPacket::decode(&bad_len).is_err());
+
+        // PacketReader EOF and overflow errors.
+        let mut eof_reader = PacketReader::new(&[]);
+        assert!(eof_reader.read_u8().is_err());
+        assert!(eof_reader.read_u16().is_err());
+        assert!(eof_reader.read_i16().is_err());
+        assert!(eof_reader.read_u32().is_err());
+        assert!(eof_reader.read_i32().is_err());
+        assert!(eof_reader.read_u64().is_err());
+        assert!(eof_reader.read_i64().is_err());
+        assert!(eof_reader.read_bytes(usize::MAX).is_err());
+        assert!(eof_reader.read_string().is_err());
         Ok(())
     }
 }

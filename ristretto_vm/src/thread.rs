@@ -1665,3 +1665,299 @@ impl ristretto_types::Thread for Thread {
         result
     }
 }
+
+#[cfg(test)]
+mod thread_coverage_tests {
+    use super::*;
+    use ristretto_classfile::JavaStr;
+    use ristretto_types::Thread as _;
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises thread control, sleep/park, monitors, JVMTI MethodEntry/Exit, and linkage errors"
+    )]
+    #[tokio::test]
+    async fn test_thread_control_sleep_park_monitors_and_helpers() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+
+        // 1. Thread stop / suspend / resume / poll_thread_control
+        let stop_ex = thread
+            .object("java/lang/Error", "", &[] as &[Value])
+            .await?;
+        thread.request_stop(stop_ex.clone());
+        assert!(thread.has_pending_stop());
+        assert!(thread.has_thread_control_event());
+        assert!(!thread.sleep(Duration::from_millis(5)).await);
+        assert!(matches!(
+            thread.poll_thread_control().await,
+            Err(crate::Error::Throwable(_))
+        ));
+        assert!(!thread.has_pending_stop());
+        assert!(thread.take_pending_stop().is_none());
+
+        // Suspend and resume across a spawned task
+        thread.suspend_thread();
+        let t_clone = thread.clone();
+        let resumer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            t_clone.resume_thread();
+        });
+        thread.poll_thread_control().await?;
+        let _ = resumer.await;
+
+        // 2. Sleep: already interrupted, zero duration, normal short sleep, and interrupted mid-sleep
+        thread.interrupt();
+        assert!(thread.sleep(Duration::from_millis(50)).await);
+        assert!(!thread.sleep(Duration::ZERO).await);
+        assert!(!thread.sleep(Duration::from_millis(2)).await);
+        let t_int = thread.clone();
+        let interrupter = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            t_int.interrupt();
+        });
+        assert!(thread.sleep(Duration::from_millis(500)).await);
+        let _ = interrupter.await;
+
+        // 3. Park / park_until / unpark
+        thread.unpark();
+        thread.park(false, 0).await?;
+        thread.park(false, 2_000_000).await?;
+        let d = Duration::from_millis(3);
+        thread.park_until(d, Instant::now() + d).await;
+        thread.park_until(Duration::ZERO, Instant::now()).await;
+
+        // 4. print_stack_trace
+        thread.print_stack_trace().await;
+
+        // 5. set_current_thread, scoped_value_cache_fast_return, find_scoped_value_bindings,
+        //    innermost_privileged_frame_depth, access_control_stack, class_java_str, held_monitors
+        let carrier = thread
+            .object("java/lang/Object", "", &[] as &[Value])
+            .await?;
+        thread.set_java_object(carrier.clone()).await;
+        thread.set_current_thread(carrier.clone()).await;
+        thread.set_current_thread(Value::Object(None)).await;
+        let _ = thread.scoped_value_cache_fast_return();
+        thread.set_scoped_value_cache(carrier.clone()).await;
+        assert!(thread.scoped_value_cache_fast_return().is_some());
+        thread.set_scoped_value_cache(Value::Object(None)).await;
+        let _ = thread.find_scoped_value_bindings().await;
+        assert!(thread.innermost_privileged_frame_depth().is_none());
+        let _ = thread.access_control_stack()?;
+        let obj_cls = thread
+            .class_java_str(JavaStr::try_from_str("java/lang/Object")?)
+            .await?;
+        assert_eq!(obj_cls.name(), "java/lang/Object");
+
+        // held_monitors with an explicit monitor held
+        if let Value::Object(Some(gc_obj)) = &carrier {
+            thread.enter_monitor(gc_obj).await?;
+            assert_eq!(thread.held_monitors().len(), 1);
+            thread.exit_monitor(gc_obj)?;
+        }
+
+        // Push a real frame + unloadable class frame to cover `print_stack_trace` (non-empty),
+        // `visit_unloadable_frame_class`, `find_scoped_value_bindings`, and `held_monitors` (sync frame).
+        #[cfg(not(target_family = "wasm"))]
+        {
+            use ristretto_classfile::{
+                ClassAccessFlags, ClassFile, ConstantPool, JAVA_21, MethodAccessFlags,
+                attributes::{Attribute, Instruction},
+            };
+            use ristretto_classloader::{ClassLoader, ClassPath};
+            let custom_loader = ClassLoader::new_custom("thread-cov", ClassPath::new(Vec::new()));
+            let _ = crate::JavaObject::to_object(&custom_loader, &thread).await?;
+            let mut cp = ConstantPool::default();
+            let this_c = cp.add_class("java/lang/ScopedValue$Carrier")?;
+            let super_c = cp.add_class("java/lang/Object")?;
+            let mn = cp.add_utf8("runWith")?;
+            let md = cp.add_utf8("()V")?;
+            let ci = cp.add_utf8("Code")?;
+            let sc_cls = Class::from(
+                Some(Arc::downgrade(&custom_loader)),
+                ClassFile {
+                    version: JAVA_21,
+                    access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                    constant_pool: cp,
+                    this_class: this_c,
+                    super_class: super_c,
+                    methods: vec![ristretto_classfile::Method {
+                        access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::SYNCHRONIZED,
+                        name_index: mn,
+                        descriptor_index: md,
+                        attributes: vec![Attribute::Code {
+                            name_index: ci,
+                            max_stack: 2,
+                            max_locals: 2,
+                            code: vec![Instruction::Return],
+                            exception_table: Vec::new(),
+                            attributes: Vec::new(),
+                        }],
+                    }],
+                    ..Default::default()
+                },
+            )?;
+            let _ = crate::JavaObject::to_object(&sc_cls, &thread).await?;
+            let sc_m = sc_cls.try_get_method("runWith", "()V")?;
+            {
+                let mut stack = thread.stack_for_test().write();
+                let frame = stack.take_frame(thread.weak_self(), &sc_cls, &sc_m);
+                let mut state = stack.take_state();
+                state.locals.reset([carrier.clone()], 2);
+                stack.push_materialized_reg_frame(frame, state, 0, true);
+                if let Some(entry) = stack.entries.last_mut()
+                    && let Value::Object(Some(gc_obj)) = &carrier
+                {
+                    let mon_id = ristretto_intrinsics::get_monitor_id(gc_obj).expect("mon id");
+                    let mon = vm.monitor_registry().monitor(mon_id);
+                    let _ = mon.try_acquire(thread.logical_thread_id());
+                    entry.monitor = MonitorGuard::held(
+                        mon_id,
+                        mon,
+                        thread.logical_thread_id(),
+                        carrier.clone(),
+                    );
+                }
+            }
+            thread.print_stack_trace().await;
+            let mut visited = 0usize;
+            Thread::visit_unloadable_frame_class(&sc_cls, &mut |_| visited += 1);
+            assert!(visited >= 2);
+            let _ = thread.find_scoped_value_bindings().await;
+            assert_eq!(thread.held_monitors().len(), 1);
+            // Clearing entries drops `MethodMonitor` with `released == false` -> covers `MethodMonitor::drop`!
+            thread.stack_for_test().write().entries.clear();
+            let _ = custom_loader;
+        }
+
+        // Execute a real Java method while JVMTI MethodEntry + MethodExit are enabled
+        // (covers `thread/execution.rs` debug_active MethodEntry/MethodExit & sync interpreter paths!).
+        {
+            use crate::JavaObject as _;
+            let jvmti_env =
+                crate::jvmti::JvmtiEnv::new(Arc::downgrade(&vm), Arc::clone(vm.jvmti_manager()));
+            let _ = jvmti_env.set_event_notification_mode(
+                true,
+                crate::jvmti::JvmtiEvent::MethodEntry,
+                None,
+            );
+            let _ = jvmti_env.set_event_notification_mode(
+                true,
+                crate::jvmti::JvmtiEvent::MethodExit,
+                None,
+            );
+            let s = "hello".to_object(&thread).await?;
+            let res = thread
+                .invoke("java.lang.String", "length()I", std::slice::from_ref(&s))
+                .await?;
+            assert_eq!(res, Some(Value::Int(5)));
+            jvmti_env.dispose();
+        }
+
+        // Class-loading linkage error paths: preview version rejected, self-superclass circularity,
+        // self-interface circularity, and `<clinit>` throw -> ExceptionInInitializerError!
+        {
+            use ristretto_classfile::{
+                ClassAccessFlags, ClassFile, ConstantPool, JAVA_21, JAVA_PREVIEW_MINOR_VERSION,
+                MethodAccessFlags, Version,
+                attributes::{Attribute, Instruction},
+            };
+            let mut cp_prev = ConstantPool::default();
+            let tc_prev = cp_prev.add_class("PreviewRejected")?;
+            let sc_prev = cp_prev.add_class("java/lang/Object")?;
+            let cls_prev = Class::from(
+                None,
+                ClassFile {
+                    version: Version::Java21 {
+                        minor: JAVA_PREVIEW_MINOR_VERSION,
+                    },
+                    access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                    constant_pool: cp_prev,
+                    this_class: tc_prev,
+                    super_class: sc_prev,
+                    ..Default::default()
+                },
+            )?;
+            assert!(thread.resolve_class(&cls_prev, false).await.is_err());
+
+            let mut cp_sup = ConstantPool::default();
+            let tc_sup = cp_sup.add_class("SelfSuperCircular")?;
+            let cls_sup = Class::from(
+                None,
+                ClassFile {
+                    version: JAVA_21,
+                    access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                    constant_pool: cp_sup,
+                    this_class: tc_sup,
+                    super_class: tc_sup,
+                    ..Default::default()
+                },
+            )?;
+            assert!(thread.resolve_class(&cls_sup, false).await.is_err());
+
+            let mut cp_if = ConstantPool::default();
+            let tc_if = cp_if.add_class("SelfIfaceCircular")?;
+            let sc_if = cp_if.add_class("java/lang/Object")?;
+            let cls_if = Class::from(
+                None,
+                ClassFile {
+                    version: JAVA_21,
+                    access_flags: ClassAccessFlags::PUBLIC
+                        | ClassAccessFlags::INTERFACE
+                        | ClassAccessFlags::ABSTRACT,
+                    constant_pool: cp_if,
+                    this_class: tc_if,
+                    super_class: sc_if,
+                    interfaces: vec![tc_if],
+                    ..Default::default()
+                },
+            )?;
+            assert!(thread.resolve_class(&cls_if, false).await.is_err());
+
+            // Class whose `<clinit>` throws NullPointerException -> ExceptionInInitializerError!
+            let mut cp_init = ConstantPool::default();
+            let tc_init = cp_init.add_class("FailingClinitCls")?;
+            let sc_init = cp_init.add_class("java/lang/Object")?;
+            let mn = cp_init.add_utf8("<clinit>")?;
+            let md = cp_init.add_utf8("()V")?;
+            let ci = cp_init.add_utf8("Code")?;
+            let cls_init = Class::from(
+                None,
+                ClassFile {
+                    version: JAVA_21,
+                    access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                    constant_pool: cp_init,
+                    this_class: tc_init,
+                    super_class: sc_init,
+                    methods: vec![ristretto_classfile::Method {
+                        access_flags: MethodAccessFlags::STATIC,
+                        name_index: mn,
+                        descriptor_index: md,
+                        attributes: vec![Attribute::Code {
+                            name_index: ci,
+                            max_stack: 2,
+                            max_locals: 0,
+                            code: vec![Instruction::Aconst_null, Instruction::Athrow],
+                            exception_table: Vec::new(),
+                            attributes: Vec::new(),
+                        }],
+                    }],
+                    ..Default::default()
+                },
+            )?;
+            let _ = thread.resolve_class(&cls_init, false).await;
+            assert!(thread.initialize_class(&cls_init).await.is_err());
+        }
+
+        // Thread trait methods: redefine_classes / retransform_classes / load_agent / continuation_frames
+        let _ =
+            ristretto_types::Thread::continuation_frames(&*thread, &Value::Object(None)).await?;
+        let _ = ristretto_types::Thread::redefine_classes(&*thread, 0, Vec::new()).await;
+        let _ = ristretto_types::Thread::retransform_classes(&*thread, 0, Vec::new()).await;
+        let _ =
+            ristretto_types::Thread::load_agent(&*thread, "/nonexistent/agent.jar", None, false)
+                .await;
+        let _ = vm;
+        Ok(())
+    }
+}

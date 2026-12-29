@@ -1030,4 +1030,87 @@ mod tests {
         );
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_frame_value_pin_reset_and_heap_ref_paths() -> Result<()> {
+        let (vm, _thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+        let ref_val = Value::new_object(gc, Reference::from(vec![9i8]));
+        let Value::Object(Some(gc_obj)) = ref_val.clone() else {
+            panic!("expected gc object");
+        };
+        let href = gc_obj.heap_ref();
+
+        assert!(matches!(
+            FrameValue::from_value(&Value::Unused),
+            FrameValue::Unused
+        ));
+        assert_eq!(
+            FrameValue::Object(href).into_value(None, None),
+            Value::Object(None)
+        );
+        assert!(
+            FrameValue::Object(href)
+                .format_for_error(None, Some(&gc_obj))
+                .starts_with("Object(")
+        );
+        assert_eq!(
+            FrameValue::Object(href).format_for_error(None, None),
+            "Object(<managed>)"
+        );
+
+        // LocalVariables::new with a live object sets gc
+        let from_new = LocalVariables::new(vec![ref_val.clone(), Value::Long(7)]);
+        assert_eq!(from_new.get_heap_ref(0)?, href);
+        assert!(from_new.get_heap_ref(1).is_err());
+        assert!(matches!(
+            from_new.get_heap_ref(99),
+            Err(InvalidLocalVariableIndex(99))
+        ));
+        assert!(matches!(from_new.get_frame_value(1)?, FrameValue::Long(7)));
+        assert!(matches!(
+            from_new.get_frame_value(99),
+            Err(InvalidLocalVariableIndex(99))
+        ));
+
+        // reset() while pinned (with object) and while unpinned (with wide value + padding)
+        let mut locals = LocalVariables::with_max_size(4);
+        locals.reset([ref_val.clone(), Value::Int(3)], 4);
+        assert_eq!(locals.get_heap_ref(0)?, href);
+        let _ = locals.unpin_for_sync(gc);
+        let param_slots = locals.reset([Value::Long(12), Value::Int(5)], 6);
+        assert_eq!(param_slots, 3);
+        assert_eq!(locals.len(), 3);
+        locals.pin(gc);
+        assert_eq!(locals.get_long(0)?, 12);
+
+        // overwrite_from_frame_slice: pinned with gc = Some and pinned with gc = None
+        locals.overwrite_from_frame_slice(&[
+            FrameValue::Object(href),
+            FrameValue::Int(4),
+            FrameValue::Object(HeapRef::NULL),
+        ]);
+        assert_eq!(locals.get_heap_ref(0)?, href);
+
+        let mut no_gc_locals = LocalVariables::with_max_size(2);
+        no_gc_locals.overwrite_from_frame_slice(&[FrameValue::Int(1), FrameValue::Unused]);
+        assert_eq!(no_gc_locals.get_int(0)?, 1);
+
+        // set_frame_value OOB and pinned sync_pinned_slot
+        assert!(matches!(
+            locals.set_frame_value(999, FrameValue::Int(1)),
+            Err(InvalidLocalVariableIndex(999))
+        ));
+        locals.set_frame_value(0, FrameValue::Object(href))?;
+        locals.set_frame_value(1, FrameValue::Int(77))?;
+        assert_eq!(locals.get_int(1)?, 77);
+
+        // set() covering Object, Long, Unused in pinned mode
+        let mut pinned_set = LocalVariables::with_max_size(4);
+        pinned_set.set(0, ref_val)?;
+        pinned_set.set(1, Value::Long(88))?;
+        pinned_set.set(3, Value::Unused)?;
+        assert_eq!(pinned_set.get_long(1)?, 88);
+        Ok(())
+    }
 }

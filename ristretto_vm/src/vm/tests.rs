@@ -1167,3 +1167,156 @@ async fn test_max_metaspace_size_without_max_heap_initializes_emergency_oom() ->
 
     Ok(())
 }
+
+#[tokio::test]
+async fn test_vm_accessors_native_thread_lifecycle_and_background_tasks() -> Result<()> {
+    let vm = VM::new(
+        ConfigurationBuilder::new()
+            .add_system_property("ristretto.test.prop", "ok")
+            .interpreted(true)
+            .build()?,
+    )
+    .await?;
+    assert_eq!(
+        vm.system_properties()
+            .get("ristretto.test.prop")
+            .map(String::as_str),
+        Some("ok")
+    );
+    let _ = vm.sandbox_policy();
+    let _ = vm.member_handles();
+    assert!(!vm.has_field_watches());
+
+    // `cache_fast_throw_exception` caching + second read.
+    let thread = vm.primordial_thread().await?;
+    let exc_val = thread
+        .object("java/lang/NullPointerException", "", &[] as &[Value])
+        .await?;
+    if let Value::Object(Some(gc_obj)) = exc_val {
+        let ptr1 = vm.cache_fast_throw_exception(0, gc_obj.clone());
+        let ptr2 = vm.cache_fast_throw_exception(0, gc_obj);
+        assert_eq!(ptr1, ptr2);
+        assert_eq!(vm.fast_throw_exception_ptr(0), Some(ptr1));
+    }
+
+    // `attach_native_thread` (default group + explicit group) & `detach_native_thread`.
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let attached1 = vm
+            .attach_native_thread(Some("native-test-1".to_owned()), None, false)
+            .await?;
+        let attached_id1 = attached1.id();
+        assert!(vm.thread(attached_id1).await.is_some());
+        vm.detach_native_thread(attached_id1).await;
+
+        let tg = thread
+            .object(
+                "java/lang/ThreadGroup",
+                "Ljava/lang/String;",
+                &["grp".to_object(&thread).await?],
+            )
+            .await?;
+        let attached2 = vm.attach_native_thread(None, Some(tg), true).await?;
+        vm.detach_native_thread(attached2.id()).await;
+    }
+
+    // `pump_background_tasks`, `drive_background_tasks` (cancelled via timeout), `cancel_background_tasks`.
+    vm.pump_background_tasks(std::time::Duration::from_millis(5))
+        .await;
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(5),
+        vm.drive_background_tasks(),
+    )
+    .await;
+    vm.cancel_background_tasks();
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_vm_invoke_main_abstract_class_and_shutdown() -> Result<()> {
+    let mut cp = ConstantPool::new();
+    let this_cls = cp.add_class("AbstractMain")?;
+    let super_cls = cp.add_class("java/lang/Object")?;
+    let super_ctor = cp.add_method_ref(super_cls, CONSTRUCTOR_NAME, "()V")?;
+    let code_name = cp.add_utf8("Code")?;
+    let init_name = cp.add_utf8(CONSTRUCTOR_NAME)?;
+    let void_desc = cp.add_utf8("()V")?;
+    let main_name = cp.add_utf8("main")?;
+    let cf = ClassFile {
+        version: JAVA_8,
+        constant_pool: cp,
+        access_flags: ClassAccessFlags::PUBLIC
+            | ClassAccessFlags::SUPER
+            | ClassAccessFlags::ABSTRACT,
+        this_class: this_cls,
+        super_class: super_cls,
+        methods: vec![
+            ristretto_classfile::Method {
+                access_flags: MethodAccessFlags::PUBLIC,
+                name_index: init_name,
+                descriptor_index: void_desc,
+                attributes: vec![Attribute::Code {
+                    name_index: code_name,
+                    max_stack: 2,
+                    max_locals: 1,
+                    code: vec![
+                        Instruction::Aload_0,
+                        Instruction::Invokespecial(super_ctor),
+                        Instruction::Return,
+                    ],
+                    exception_table: Vec::new(),
+                    attributes: Vec::new(),
+                }],
+            },
+            ristretto_classfile::Method {
+                access_flags: MethodAccessFlags::PUBLIC,
+                name_index: main_name,
+                descriptor_index: void_desc,
+                attributes: vec![Attribute::Code {
+                    name_index: code_name,
+                    max_stack: 1,
+                    max_locals: 1,
+                    code: vec![Instruction::Return],
+                    exception_table: Vec::new(),
+                    attributes: Vec::new(),
+                }],
+            },
+        ],
+        ..Default::default()
+    };
+    let mut bytes = Vec::new();
+    cf.to_bytes(&mut bytes)?;
+    let memory = ristretto_classloader::Memory::new("abstract-main");
+    memory.add_class(&bytes).await?;
+
+    let vm = VM::new(
+        ConfigurationBuilder::new()
+            .class_path(ClassPath::new(vec![ClassPathEntry::Memory(memory)]))
+            .main_class("AbstractMain")
+            .java_version(JAVA_25.java().to_string())
+            .interpreted(true)
+            .build()?,
+    )
+    .await?;
+    let err = vm.invoke_main(&[] as &[&str]).await;
+    assert!(
+        matches!(err, Err(InternalError(msg)) if msg.contains("Cannot instantiate main class"))
+    );
+
+    // `dump_default_class_data_archive` returns Ok(None) when non-standard / no archive path.
+    let _ = vm.dump_default_class_data_archive().await;
+    // `<VM as ristretto_types::VM>::invoke_main` trait forwarding!
+    let _ = ristretto_types::VM::invoke_main(&*vm, &[] as &[&str]).await;
+
+    // `VM::shutdown(code)` fallback path when `java.lang.Shutdown` is not loaded.
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let shutdown_res = vm.shutdown(42).await;
+        assert!(matches!(shutdown_res, Err(crate::Error::Exit(42))));
+        // Setting exit code (e.g. via JDWP exit request) causes `shutdown` to immediately return it.
+        vm.request_jdwp_exit(7);
+        let second_res = vm.shutdown(99).await;
+        assert!(matches!(second_res, Err(crate::Error::Exit(7))));
+    }
+    Ok(())
+}

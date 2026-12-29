@@ -1237,4 +1237,54 @@ mod unloading_tests {
             }
         }
     }
+
+    #[tokio::test]
+    async fn test_module_system_trait_methods_packages_and_builtin_loader_helpers() -> Result<()> {
+        use ristretto_types::ModuleAccess as _;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let ms = ModuleSystem::default();
+        assert!(ms.is_resolved_configuration_materialized());
+        assert!(!is_builtin_loader_class("com/example/CustomLoader"));
+        assert!(is_builtin_loader_class(
+            "jdk/internal/loader/ClassLoaders$AppClassLoader"
+        ));
+
+        let mod_obj = thread
+            .object("java/lang/Object", "", &[] as &[Value])
+            .await?;
+        let mut defined = DefinedModule::new("com.cov.mod".to_owned(), true);
+        defined.packages.insert("com.cov.pkg".to_owned());
+        defined.module_object = Some(mod_obj);
+        ms.define_module(defined);
+
+        // Exercise ModuleAccess trait delegations & package lookup
+        let access: &dyn ModuleAccess = &ms;
+        access.add_opens("com.cov.mod", "com/cov/pkg", Some("other.mod"));
+        access.add_opens_to_all("com.cov.mod", "com/cov/pkg");
+        access.add_opens_to_all_unnamed("com.cov.mod", "com/cov/pkg");
+        assert!(access.is_module_open("com.cov.mod"));
+        let _ = access.check_access(Some("com.cov.mod"), Some("com.cov.mod"), "com/cov/pkg/A");
+        let _ = access.check_reflection_access(
+            Some("com.cov.mod"),
+            Some("com.cov.mod"),
+            "com/cov/pkg/A",
+        );
+        access.require_reflection_access(
+            Some("com.cov.mod"),
+            Some("com.cov.mod"),
+            "com/cov/pkg/A",
+        )?;
+        assert!(access.is_resolved_configuration_materialized());
+        let pkgs = access.all_defined_packages();
+        assert!(pkgs.iter().any(|p| p == "com.cov.pkg"));
+
+        // Package lookup for defined module and java.base unqualified export fallback
+        assert!(ms.get_module_for_package("com/cov/pkg").is_some());
+        let _ = ms.get_module_for_package("java/lang");
+        let _ = ms.get_module_for_package("no/such/pkg");
+        let _ = ms.get_module("no.such.mod");
+        let _ = vm;
+        Ok(())
+    }
 }

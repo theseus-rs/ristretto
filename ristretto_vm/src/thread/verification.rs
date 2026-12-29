@@ -867,4 +867,197 @@ mod tests {
         assert!(ctx.verify_member_access(&access).is_ok());
         Ok(())
     }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers verification assignability, common superclass, and protected access"
+    )]
+    #[tokio::test]
+    async fn test_verification_context_assignable_common_superclass_and_protected_access()
+    -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let obj_cls = thread.class("java/lang/Object").await?;
+        let num_cls = thread.class("java/lang/Number").await?;
+        let int_cls = thread.class("java/lang/Integer").await?;
+        let long_cls = thread.class("java/lang/Long").await?;
+        let str_cls = thread.class("java/lang/String").await?;
+        let cs_cls = thread.class("java/lang/CharSequence").await?;
+
+        // Build a cross-package subclass of a protected-declaring base class
+        let mut base_cp = ConstantPool::default();
+        let base_this = base_cp.add_class("p1/ProtBase")?;
+        let base_super = base_cp.add_class("java/lang/Object")?;
+        let pf_name = base_cp.add_utf8("protField")?;
+        let pf_desc = base_cp.add_utf8("I")?;
+        let method_name = base_cp.add_utf8("protMethod")?;
+        let method_desc = base_cp.add_utf8("()V")?;
+        let base_cls = Class::from(
+            None,
+            ClassFile {
+                constant_pool: base_cp,
+                this_class: base_this,
+                super_class: base_super,
+                fields: vec![ristretto_classfile::Field {
+                    access_flags: FieldAccessFlags::PROTECTED,
+                    name_index: pf_name,
+                    descriptor_index: pf_desc,
+                    field_type: ristretto_classfile::FieldType::Base(
+                        ristretto_classfile::BaseType::Int,
+                    ),
+                    attributes: Vec::new(),
+                }],
+                methods: vec![ristretto_classfile::Method {
+                    access_flags: MethodAccessFlags::PROTECTED,
+                    name_index: method_name,
+                    descriptor_index: method_desc,
+                    attributes: Vec::new(),
+                }],
+                ..Default::default()
+            },
+        )?;
+        base_cls.set_parent(Some(obj_cls.clone()))?;
+
+        let mut sub_cp = ConstantPool::default();
+        let sub_this = sub_cp.add_class("p2/ProtSub")?;
+        let sub_super = sub_cp.add_class("p1/ProtBase")?;
+        let sub_cls = Class::from(
+            None,
+            ClassFile {
+                constant_pool: sub_cp,
+                this_class: sub_this,
+                super_class: sub_super,
+                ..Default::default()
+            },
+        )?;
+        sub_cls.set_parent(Some(base_cls.clone()))?;
+
+        let mut resolved = HashMap::new();
+        for cls in [
+            &obj_cls, &num_cls, &int_cls, &long_cls, &str_cls, &cs_cls, &base_cls, &sub_cls,
+        ] {
+            resolved.insert(cls.name().to_string(), cls.clone());
+        }
+        let attempted = HashSet::new();
+        let failed = HashMap::new();
+        let ctx = RuntimeVerificationContext {
+            class: &sub_cls,
+            resolved: &resolved,
+            attempted: &attempted,
+            failed: &failed,
+            missing: RefCell::new(Vec::new()),
+        };
+
+        // is_assignable: array -> Object/Cloneable/Serializable/array/non-array; non-array -> array; interface; class hierarchy
+        let arr = JavaStr::try_from_str("[I")?;
+        let arr2 = JavaStr::try_from_str("[Ljava/lang/String;")?;
+        let cloneable = JavaStr::try_from_str("java/lang/Cloneable")?;
+        let serializable = JavaStr::try_from_str("java/io/Serializable")?;
+        assert!(matches!(ctx.is_assignable(cloneable, arr), Ok(true)));
+        assert!(matches!(ctx.is_assignable(serializable, arr), Ok(true)));
+        assert!(matches!(ctx.is_assignable(arr2, arr), Ok(true)));
+        assert!(matches!(
+            ctx.is_assignable(str_cls.java_name(), arr),
+            Ok(false)
+        ));
+        assert!(matches!(
+            ctx.is_assignable(arr, str_cls.java_name()),
+            Ok(false)
+        ));
+        assert!(matches!(
+            ctx.is_assignable(cs_cls.java_name(), int_cls.java_name()),
+            Ok(true)
+        ));
+        assert!(matches!(
+            ctx.is_assignable(num_cls.java_name(), int_cls.java_name()),
+            Ok(true)
+        ));
+        assert!(matches!(
+            ctx.is_assignable(int_cls.java_name(), str_cls.java_name()),
+            Ok(false)
+        ));
+
+        // is_subclass with arrays
+        assert!(matches!(
+            ctx.is_subclass(arr, num_cls.java_name()),
+            Ok(false)
+        ));
+        assert!(matches!(
+            ctx.is_subclass(int_cls.java_name(), num_cls.java_name()),
+            Ok(true)
+        ));
+
+        // common_superclass: equal, Object, array, Integer & Long -> Number, Integer & String -> Object
+        assert_eq!(
+            ctx.common_superclass(int_cls.java_name(), int_cls.java_name())
+                .ok()
+                .map(|s| s.to_str_lossy().into_owned())
+                .as_deref(),
+            Some("java/lang/Integer")
+        );
+        assert_eq!(
+            ctx.common_superclass(arr, int_cls.java_name())
+                .ok()
+                .map(|s| s.to_str_lossy().into_owned())
+                .as_deref(),
+            Some("java/lang/Object")
+        );
+        assert_eq!(
+            ctx.common_superclass(int_cls.java_name(), long_cls.java_name())
+                .ok()
+                .map(|s| s.to_str_lossy().into_owned())
+                .as_deref(),
+            Some("java/lang/Number")
+        );
+        assert_eq!(
+            ctx.common_superclass(int_cls.java_name(), str_cls.java_name())
+                .ok()
+                .map(|s| s.to_str_lossy().into_owned())
+                .as_deref(),
+            Some("java/lang/Object")
+        );
+
+        // verify_member_access: non-member op, same receiver, array.clone(), cross-package protected field & method
+        let nop_acc = MemberAccess {
+            instruction: &Instruction::Invokestatic(1),
+            current_class: sub_cls.java_name(),
+            owner: base_cls.java_name(),
+            name: JavaStr::try_from_str("protMethod")?,
+            descriptor: JavaStr::try_from_str("()V")?,
+            receiver: Some(JavaStr::try_from_str("Lp1/ProtBase;")?),
+        };
+        assert!(ctx.verify_member_access(&nop_acc).is_ok());
+
+        let arr_clone = MemberAccess {
+            instruction: &Instruction::Invokevirtual(1),
+            current_class: sub_cls.java_name(),
+            owner: obj_cls.java_name(),
+            name: JavaStr::try_from_str("clone")?,
+            descriptor: JavaStr::try_from_str("()Ljava/lang/Object;")?,
+            receiver: Some(arr),
+        };
+        assert!(ctx.verify_member_access(&arr_clone).is_ok());
+
+        // Cross-package protected field access with base_cls receiver -> VerifyError
+        let bad_field = MemberAccess {
+            instruction: &Instruction::Getfield(1),
+            current_class: sub_cls.java_name(),
+            owner: base_cls.java_name(),
+            name: JavaStr::try_from_str("protField")?,
+            descriptor: JavaStr::try_from_str("I")?,
+            receiver: Some(JavaStr::try_from_str("Lp1/ProtBase;")?),
+        };
+        assert!(ctx.verify_member_access(&bad_field).is_err());
+
+        // Cross-package protected method access with base_cls receiver -> VerifyError
+        let bad_method = MemberAccess {
+            instruction: &Instruction::Invokevirtual(1),
+            current_class: sub_cls.java_name(),
+            owner: base_cls.java_name(),
+            name: JavaStr::try_from_str("protMethod")?,
+            descriptor: JavaStr::try_from_str("()V")?,
+            receiver: Some(JavaStr::try_from_str("Lp1/ProtBase;")?),
+        };
+        assert!(ctx.verify_member_access(&bad_method).is_err());
+        Ok(())
+    }
 }

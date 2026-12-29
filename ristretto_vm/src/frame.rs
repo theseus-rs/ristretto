@@ -1101,3 +1101,270 @@ impl ristretto_types::Frame for Frame {
         Self::program_counter(self)
     }
 }
+
+#[cfg(test)]
+mod frame_coverage_tests {
+    use super::*;
+    use ristretto_classfile::attributes::{Attribute, Instruction};
+    use ristretto_classfile::{
+        ClassFile, ConstantPool, Field, FieldAccessFlags, MethodAccessFlags,
+    };
+    use ristretto_classloader::{Reference, Value};
+
+    fn make_class_with_method(
+        class_name: &str,
+        max_stack: u16,
+        max_locals: u16,
+        code: Vec<Instruction>,
+        final_field: bool,
+    ) -> Result<(Arc<Class>, Arc<Method>)> {
+        let mut cp = ConstantPool::default();
+        let this_class = cp.add_class(class_name)?;
+        let super_class = cp.add_class("java/lang/Object")?;
+        let name_index = cp.add_utf8(if final_field { "<init>" } else { "test" })?;
+        let descriptor_index = cp.add_utf8("()V")?;
+        let code_index = cp.add_utf8("Code")?;
+        let mut fields = Vec::new();
+        if final_field {
+            let f_name = cp.add_utf8("f")?;
+            let f_desc = cp.add_utf8("I")?;
+            fields.push(Field {
+                access_flags: FieldAccessFlags::PRIVATE | FieldAccessFlags::FINAL,
+                name_index: f_name,
+                descriptor_index: f_desc,
+                field_type: ristretto_classfile::FieldType::Base(
+                    ristretto_classfile::BaseType::Int,
+                ),
+                attributes: Vec::new(),
+            });
+        }
+        let class = Class::from(
+            None,
+            ClassFile {
+                constant_pool: cp,
+                this_class,
+                super_class,
+                fields,
+                methods: vec![ristretto_classfile::Method {
+                    access_flags: MethodAccessFlags::PUBLIC,
+                    name_index,
+                    descriptor_index,
+                    attributes: vec![Attribute::Code {
+                        name_index: code_index,
+                        max_stack,
+                        max_locals,
+                        code,
+                        exception_table: Vec::new(),
+                        attributes: Vec::new(),
+                    }],
+                }],
+                ..Default::default()
+            },
+        )?;
+        let method = class.try_get_method(if final_field { "<init>" } else { "test" }, "()V")?;
+        Ok((class, method))
+    }
+
+    fn make_state(max_stack: usize, max_locals: usize) -> FrameState {
+        FrameState {
+            locals: LocalVariables::with_max_size(max_locals),
+            stack: OperandStack::with_max_size(max_stack),
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers FrameState, CallParameters, rebind, and reset edge cases"
+    )]
+    #[tokio::test]
+    async fn test_frame_state_call_parameters_rebind_and_reset() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+        let (class1, method1) =
+            make_class_with_method("FrameTestA", 4, 1, vec![Instruction::Return], true)?;
+        let (class2, method2) =
+            make_class_with_method("FrameTestB", 4, 4, vec![Instruction::Return], false)?;
+
+        // FrameState::reset_frame_values overflow
+        let mut state = make_state(4, 1);
+        let _ = state.unpin_for_sync(gc);
+        assert!(
+            state
+                .reset_frame_values(&class1, &method1, [FrameValue::Int(1), FrameValue::Int(2)])
+                .is_err()
+        );
+        state.clear();
+        assert!(state.capacity() >= 1);
+
+        // CallParameters::into_parameters: Owned, Polymorphic(MethodType), Polymorphic(Signature), Stack, missing caller
+        let p_owned = CallParameters::Owned(vec![Value::Int(10)]).into_parameters(None)?;
+        assert_eq!(p_owned.len(), 1);
+        let p_mt = CallParameters::Polymorphic(
+            vec![Value::Int(1)],
+            PolymorphicSite::MethodType(Value::Object(None)),
+        )
+        .into_parameters(None)?;
+        assert!(p_mt.has_call_site_type());
+        let sig = Arc::new(ristretto_types::CallSiteSignature {
+            parameter_types: Box::from([]),
+            return_type: class1.clone(),
+        });
+        let mut p_sig =
+            CallParameters::Polymorphic(vec![Value::Int(2)], PolymorphicSite::Signature(sig))
+                .into_parameters(None)?;
+        assert!(p_sig.take_call_site_signature().is_some());
+        assert!(CallParameters::Stack(1).into_parameters(None).is_err());
+
+        let mut caller_state = make_state(4, 4);
+        caller_state.stack.push_int(42)?;
+        let p_stack = CallParameters::Stack(1).into_parameters(Some(&mut caller_state))?;
+        assert_eq!(p_stack.len(), 1);
+
+        // CallParameters::as_values error without caller
+        assert!(CallParameters::Stack(1).as_values(None).is_err());
+
+        // CallParameters::initialize: pinned Owned, unpinned Owned, Stack (unpinned+unpinned, unpinned+pinned, pinned+pinned, missing caller)
+        let mut pinned_target = make_state(4, 4);
+        let ret = CallParameters::Owned(vec![Value::Int(5)]).initialize(
+            &mut pinned_target,
+            &class2,
+            &method2,
+            None,
+        )?;
+        assert!(ret.is_none());
+
+        let mut unpinned_target = make_state(4, 4);
+        let _ = unpinned_target.unpin_for_sync(gc);
+        let ret = CallParameters::Owned(vec![Value::Int(6)]).initialize(
+            &mut unpinned_target,
+            &class2,
+            &method2,
+            None,
+        )?;
+        assert!(ret.is_some());
+
+        assert!(
+            CallParameters::Stack(1)
+                .initialize(&mut unpinned_target, &class2, &method2, None)
+                .is_err()
+        );
+
+        let mut pinned_caller = make_state(4, 4);
+        pinned_caller.stack.push_int(7)?;
+        let ret = CallParameters::Stack(1).initialize(
+            &mut unpinned_target,
+            &class2,
+            &method2,
+            Some(&mut pinned_caller),
+        )?;
+        assert!(ret.is_some());
+
+        pinned_caller.stack.push_int(8)?;
+        let ret = CallParameters::Stack(1).initialize(
+            &mut pinned_target,
+            &class2,
+            &method2,
+            Some(&mut pinned_caller),
+        )?;
+        assert!(ret.is_none());
+
+        let mut unpinned_caller = make_state(4, 4);
+        let _ = unpinned_caller.unpin_for_sync(gc);
+        unpinned_caller.stack.push_int(9)?;
+        let ret = CallParameters::Stack(1).initialize(
+            &mut unpinned_target,
+            &class2,
+            &method2,
+            Some(&mut unpinned_caller),
+        )?;
+        assert!(ret.is_none());
+
+        // Frame::reset with invalidated caches and class change
+        let mut frame = Frame::new(&Arc::downgrade(&thread), &class1, &method1);
+        assert!(frame.freeze_final_fields());
+        frame.method_refs()?.invalidate();
+        frame.field_refs()?.invalidate();
+        frame.alloc_refs()?.invalidate();
+        frame.reset(&class1, &method1);
+        frame.method_refs()?.invalidate();
+        frame.field_refs()?.invalidate();
+        frame.alloc_refs()?.invalidate();
+        frame.reset_same_method();
+        frame.reset(&class2, &method2);
+        assert!(!frame.freeze_final_fields());
+
+        // Frame::rebind_thread unique vs shared Arc
+        let mut frame_arc = Arc::new(frame);
+        frame_arc.set_instruction_index(2);
+        Frame::rebind_thread(&mut frame_arc, &Arc::downgrade(&thread));
+        let snapshot = frame_arc.clone();
+        Frame::rebind_thread(&mut frame_arc, &Arc::downgrade(&thread));
+        assert!(!Arc::ptr_eq(&frame_arc, &snapshot));
+        assert_eq!(frame_arc.instruction_index_raw(), 2);
+
+        // Frame::thread() with dead Weak
+        let dead_frame = Frame::new(&Weak::new(), &class2, &method2);
+        assert!(dead_frame.thread().is_err());
+
+        // Frame::rewind_one_instruction and process_async Ldc2_w + unexpected op
+        let (class3, method3) = make_class_with_method(
+            "FrameTestC",
+            4,
+            4,
+            vec![Instruction::Nop, Instruction::Return],
+            false,
+        )?;
+        let frame3 = Frame::new(&Arc::downgrade(&thread), &class3, &method3);
+        frame3.set_instruction_index(1);
+        frame3.rewind_one_instruction();
+        assert_eq!(frame3.instruction_index_raw(), 0);
+
+        let mut cp = ConstantPool::default();
+        let this_c = cp.add_class("FrameLdc2")?;
+        let super_c = cp.add_class("java/lang/Object")?;
+        let long_idx = cp.add_long(123_456_789i64)?;
+        let n_idx = cp.add_utf8("m")?;
+        let d_idx = cp.add_utf8("()V")?;
+        let c_idx = cp.add_utf8("Code")?;
+        let cls_ldc = Class::from(
+            None,
+            ClassFile {
+                constant_pool: cp,
+                this_class: this_c,
+                super_class: super_c,
+                methods: vec![ristretto_classfile::Method {
+                    access_flags: MethodAccessFlags::PUBLIC,
+                    name_index: n_idx,
+                    descriptor_index: d_idx,
+                    attributes: vec![Attribute::Code {
+                        name_index: c_idx,
+                        max_stack: 4,
+                        max_locals: 2,
+                        code: vec![Instruction::Ldc2_w(long_idx), Instruction::Return],
+                        exception_table: Vec::new(),
+                        attributes: Vec::new(),
+                    }],
+                }],
+                ..Default::default()
+            },
+        )?;
+        let m_ldc = cls_ldc.try_get_method("m", "()V")?;
+        let f_ldc = Frame::new(&Arc::downgrade(&thread), &cls_ldc, &m_ldc);
+        let mut op_stack = OperandStack::with_max_size(4);
+        assert!(matches!(
+            f_ldc
+                .process_async(&mut op_stack, &Instruction::Ldc2_w(long_idx))
+                .await?,
+            ExecutionResult::Continue
+        ));
+        assert_eq!(op_stack.pop_long()?, 123_456_789i64);
+        assert!(
+            f_ldc
+                .process_async(&mut op_stack, &Instruction::Nop)
+                .await
+                .is_err()
+        );
+        let _ = Reference::from(vec![1i8]);
+        Ok(())
+    }
+}

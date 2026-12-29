@@ -2324,4 +2324,329 @@ mod poly_mh_tests {
         let _ = (BaseType::Int, FieldType::Base(BaseType::Int));
         Ok(())
     }
+
+    #[expect(
+        clippy::too_many_lines,
+        clippy::similar_names,
+        reason = "exercises try_resolve_poly_varhandle_fast exact/widened/mismatch/IndirectVarHandle and try_resolve_poly_mh_fast dynamicInvoker paths"
+    )]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn poly_varhandle_and_dynamic_invoker_mh_fast_paths() -> crate::Result<()> {
+        use crate::frame::PolymorphicSite;
+        use ristretto_classfile::{
+            ClassAccessFlags, ClassFile, ConstantPool, Field, FieldAccessFlags, JAVA_17,
+        };
+        use ristretto_classloader::Class;
+        use ristretto_types::CallSiteSignature;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+        let compiler = vm.compiler().expect("JIT compiler enabled");
+        let obj_cls = thread.class("java/lang/Object").await?;
+        let str_cls = thread.class("java/lang/String").await?;
+        let cs_cls = thread.class("java/lang/CharSequence").await?;
+        let int_cls = thread.class("int").await?;
+        let void_cls = thread.class("void").await?;
+
+        // Synthetic box with `public int iv;` and `public CharSequence cv;`
+        let box_cls = {
+            let mut cp = ConstantPool::default();
+            let this_cls = cp.add_class("PolyVhBox")?;
+            let super_cls = cp.add_class("java/lang/Object")?;
+            let f_iv = cp.add_utf8("iv")?;
+            let d_iv = cp.add_utf8("I")?;
+            let f_cv = cp.add_utf8("cv")?;
+            let d_cv = cp.add_utf8("Ljava/lang/CharSequence;")?;
+            let cls = Class::from(
+                None,
+                ClassFile {
+                    version: JAVA_17,
+                    constant_pool: cp,
+                    access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                    this_class: this_cls,
+                    super_class: super_cls,
+                    fields: vec![
+                        Field {
+                            access_flags: FieldAccessFlags::PUBLIC,
+                            name_index: f_iv,
+                            descriptor_index: d_iv,
+                            field_type: FieldType::Base(BaseType::Int),
+                            attributes: Vec::new(),
+                        },
+                        Field {
+                            access_flags: FieldAccessFlags::PUBLIC,
+                            name_index: f_cv,
+                            descriptor_index: d_cv,
+                            field_type: FieldType::Object(
+                                JavaStr::cow_from_str("java/lang/CharSequence").into_owned(),
+                            ),
+                            attributes: Vec::new(),
+                        },
+                    ],
+                    ..Default::default()
+                },
+            )?;
+            cls.set_parent(Some(obj_cls.clone()))?;
+            cls.finalize_field_layout()?;
+            thread.register_class(cls.clone()).await?;
+            cls
+        };
+
+        let lookup_cls = thread
+            .class("java/lang/invoke/MethodHandles$Lookup")
+            .await?;
+        let impl_lookup = lookup_cls.static_value("IMPL_LOOKUP")?;
+        let box_m = box_cls.to_object(&thread).await?;
+        let cs_m = cs_cls.to_object(&thread).await?;
+        let int_m = int_cls.to_object(&thread).await?;
+        let str_m = str_cls.to_object(&thread).await?;
+
+        let vh_cv = thread
+            .try_invoke(
+                lookup_cls.name(),
+                "findVarHandle(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;",
+                &[impl_lookup.clone(), box_m.clone(), "cv".to_object(&thread).await?, cs_m],
+            )
+            .await?;
+        let vh_cv_exact = thread
+            .try_invoke(
+                "java/lang/invoke/VarHandle",
+                "withInvokeExactBehavior()Ljava/lang/invoke/VarHandle;",
+                std::slice::from_ref(&vh_cv),
+            )
+            .await?;
+        let vh_iv = thread
+            .try_invoke(
+                lookup_cls.name(),
+                "findVarHandle(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;",
+                &[impl_lookup.clone(), box_m, "iv".to_object(&thread).await?, int_m.clone()],
+            )
+            .await?;
+        let id_int = thread
+            .try_invoke(
+                "java/lang/invoke/MethodHandles",
+                "identity(Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;",
+                std::slice::from_ref(&int_m),
+            )
+            .await?;
+        let indirect_vh = thread
+            .try_invoke(
+                "java/lang/invoke/MethodHandles",
+                "filterValue(Ljava/lang/invoke/VarHandle;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodHandle;)Ljava/lang/invoke/VarHandle;",
+                &[vh_iv.clone(), id_int.clone(), id_int],
+            )
+            .await?;
+
+        let empty_tbl = MhDispatchTable::default();
+        // 1. Exact/widened/void-discard/mismatched VarHandle calls!
+        let sig_widened_get = PolymorphicSite::Signature(Arc::new(CallSiteSignature {
+            parameter_types: vec![box_cls.clone()].into(),
+            return_type: obj_cls.clone(),
+        }));
+        assert!(
+            try_resolve_poly_varhandle_fast(
+                &vm,
+                &thread,
+                compiler,
+                &obj_cls,
+                "get",
+                "(LPolyVhBox;)Ljava/lang/Object;",
+                Some(&sig_widened_get),
+                std::slice::from_ref(&vh_cv),
+                &empty_tbl,
+            )
+            .await?
+            .is_some()
+        );
+        // Exact behavior rejects widened return type (`Object` vs `CharSequence`).
+        assert!(
+            try_resolve_poly_varhandle_fast(
+                &vm,
+                &thread,
+                compiler,
+                &obj_cls,
+                "get",
+                "(LPolyVhBox;)Ljava/lang/Object;",
+                Some(&sig_widened_get),
+                std::slice::from_ref(&vh_cv_exact),
+                &empty_tbl,
+            )
+            .await?
+            .is_none()
+        );
+        // Narrowing return (`String` for `CharSequence`) rejected; void discard accepted.
+        let sig_narrow_get = PolymorphicSite::Signature(Arc::new(CallSiteSignature {
+            parameter_types: vec![box_cls.clone()].into(),
+            return_type: str_cls.clone(),
+        }));
+        assert!(
+            try_resolve_poly_varhandle_fast(
+                &vm,
+                &thread,
+                compiler,
+                &obj_cls,
+                "get",
+                "(LPolyVhBox;)Ljava/lang/String;",
+                Some(&sig_narrow_get),
+                std::slice::from_ref(&vh_cv),
+                &empty_tbl,
+            )
+            .await?
+            .is_none()
+        );
+        let sig_void_get = PolymorphicSite::Signature(Arc::new(CallSiteSignature {
+            parameter_types: vec![box_cls.clone()].into(),
+            return_type: void_cls.clone(),
+        }));
+        let _ = try_resolve_poly_varhandle_fast(
+            &vm,
+            &thread,
+            compiler,
+            &obj_cls,
+            "get",
+            "(LPolyVhBox;)V",
+            Some(&sig_void_get),
+            std::slice::from_ref(&vh_cv),
+            &empty_tbl,
+        )
+        .await?;
+        // Widened param (`String` -> `CharSequence`) for `set` accepted; mismatched param rejected.
+        let sig_set_str = PolymorphicSite::Signature(Arc::new(CallSiteSignature {
+            parameter_types: vec![box_cls.clone(), str_cls.clone()].into(),
+            return_type: void_cls.clone(),
+        }));
+        assert!(
+            try_resolve_poly_varhandle_fast(
+                &vm,
+                &thread,
+                compiler,
+                &obj_cls,
+                "set",
+                "(LPolyVhBox;Ljava/lang/String;)V",
+                Some(&sig_set_str),
+                std::slice::from_ref(&vh_cv),
+                &empty_tbl,
+            )
+            .await?
+            .is_some()
+        );
+        // IndirectVarHandle, unknown mode, missing call_site, null receiver -> None.
+        assert!(
+            try_resolve_poly_varhandle_fast(
+                &vm,
+                &thread,
+                compiler,
+                &obj_cls,
+                "get",
+                "(LPolyVhBox;)I",
+                Some(&sig_widened_get),
+                std::slice::from_ref(&indirect_vh),
+                &empty_tbl,
+            )
+            .await?
+            .is_none()
+        );
+        assert!(
+            try_resolve_poly_varhandle_fast(
+                &vm,
+                &thread,
+                compiler,
+                &obj_cls,
+                "notAMode",
+                "()V",
+                None,
+                std::slice::from_ref(&vh_iv),
+                &empty_tbl,
+            )
+            .await?
+            .is_none()
+        );
+        assert!(
+            try_resolve_poly_varhandle_fast(
+                &vm,
+                &thread,
+                compiler,
+                &obj_cls,
+                "get",
+                "(LPolyVhBox;)I",
+                None,
+                std::slice::from_ref(&vh_iv),
+                &empty_tbl,
+            )
+            .await?
+            .is_none()
+        );
+
+        // 2. `try_resolve_poly_mh_fast` with `MutableCallSite.dynamicInvoker()` and
+        //    `VolatileCallSite.dynamicInvoker()` + `invokeExact` MethodType mismatch!
+        let mt_len = thread
+            .try_invoke(
+                "java/lang/invoke/MethodType",
+                "methodType(Ljava/lang/Class;)Ljava/lang/invoke/MethodType;",
+                std::slice::from_ref(&int_m),
+            )
+            .await?;
+        let len_mh = thread
+            .try_invoke(
+                lookup_cls.name(),
+                "findVirtual(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                &[impl_lookup, str_m, "length".to_object(&thread).await?, mt_len.clone()],
+            )
+            .await?;
+        let mcs = thread
+            .object(
+                "java/lang/invoke/MutableCallSite",
+                "Ljava/lang/invoke/MethodHandle;",
+                std::slice::from_ref(&len_mh),
+            )
+            .await?;
+        let mcs_dyn = thread
+            .try_invoke(
+                "java/lang/invoke/CallSite",
+                "dynamicInvoker()Ljava/lang/invoke/MethodHandle;",
+                std::slice::from_ref(&mcs),
+            )
+            .await?;
+        let mcs_dyn_mt = mcs_dyn.as_object_ref()?.value("type")?;
+        let res_dyn = try_resolve_poly_mh_fast(
+            &vm,
+            &thread,
+            gc,
+            compiler,
+            &obj_cls,
+            "invokeExact",
+            "(Ljava/lang/String;)I",
+            Some(&mcs_dyn_mt),
+            &[mcs_dyn.clone(), "abc".to_object(&thread).await?],
+            &empty_tbl,
+        )
+        .await?;
+        assert!(res_dyn.is_some());
+        // Wrong call-site MethodType -> None.
+        assert!(
+            try_resolve_poly_mh_fast(
+                &vm,
+                &thread,
+                gc,
+                compiler,
+                &obj_cls,
+                "invokeExact",
+                "(Ljava/lang/String;)I",
+                Some(&mt_len),
+                std::slice::from_ref(&mcs_dyn),
+                &empty_tbl,
+            )
+            .await?
+            .is_none()
+        );
+        // `decode_raw_args_and_ret_tag` edge cases (all primitive tags + array + malformed).
+        let _ = decode_raw_args_and_ret_tag(
+            gc,
+            b"(ZBSCIJFD[ILjava/lang/String;)D",
+            false,
+            &[1, 2, 3, 4, 5, 6, 7, 8, 0, 0],
+        );
+        assert!(decode_raw_args_and_ret_tag(gc, b"invalid", false, &[]).is_none());
+        Ok(())
+    }
 }

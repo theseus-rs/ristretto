@@ -221,3 +221,80 @@ pub(crate) unsafe extern "system" fn get_object_ref_type(
         )
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ConfigurationBuilder, VM};
+    use ristretto_types::JavaObject as _;
+
+    #[tokio::test]
+    async fn reference_jni_null_env_and_edge_cases() -> crate::Result<()> {
+        // SAFETY: Null `JNIEnv*` is safely rejected by `env_ref`.
+        unsafe {
+            assert_eq!(push_local_frame(null_mut(), 4), JNI_ERR);
+            assert!(pop_local_frame(null_mut(), null_mut()).is_null());
+            assert!(new_global_ref(null_mut(), null_mut()).is_null());
+            delete_global_ref(null_mut(), std::ptr::without_provenance_mut(0x10));
+            delete_local_ref(null_mut(), std::ptr::without_provenance_mut(0x10));
+            assert_eq!(
+                is_same_object(null_mut(), null_mut(), null_mut()),
+                JNI_FALSE
+            );
+            assert!(new_local_ref(null_mut(), null_mut()).is_null());
+            assert_eq!(ensure_local_capacity(null_mut(), 4), JNI_ERR);
+            assert!(new_weak_global_ref(null_mut(), null_mut()).is_null());
+            delete_weak_global_ref(null_mut(), std::ptr::without_provenance_mut(0x10));
+            assert_eq!(
+                get_object_ref_type(null_mut(), null_mut()),
+                JObjectRefType::Invalid
+            );
+        }
+
+        let vm = VM::new(ConfigurationBuilder::default().interpreted(true).build()?).await?;
+        let runtime = vm.jni_runtime().clone();
+        let thread = vm.primordial_thread().await?;
+        let s1 = "one".to_object(&*thread).await?;
+        let s2 = "two".to_object(&*thread).await?;
+        let guard = runtime.enter_native_call(thread);
+        let env_box = guard.env_box();
+        let env = guard.env_ptr();
+        let l1 = env_box.new_local_ref(&s1);
+        let l2 = env_box.new_local_ref(&s2);
+
+        // SAFETY: `env` and references are valid within this guard.
+        unsafe {
+            // Negative capacities throw IllegalArgumentException.
+            assert_eq!(push_local_frame(env, -1), JNI_ERR);
+            assert!(env_box.take_pending_exception().is_some());
+            assert_eq!(ensure_local_capacity(env, -1), JNI_ERR);
+            assert!(env_box.take_pending_exception().is_some());
+
+            // Null refs are safe no-ops / return null.
+            assert!(new_global_ref(env, null_mut()).is_null());
+            assert!(new_local_ref(env, null_mut()).is_null());
+            assert!(new_weak_global_ref(env, null_mut()).is_null());
+            delete_global_ref(env, null_mut());
+            delete_local_ref(env, null_mut());
+            delete_weak_global_ref(env, null_mut());
+
+            // `IsSameObject` across all Null / Strong / Weak combinations.
+            let w1 = new_weak_global_ref(env, l1);
+            let w2 = new_weak_global_ref(env, l2);
+            assert_eq!(is_same_object(env, null_mut(), null_mut()), JNI_TRUE);
+            assert_eq!(is_same_object(env, l1, null_mut()), JNI_FALSE);
+            assert_eq!(is_same_object(env, null_mut(), l1), JNI_FALSE);
+            assert_eq!(is_same_object(env, w1, null_mut()), JNI_FALSE);
+            assert_eq!(is_same_object(env, null_mut(), w1), JNI_FALSE);
+            assert_eq!(is_same_object(env, w1, l1), JNI_TRUE);
+            assert_eq!(is_same_object(env, l1, w1), JNI_TRUE);
+            assert_eq!(is_same_object(env, w1, w1), JNI_TRUE);
+            assert_eq!(is_same_object(env, w1, w2), JNI_FALSE);
+            delete_weak_global_ref(env, w1);
+            delete_weak_global_ref(env, w2);
+        }
+
+        drop(guard);
+        Ok(())
+    }
+}

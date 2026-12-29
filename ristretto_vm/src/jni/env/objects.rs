@@ -273,3 +273,78 @@ pub(crate) unsafe extern "system" fn is_instance_of(
         }
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ConfigurationBuilder, VM};
+    use std::ptr::null;
+
+    #[tokio::test]
+    async fn objects_null_env_and_error_branches() -> crate::Result<()> {
+        // SAFETY: Null `JNIEnv*` is safely rejected by `env_ref`.
+        unsafe {
+            assert!(alloc_object(null_mut(), null_mut()).is_null());
+            assert!(new_object(null_mut(), null_mut(), null_mut()).is_null());
+            assert!(new_object_a(null_mut(), null_mut(), null_mut(), null()).is_null());
+            assert!(get_object_class(null_mut(), null_mut()).is_null());
+            assert_eq!(
+                is_instance_of(null_mut(), null_mut(), null_mut()),
+                JNI_FALSE
+            );
+        }
+
+        let vm = VM::new(ConfigurationBuilder::default().interpreted(true).build()?).await?;
+        let runtime = vm.jni_runtime().clone();
+        let thread = vm.primordial_thread().await?;
+
+        let iface_cls = thread.class("java/lang/Runnable").await?;
+        let abs_cls = thread.class("java/lang/Number").await?;
+        let str_cls = thread.class("java/lang/String").await?;
+        let iface_obj = iface_cls.to_object(&*thread).await?;
+        let abs_obj = abs_cls.to_object(&*thread).await?;
+        let str_cls_obj = str_cls.to_object(&*thread).await?;
+        let len_method = str_cls
+            .method("length", "()I")
+            .ok_or_else(|| crate::Error::InternalError("missing String.length".to_string()))?;
+        let len_mid = runtime.ids.intern_method(Arc::clone(&str_cls), len_method);
+        let ctor_method = str_cls
+            .method(CONSTRUCTOR_NAME, "(Ljava/lang/String;)V")
+            .ok_or_else(|| crate::Error::InternalError("missing String.<init>".to_string()))?;
+        let ctor_mid = runtime.ids.intern_method(Arc::clone(&str_cls), ctor_method);
+
+        let guard = runtime.enter_native_call(thread);
+        let env_box = guard.env_box();
+        let env = guard.env_ptr();
+        let iface_ref = env_box.new_local_ref(&iface_obj);
+        let abs_ref = env_box.new_local_ref(&abs_obj);
+        let str_cls_ref = env_box.new_local_ref(&str_cls_obj);
+
+        // SAFETY: `env` and local refs are valid within this guard.
+        unsafe {
+            // AllocObject / NewObjectA on interface and abstract classes throw InstantiationException.
+            assert!(alloc_object(env, iface_ref).is_null());
+            assert!(env_box.take_pending_exception().is_some());
+            assert!(alloc_object(env, abs_ref).is_null());
+            assert!(env_box.take_pending_exception().is_some());
+            assert!(new_object_a(env, iface_ref, ctor_mid, null()).is_null());
+            assert!(env_box.take_pending_exception().is_some());
+            assert!(new_object_a(env, str_cls_ref, null_mut(), null()).is_null());
+            assert!(env_box.take_pending_exception().is_some());
+            // Non-constructor jmethodID throws NoSuchMethodError.
+            assert!(new_object_a(env, str_cls_ref, len_mid, null()).is_null());
+            assert!(env_box.take_pending_exception().is_some());
+            // Null JValue* for 1-arg constructor throws NPE.
+            assert!(new_object_a(env, str_cls_ref, ctor_mid, null()).is_null());
+            assert!(env_box.take_pending_exception().is_some());
+            // Null jobject for GetObjectClass returns null; IsInstanceOf(null, cls) == JNI_TRUE.
+            assert!(get_object_class(env, null_mut()).is_null());
+            assert_eq!(is_instance_of(env, null_mut(), str_cls_ref), JNI_TRUE);
+            assert_eq!(is_instance_of(env, str_cls_ref, null_mut()), JNI_FALSE);
+            assert!(env_box.take_pending_exception().is_some());
+        }
+
+        drop(guard);
+        Ok(())
+    }
+}

@@ -314,6 +314,21 @@ mod tests {
             assert_eq!(throw_new(env, npe_cls_ref, c"boom".as_ptr()), JNI_OK);
             assert_eq!(exception_check(env), JNI_TRUE);
             exception_clear(env);
+
+            // ThrowNew on interface / abstract class throws InstantiationException.
+            let run_cls = env_box.thread.class("java/lang/Runnable").await?;
+            let run_cls_obj = run_cls.to_object(&*env_box.thread).await?;
+            let run_cls_ref = env_box.new_local_ref(&run_cls_obj);
+            assert_eq!(throw_new(env, run_cls_ref, null()), JNI_ERR);
+            assert_eq!(exception_check(env), JNI_TRUE);
+            exception_clear(env);
+
+            // Throw on non-Throwable object sets IAE.
+            let str_obj = "not_a_throwable".to_object(&*env_box.thread).await?;
+            let str_ref = env_box.new_local_ref(&str_obj);
+            assert_eq!(throw(env, str_ref), JNI_ERR);
+            assert_eq!(exception_check(env), JNI_TRUE);
+            exception_clear(env);
         }
 
         drop(guard);

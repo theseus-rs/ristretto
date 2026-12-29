@@ -1066,4 +1066,200 @@ mod tests {
         })?;
         Ok(())
     }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises jit_fast_monitorenter_static unmaterialized/contended, non-LIFO thin-lock exits, and detach_inflate_all_hook"
+    )]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn jit_fast_monitor_static_contended_non_lifo_exit_and_detach_hook() -> crate::Result<()>
+    {
+        use ristretto_classfile::{ClassAccessFlags, ClassFile, ConstantPool, JAVA_8};
+        use ristretto_classloader::Class;
+        use ristretto_types::VM as _;
+
+        let (vm, thread_a) = crate::test::thread().await?;
+        let thread_b = vm.create_thread(vm.next_thread_id()?)?;
+        let gc = vm.garbage_collector();
+        let gc_ctx = thread_a.gc_context().expect("gc context");
+        let obj_class = thread_a.class("java/lang/Object").await?;
+
+        // Fresh class whose `java.lang.Class` mirror has NOT yet been materialized.
+        let unmat_class = {
+            let mut pool = ConstantPool::default();
+            let this_cls = pool.add_class("JitStaticMonUnmat")?;
+            let super_cls = pool.add_class("java/lang/Object")?;
+            let cls = Class::from(
+                None,
+                ClassFile {
+                    version: JAVA_8,
+                    constant_pool: pool,
+                    access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                    this_class: this_cls,
+                    super_class: super_cls,
+                    ..Default::default()
+                },
+            )?;
+            cls.set_parent(Some(obj_class.clone()))?;
+            cls.finalize_field_layout()?;
+            thread_a.register_class(cls.clone()).await?;
+            cls
+        };
+        let owner = std::sync::Arc::new(super::super::CompiledClassOwner {
+            class: unmat_class.clone(),
+            class_file: unmat_class.current_class_file(),
+            mh_thunk: None,
+        });
+        let owner_ptr = std::sync::Arc::as_ptr(&owner).cast::<u8>();
+
+        let val1 = Value::from_object(gc, Object::new(obj_class.clone())?);
+        let val2 = Value::from_object(gc, Object::new(obj_class.clone())?);
+        let val3 = Value::from_object(gc, Object::new(obj_class)?);
+        let (Value::Object(Some(obj1)), Value::Object(Some(obj2)), Value::Object(Some(obj3))) =
+            (&val1, &val2, &val3)
+        else {
+            panic!("expected objects");
+        };
+        let raw1 = obj1.header_ptr() as usize as i64;
+        let raw2 = obj2.header_ptr() as usize as i64;
+        let raw3 = obj3.header_ptr() as usize as i64;
+
+        let mut vm_ctx = FastVmContext {
+            gc,
+            gc_ctx,
+            vm: &vm,
+            thread: &thread_a,
+            entry_shadow_frame_top: std::ptr::null(),
+            pending_exception_root: None,
+            pending_host_error: None,
+            #[cfg(not(target_family = "wasm"))]
+            fast_jni_pin: None,
+        };
+        let mut jit_ctx = FastJitContext {
+            tlab_cursor: std::ptr::null_mut(),
+            tlab_limit: std::ptr::null_mut(),
+            tlab_span_start: std::ptr::null_mut(),
+            alloc_mark_word: 0,
+            local_alloc_objects: 0,
+            safepoint_flag: std::ptr::null(),
+            satb_active: std::ptr::null(),
+            card_table_bias: std::ptr::null_mut(),
+            arena_base: 0,
+            arena_len: 0,
+            shadow_frame_top: std::ptr::null(),
+            pending_exception: 0,
+            vm_ctx: (&raw mut vm_ctx).cast::<u8>(),
+            object_array_type_id: 0,
+            call_depth: 0,
+            vector_tids: std::ptr::from_ref(vm.vector_type_ids()),
+            thin_lock_obj: 0,
+            thin_lock_depth: 0,
+            thin_lock_prev_len: 0,
+            thin_lock_prev_objs: [0; FastJitContext::THIN_LOCK_PREV_SLOTS],
+            thin_lock_prev_depths: [0; FastJitContext::THIN_LOCK_PREV_SLOTS],
+            thin_lock_pad: 0,
+            jit_stack_ptr: std::ptr::null_mut(),
+            coop_budget: 0,
+            coop_yield_pending: 0,
+            bias_mark_pattern: 0,
+            class_mirrors: std::ptr::null(),
+            native_mem_occupancy: std::ptr::null(),
+            cached_jni_env: std::ptr::null_mut(),
+            gc_slot_state: std::ptr::null_mut(),
+            gc_slot_shadow_frame_top: std::ptr::null_mut(),
+            gc_slot_tlab_epoch: std::ptr::null(),
+            instance_meta: std::ptr::null(),
+            primary_displays: std::ptr::null(),
+        };
+        let ctx_ptr: *mut FastJitContext = &raw mut jit_ctx;
+
+        // 1. `jit_fast_monitorenter_static` slow path (mirror not materialized yet).
+        let mirror_raw = jit_fast_monitorenter_static(ctx_ptr, owner_ptr);
+        assert_ne!(mirror_raw, 0);
+        jit_fast_monitorexit(ctx_ptr, 0, mirror_raw);
+        assert_eq!(jit_ctx.pending_exception, 0);
+
+        // 2. `jit_fast_monitorenter_static` fast path (mirror materialized, uncontended).
+        let mirror_raw2 = jit_fast_monitorenter_static(ctx_ptr, owner_ptr);
+        assert_eq!(mirror_raw2, mirror_raw);
+        jit_fast_monitorexit(ctx_ptr, 0, mirror_raw2);
+
+        // 3. `jit_fast_monitorenter_static` contended path: thread_b holds class mirror,
+        //    releases it shortly after so thread_a blocks and succeeds.
+        let Value::Object(Some(mirror_obj)) = unmat_class.object()?.expect("mirror") else {
+            panic!("expected mirror");
+        };
+        assert!(thread_b.try_enter_monitor(&mirror_obj)?);
+        let tb = thread_b.clone();
+        let m_clone = mirror_obj.clone();
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            let _ = tb.exit_monitor(&m_clone);
+        });
+        let mirror_raw3 = jit_fast_monitorenter_static(ctx_ptr, owner_ptr);
+        assert_eq!(mirror_raw3, mirror_raw);
+        jit_fast_monitorexit(ctx_ptr, 0, mirror_raw3);
+        let _ = releaser.await;
+
+        // 4. Nested thin locks: LIFO pop (`prev_len > 0`) AND Non-LIFO outer unlock (`depth > 1`
+        //    and `depth == 1` shift-down) + null monitorexit NPE!
+        jit_fast_monitorexit(ctx_ptr, 0, 0);
+        assert_ne!(jit_ctx.pending_exception, 0);
+        jit_ctx.pending_exception = 0;
+        vm_ctx.pending_exception_root = None;
+
+        // Simulate 3 nested thin locks: obj1 (depth 2) -> obj2 (depth 1) -> obj3 (depth 1).
+        // SAFETY: obj1, obj2, obj3 are rooted `GcObject`s.
+        unsafe {
+            assert!(try_acquire_thin_or_biased(
+                &mut jit_ctx,
+                obj1.header_ptr(),
+                raw1 as u64,
+                0
+            ));
+            jit_ctx.thin_lock_obj = 0;
+            jit_ctx.thin_lock_depth = 0;
+            assert!(try_acquire_thin_or_biased(
+                &mut jit_ctx,
+                obj2.header_ptr(),
+                raw2 as u64,
+                0
+            ));
+            jit_ctx.thin_lock_obj = 0;
+            jit_ctx.thin_lock_depth = 0;
+            assert!(try_acquire_thin_or_biased(
+                &mut jit_ctx,
+                obj3.header_ptr(),
+                raw3 as u64,
+                0
+            ));
+        }
+        jit_ctx.thin_lock_prev_objs[0] = raw1 as u64;
+        jit_ctx.thin_lock_prev_depths[0] = 2;
+        jit_ctx.thin_lock_prev_objs[1] = raw2 as u64;
+        jit_ctx.thin_lock_prev_depths[1] = 1;
+        jit_ctx.thin_lock_prev_len = 2;
+        jit_ctx.thin_lock_obj = raw3 as u64;
+        jit_ctx.thin_lock_depth = 1;
+
+        // Non-LIFO decrement depth of obj1 (2 -> 1).
+        jit_fast_monitorexit(ctx_ptr, 0, raw1);
+        assert_eq!(jit_ctx.thin_lock_prev_depths[0], 1);
+        // Non-LIFO full release of obj1 (shifts obj2 down to index 0).
+        jit_fast_monitorexit(ctx_ptr, 0, raw1);
+        assert_eq!(jit_ctx.thin_lock_prev_len, 1);
+        assert_eq!(jit_ctx.thin_lock_prev_objs[0], raw2 as u64);
+        // LIFO release of top obj3 (pops obj2 into thin_lock_obj!).
+        jit_fast_monitorexit(ctx_ptr, 0, raw3);
+        assert_eq!(jit_ctx.thin_lock_obj, raw2 as u64);
+        assert_eq!(jit_ctx.thin_lock_prev_len, 0);
+
+        // 5. `detach_inflate_all_hook` inflates active thin lock obj2, then exit cleans it up.
+        detach_inflate_all_hook(ctx_ptr.cast::<()>());
+        assert_eq!(jit_ctx.thin_lock_obj, 0);
+        jit_fast_monitorexit(ctx_ptr, 0, raw2);
+        assert_eq!(jit_ctx.pending_exception, 0);
+        drop(owner);
+        Ok(())
+    }
 }

@@ -520,6 +520,16 @@ mod tests {
         let unsafe_array = thread.class("[Ljdk/internal/misc/Unsafe;").await?;
         assert!(check_reflection_access(&frame, &unsafe_array).is_err());
         check_reflection_access(&frame, frame.class())?;
+
+        // Exercise check_class_access_by_name and check_reflection_access_by_name across modules
+        check_class_access_by_name(&frame, "java/lang/String", Some("java.base"))?;
+        assert!(
+            check_class_access_by_name(&frame, "jdk/internal/misc/Unsafe", Some("java.base"))
+                .is_err()
+        );
+        assert!(
+            check_reflection_access_by_name(&frame, "java/lang/Object", Some("java.base")).is_err()
+        );
         Ok(())
     }
 }

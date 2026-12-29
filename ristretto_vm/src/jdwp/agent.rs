@@ -411,3 +411,322 @@ fn handle_jvmti_event(
         let _ = outbound_tx.send(to_send);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ConfigurationBuilder;
+    use crate::jdwp::protocol::{FLAGS_NONE, JDWP_HANDSHAKE, PacketWriter, event_kind};
+    use ristretto_classloader::Value;
+    use ristretto_types::JdwpTransport;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises server/client JDWP agent lifecycle and JVMTI event forwarding"
+    )]
+    #[tokio::test]
+    async fn agent_start_server_client_and_handle_jvmti_events() -> Result<()> {
+        assert!(is_invoke_command(&CommandPacket {
+            id: 1,
+            flags: FLAGS_NONE,
+            command_set: command_set::CLASS_TYPE,
+            command: 3,
+            data: Vec::new(),
+        }));
+        assert!(is_invoke_command(&CommandPacket {
+            id: 1,
+            flags: FLAGS_NONE,
+            command_set: command_set::OBJECT_REFERENCE,
+            command: 6,
+            data: Vec::new(),
+        }));
+        assert!(!is_invoke_command(&CommandPacket {
+            id: 1,
+            flags: FLAGS_NONE,
+            command_set: command_set::VIRTUAL_MACHINE,
+            command: 1,
+            data: Vec::new(),
+        }));
+
+        // Start agent in server=y, suspend=n mode and talk JDWP over TCP.
+        let vm = VM::new(ConfigurationBuilder::default().interpreted(true).build()?).await?;
+        let thread = vm.primordial_thread().await?;
+        start_agent(
+            Arc::clone(&vm),
+            JdwpOptions {
+                transport: JdwpTransport::Socket,
+                address: Some("127.0.0.1:0".to_owned()),
+                server: true,
+                suspend: false,
+                quiet: true,
+                timeout: Some(2000),
+                include_virtual_threads: true,
+                ..JdwpOptions::default()
+            },
+        )
+        .await?;
+        let addr = vm
+            .jvmti_manager()
+            .jdwp_address()
+            .ok_or_else(|| crate::Error::InternalError("missing jdwp address".to_owned()))?;
+
+        let mut stream = TcpStream::connect(addr)
+            .await
+            .map_err(|e| crate::Error::InternalError(e.to_string()))?;
+        stream
+            .write_all(JDWP_HANDSHAKE)
+            .await
+            .map_err(|e| crate::Error::InternalError(e.to_string()))?;
+        let mut hs = [0u8; 14];
+        stream
+            .read_exact(&mut hs)
+            .await
+            .map_err(|e| crate::Error::InternalError(e.to_string()))?;
+        assert_eq!(&hs, JDWP_HANDSHAKE);
+
+        // Read unsolicited VM_START packet.
+        let mut len_buf = [0u8; 4];
+        stream
+            .read_exact(&mut len_buf)
+            .await
+            .map_err(|e| crate::Error::InternalError(e.to_string()))?;
+        let vm_start_len = usize::try_from(u32::from_be_bytes(len_buf)).unwrap_or(11);
+        let mut rest = vec![0u8; vm_start_len.saturating_sub(4)];
+        stream
+            .read_exact(&mut rest)
+            .await
+            .map_err(|e| crate::Error::InternalError(e.to_string()))?;
+
+        // Send a malformed command (reply flag set -> ignored), a Version command, an invoke command
+        // (hits async invoke_tasks branch), and Dispose!
+        let malformed_reply = [0, 0, 0, 11, 0, 0, 0, 1, 0x80, 0, 0];
+        stream
+            .write_all(&malformed_reply)
+            .await
+            .map_err(|e| crate::Error::InternalError(e.to_string()))?;
+
+        let version_cmd = CommandPacket {
+            id: 2,
+            flags: FLAGS_NONE,
+            command_set: command_set::VIRTUAL_MACHINE,
+            command: 1,
+            data: Vec::new(),
+        };
+        stream
+            .write_all(&version_cmd.encode())
+            .await
+            .map_err(|e| crate::Error::InternalError(e.to_string()))?;
+        stream
+            .read_exact(&mut len_buf)
+            .await
+            .map_err(|e| crate::Error::InternalError(e.to_string()))?;
+        let ver_len = usize::try_from(u32::from_be_bytes(len_buf)).unwrap_or(11);
+        let mut ver_body = vec![0u8; ver_len.saturating_sub(4)];
+        stream
+            .read_exact(&mut ver_body)
+            .await
+            .map_err(|e| crate::Error::InternalError(e.to_string()))?;
+
+        let invoke_cmd = CommandPacket {
+            id: 3,
+            flags: FLAGS_NONE,
+            command_set: command_set::CLASS_TYPE,
+            command: 3,
+            data: PacketWriter::new().into_bytes(),
+        };
+        stream
+            .write_all(&invoke_cmd.encode())
+            .await
+            .map_err(|e| crate::Error::InternalError(e.to_string()))?;
+        stream
+            .read_exact(&mut len_buf)
+            .await
+            .map_err(|e| crate::Error::InternalError(e.to_string()))?;
+        let inv_len = usize::try_from(u32::from_be_bytes(len_buf)).unwrap_or(11);
+        let mut inv_body = vec![0u8; inv_len.saturating_sub(4)];
+        stream
+            .read_exact(&mut inv_body)
+            .await
+            .map_err(|e| crate::Error::InternalError(e.to_string()))?;
+
+        let dispose_cmd = CommandPacket {
+            id: 4,
+            flags: FLAGS_NONE,
+            command_set: command_set::VIRTUAL_MACHINE,
+            command: 6,
+            data: Vec::new(),
+        };
+        stream
+            .write_all(&dispose_cmd.encode())
+            .await
+            .map_err(|e| crate::Error::InternalError(e.to_string()))?;
+        stream
+            .read_exact(&mut len_buf)
+            .await
+            .map_err(|e| crate::Error::InternalError(e.to_string()))?;
+        let disp_len = usize::try_from(u32::from_be_bytes(len_buf)).unwrap_or(11);
+        let mut disp_body = vec![0u8; disp_len.saturating_sub(4)];
+        stream
+            .read_exact(&mut disp_body)
+            .await
+            .map_err(|e| crate::Error::InternalError(e.to_string()))?;
+        drop(stream);
+
+        // Exercise `handle_jvmti_event` directly for ThreadStart, ThreadEnd, VirtualThreadStart/End,
+        // Breakpoint (EVENT_THREAD & ALL suspend policies), and VmDeath.
+        let jvmti = vm.jvmti_manager().clone();
+        let ids = Arc::new(IdRegistry::new());
+        let events = Arc::new(EventManager::new());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let death_flag = Arc::new(AtomicBool::new(false));
+        let death_notify = Arc::new(Notify::new());
+        let vm_weak = Arc::downgrade(&vm);
+        let thread_obj = thread.java_object().await;
+
+        let _ = events.insert_request(
+            event_kind::THREAD_START,
+            suspend_policy::NONE,
+            vec![],
+            None,
+            None,
+            None,
+        );
+        let _ = events.insert_request(
+            event_kind::THREAD_DEATH,
+            suspend_policy::EVENT_THREAD,
+            vec![],
+            None,
+            None,
+            None,
+        );
+        let _ = events.insert_request(
+            event_kind::BREAKPOINT,
+            suspend_policy::ALL,
+            vec![],
+            None,
+            None,
+            None,
+        );
+
+        handle_jvmti_event(
+            &JvmtiEventData::ThreadStart {
+                thread_id: 1,
+                thread_object: thread_obj.clone(),
+            },
+            &vm_weak,
+            &jvmti,
+            &ids,
+            &events,
+            &tx,
+            &death_flag,
+            &death_notify,
+        );
+        handle_jvmti_event(
+            &JvmtiEventData::ThreadEnd {
+                thread_id: 1,
+                thread_object: Value::Object(None),
+            },
+            &vm_weak,
+            &jvmti,
+            &ids,
+            &events,
+            &tx,
+            &death_flag,
+            &death_notify,
+        );
+        handle_jvmti_event(
+            &JvmtiEventData::VirtualThreadStart {
+                carrier_thread_id: 1,
+                virtual_thread: thread_obj.clone(),
+            },
+            &vm_weak,
+            &jvmti,
+            &ids,
+            &events,
+            &tx,
+            &death_flag,
+            &death_notify,
+        );
+        handle_jvmti_event(
+            &JvmtiEventData::VirtualThreadEnd {
+                carrier_thread_id: 1,
+                virtual_thread: thread_obj,
+            },
+            &vm_weak,
+            &jvmti,
+            &ids,
+            &events,
+            &tx,
+            &death_flag,
+            &death_notify,
+        );
+        let obj_cls = thread.class("java/lang/Object").await?;
+        let obj_m = obj_cls.try_get_method("<init>", "()V")?;
+        handle_jvmti_event(
+            &JvmtiEventData::Breakpoint {
+                thread_id: 1,
+                location: crate::jvmti::JvmtiLocation {
+                    class: obj_cls,
+                    method: obj_m,
+                    bci: 0,
+                },
+            },
+            &vm_weak,
+            &jvmti,
+            &ids,
+            &events,
+            &tx,
+            &death_flag,
+            &death_notify,
+        );
+        handle_jvmti_event(
+            &JvmtiEventData::VmDeath,
+            &vm_weak,
+            &jvmti,
+            &ids,
+            &events,
+            &tx,
+            &death_flag,
+            &death_notify,
+        );
+        assert!(death_flag.load(Ordering::Acquire));
+        assert!(rx.try_recv().is_ok());
+
+        // Exercise `start_agent` in `server=n` client mode.
+        let vm2 = VM::new(ConfigurationBuilder::default().interpreted(true).build()?).await?;
+        let _ = vm2.primordial_thread().await?;
+        let dbg_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| crate::Error::InternalError(e.to_string()))?;
+        let dbg_addr = dbg_listener
+            .local_addr()
+            .map_err(|e| crate::Error::InternalError(e.to_string()))?;
+        let dbg_task = tokio::spawn(async move {
+            let (mut s, _) = dbg_listener.accept().await?;
+            s.write_all(JDWP_HANDSHAKE).await?;
+            let mut ack = [0u8; 14];
+            s.read_exact(&mut ack).await?;
+            Ok::<(), std::io::Error>(())
+        });
+        start_agent(
+            Arc::clone(&vm2),
+            JdwpOptions {
+                transport: JdwpTransport::Socket,
+                address: Some(dbg_addr.to_string()),
+                server: false,
+                suspend: true,
+                quiet: true,
+                timeout: Some(2000),
+                include_virtual_threads: false,
+                ..JdwpOptions::default()
+            },
+        )
+        .await?;
+        let _ = dbg_task.await;
+        vm2.jvmti_manager().shutdown();
+        vm.jvmti_manager().shutdown();
+        Ok(())
+    }
+}

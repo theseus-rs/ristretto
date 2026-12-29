@@ -900,3 +900,336 @@ fn resolve_exact_type_id_in_mh_thunk_rejects_non_bootstrap_and_cross_loader_clas
     );
     Ok(())
 }
+
+#[cfg(not(target_family = "wasm"))]
+#[expect(
+    clippy::too_many_lines,
+    reason = "covers VmInlineProvider array store, type check, and direct virtual call checks"
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vm_inline_provider_array_store_type_check_and_direct_virtual_coverage() -> crate::Result<()>
+{
+    use ristretto_jit::fast::InlineProvider;
+
+    let (vm, thread) = crate::test::thread().await?;
+    let gc = vm.garbage_collector();
+    let obj_cls = thread.class("java/lang/Object").await?;
+    let str_cls = thread.class("java/lang/String").await?;
+    let num_cls = thread.class("java/lang/Number").await?;
+    let int_cls = thread.class("java/lang/Integer").await?;
+    let cs_cls = thread.class("java/lang/CharSequence").await?;
+    let obj_arr = thread.class("[Ljava/lang/Object;").await?;
+    let str_arr = thread.class("[Ljava/lang/String;").await?;
+    let cs_arr = thread.class("[Ljava/lang/CharSequence;").await?;
+    let clone_arr = thread.class("[Ljava/lang/Cloneable;").await?;
+    let int_arr = thread.class("[I").await?;
+    let int_2d = thread.class("[[I").await?;
+
+    // Build a caller class with CP entries pointing to Object, String, Number, CharSequence, [I, String.length()
+    let mut cp = ConstantPool::default();
+    let caller_this = cp.add_class("InlinerProbe")?;
+    let caller_super = cp.add_class("java/lang/Object")?;
+    let cp_obj = cp.add_class("java/lang/Object")?;
+    let cp_str = cp.add_class("java/lang/String")?;
+    let cp_num = cp.add_class("java/lang/Number")?;
+    let cp_cs = cp.add_class("java/lang/CharSequence")?;
+    let cp_int_arr = cp.add_class("[I")?;
+    let cp_str_len = cp.add_method_ref(cp_str, "length", "()I")?;
+    let _cp_obj_init = cp.add_method_ref(cp_obj, "<init>", "()V")?;
+    let caller = Class::from(
+        None,
+        ClassFile {
+            version: ristretto_classfile::JAVA_21,
+            access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+            constant_pool: cp,
+            this_class: caller_this,
+            super_class: caller_super,
+            ..Default::default()
+        },
+    )?;
+    caller.set_parent(Some(obj_cls.clone()))?;
+    caller.finalize_field_layout()?;
+
+    let mut by_ptr = ahash::AHashMap::default();
+    let mut by_name = ahash::AHashMap::default();
+    for cls in [
+        &caller, &obj_cls, &str_cls, &num_cls, &int_cls, &cs_cls, &obj_arr, &str_arr, &cs_arr,
+        &clone_arr, &int_arr, &int_2d,
+    ] {
+        register_inline_class(cls, &mut by_ptr, &mut by_name);
+    }
+    let caller_ptr = by_name
+        .get("InlinerProbe")
+        .map_or(0, |o| Arc::as_ptr(o) as usize);
+
+    // Also add an MH thunk owner with classes_by_cp pointing to Object, String, Number, CharSequence
+    let mut classes_by_cp = ahash::AHashMap::default();
+    classes_by_cp.insert(1u16, obj_cls.clone());
+    classes_by_cp.insert(2u16, str_cls.clone());
+    classes_by_cp.insert(3u16, num_cls.clone());
+    classes_by_cp.insert(4u16, cs_cls.clone());
+    let thunk_owner = Arc::new(crate::fast_jit::CompiledClassOwner {
+        class: caller.clone(),
+        class_file: caller.current_class_file(),
+        mh_thunk: Some(Arc::new(crate::fast_jit::mh_compile::MhThunkContext {
+            const_objects: ahash::AHashMap::default(),
+            classes_by_cp,
+            methods_by_cp: ahash::AHashMap::default(),
+            fields_by_cp: ahash::AHashMap::default(),
+            referenced_classes: Vec::new(),
+            has_unloadable_refs: false,
+        })),
+    });
+    let thunk_ptr = Arc::as_ptr(&thunk_owner) as usize;
+    by_ptr.insert(thunk_ptr, thunk_owner);
+
+    let obj_arr_tid = obj_arr.gc_type_id(gc)?;
+    let str_arr_tid = str_arr.gc_type_id(gc)?;
+    let cs_arr_tid = cs_arr.gc_type_id(gc)?;
+    let clone_arr_tid = clone_arr.gc_type_id(gc)?;
+    let int_arr_tid = int_arr.gc_type_id(gc)?;
+    let int_2d_tid = int_2d.gc_type_id(gc)?;
+    let str_tid = str_cls.gc_type_id(gc)?;
+    let int_tid = int_cls.gc_type_id(gc)?;
+
+    let provider = VmInlineProvider {
+        ctx: InlineContext::from_vm(&vm),
+        allow_inlining: true,
+        is_tier2: true,
+        wide_inline_budget: true,
+        is_mega_specialized: false,
+        mega_profile_threshold: None,
+        root_class: caller.clone(),
+        root_method_key: 1,
+        root_compile_id: 1,
+        root_is_clinit_ptr: None,
+        by_ptr,
+        by_name,
+        methods_by_ptr: ahash::AHashMap::default(),
+        indy_sites: ahash::AHashMap::default(),
+        speculative_by_site: ahash::AHashMap::default(),
+        megamorphic_sites: ahash::AHashSet::default(),
+        partial_megamorphic_sites: ahash::AHashSet::default(),
+        stabilized_loop_callees: ahash::AHashSet::default(),
+        has_bundled_mega_callee: false,
+        object_array_type_id: obj_arr_tid,
+    };
+
+    // 1. is_array_store_compatible across all branches
+    assert!(!provider.is_array_store_compatible(0, str_tid));
+    assert!(provider.is_array_store_compatible(obj_arr_tid, str_tid));
+    assert!(!provider.is_array_store_compatible(str_tid, str_tid)); // non-array
+    assert!(provider.is_array_store_compatible(str_arr_tid, str_tid));
+    assert!(!provider.is_array_store_compatible(str_arr_tid, int_tid));
+    assert!(provider.is_array_store_compatible(cs_arr_tid, str_tid));
+    assert!(provider.is_array_store_compatible(clone_arr_tid, str_arr_tid));
+    assert!(!provider.is_array_store_compatible(str_arr_tid, str_arr_tid));
+    let obj_2d = thread.class("[[Ljava/lang/Object;").await?;
+    let obj_2d_tid = obj_2d.gc_type_id(gc)?;
+    assert!(provider.is_array_store_compatible(obj_2d_tid, obj_arr_tid));
+    assert!(!provider.is_array_store_compatible(obj_2d_tid, str_tid));
+    let _ = (int_arr_tid, int_2d_tid);
+
+    // 2. resolve_type_check_target for normal caller and MH thunk caller
+    assert!(
+        provider
+            .resolve_type_check_target(caller_ptr, cp_obj)
+            .is_some_and(|r| r.is_any_object)
+    );
+    assert!(
+        provider
+            .resolve_type_check_target(caller_ptr, cp_str)
+            .is_some_and(|r| r.is_exact_iff)
+    );
+    assert!(
+        provider
+            .resolve_type_check_target(caller_ptr, cp_num)
+            .is_some_and(|r| !r.is_exact_iff)
+    );
+    assert!(
+        provider
+            .resolve_type_check_target(caller_ptr, cp_cs)
+            .is_none()
+    );
+    assert!(
+        provider
+            .resolve_type_check_target(caller_ptr, cp_int_arr)
+            .is_none()
+    );
+    assert!(
+        provider
+            .resolve_type_check_target(thunk_ptr, 1)
+            .is_some_and(|r| r.is_any_object)
+    );
+    assert!(
+        provider
+            .resolve_type_check_target(thunk_ptr, 2)
+            .is_some_and(|r| r.is_exact_iff)
+    );
+    assert!(provider.resolve_type_check_target(thunk_ptr, 3).is_some());
+    assert!(provider.resolve_type_check_target(thunk_ptr, 4).is_none());
+
+    // 3. is_class_resolved_non_interface, is_direct_virtual_call, is_object_init_noop, resolve_anewarray_type_id
+    assert!(provider.is_class_resolved_non_interface(caller_ptr, cp_obj));
+    assert!(provider.is_class_resolved_non_interface(caller_ptr, cp_str));
+    assert!(!provider.is_class_resolved_non_interface(caller_ptr, cp_cs));
+    assert!(!provider.is_class_resolved_non_interface(caller_ptr, 999));
+    assert!(!provider.is_class_resolved_non_interface(0xDEAD, cp_str));
+    assert!(provider.is_direct_virtual_call(
+        caller_ptr,
+        ristretto_jit::fast::FAST_INVOKE_VIRTUAL,
+        cp_str_len
+    ));
+    let _ = provider.is_object_init_noop(caller_ptr);
+    let _ = provider.resolve_anewarray_type_id(caller_ptr, cp_obj);
+    let _ = provider.resolve_anewarray_type_id(caller_ptr, cp_str);
+    let _ = provider.resolve_anewarray_type_id(caller_ptr, cp_int_arr);
+    assert_eq!(
+        provider.resolve_final_array_component_type_id(str_arr_tid),
+        Some(str_tid)
+    );
+    assert!(
+        provider
+            .resolve_final_array_component_type_id(cs_arr_tid)
+            .is_none()
+    );
+    assert!(provider.resolve_final_array_component_type_id(0).is_none());
+
+    // 4. `with_bundled_callee` via `methods_by_ptr`, via `owner.class.methods()` fallback,
+    //    unknown class_ptr, and unknown method_ptr!
+    let string_owner_ptr = provider
+        .by_name
+        .get("java/lang/String")
+        .map_or(0, |o| Arc::as_ptr(o) as usize);
+    let len_method = str_cls.try_get_method("length", "()I")?;
+    let len_mptr = Arc::as_ptr(&len_method) as usize;
+    let mut invocations = 0usize;
+    assert!(
+        provider.with_bundled_callee(string_owner_ptr, len_mptr, &mut |_cf, m| {
+            assert_eq!(m.access_flags, *len_method.access_flags());
+            invocations += 1;
+        })
+    );
+    assert_eq!(invocations, 1);
+    assert!(
+        !provider.with_bundled_callee(0xDEAD, len_mptr, &mut |_, _| {
+            invocations += 1;
+        })
+    );
+    assert!(
+        !provider.with_bundled_callee(string_owner_ptr, 0xDEAD, &mut |_, _| {
+            invocations += 1;
+        })
+    );
+
+    // 5. `is_direct_virtual_call` with MH thunk `methods_by_cp` (final class, final method,
+    //    static/interface rejection, CHA single target, and `can_redefine_classes = true`).
+    let mut methods_by_cp = ahash::AHashMap::default();
+    let cs_len = cs_cls.try_get_method("length", "()I")?;
+    let val_of = str_cls.try_get_method("valueOf", "(I)Ljava/lang/String;")?;
+    let list_cls = thread.class("java/util/ArrayList").await?;
+    let list_size = list_cls.try_get_method("size", "()I")?;
+    let obj_get_cls = obj_cls.try_get_method("getClass", "()Ljava/lang/Class;")?;
+    methods_by_cp.insert(
+        10u16,
+        (str_cls.clone(), str_cls.clone(), len_method.clone()),
+    );
+    methods_by_cp.insert(11u16, (obj_cls.clone(), obj_cls.clone(), obj_get_cls));
+    methods_by_cp.insert(12u16, (cs_cls.clone(), cs_cls.clone(), cs_len));
+    methods_by_cp.insert(13u16, (str_cls.clone(), str_cls.clone(), val_of));
+    methods_by_cp.insert(14u16, (list_cls.clone(), list_cls, list_size));
+    let mut methods_by_ptr = ahash::AHashMap::default();
+    methods_by_ptr.insert(len_mptr, len_method);
+
+    let thunk_owner2 = Arc::new(crate::fast_jit::CompiledClassOwner {
+        class: caller.clone(),
+        class_file: caller.current_class_file(),
+        mh_thunk: Some(Arc::new(crate::fast_jit::mh_compile::MhThunkContext {
+            const_objects: ahash::AHashMap::default(),
+            classes_by_cp: ahash::AHashMap::default(),
+            methods_by_cp,
+            fields_by_cp: ahash::AHashMap::default(),
+            referenced_classes: Vec::new(),
+            has_unloadable_refs: false,
+        })),
+    });
+    let thunk_ptr2 = Arc::as_ptr(&thunk_owner2) as usize;
+    let mut by_ptr2 = ahash::AHashMap::default();
+    let mut by_name2 = ahash::AHashMap::default();
+    register_inline_class(&str_cls, &mut by_ptr2, &mut by_name2);
+    by_ptr2.insert(thunk_ptr2, thunk_owner2);
+    let str_ptr2 = by_name2
+        .get("java/lang/String")
+        .map_or(0, |o| Arc::as_ptr(o) as usize);
+    let mut provider2 = VmInlineProvider {
+        ctx: InlineContext::from_vm(&vm),
+        allow_inlining: true,
+        is_tier2: true,
+        wide_inline_budget: true,
+        is_mega_specialized: false,
+        mega_profile_threshold: None,
+        root_class: caller.clone(),
+        root_method_key: 2,
+        root_compile_id: 2,
+        root_is_clinit_ptr: None,
+        by_ptr: by_ptr2,
+        by_name: by_name2,
+        methods_by_ptr,
+        indy_sites: ahash::AHashMap::default(),
+        speculative_by_site: ahash::AHashMap::default(),
+        megamorphic_sites: ahash::AHashSet::default(),
+        partial_megamorphic_sites: ahash::AHashSet::default(),
+        stabilized_loop_callees: ahash::AHashSet::default(),
+        has_bundled_mega_callee: false,
+        object_array_type_id: obj_arr_tid,
+    };
+    // Hit via `methods_by_ptr` fast path in `with_bundled_callee`.
+    assert!(
+        provider2.with_bundled_callee(str_ptr2, len_mptr, &mut |_, _| {
+            invocations += 1;
+        })
+    );
+    assert_eq!(invocations, 2);
+
+    // Non-virtual kind -> false; unknown caller -> false.
+    assert!(!provider2.is_direct_virtual_call(
+        thunk_ptr2,
+        ristretto_jit::fast::FAST_INVOKE_STATIC,
+        10
+    ));
+    assert!(!provider2.is_direct_virtual_call(
+        0xDEAD,
+        ristretto_jit::fast::FAST_INVOKE_VIRTUAL,
+        10
+    ));
+    // Final class method -> true; final method on non-final class -> true; interface/static -> false.
+    assert!(provider2.is_direct_virtual_call(
+        thunk_ptr2,
+        ristretto_jit::fast::FAST_INVOKE_VIRTUAL,
+        10
+    ));
+    assert!(provider2.is_direct_virtual_call(
+        thunk_ptr2,
+        ristretto_jit::fast::FAST_INVOKE_VIRTUAL,
+        11
+    ));
+    assert!(!provider2.is_direct_virtual_call(
+        thunk_ptr2,
+        ristretto_jit::fast::FAST_INVOKE_VIRTUAL,
+        12
+    ));
+    assert!(!provider2.is_direct_virtual_call(
+        thunk_ptr2,
+        ristretto_jit::fast::FAST_INVOKE_VIRTUAL,
+        13
+    ));
+    let _ =
+        provider2.is_direct_virtual_call(thunk_ptr2, ristretto_jit::fast::FAST_INVOKE_VIRTUAL, 14);
+    provider2.ctx.can_redefine_classes = true;
+    assert!(!provider2.is_direct_virtual_call(
+        thunk_ptr2,
+        ristretto_jit::fast::FAST_INVOKE_VIRTUAL,
+        14
+    ));
+    Ok(())
+}

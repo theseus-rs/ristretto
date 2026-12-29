@@ -2553,4 +2553,110 @@ mod tests {
         assert_eq!(runtime.jvmti_envs.lock().envs, Vec::<usize>::new());
         Ok(())
     }
+
+    #[tokio::test]
+    async fn jni_state_debug_impls_scopes_and_native_cache_eviction() -> Result<()> {
+        let vm = VM::new(ConfigurationBuilder::default().build()?).await?;
+        let runtime = vm.jni_runtime().clone();
+        let thread = vm.primordial_thread().await?;
+        let gc = vm.garbage_collector();
+        let obj_cls = thread.class("java/lang/Object").await?;
+        let gc_obj = GcObject::try_new_instance_async(gc, &obj_cls).await?;
+
+        // 1. Debug formatting for ActiveArrayBuffer (Copy & Pinned), ActiveStringBuffer (all 4),
+        //    JavaVmBox, JniEnvBox, and JniRuntime.
+        let arr_copy = ActiveArrayBuffer::Copy {
+            array: gc_obj.clone(),
+            kind: PrimitiveArrayKind::Int,
+            storage: RawOwnedSlice::from_boxed_slice(vec![0u64; 2].into_boxed_slice()),
+            byte_len: 8,
+        };
+        let arr_pin = ActiveArrayBuffer::Pinned {
+            array: gc_obj.clone(),
+            kind: PrimitiveArrayKind::Byte,
+            pin_count: 1,
+        };
+        assert!(format!("{arr_copy:?}").contains("ActiveArrayBuffer::Copy"));
+        assert!(format!("{arr_pin:?}").contains("ActiveArrayBuffer::Pinned"));
+
+        let s_u16 = ActiveStringBuffer::Utf16Copy {
+            string: gc_obj.clone(),
+            storage: RawOwnedSlice::from_boxed_slice(vec![65u16, 0].into_boxed_slice()),
+        };
+        let s_m8 = ActiveStringBuffer::Mutf8Copy {
+            string: gc_obj.clone(),
+            storage: RawOwnedSlice::from_boxed_slice(vec![65u8, 0].into_boxed_slice()),
+        };
+        let s_crit = ActiveStringBuffer::CriticalUtf16Copy {
+            string: gc_obj.clone(),
+            storage: RawOwnedSlice::from_boxed_slice(vec![65u16, 0].into_boxed_slice()),
+        };
+        let s_pin = ActiveStringBuffer::Pinned {
+            string: gc_obj.clone(),
+            backing_array: gc_obj,
+            pin_count: 2,
+        };
+        assert!(format!("{s_u16:?}").contains("Utf16Copy"));
+        assert!(format!("{s_m8:?}").contains("Mutf8Copy"));
+        assert!(format!("{s_crit:?}").contains("CriticalUtf16Copy"));
+        assert!(format!("{s_pin:?}").contains("Pinned"));
+        assert!(format!("{runtime:?}").contains("JniRuntime"));
+
+        let guard = runtime.enter_native_call(Arc::clone(&thread));
+        assert!(format!("{:?}", guard.env_box()).contains("JniEnvBox"));
+        // SAFETY: `java_vm_ptr` is a `JavaVmBox` owned by `runtime` for VM lifetime.
+        let vm_box_dbg = unsafe { format!("{:?}", *runtime.java_vm_ptr().cast::<JavaVmBox>()) };
+        assert!(vm_box_dbg.contains("JavaVmBox"));
+        drop(guard);
+
+        // 2. `OnLoadRegisterNativesScope` rollback + drop & `JvmtiAgentLoadScope` drop.
+        {
+            let _drop_scope = OnLoadRegisterNativesScope::enter();
+        }
+        {
+            let scope = OnLoadRegisterNativesScope::enter();
+            runtime.register_native(&obj_cls, "tmpNat".to_owned(), "()V".to_owned(), 0x1000);
+            runtime.register_native(&obj_cls, "tmpNat".to_owned(), "()V".to_owned(), 0x2000);
+            scope.rollback(&runtime);
+            assert!(
+                runtime
+                    .find_registered_native(&obj_cls, "tmpNat", "()V")
+                    .is_none()
+            );
+        }
+        {
+            let _agent_drop = JvmtiAgentLoadScope::enter();
+        }
+
+        // 3. `cache_resolved_native` exceeding 256 entries triggers eviction retain path.
+        let mut cf = ristretto_classfile::ClassFile {
+            version: ristretto_classfile::JAVA_21,
+            access_flags: ristretto_classfile::ClassAccessFlags::PUBLIC
+                | ristretto_classfile::ClassAccessFlags::SUPER,
+            ..Default::default()
+        };
+        let this_idx = cf.constant_pool.add_class("JniStateManyNatives")?;
+        let super_idx = cf.constant_pool.add_class("java/lang/Object")?;
+        let desc_idx = cf.constant_pool.add_utf8("()V")?;
+        cf.this_class = this_idx;
+        cf.super_class = super_idx;
+        for i in 0..265usize {
+            let name_idx = cf.constant_pool.add_utf8(format!("m{i}"))?;
+            cf.methods.push(ristretto_classfile::Method {
+                access_flags: ristretto_classfile::MethodAccessFlags::PUBLIC
+                    | ristretto_classfile::MethodAccessFlags::NATIVE,
+                name_index: name_idx,
+                descriptor_index: desc_idx,
+                attributes: Vec::new(),
+            });
+        }
+        let many_cls = Class::from(None, cf)?;
+        let epoch = runtime.native_cache_epoch();
+        for (i, m) in many_cls.methods().iter().enumerate() {
+            runtime.cache_resolved_native(epoch, &many_cls, m, 0x1000 + i, 1);
+        }
+        let last_m = many_cls.try_get_method("m264", "()V")?;
+        assert!(runtime.find_cached_native(&many_cls, &last_m).is_some());
+        Ok(())
+    }
 }

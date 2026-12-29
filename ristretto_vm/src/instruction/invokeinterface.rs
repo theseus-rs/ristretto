@@ -154,3 +154,49 @@ pub(crate) async fn select_interface_target_for_thread(
         intrinsic,
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ristretto_classloader::GcObject;
+
+    #[tokio::test]
+    async fn test_select_interface_target_errors_and_cache() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+        let cs_cls = thread.class("java/lang/CharSequence").await?;
+        let len_m = cs_cls.try_get_method("length", "()I")?;
+        let res = ResolvedMethodRef::new(
+            cs_cls.clone(),
+            cs_cls.clone(),
+            len_m,
+            InvokeKind::Interface,
+            "()I",
+            None,
+        );
+
+        // Null receiver -> NPE
+        assert!(
+            select_interface_target_for_thread(&thread, &res, &Value::Object(None))
+                .await
+                .is_err()
+        );
+
+        // Non-implementing receiver -> IncompatibleClassChangeError
+        let obj_cls = thread.class("java/lang/Object").await?;
+        let obj_val = Value::Object(Some(GcObject::try_new_instance(gc, &obj_cls)?));
+        assert!(
+            select_interface_target_for_thread(&thread, &res, &obj_val)
+                .await
+                .is_err()
+        );
+
+        // Implementing receiver (String) -> resolves & caches; 2nd call hits cache
+        let str_cls = thread.class("java/lang/String").await?;
+        let str_val = Value::Object(Some(GcObject::try_new_instance(gc, &str_cls)?));
+        let (t1, _) = select_interface_target_for_thread(&thread, &res, &str_val).await?;
+        let (t2, _) = select_interface_target_for_thread(&thread, &res, &str_val).await?;
+        assert!(Arc::ptr_eq(&t1.method, &t2.method));
+        Ok(())
+    }
+}

@@ -686,3 +686,298 @@ impl Thread {
         stack.frames_materialized_from(&self.thread, start_depth)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ristretto_classloader::Reference;
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers continuation pin, yield, freeze, preempt, wait-unmount, and registry paths"
+    )]
+    #[tokio::test]
+    async fn test_continuation_pin_yield_freeze_preempt_and_registry() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+
+        // Unmounted defaults
+        assert!(!thread.has_mounted_continuation());
+        assert!(thread.innermost_virtual_thread_entry_depth().is_none());
+        assert!(!thread.can_preempt_virtual_thread());
+        assert_eq!(
+            thread.continuation_is_pinned(&Value::Object(None)),
+            PINNED_NONE
+        );
+        assert!(thread.continuation_do_yield().is_err());
+        assert!(thread.continuation_frames(&Value::Object(None))?.is_empty());
+        assert!(thread.frames_for_current_continuation(None).is_empty());
+
+        // Pin / unpin including empty underflow (returns Ok when no continuation mounted)
+        thread.continuation_unpin()?;
+        thread.continuation_pin()?;
+        thread.continuation_unpin()?;
+
+        // try_preempt_for_monitor & try_unmount_for_wait when not in virtual thread
+        let mon = Arc::new(Monitor::new());
+        assert!(!thread.try_preempt_for_monitor(&mon).await?);
+        assert!(!thread.try_unmount_for_wait(Arc::clone(&mon), 0).await?);
+
+        // Null continuation & missing frozen frames in continuation_enter_special
+        assert!(
+            thread
+                .continuation_enter_special(Value::Object(None), false, false)
+                .await
+                .is_err()
+        );
+        let scope1 = thread
+            .object("java/lang/Object", "", &[] as &[Value])
+            .await?;
+        let scope2 = thread
+            .object("java/lang/Object", "", &[] as &[Value])
+            .await?;
+        let cont_cls = thread.class("jdk/internal/vm/Continuation").await?;
+        let cont_obj =
+            Value::try_from_object_async(gc, Object::new_in_async(gc, cont_cls).await?).await?;
+        {
+            let mut c = cont_obj.as_object_mut()?;
+            let _ = c.set_value("scope", scope1.clone());
+        }
+        assert!(
+            thread
+                .continuation_enter_special(cont_obj.clone(), true, false)
+                .await
+                .is_err()
+        );
+
+        // Mount a virtual-thread continuation manually to exercise pinning, frames, preemption, wait, and freeze
+        let cont_id = object_handle(&cont_obj).expect("cont handle");
+        let entry_depth = thread.stack.read().entries.len();
+        let monitor_checkpoint = thread.explicit_monitors.checkpoint();
+        thread
+            .mounted_continuations
+            .write()
+            .push(MountedContinuation {
+                cont_id,
+                cont_object: cont_obj.clone(),
+                scope_object: scope1.clone(),
+                entry_depth,
+                native_reentry_depth_at_entry: 0,
+                monitor_checkpoint,
+                is_virtual_thread: true,
+                pending_wait_reacquire: None,
+            });
+        assert!(thread.has_mounted_continuation());
+        assert_eq!(
+            thread.innermost_virtual_thread_entry_depth(),
+            Some(entry_depth)
+        );
+        assert!(thread.can_preempt_virtual_thread());
+
+        // continuation_is_pinned with matching scope, non-matching scope, and null scope
+        assert_eq!(thread.continuation_is_pinned(&scope1), PINNED_NONE);
+        assert_eq!(thread.continuation_is_pinned(&scope2), PINNED_NONE);
+        assert_eq!(
+            thread.continuation_is_pinned(&Value::Object(None)),
+            PINNED_NONE
+        );
+        assert!(matches!(
+            thread.continuation_do_yield(),
+            Err(crate::Error::ContinuationYield)
+        ));
+
+        // Pin via critical section -> PINNED_CRITICAL_SECTION; unpin underflow when mounted -> Err
+        thread.continuation_pin()?;
+        assert_eq!(
+            thread.continuation_is_pinned(&scope1),
+            PINNED_CRITICAL_SECTION
+        );
+        assert_eq!(thread.continuation_do_yield()?, PINNED_CRITICAL_SECTION);
+        thread.continuation_unpin()?;
+        assert!(thread.continuation_unpin().is_err());
+
+        // Pin via native reentry depth and via JIT frame
+        {
+            let mut stack = thread.stack.write();
+            stack.native_reentry_depth = 1;
+        }
+        assert_eq!(thread.continuation_is_pinned(&scope1), PINNED_NATIVE);
+        {
+            let mut stack = thread.stack.write();
+            stack.native_reentry_depth = 0;
+        }
+
+        // Push a synthetic frame so freeze_innermost_continuation & frames_for_current_continuation observe frames
+        let obj_cls = thread.class("java/lang/Object").await?;
+        let to_str = obj_cls.try_get_method("toString", "()Ljava/lang/String;")?;
+        let synth_frame = Arc::new(Frame::new(&Arc::downgrade(&thread), &obj_cls, &to_str));
+        {
+            let mut stack = thread.stack.write();
+            stack.push_jit(
+                synth_frame.clone(),
+                false,
+                crate::thread::MonitorGuard::default(),
+            )?;
+        }
+        assert_eq!(thread.continuation_is_pinned(&scope1), PINNED_NATIVE);
+        assert!(
+            !thread
+                .frames_for_current_continuation(Some(&scope1))
+                .is_empty()
+        );
+        assert!(!thread.frames_for_current_continuation(None).is_empty());
+        {
+            let mut stack = thread.stack.write();
+            if let Some(last) = stack.entries.last_mut() {
+                last.is_jit = false;
+            }
+        }
+
+        // Attach a synthetic VirtualThread-like object with state/interrupted/notified/timeout fields
+        // so try_preempt_for_monitor & try_unmount_for_wait mutate all fields without running VT.<clinit>.
+        let mut vt_cp = ristretto_classfile::ConstantPool::default();
+        let vt_this = vt_cp.add_class("SyntheticVt")?;
+        let vt_super = vt_cp.add_class("java/lang/Object")?;
+        let mk_field = |cp: &mut ristretto_classfile::ConstantPool<'_>,
+                        name: &str,
+                        desc: &str,
+                        ft: ristretto_classfile::FieldType|
+         -> Result<ristretto_classfile::Field> {
+            Ok(ristretto_classfile::Field {
+                access_flags: ristretto_classfile::FieldAccessFlags::PUBLIC,
+                name_index: cp.add_utf8(name)?,
+                descriptor_index: cp.add_utf8(desc)?,
+                field_type: ft,
+                attributes: Vec::new(),
+            })
+        };
+        let vt_fields = vec![
+            mk_field(
+                &mut vt_cp,
+                "state",
+                "I",
+                ristretto_classfile::FieldType::Base(ristretto_classfile::BaseType::Int),
+            )?,
+            mk_field(
+                &mut vt_cp,
+                "interrupted",
+                "Z",
+                ristretto_classfile::FieldType::Base(ristretto_classfile::BaseType::Boolean),
+            )?,
+            mk_field(
+                &mut vt_cp,
+                "notified",
+                "Z",
+                ristretto_classfile::FieldType::Base(ristretto_classfile::BaseType::Boolean),
+            )?,
+            mk_field(
+                &mut vt_cp,
+                "timeout",
+                "J",
+                ristretto_classfile::FieldType::Base(ristretto_classfile::BaseType::Long),
+            )?,
+        ];
+        let vt_cls = ristretto_classloader::Class::from(
+            None,
+            ristretto_classfile::ClassFile {
+                constant_pool: vt_cp,
+                this_class: vt_this,
+                super_class: vt_super,
+                fields: vt_fields,
+                ..Default::default()
+            },
+        )?;
+        vt_cls.set_parent(Some(obj_cls.clone()))?;
+        vt_cls.finalize_field_layout()?;
+        let vt_obj =
+            Value::try_from_object_async(gc, Object::new_in_async(gc, vt_cls).await?).await?;
+        thread.set_java_object(vt_obj.clone()).await;
+
+        // try_preempt_for_monitor: uncontended acquire retry (returns Ok(true)) & contended (returns ContinuationPreempt)
+        let vt_mon = Arc::new(Monitor::new());
+        assert!(thread.try_preempt_for_monitor(&vt_mon).await?);
+        let _ = vt_mon.release(thread.logical_thread_id());
+        assert!(vt_mon.try_acquire(999_999)?);
+        assert!(matches!(
+            thread.try_preempt_for_monitor(&vt_mon).await,
+            Err(crate::Error::ContinuationPreempt {
+                advance_void_call: false
+            })
+        ));
+        let _ = vt_mon.release(999_999);
+
+        // try_unmount_for_wait: not owned -> IllegalMonitorStateException, interrupted -> InterruptedException,
+        // owned untimed & timed -> ContinuationPreempt
+        let wait_mon = Arc::new(Monitor::new());
+        assert!(
+            thread
+                .try_unmount_for_wait(Arc::clone(&wait_mon), 0)
+                .await
+                .is_err()
+        );
+        assert!(wait_mon.try_acquire(thread.logical_thread_id())?);
+        if let Ok(mut o) = vt_obj.as_object_mut() {
+            let _ = o.set_value("interrupted", Value::from(true));
+        }
+        assert!(
+            thread
+                .try_unmount_for_wait(Arc::clone(&wait_mon), 0)
+                .await
+                .is_err()
+        );
+        if let Ok(mut o) = vt_obj.as_object_mut() {
+            let _ = o.set_value("interrupted", Value::from(false));
+        }
+        assert!(matches!(
+            thread.try_unmount_for_wait(Arc::clone(&wait_mon), 0).await,
+            Err(crate::Error::ContinuationPreempt {
+                advance_void_call: true
+            })
+        ));
+        assert!(wait_mon.try_acquire(thread.logical_thread_id())?);
+        assert!(matches!(
+            thread.try_unmount_for_wait(Arc::clone(&wait_mon), 10).await,
+            Err(crate::Error::ContinuationPreempt {
+                advance_void_call: true
+            })
+        ));
+
+        // Freeze innermost continuation and inspect frozen frames via ContinuationRegistry
+        thread.freeze_innermost_continuation().await?;
+        let frozen_frames = thread.continuation_frames(&cont_obj)?;
+        assert_eq!(frozen_frames.len(), 1);
+        let _ = thread.mounted_continuations.write().pop();
+
+        // Clear registry
+        clear_registry(&vm);
+        assert!(thread.continuation_frames(&cont_obj)?.is_empty());
+        // `freeze_innermost_continuation` when no continuation is mounted returns InternalError.
+        assert!(thread.freeze_innermost_continuation().await.is_err());
+
+        // Exercise ContinuationBoundary drop rollback when completed == false
+        {
+            let _ref_keep = Value::new_object(gc, Reference::from(vec![1i8]));
+            thread
+                .mounted_continuations
+                .write()
+                .push(MountedContinuation {
+                    cont_id: 123,
+                    cont_object: cont_obj,
+                    scope_object: scope1,
+                    entry_depth,
+                    native_reentry_depth_at_entry: 0,
+                    monitor_checkpoint,
+                    is_virtual_thread: false,
+                    pending_wait_reacquire: None,
+                });
+            let _boundary = ContinuationBoundary {
+                thread: &thread,
+                depth: entry_depth,
+                monitor_checkpoint,
+                completed: false,
+            };
+        }
+        assert!(!thread.has_mounted_continuation());
+        Ok(())
+    }
+}

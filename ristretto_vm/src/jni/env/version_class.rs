@@ -457,6 +457,24 @@ mod tests {
             assert_eq!(is_virtual_thread(env, null_mut()), JNI_FALSE);
             assert_eq!(is_virtual_thread(env, arr_ref), JNI_FALSE);
             assert_eq!(is_virtual_thread(env, str_cls_ref), JNI_FALSE);
+
+            // `normalize_jni_find_class_name` edge cases (`L...;`, primitive, dotted, empty, nested `L[I;`).
+            assert_eq!(
+                normalize_jni_find_class_name("Ljava/lang/String;"),
+                Some("java/lang/String")
+            );
+            assert_eq!(normalize_jni_find_class_name(""), None);
+            assert_eq!(normalize_jni_find_class_name("java.lang.String"), None);
+            assert_eq!(normalize_jni_find_class_name("int"), None);
+            assert_eq!(normalize_jni_find_class_name("L;"), None);
+            assert_eq!(normalize_jni_find_class_name("L[I;"), None);
+            assert_eq!(normalize_jni_find_class_name("Lint;"), None);
+            assert_eq!(normalize_jni_find_class_name("[I"), Some("[I"));
+            assert!(is_native_library_loader_frame(
+                "jdk/internal/loader/NativeLibraries"
+            ));
+            assert!(is_library_load_wrapper_frame("java/lang/System"));
+            assert!(!is_library_load_wrapper_frame("com/example/App"));
         }
 
         drop(guard);

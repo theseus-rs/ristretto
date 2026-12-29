@@ -220,4 +220,21 @@ mod tests {
         }
         let _ = jit_stress_xcomp_enabled();
     }
+
+    #[tokio::test]
+    async fn policy_helpers_cover_logging_and_classification() -> crate::Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let obj_cls = thread.class("java/lang/Object").await?;
+        let to_str = obj_cls.try_get_method("toString", "()Ljava/lang/String;")?;
+        log_fast_jit_symbol("T1", &obj_cls, &to_str, 0x1000, 64);
+        log_fast_jit_outcome(&obj_cls, &to_str, None);
+        log_fast_jit_outcome(&obj_cls, &to_str, Some(&"unsupported opcode"));
+        assert!(is_jdk_class_name("java/lang/Object"));
+        assert!(is_jdk_class_name("org/w3c/dom/Node"));
+        assert!(!is_jdk_class_name("com/example/App"));
+        assert!(!is_daemon_blocking_method(&obj_cls, &to_str));
+        assert!(!is_stack_sensitive_method(&obj_cls, &to_str));
+        assert!(!can_redefine_classes(&vm));
+        Ok(())
+    }
 }

@@ -1558,4 +1558,30 @@ mod cds_bootstrap_tests {
         assert!(VM::try_preload_cds_for_home(&auto_no_jimage, dir.path(), "25")?.is_none());
         Ok(())
     }
+
+    #[test]
+    fn resolve_jar_relative_path_and_class_file_version_helpers() -> Result<()> {
+        let abs = std::env::temp_dir().join("abs_dep.jar");
+        let abs_str = abs.to_string_lossy().into_owned();
+        assert_eq!(
+            VM::resolve_jar_relative_path(std::path::Path::new("/opt/app/main.jar"), &abs_str),
+            abs
+        );
+        assert_eq!(
+            VM::resolve_jar_relative_path(std::path::Path::new("/opt/app/main.jar"), "lib/dep.jar"),
+            PathBuf::from("/opt/app/lib/dep.jar")
+        );
+        assert_eq!(
+            VM::resolve_jar_relative_path(std::path::Path::new("main.jar"), "dep.jar"),
+            PathBuf::from("dep.jar")
+        );
+
+        let v25 = VM::compute_class_file_version(25, false)?;
+        assert_eq!(v25.major(), 69);
+        assert_eq!(v25.minor(), 0);
+        let v25_preview = VM::compute_class_file_version(25, true)?;
+        assert_eq!(v25_preview.major(), 69);
+        assert_eq!(v25_preview.minor(), JAVA_PREVIEW_MINOR_VERSION);
+        Ok(())
+    }
 }

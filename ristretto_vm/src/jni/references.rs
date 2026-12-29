@@ -835,4 +835,80 @@ mod tests {
         bounded.pop_native_boundary_frame();
         assert_eq!(bounded.frame_depth(), 1);
     }
+
+    #[tokio::test]
+    async fn reference_tables_slot_reuse_and_weak_gc_cleanup() -> crate::Result<()> {
+        let vm = crate::VM::new(
+            crate::ConfigurationBuilder::default()
+                .interpreted(true)
+                .build()?,
+        )
+        .await?;
+        let gc = vm.garbage_collector();
+        let mk_obj = || -> crate::Result<GcObject> {
+            let val = Value::new_object(gc, ristretto_classloader::Reference::from(vec![1i32]));
+            let Value::Object(Some(obj)) = val else {
+                return Err(crate::Error::InternalError("expected gc object".to_owned()));
+            };
+            Ok(obj)
+        };
+
+        // WeakGlobalRefTable slot allocation, delete, slot reuse, upgrade, and clear.
+        let weak = WeakGlobalRefTable::default();
+        let o1 = mk_obj()?;
+        let o2 = mk_obj()?;
+        let w1 = weak.add(&o1);
+        assert!(weak.is_valid(w1));
+        assert!(weak.upgrade(w1).is_some());
+        assert!(weak.delete(w1));
+        assert!(!weak.is_valid(w1));
+        assert!(weak.upgrade(w1).is_none());
+        // Reuse freed slot.
+        let w2 = weak.add(&o2);
+        assert!(weak.is_valid(w2));
+        assert_ne!(w1, w2);
+        weak.clear();
+        assert!(!weak.is_valid(w2));
+
+        // GlobalRefTable slot allocation, delete, slot reuse, clear.
+        let global = GlobalRefTable::default();
+        let g1 = global.add(o1.clone());
+        assert!(global.is_valid(g1));
+        assert!(global.get(g1).is_some());
+        assert!(global.delete(g1));
+        assert!(!global.is_valid(g1));
+        let g2 = global.add(o2.clone());
+        assert!(global.is_valid(g2));
+        assert_ne!(g1, g2);
+        global.clear();
+        assert!(!global.is_valid(g2));
+
+        // LocalRefTable delete, reuse, and pop_frame preserving result.
+        let mut local = LocalRefTable::new();
+        assert!(local.push_frame(4));
+        let l1 = local.add(&Value::Object(Some(o1.clone())));
+        let l2 = local.add(&Value::Object(Some(o2)));
+        assert!(local.delete(l1));
+        assert!(!local.is_valid(l1));
+        assert!(local.get(l1).is_none());
+        let preserved = local.pop_frame(Some(o1));
+        assert!(!preserved.is_null());
+        assert!(!local.is_valid(l2));
+        assert!(local.is_valid(preserved));
+        local.clear();
+        assert!(!local.is_valid(preserved));
+
+        // Cover `LocalRefTable::default()`, `frame_depth()`, invalid handle deletes, and
+        // `fuzz_reference_handles` across all 8 opcodes!
+        let mut def_local = LocalRefTable::default();
+        assert_eq!(def_local.frame_depth(), 1);
+        assert!(!def_local.delete(null_mut()));
+        assert!(!global.delete(null_mut()));
+        assert!(!weak.delete(null_mut()));
+        assert!(!def_local.ensure_capacity(usize::MAX));
+        assert!(def_local.ensure_capacity(16));
+        let fuzz_input: Vec<u8> = (0u8..=255).collect();
+        assert!(fuzz_reference_handles(&fuzz_input));
+        Ok(())
+    }
 }

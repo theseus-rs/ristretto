@@ -1360,4 +1360,604 @@ mod tests {
         assert!(called_live);
         Ok(())
     }
+
+    #[expect(
+        unsafe_code,
+        clippy::too_many_lines,
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        reason = "exercises all C-ABI jvmtiEnv function table entries and error paths"
+    )]
+    #[tokio::test]
+    async fn native_abi_all_jvmti_functions_and_callbacks() -> crate::Result<()> {
+        use super::*;
+        use crate::{ConfigurationBuilder, VM};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static CB_HITS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "system" fn cb_vm_start(_env: *mut c_void, _jni: *mut c_void) {
+            CB_HITS.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe extern "system" fn cb_vm_init(
+            _env: *mut c_void,
+            _jni: *mut c_void,
+            _thr: *mut c_void,
+        ) {
+            CB_HITS.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe extern "system" fn cb_vm_death(_env: *mut c_void, _jni: *mut c_void) {
+            CB_HITS.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe extern "system" fn cb_thread_event(
+            _env: *mut c_void,
+            _jni: *mut c_void,
+            _thr: *mut c_void,
+        ) {
+            CB_HITS.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let vm = VM::new(ConfigurationBuilder::default().interpreted(true).build()?).await?;
+        let _prim = vm.primordial_thread().await?;
+        let mgr = vm.jvmti_manager().clone();
+
+        // Agent library path resolution & load error branches.
+        let path_spec = JvmtiAgentSpec::from_agentpath(
+            PathBuf::from("/nonexistent_dir_xyz/libfake_agent.so"),
+            Some("opt".to_owned()),
+        );
+        let lib_spec = JvmtiAgentSpec::from_agentlib("nonexistent_agent_xyz".to_owned(), None);
+        assert!(resolve_agent_library_path(&vm, &path_spec).ends_with("libfake_agent.so"));
+        assert!(
+            !resolve_agent_library_path(&vm, &lib_spec)
+                .as_os_str()
+                .is_empty()
+        );
+        assert!(LoadedNativeAgent::load(&vm, &mgr, &path_spec).is_err());
+
+        let env_ptr = create_native_jvmti_env(Arc::downgrade(&vm), Arc::clone(&mgr));
+        let env_addr = env_ptr.expose_provenance();
+        let dummy_obj = ptr::without_provenance_mut::<c_void>(0x1234);
+
+        // SAFETY: `env_ptr` is a valid boxed `NativeJvmtiEnvBox` until disposed below.
+        unsafe {
+            assert_eq!(
+                jvmti_not_available(env_ptr),
+                JvmtiError::NotAvailable.code()
+            );
+
+            // Allocate / Deallocate.
+            let mut mem: *mut c_uchar = null_mut();
+            assert_eq!(
+                jvmti_allocate(null_mut(), 8, &raw mut mem),
+                JvmtiError::InvalidEnvironment.code()
+            );
+            assert_eq!(
+                jvmti_allocate(env_ptr, 8, null_mut()),
+                JvmtiError::NullPointer.code()
+            );
+            assert_eq!(
+                jvmti_allocate(env_ptr, -1, &raw mut mem),
+                JvmtiError::IllegalArgument.code()
+            );
+            assert_eq!(
+                jvmti_allocate(env_ptr, 0, &raw mut mem),
+                JvmtiError::None.code()
+            );
+            assert!(mem.is_null());
+            assert_eq!(
+                jvmti_allocate(env_ptr, 16, &raw mut mem),
+                JvmtiError::None.code()
+            );
+            assert!(!mem.is_null());
+            assert_eq!(
+                jvmti_deallocate(null_mut(), mem),
+                JvmtiError::InvalidEnvironment.code()
+            );
+            assert_eq!(
+                jvmti_deallocate(env_ptr, null_mut()),
+                JvmtiError::None.code()
+            );
+            assert_eq!(jvmti_deallocate(env_ptr, mem), JvmtiError::None.code());
+
+            // Version / Phase / Capabilities.
+            let mut ver: c_int = 0;
+            assert_eq!(
+                jvmti_get_version_number(null_mut(), &raw mut ver),
+                JvmtiError::InvalidEnvironment.code()
+            );
+            assert_eq!(
+                jvmti_get_version_number(env_ptr, null_mut()),
+                JvmtiError::NullPointer.code()
+            );
+            assert_eq!(
+                jvmti_get_version_number(env_ptr, &raw mut ver),
+                JvmtiError::None.code()
+            );
+
+            let mut phase: c_int = 0;
+            assert_eq!(
+                jvmti_get_phase(null_mut(), &raw mut phase),
+                JvmtiError::InvalidEnvironment.code()
+            );
+            assert_eq!(
+                jvmti_get_phase(env_ptr, null_mut()),
+                JvmtiError::NullPointer.code()
+            );
+            assert_eq!(
+                jvmti_get_phase(env_ptr, &raw mut phase),
+                JvmtiError::None.code()
+            );
+
+            let mut caps = RawJvmtiCapabilities::default();
+            assert_eq!(
+                jvmti_get_capabilities(null_mut(), &raw mut caps),
+                JvmtiError::InvalidEnvironment.code()
+            );
+            assert_eq!(
+                jvmti_get_capabilities(env_ptr, null_mut()),
+                JvmtiError::NullPointer.code()
+            );
+            assert_eq!(
+                jvmti_get_capabilities(env_ptr, &raw mut caps),
+                JvmtiError::None.code()
+            );
+            assert_eq!(
+                jvmti_get_potential_capabilities(null_mut(), &raw mut caps),
+                JvmtiError::InvalidEnvironment.code()
+            );
+            assert_eq!(
+                jvmti_get_potential_capabilities(env_ptr, null_mut()),
+                JvmtiError::NullPointer.code()
+            );
+            assert_eq!(
+                jvmti_get_potential_capabilities(env_ptr, &raw mut caps),
+                JvmtiError::None.code()
+            );
+            assert_eq!(
+                jvmti_add_capabilities(null_mut(), &raw const caps),
+                JvmtiError::InvalidEnvironment.code()
+            );
+            assert_eq!(
+                jvmti_add_capabilities(env_ptr, null()),
+                JvmtiError::NullPointer.code()
+            );
+            assert_eq!(
+                jvmti_add_capabilities(env_ptr, &raw const caps),
+                JvmtiError::None.code()
+            );
+            let bad_caps = RawJvmtiCapabilities {
+                words: [u32::MAX; 4],
+            };
+            let _ = jvmti_add_capabilities(env_ptr, &raw const bad_caps);
+            assert_eq!(
+                jvmti_relinquish_capabilities(null_mut(), &raw const caps),
+                JvmtiError::InvalidEnvironment.code()
+            );
+            assert_eq!(
+                jvmti_relinquish_capabilities(env_ptr, null()),
+                JvmtiError::NullPointer.code()
+            );
+            assert_eq!(
+                jvmti_relinquish_capabilities(env_ptr, &raw const caps),
+                JvmtiError::None.code()
+            );
+
+            // Event callbacks + notification modes + firing VmStart/VmInit/VmDeath/ThreadStart/ThreadEnd.
+            let cbs = RawJvmtiEventCallbacks {
+                vm_start: Some(cb_vm_start),
+                vm_init: Some(cb_vm_init),
+                vm_death: Some(cb_vm_death),
+                thread_start: Some(cb_thread_event),
+                thread_end: Some(cb_thread_event),
+                ..RawJvmtiEventCallbacks::default()
+            };
+            assert_eq!(
+                jvmti_set_event_callbacks(
+                    null_mut(),
+                    (&raw const cbs).cast(),
+                    size_of::<RawJvmtiEventCallbacks>() as c_int
+                ),
+                JvmtiError::InvalidEnvironment.code()
+            );
+            assert_eq!(
+                jvmti_set_event_callbacks(env_ptr, (&raw const cbs).cast(), -1),
+                JvmtiError::IllegalArgument.code()
+            );
+            assert_eq!(
+                jvmti_set_event_callbacks(
+                    env_ptr,
+                    (&raw const cbs).cast(),
+                    size_of::<RawJvmtiEventCallbacks>() as c_int
+                ),
+                JvmtiError::None.code()
+            );
+            assert_eq!(
+                jvmti_set_event_notification_mode(null_mut(), JVMTI_ENABLE, 50, null_mut()),
+                JvmtiError::InvalidEnvironment.code()
+            );
+            assert_eq!(
+                jvmti_set_event_notification_mode(env_ptr, JVMTI_ENABLE, 999, null_mut()),
+                JvmtiError::InvalidEventType.code()
+            );
+            for ev in [
+                JvmtiEvent::VmStart,
+                JvmtiEvent::VmInit,
+                JvmtiEvent::VmDeath,
+                JvmtiEvent::ThreadStart,
+                JvmtiEvent::ThreadEnd,
+            ] {
+                assert_eq!(
+                    jvmti_set_event_notification_mode(
+                        env_ptr,
+                        JVMTI_ENABLE,
+                        ev as c_int,
+                        null_mut()
+                    ),
+                    JvmtiError::None.code()
+                );
+            }
+            let before = CB_HITS.load(Ordering::Relaxed);
+            mgr.fire_event(&JvmtiEventData::VmStart { thread_id: 1 });
+            mgr.fire_event(&JvmtiEventData::VmInit { thread_id: 1 });
+            mgr.fire_event(&JvmtiEventData::ThreadStart {
+                thread_id: 1,
+                thread_object: ristretto_classloader::Value::Object(None),
+            });
+            mgr.fire_event(&JvmtiEventData::ThreadEnd {
+                thread_id: 1,
+                thread_object: ristretto_classloader::Value::Object(None),
+            });
+            mgr.fire_event(&JvmtiEventData::VmDeath);
+            assert!(CB_HITS.load(Ordering::Relaxed) >= before + 5);
+
+            // Error name, JLocationFormat, SystemProperties, LocalStorage, GC, Processors.
+            let mut err_name: *mut c_char = null_mut();
+            assert_eq!(
+                jvmti_get_error_name(null_mut(), 0, &raw mut err_name),
+                JvmtiError::InvalidEnvironment.code()
+            );
+            assert_eq!(
+                jvmti_get_error_name(env_ptr, 0, null_mut()),
+                JvmtiError::NullPointer.code()
+            );
+            assert_eq!(
+                jvmti_get_error_name(env_ptr, 999, &raw mut err_name),
+                JvmtiError::IllegalArgument.code()
+            );
+            assert_eq!(
+                jvmti_get_error_name(env_ptr, 0, &raw mut err_name),
+                JvmtiError::None.code()
+            );
+            assert_eq!(
+                jvmti_deallocate(env_ptr, err_name.cast()),
+                JvmtiError::None.code()
+            );
+
+            let mut fmt_out: c_int = 0;
+            assert_eq!(
+                jvmti_get_jlocation_format(null_mut(), &raw mut fmt_out),
+                JvmtiError::InvalidEnvironment.code()
+            );
+            assert_eq!(
+                jvmti_get_jlocation_format(env_ptr, null_mut()),
+                JvmtiError::NullPointer.code()
+            );
+            assert_eq!(
+                jvmti_get_jlocation_format(env_ptr, &raw mut fmt_out),
+                JvmtiError::None.code()
+            );
+            assert_eq!(fmt_out, JVMTI_JLOCATION_JVMBCI);
+
+            assert_eq!(
+                jvmti_set_system_property(null_mut(), c"k".as_ptr(), c"v".as_ptr()),
+                JvmtiError::InvalidEnvironment.code()
+            );
+            assert_eq!(
+                jvmti_set_system_property(env_ptr, null(), c"v".as_ptr()),
+                JvmtiError::NullPointer.code()
+            );
+            assert_eq!(
+                jvmti_set_system_property(env_ptr, c"jvmti.test.k".as_ptr(), c"hello".as_ptr()),
+                JvmtiError::None.code()
+            );
+
+            let mut prop_val: *mut c_char = null_mut();
+            assert_eq!(
+                jvmti_get_system_property(null_mut(), c"jvmti.test.k".as_ptr(), &raw mut prop_val),
+                JvmtiError::InvalidEnvironment.code()
+            );
+            assert_eq!(
+                jvmti_get_system_property(env_ptr, null(), &raw mut prop_val),
+                JvmtiError::NullPointer.code()
+            );
+            assert_eq!(
+                jvmti_get_system_property(env_ptr, c"jvmti.test.k".as_ptr(), &raw mut prop_val),
+                JvmtiError::None.code()
+            );
+            assert_eq!(
+                jvmti_deallocate(env_ptr, prop_val.cast()),
+                JvmtiError::None.code()
+            );
+            assert_eq!(
+                jvmti_set_system_property(env_ptr, c"jvmti.test.k".as_ptr(), null()),
+                JvmtiError::None.code()
+            );
+            assert_eq!(
+                jvmti_get_system_property(env_ptr, c"jvmti.test.k".as_ptr(), &raw mut prop_val),
+                JvmtiError::NotAvailable.code()
+            );
+
+            let mut prop_cnt: c_int = 0;
+            let mut props: *mut *mut c_char = null_mut();
+            assert_eq!(
+                jvmti_get_system_properties(null_mut(), &raw mut prop_cnt, &raw mut props),
+                JvmtiError::InvalidEnvironment.code()
+            );
+            assert_eq!(
+                jvmti_get_system_properties(env_ptr, null_mut(), &raw mut props),
+                JvmtiError::NullPointer.code()
+            );
+            assert_eq!(
+                jvmti_get_system_properties(env_ptr, &raw mut prop_cnt, &raw mut props),
+                JvmtiError::None.code()
+            );
+            for i in 0..usize::try_from(prop_cnt).unwrap_or(0) {
+                let _ = jvmti_deallocate(env_ptr, (*props.add(i)).cast());
+            }
+            let _ = jvmti_deallocate(env_ptr, props.cast());
+
+            let mut ls: *mut c_void = null_mut();
+            assert_eq!(
+                jvmti_set_environment_local_storage(null_mut(), dummy_obj),
+                JvmtiError::InvalidEnvironment.code()
+            );
+            assert_eq!(
+                jvmti_set_environment_local_storage(env_ptr, dummy_obj),
+                JvmtiError::None.code()
+            );
+            assert_eq!(
+                jvmti_get_environment_local_storage(null_mut(), &raw mut ls),
+                JvmtiError::InvalidEnvironment.code()
+            );
+            assert_eq!(
+                jvmti_get_environment_local_storage(env_ptr, null_mut()),
+                JvmtiError::NullPointer.code()
+            );
+            assert_eq!(
+                jvmti_get_environment_local_storage(env_ptr, &raw mut ls),
+                JvmtiError::None.code()
+            );
+            assert_eq!(ls, dummy_obj);
+
+            assert_eq!(
+                jvmti_force_garbage_collection(null_mut()),
+                JvmtiError::InvalidEnvironment.code()
+            );
+            assert_eq!(
+                jvmti_force_garbage_collection(env_ptr),
+                JvmtiError::None.code()
+            );
+
+            let mut cpu_count: c_int = 0;
+            assert_eq!(
+                jvmti_get_available_processors(null_mut(), &raw mut cpu_count),
+                JvmtiError::InvalidEnvironment.code()
+            );
+            assert_eq!(
+                jvmti_get_available_processors(env_ptr, null_mut()),
+                JvmtiError::NullPointer.code()
+            );
+            assert_eq!(
+                jvmti_get_available_processors(env_ptr, &raw mut cpu_count),
+                JvmtiError::None.code()
+            );
+            assert!(cpu_count >= 1);
+
+            // LoadedClasses, AllThreads, ClassSignature, SourceFileName.
+            let mut cnt: c_int = 0;
+            let mut ptrs: *mut *mut c_void = null_mut();
+            assert_eq!(
+                jvmti_get_loaded_classes(null_mut(), &raw mut cnt, &raw mut ptrs),
+                JvmtiError::InvalidEnvironment.code()
+            );
+            assert_eq!(
+                jvmti_get_loaded_classes(env_ptr, null_mut(), &raw mut ptrs),
+                JvmtiError::NullPointer.code()
+            );
+            assert_eq!(
+                jvmti_get_loaded_classes(env_ptr, &raw mut cnt, &raw mut ptrs),
+                JvmtiError::None.code()
+            );
+            assert_eq!(
+                jvmti_get_all_threads(null_mut(), &raw mut cnt, &raw mut ptrs),
+                JvmtiError::InvalidEnvironment.code()
+            );
+            assert_eq!(
+                jvmti_get_all_threads(env_ptr, null_mut(), &raw mut ptrs),
+                JvmtiError::NullPointer.code()
+            );
+            assert_eq!(
+                jvmti_get_all_threads(env_ptr, &raw mut cnt, &raw mut ptrs),
+                JvmtiError::None.code()
+            );
+
+            let mut sig: *mut c_char = null_mut();
+            let mut generic_out: *mut c_char = null_mut();
+            assert_eq!(
+                jvmti_get_class_signature(
+                    null_mut(),
+                    dummy_obj,
+                    &raw mut sig,
+                    &raw mut generic_out
+                ),
+                JvmtiError::InvalidEnvironment.code()
+            );
+            assert_eq!(
+                jvmti_get_class_signature(env_ptr, null_mut(), &raw mut sig, &raw mut generic_out),
+                JvmtiError::InvalidClass.code()
+            );
+            assert_eq!(
+                jvmti_get_class_signature(env_ptr, dummy_obj, &raw mut sig, &raw mut generic_out),
+                JvmtiError::InvalidClass.code()
+            );
+
+            let mut src: *mut c_char = null_mut();
+            assert_eq!(
+                jvmti_get_source_file_name(null_mut(), dummy_obj, &raw mut src),
+                JvmtiError::InvalidEnvironment.code()
+            );
+            assert_eq!(
+                jvmti_get_source_file_name(env_ptr, null_mut(), &raw mut src),
+                JvmtiError::InvalidClass.code()
+            );
+            assert_eq!(
+                jvmti_get_source_file_name(env_ptr, dummy_obj, null_mut()),
+                JvmtiError::NullPointer.code()
+            );
+            assert_eq!(
+                jvmti_get_source_file_name(env_ptr, dummy_obj, &raw mut src),
+                JvmtiError::AbsentInformation.code()
+            );
+
+            // RawMonitor C-ABI lifecycle + error paths.
+            let mut mon: *mut c_void = null_mut();
+            assert_eq!(
+                jvmti_create_raw_monitor(null_mut(), c"m".as_ptr(), &raw mut mon),
+                JvmtiError::InvalidEnvironment.code()
+            );
+            assert_eq!(
+                jvmti_create_raw_monitor(env_ptr, null(), &raw mut mon),
+                JvmtiError::NullPointer.code()
+            );
+            assert_eq!(
+                jvmti_create_raw_monitor(env_ptr, c"m".as_ptr(), &raw mut mon),
+                JvmtiError::None.code()
+            );
+            assert_eq!(
+                jvmti_raw_monitor_enter(null_mut(), mon),
+                JvmtiError::InvalidEnvironment.code()
+            );
+            assert_eq!(
+                jvmti_raw_monitor_enter(env_ptr, null_mut()),
+                JvmtiError::InvalidMonitor.code()
+            );
+            assert_eq!(
+                jvmti_raw_monitor_enter(env_ptr, mon),
+                JvmtiError::None.code()
+            );
+            assert_eq!(
+                jvmti_raw_monitor_wait(null_mut(), mon, 1),
+                JvmtiError::InvalidEnvironment.code()
+            );
+            assert_eq!(
+                jvmti_raw_monitor_wait(env_ptr, null_mut(), 1),
+                JvmtiError::InvalidMonitor.code()
+            );
+            assert_eq!(
+                jvmti_raw_monitor_wait(env_ptr, mon, 1),
+                JvmtiError::None.code()
+            );
+            assert_eq!(
+                jvmti_raw_monitor_notify(null_mut(), mon),
+                JvmtiError::InvalidEnvironment.code()
+            );
+            assert_eq!(
+                jvmti_raw_monitor_notify(env_ptr, null_mut()),
+                JvmtiError::InvalidMonitor.code()
+            );
+            assert_eq!(
+                jvmti_raw_monitor_notify(env_ptr, mon),
+                JvmtiError::None.code()
+            );
+            assert_eq!(
+                jvmti_raw_monitor_notify_all(null_mut(), mon),
+                JvmtiError::InvalidEnvironment.code()
+            );
+            assert_eq!(
+                jvmti_raw_monitor_notify_all(env_ptr, null_mut()),
+                JvmtiError::InvalidMonitor.code()
+            );
+            assert_eq!(
+                jvmti_raw_monitor_notify_all(env_ptr, mon),
+                JvmtiError::None.code()
+            );
+            assert_eq!(
+                jvmti_raw_monitor_exit(null_mut(), mon),
+                JvmtiError::InvalidEnvironment.code()
+            );
+            assert_eq!(
+                jvmti_raw_monitor_exit(env_ptr, null_mut()),
+                JvmtiError::InvalidMonitor.code()
+            );
+            assert_eq!(
+                jvmti_raw_monitor_exit(env_ptr, mon),
+                JvmtiError::None.code()
+            );
+            assert_eq!(
+                jvmti_destroy_raw_monitor(null_mut(), mon),
+                JvmtiError::InvalidEnvironment.code()
+            );
+            assert_eq!(
+                jvmti_destroy_raw_monitor(env_ptr, null_mut()),
+                JvmtiError::InvalidMonitor.code()
+            );
+            assert_eq!(
+                jvmti_destroy_raw_monitor(env_ptr, mon),
+                JvmtiError::None.code()
+            );
+
+            // Dispose environment.
+            assert_eq!(
+                jvmti_dispose_environment(null_mut()),
+                JvmtiError::InvalidEnvironment.code()
+            );
+            // Null-argument guards on `jvmti_get_system_properties` and `jvmti_get_class_signature`.
+            let mut prop_cnt: c_int = 0;
+            let mut props_ptr: *mut *mut c_char = null_mut();
+            assert_eq!(
+                jvmti_get_system_properties(null_mut(), &raw mut prop_cnt, &raw mut props_ptr),
+                JvmtiError::InvalidEnvironment.code()
+            );
+            assert_eq!(
+                jvmti_get_system_properties(env_ptr, null_mut(), &raw mut props_ptr),
+                JvmtiError::NullPointer.code()
+            );
+            assert_eq!(
+                jvmti_get_system_properties(env_ptr, &raw mut prop_cnt, null_mut()),
+                JvmtiError::NullPointer.code()
+            );
+            let mut sig_ptr: *mut c_char = null_mut();
+            assert_eq!(
+                jvmti_get_class_signature(null_mut(), null_mut(), &raw mut sig_ptr, null_mut()),
+                JvmtiError::InvalidEnvironment.code()
+            );
+            assert_eq!(
+                jvmti_get_class_signature(env_ptr, null_mut(), &raw mut sig_ptr, null_mut()),
+                JvmtiError::InvalidClass.code()
+            );
+
+            assert_eq!(jvmti_dispose_environment(env_ptr), JvmtiError::None.code());
+            assert_eq!(
+                jvmti_force_garbage_collection(env_ptr),
+                JvmtiError::InvalidEnvironment.code()
+            );
+        }
+        dispose_native_jvmti_env(env_addr);
+        dispose_native_jvmti_env(0);
+
+        // `LoadedNativeAgent` Debug + load error paths (missing library, NUL byte in options) + unload(None).
+        let dummy_agent = LoadedNativeAgent {
+            path: PathBuf::from("/tmp/dummy_agent.so"),
+            library: None,
+            java_vm_ptr: 0,
+        };
+        assert!(format!("{dummy_agent:?}").contains("LoadedNativeAgent"));
+        dummy_agent.unload();
+        let missing_spec = JvmtiAgentSpec::from_agentpath(
+            PathBuf::from("/nonexistent/path/libfake_agent_xyz.so"),
+            Some("opts".to_owned()),
+        );
+        assert!(LoadedNativeAgent::load(&vm, &mgr, &missing_spec).is_err());
+        Ok(())
+    }
 }

@@ -906,6 +906,71 @@ mod tests {
             get_string_utf_region(env, s, 0, 1, null_mut());
         }
 
+        // UTF-16 (coder == 1) string with BMP 3-byte char (U+20AC) and supplementary surrogate
+        // pair (U+1F600): exercises UTF-16 read, MUTF-8 encoding, regions, critical pin, and OOB.
+        let utf16_units: [u16; 4] = [0x20AC, 0xD83D, 0xDE00, u16::from(b'Z')];
+        // SAFETY: `env` and `utf16_units` are valid; negative len and null ptr are guarded.
+        unsafe {
+            assert!(new_string(env, null(), 2).is_null());
+            assert!(new_string(env, utf16_units.as_ptr(), -1).is_null());
+            assert!(guard.env_box().take_pending_exception().is_some());
+            assert!(!new_string(env, null(), 0).is_null());
+
+            let s16 = new_string(env, utf16_units.as_ptr(), 4);
+            assert!(!s16.is_null());
+            assert_eq!(get_string_length(env, s16), 4);
+            assert!(get_string_utf_length(env, s16) >= 10);
+
+            let mut is_copy: jboolean = 0;
+            let p16 = get_string_chars(env, s16, &raw mut is_copy);
+            assert!(!p16.is_null());
+            release_string_chars(env, s16, p16);
+
+            let mut is_utf_copy: jboolean = 0;
+            let putf = get_string_utf_chars(env, s16, &raw mut is_utf_copy);
+            assert!(!putf.is_null());
+            release_string_utf_chars(env, s16, putf);
+
+            // Valid & out-of-bounds `GetStringRegion` and `GetStringUTFRegion`.
+            let mut reg16 = [0u16; 4];
+            get_string_region(env, s16, 0, 4, reg16.as_mut_ptr());
+            assert_eq!(reg16, utf16_units);
+            get_string_region(env, s16, -1, 2, reg16.as_mut_ptr());
+            assert!(guard.env_box().take_pending_exception().is_some());
+            get_string_region(env, s16, 2, 5, reg16.as_mut_ptr());
+            assert!(guard.env_box().take_pending_exception().is_some());
+
+            let mut reg8 = [0i8; 32];
+            get_string_utf_region(env, s16, 0, 4, reg8.as_mut_ptr());
+            get_string_utf_region(env, s16, -1, 2, reg8.as_mut_ptr());
+            assert!(guard.env_box().take_pending_exception().is_some());
+            get_string_utf_region(env, s16, 2, 5, reg8.as_mut_ptr());
+            assert!(guard.env_box().take_pending_exception().is_some());
+
+            // Nested `GetStringCritical` on UTF-16 string (pinned direct) AND Latin-1 string (copy).
+            let mut c1_copy: jboolean = 0;
+            let c1 = get_string_critical(env, s16, &raw mut c1_copy);
+            assert!(!c1.is_null());
+            let c2 = get_string_critical(env, s16, &raw mut c1_copy);
+            assert!(!c2.is_null());
+            release_string_critical(env, s16, c2);
+            release_string_critical(env, s16, c1);
+
+            let mut latin1_copy: jboolean = 0;
+            let latin1_ptr = get_string_critical(env, s, &raw mut latin1_copy);
+            assert!(!latin1_ptr.is_null());
+            release_string_critical(env, s, latin1_ptr);
+
+            // Error cases on null / non-string objects.
+            assert!(get_string_chars(env, null_mut(), null_mut()).is_null());
+            assert!(get_string_utf_chars(env, null_mut(), null_mut()).is_null());
+            assert!(get_string_critical(env, null_mut(), null_mut()).is_null());
+            assert_eq!(get_string_length(env, arr_ref), 0);
+            assert_eq!(get_string_utf_length(env, arr_ref), 0);
+            assert!(get_string_chars(env, arr_ref, null_mut()).is_null());
+            assert!(get_string_utf_chars(env, arr_ref, null_mut()).is_null());
+        }
+
         drop(guard);
         Ok(())
     }

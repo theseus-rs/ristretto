@@ -895,4 +895,114 @@ mod tests {
         let _ = (vm, loader, lookup_obj);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_call_site_key_debug_default_replay_and_visit_variants() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let obj_cls = thread.class("java/lang/Object").await?;
+        let method = obj_cls.try_get_method("toString", "()Ljava/lang/String;")?;
+        let key = CallSiteKey::new(obj_cls.clone(), method.clone(), 7);
+        let debug_str = format!("{key:?}");
+        assert!(debug_str.contains("CallSiteKey"));
+
+        let cache = CallSiteCache::default();
+        assert!(cache.is_empty());
+
+        // LinkageFailure::replay with null message and missing class
+        let fail_null = LinkageFailure {
+            class_name: JavaString::from("java/lang/BootstrapMethodError"),
+            message: ClassHeapValue::from_value(false, Value::Object(None)),
+        };
+        assert!(matches!(
+            fail_null.replay(&thread).await,
+            Err(Error::Throwable(_))
+        ));
+
+        let fail_missing = LinkageFailure {
+            class_name: JavaString::from("com/no/SuchThrowableClass"),
+            message: ClassHeapValue::from_value(false, Value::Object(None)),
+        };
+        assert!(fail_missing.replay(&thread).await.is_err());
+
+        // visit_entry across DirectConstructor and ConstantValue variants
+        let obj_val = thread
+            .object("java/lang/Object", "", &[] as &[Value])
+            .await?;
+        let cs_val = thread
+            .object("java/lang/Object", "", &[] as &[Value])
+            .await?;
+        let mut visited = 0usize;
+        let const_entry: SiteEntry = OnceLock::new();
+        let _ = const_entry.set(Ok(LinkedCallSite::ConstantValue {
+            call_site: ClassHeapValue::from_value(false, cs_val.clone()),
+            value: ClassHeapValue::from_value(false, obj_val.clone()),
+        }));
+        CallSiteCache::visit_entry(&const_entry, &mut |_| visited += 1);
+        assert_eq!(visited, 2);
+
+        let plan = Arc::new(DirectConstructorPlan {
+            target_class: obj_cls.clone(),
+            ctor_method: obj_cls.try_get_method("<init>", "()V")?,
+            type_id: 0,
+            alloc_size: 0,
+            param_count: 0,
+            freeze_final_fields: false,
+            trivial_stores: None,
+        });
+        let ctor_entry: SiteEntry = OnceLock::new();
+        let _ = ctor_entry.set(Ok(LinkedCallSite::DirectConstructor {
+            call_site: ClassHeapValue::from_value(false, cs_val),
+            plan,
+        }));
+        let mut ctor_visited = 0usize;
+        CallSiteCache::visit_entry(&ctor_entry, &mut |_| ctor_visited += 1);
+        assert_eq!(ctor_visited, 1);
+
+        // `published()` across ConstantValue, DirectConstructor, and empty entry error.
+        let empty_entry: SiteEntry = OnceLock::new();
+        assert!(
+            CallSiteCache::published(&empty_entry, &thread)
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            CallSiteCache::published(&const_entry, &thread).await,
+            Ok(ResolvedCallSite::ConstantValue { .. })
+        ));
+        assert!(matches!(
+            CallSiteCache::published(&ctor_entry, &thread).await,
+            Ok(ResolvedCallSite::DirectConstructor { .. })
+        ));
+
+        // `insert_lookup` stale-Weak ABA replacement when an existing key's Weak<Class> is dead!
+        let mut cp = ristretto_classfile::ConstantPool::new();
+        let this_c = cp.add_class("DeadLookupCls")?;
+        let dead_cls = Class::from(
+            None,
+            ristretto_classfile::ClassFile {
+                constant_pool: cp,
+                this_class: this_c,
+                ..Default::default()
+            },
+        )?;
+        let dead_weak = Arc::downgrade(&dead_cls);
+        drop(dead_cls);
+        let obj_ptr = Arc::as_ptr(&obj_cls) as usize;
+        // Pre-seed dead Weak entry under `obj_ptr`, then call `insert_lookup(&obj_cls, ...)`!
+        cache.lookups.insert(
+            obj_ptr,
+            (
+                dead_weak,
+                true,
+                ClassHeapValue::from_value(true, obj_val.clone()),
+            ),
+        );
+        cache.unloadable_count.store(1, Ordering::Release);
+        cache.insert_lookup(&obj_cls, obj_val.clone());
+        assert!(cache.get_lookup(&obj_cls).is_some());
+        assert_eq!(cache.unloadable_count.load(Ordering::Acquire), 0);
+
+        let _ = (vm, obj_val);
+        Ok(())
+    }
 }

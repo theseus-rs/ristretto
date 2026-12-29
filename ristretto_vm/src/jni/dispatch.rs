@@ -588,3 +588,445 @@ fn pack_8byte_stack_words(words: &[u64], shadow_space: usize) -> Vec<u8> {
     }
     buf
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ConfigurationBuilder;
+    use crate::jni::types::{
+        JNIEnv, jboolean, jbyte, jchar, jdouble, jfloat, jint, jlong, jobject, jshort,
+    };
+    use ristretto_classfile::attributes::{Attribute, Instruction};
+    use ristretto_classfile::{
+        ClassAccessFlags, ClassFile, ConstantPool, JAVA_8, MethodAccessFlags,
+    };
+    use ristretto_classloader::{ClassPath, ClassPathEntry, Memory, Reference};
+    use std::ffi::c_void;
+
+    extern "system" fn native_void(_env: *mut JNIEnv, _cls: jobject) {}
+    extern "system" fn native_bool(_env: *mut JNIEnv, _cls: jobject, v: jboolean) -> jboolean {
+        v
+    }
+    extern "system" fn native_byte(_env: *mut JNIEnv, _cls: jobject, v: jbyte) -> jbyte {
+        v
+    }
+    extern "system" fn native_char(_env: *mut JNIEnv, _cls: jobject, v: jchar) -> jchar {
+        v
+    }
+    extern "system" fn native_short(_env: *mut JNIEnv, _cls: jobject, v: jshort) -> jshort {
+        v
+    }
+    extern "system" fn native_int(_env: *mut JNIEnv, _cls: jobject, v: jint) -> jint {
+        v + 1
+    }
+    extern "system" fn native_long(_env: *mut JNIEnv, _cls: jobject, v: jlong) -> jlong {
+        v + 1
+    }
+    extern "system" fn native_float(_env: *mut JNIEnv, _cls: jobject, v: jfloat) -> jfloat {
+        v + 0.5
+    }
+    extern "system" fn native_double(_env: *mut JNIEnv, _cls: jobject, v: jdouble) -> jdouble {
+        v + 0.5
+    }
+    extern "system" fn native_obj(_env: *mut JNIEnv, _cls: jobject, obj: jobject) -> jobject {
+        obj
+    }
+
+    extern "system" fn native_many_args(
+        _env: *mut JNIEnv,
+        _cls: jobject,
+        a1: jint,
+        a2: jint,
+        a3: jint,
+        a4: jint,
+        a5: jint,
+        a6: jint,
+        a7: jint,
+        f1: jdouble,
+        f2: jdouble,
+        f3: jdouble,
+        f4: jdouble,
+        f5: jdouble,
+        f6: jdouble,
+        f7: jdouble,
+        f8: jdouble,
+        f9: jdouble,
+    ) -> jint {
+        let sum = a1 + a2 + a3 + a4 + a5 + a6 + a7;
+        let fsum = f1 + f2 + f3 + f4 + f5 + f6 + f7 + f8 + f9;
+        #[expect(clippy::cast_possible_truncation, reason = "small test integer sum")]
+        {
+            sum + (fsum as i32)
+        }
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "throws a Java exception via JNIEnv* inside native callback"
+    )]
+    extern "system" fn native_throw(env: *mut JNIEnv, _this: jobject) -> jint {
+        // SAFETY: `env` is a valid `JNIEnv*` passed by the dispatcher.
+        unsafe {
+            let fns = &*(*env);
+            let cls = (fns.find_class)(env, c"java/lang/RuntimeException".as_ptr());
+            let _ = (fns.throw_new)(env, cls, c"from_native".as_ptr());
+        }
+        99
+    }
+
+    #[test]
+    fn jni_arg_conversions_and_frame_building() {
+        let args = [
+            JniArg::Ptr(1),
+            JniArg::Bool(1),
+            JniArg::Byte(-2),
+            JniArg::Char(65),
+            JniArg::Short(-3),
+            JniArg::Int(-4),
+            JniArg::Long(-5),
+            JniArg::Float(1.25),
+            JniArg::Double(2.5),
+            JniArg::Double(3.0),
+            JniArg::Double(4.0),
+            JniArg::Double(5.0),
+            JniArg::Double(6.0),
+            JniArg::Double(7.0),
+            JniArg::Double(8.0),
+            JniArg::Double(9.0),
+            JniArg::Float(10.0),
+            JniArg::Int(11),
+        ];
+        assert!(JniArg::Float(1.0).is_fp());
+        assert!(JniArg::Double(1.0).is_fp());
+        assert!(!JniArg::Int(1).is_fp());
+        assert_eq!(JniArg::Bool(1).as_gpr_word(), 1);
+        assert_eq!(JniArg::Char(65).as_gpr_word(), 65);
+        assert_eq!(
+            JniArg::Float(1.0).as_gpr_word(),
+            u64::from(1.0f32.to_bits())
+        );
+        assert_eq!(JniArg::Double(1.0).as_gpr_word(), 1.0f64.to_bits());
+        assert_eq!(
+            JniArg::Int(5).as_vec16().get(..8),
+            Some(5u64.to_ne_bytes().as_slice())
+        );
+        let (frame, stack_buf) = build_downcall_frame(0x1000, &args);
+        assert_eq!(frame.target, 0x1000);
+        assert_ne!(stack_buf.len(), 0);
+        assert_eq!(frame.stack_args_len, stack_buf.len());
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises all JNI native method dispatch return types, stack overflow, caching, and exceptions"
+    )]
+    #[tokio::test]
+    async fn dispatch_all_types_many_args_and_exception_propagation() -> Result<()> {
+        let mut cp = ConstantPool::new();
+        let this_cls = cp.add_class("DispatchNative")?;
+        let super_cls = cp.add_class("java/lang/Object")?;
+        let super_ctor = cp.add_method_ref(super_cls, "<init>", "()V")?;
+        let code_name = cp.add_utf8("Code")?;
+
+        let mut methods = vec![ristretto_classfile::Method {
+            access_flags: MethodAccessFlags::PUBLIC,
+            name_index: cp.add_utf8("<init>")?,
+            descriptor_index: cp.add_utf8("()V")?,
+            attributes: vec![Attribute::Code {
+                name_index: code_name,
+                max_stack: 2,
+                max_locals: 1,
+                code: vec![
+                    Instruction::Aload_0,
+                    Instruction::Invokespecial(super_ctor),
+                    Instruction::Return,
+                ],
+                exception_table: Vec::new(),
+                attributes: Vec::new(),
+            }],
+        }];
+
+        let static_sigs = [
+            ("nVoid", "()V"),
+            ("nBool", "(Z)Z"),
+            ("nByte", "(B)B"),
+            ("nChar", "(C)C"),
+            ("nShort", "(S)S"),
+            ("nInt", "(I)I"),
+            ("nLong", "(J)J"),
+            ("nFloat", "(F)F"),
+            ("nDouble", "(D)D"),
+            ("nObj", "(Ljava/lang/Object;)Ljava/lang/Object;"),
+            ("nMany", "(IIIIIIIDDDDDDDDD)I"),
+            ("nUnbound", "()V"),
+        ];
+        for (name, desc) in static_sigs {
+            methods.push(ristretto_classfile::Method {
+                access_flags: MethodAccessFlags::PUBLIC
+                    | MethodAccessFlags::STATIC
+                    | MethodAccessFlags::NATIVE,
+                name_index: cp.add_utf8(name)?,
+                descriptor_index: cp.add_utf8(desc)?,
+                attributes: Vec::new(),
+            });
+        }
+        methods.push(ristretto_classfile::Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::NATIVE,
+            name_index: cp.add_utf8("nThrow")?,
+            descriptor_index: cp.add_utf8("()I")?,
+            attributes: Vec::new(),
+        });
+
+        let cf = ClassFile {
+            version: JAVA_8,
+            constant_pool: cp,
+            access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+            this_class: this_cls,
+            super_class: super_cls,
+            methods,
+            ..Default::default()
+        };
+        let mut bytes = Vec::new();
+        cf.to_bytes(&mut bytes)?;
+        let memory = Memory::new("dispatch-test");
+        memory.add_class(&bytes).await?;
+
+        let vm = VM::new(
+            ConfigurationBuilder::new()
+                .class_path(ClassPath::new(vec![ClassPathEntry::Memory(memory)]))
+                .interpreted(true)
+                .build()?,
+        )
+        .await?;
+        let thread = vm.primordial_thread().await?;
+        let cls = thread.class("DispatchNative").await?;
+        let runtime = vm.jni_runtime();
+
+        let regs: &[(&str, &str, usize)] = &[
+            (
+                "nVoid",
+                "()V",
+                (native_void as *const c_void).expose_provenance(),
+            ),
+            (
+                "nBool",
+                "(Z)Z",
+                (native_bool as *const c_void).expose_provenance(),
+            ),
+            (
+                "nByte",
+                "(B)B",
+                (native_byte as *const c_void).expose_provenance(),
+            ),
+            (
+                "nChar",
+                "(C)C",
+                (native_char as *const c_void).expose_provenance(),
+            ),
+            (
+                "nShort",
+                "(S)S",
+                (native_short as *const c_void).expose_provenance(),
+            ),
+            (
+                "nInt",
+                "(I)I",
+                (native_int as *const c_void).expose_provenance(),
+            ),
+            (
+                "nLong",
+                "(J)J",
+                (native_long as *const c_void).expose_provenance(),
+            ),
+            (
+                "nFloat",
+                "(F)F",
+                (native_float as *const c_void).expose_provenance(),
+            ),
+            (
+                "nDouble",
+                "(D)D",
+                (native_double as *const c_void).expose_provenance(),
+            ),
+            (
+                "nObj",
+                "(Ljava/lang/Object;)Ljava/lang/Object;",
+                (native_obj as *const c_void).expose_provenance(),
+            ),
+            (
+                "nMany",
+                "(IIIIIIIDDDDDDDDD)I",
+                (native_many_args as *const c_void).expose_provenance(),
+            ),
+            (
+                "nThrow",
+                "()I",
+                (native_throw as *const c_void).expose_provenance(),
+            ),
+        ];
+        for (name, desc, addr) in regs {
+            runtime.register_native(&cls, (*name).to_string(), (*desc).to_string(), *addr);
+        }
+
+        // Test `resolve_jni_symbol` (registered vs missing).
+        let m_int = cls.try_get_method("nInt", "(I)I")?;
+        assert!(resolve_jni_symbol(&vm, &cls, &m_int, Some(0)).is_some());
+        let m_unbound = cls.try_get_method("nUnbound", "()V")?;
+        assert!(resolve_jni_symbol(&vm, &cls, &m_unbound, Some(0)).is_none());
+        assert!(
+            invoke_jni_native_method(&vm, &thread, &cls, &m_unbound, &[])
+                .await
+                .is_err()
+        );
+
+        // Invoke all static return types + cached second call.
+        assert_eq!(
+            invoke_jni_native_method(
+                &vm,
+                &thread,
+                &cls,
+                &cls.try_get_method("nVoid", "()V")?,
+                &[]
+            )
+            .await?,
+            None
+        );
+        assert_eq!(
+            invoke_jni_native_method(
+                &vm,
+                &thread,
+                &cls,
+                &cls.try_get_method("nBool", "(Z)Z")?,
+                &[Value::Int(1)],
+            )
+            .await?,
+            Some(Value::Int(1))
+        );
+        assert_eq!(
+            invoke_jni_native_method(
+                &vm,
+                &thread,
+                &cls,
+                &cls.try_get_method("nByte", "(B)B")?,
+                &[Value::Int(-7)],
+            )
+            .await?,
+            Some(Value::Int(-7))
+        );
+        assert_eq!(
+            invoke_jni_native_method(
+                &vm,
+                &thread,
+                &cls,
+                &cls.try_get_method("nChar", "(C)C")?,
+                &[Value::Int(66)],
+            )
+            .await?,
+            Some(Value::Int(66))
+        );
+        assert_eq!(
+            invoke_jni_native_method(
+                &vm,
+                &thread,
+                &cls,
+                &cls.try_get_method("nShort", "(S)S")?,
+                &[Value::Int(-1234)],
+            )
+            .await?,
+            Some(Value::Int(-1234))
+        );
+        assert_eq!(
+            invoke_jni_native_method(&vm, &thread, &cls, &m_int, &[Value::Int(41)]).await?,
+            Some(Value::Int(42))
+        );
+        // Second call hits the resolved-native cache.
+        assert_eq!(
+            invoke_jni_native_method(&vm, &thread, &cls, &m_int, &[Value::Int(99)]).await?,
+            Some(Value::Int(100))
+        );
+        assert_eq!(
+            invoke_jni_native_method(
+                &vm,
+                &thread,
+                &cls,
+                &cls.try_get_method("nLong", "(J)J")?,
+                &[Value::Long(10)],
+            )
+            .await?,
+            Some(Value::Long(11))
+        );
+        let f_res = invoke_jni_native_method(
+            &vm,
+            &thread,
+            &cls,
+            &cls.try_get_method("nFloat", "(F)F")?,
+            &[Value::Float(1.0)],
+        )
+        .await?;
+        assert!(matches!(f_res, Some(Value::Float(v)) if v.to_bits() == 1.5f32.to_bits()));
+        let d_res = invoke_jni_native_method(
+            &vm,
+            &thread,
+            &cls,
+            &cls.try_get_method("nDouble", "(D)D")?,
+            &[Value::Double(2.0)],
+        )
+        .await?;
+        assert!(matches!(d_res, Some(Value::Double(v)) if v.to_bits() == 2.5f64.to_bits()));
+
+        let arr = Value::new_object(vm.garbage_collector(), Reference::from(vec![1i32]));
+        let obj_res = invoke_jni_native_method(
+            &vm,
+            &thread,
+            &cls,
+            &cls.try_get_method("nObj", "(Ljava/lang/Object;)Ljava/lang/Object;")?,
+            &[arr],
+        )
+        .await?;
+        assert!(matches!(obj_res, Some(Value::Object(Some(_)))));
+
+        // >16 arguments exercises the Vec overflow branch + stack arg packing.
+        let many_params = [
+            Value::Int(1),
+            Value::Int(2),
+            Value::Int(3),
+            Value::Int(4),
+            Value::Int(5),
+            Value::Int(6),
+            Value::Int(7),
+            Value::Double(1.0),
+            Value::Double(1.0),
+            Value::Double(1.0),
+            Value::Double(1.0),
+            Value::Double(1.0),
+            Value::Double(1.0),
+            Value::Double(1.0),
+            Value::Double(1.0),
+            Value::Double(2.0),
+        ];
+        assert_eq!(
+            invoke_jni_native_method(
+                &vm,
+                &thread,
+                &cls,
+                &cls.try_get_method("nMany", "(IIIIIIIDDDDDDDDD)I")?,
+                &many_params,
+            )
+            .await?,
+            Some(Value::Int(38))
+        );
+
+        // Instance method throwing a pending JNI exception propagates `Error::Throwable`.
+        let inst = thread.object("DispatchNative", "", &[] as &[Value]).await?;
+        let throw_res = invoke_jni_native_method(
+            &vm,
+            &thread,
+            &cls,
+            &cls.try_get_method("nThrow", "()I")?,
+            &[inst],
+        )
+        .await;
+        assert!(matches!(throw_res, Err(Error::Throwable(_))));
+        Ok(())
+    }
+}

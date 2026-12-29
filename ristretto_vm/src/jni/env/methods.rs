@@ -962,6 +962,10 @@ mod tests {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers method call mismatch, null ID, null receiver, and lazy class initialization paths"
+    )]
     #[tokio::test]
     async fn method_call_mismatch_null_id_and_null_args_paths() -> crate::Result<()> {
         let vm = VM::new(ConfigurationBuilder::default().build()?).await?;
@@ -1071,6 +1075,82 @@ mod tests {
             vec![],
         );
         assert_eq!(len_val, Some(Value::Int(5)));
+
+        // Null `jmethodID` and null receiver in `invoke_method_core` throw NPE.
+        assert!(
+            invoke_method_core(
+                env_box,
+                CallMode::Virtual,
+                str_ref,
+                None,
+                null_mut(),
+                vec![]
+            )
+            .is_none()
+        );
+        assert!(env_box.take_pending_exception().is_some());
+        assert!(
+            invoke_method_core(
+                env_box,
+                CallMode::Virtual,
+                null_mut(),
+                None,
+                inst_mid,
+                vec![]
+            )
+            .is_none()
+        );
+        assert!(env_box.take_pending_exception().is_some());
+
+        // Static call on an uninitialized synthetic class triggers `resolve_class(..., true)`.
+        let mut cf = ristretto_classfile::ClassFile {
+            version: ristretto_classfile::JAVA_21,
+            access_flags: ristretto_classfile::ClassAccessFlags::PUBLIC
+                | ristretto_classfile::ClassAccessFlags::SUPER,
+            ..Default::default()
+        };
+        let this_idx = cf.constant_pool.add_class("JniMethodLazyInit")?;
+        let super_idx = cf.constant_pool.add_class("java/lang/Object")?;
+        let m_name = cf.constant_pool.add_utf8("ping")?;
+        let m_desc = cf.constant_pool.add_utf8("()I")?;
+        let code_idx = cf.constant_pool.add_utf8("Code")?;
+        cf.this_class = this_idx;
+        cf.super_class = super_idx;
+        cf.methods.push(ristretto_classfile::Method {
+            access_flags: ristretto_classfile::MethodAccessFlags::PUBLIC
+                | ristretto_classfile::MethodAccessFlags::STATIC,
+            name_index: m_name,
+            descriptor_index: m_desc,
+            attributes: vec![ristretto_classfile::attributes::Attribute::Code {
+                name_index: code_idx,
+                max_stack: 1,
+                max_locals: 0,
+                code: vec![
+                    ristretto_classfile::attributes::Instruction::Bipush(9),
+                    ristretto_classfile::attributes::Instruction::Ireturn,
+                ],
+                exception_table: Vec::new(),
+                attributes: Vec::new(),
+            }],
+        });
+        let lazy_cls = Class::from(None, cf)?;
+        let obj_cls = env_box.thread.class("java/lang/Object").await?;
+        lazy_cls.set_parent(Some(obj_cls))?;
+        lazy_cls.finalize_field_layout()?;
+        env_box.thread.register_class(Arc::clone(&lazy_cls)).await?;
+        let ping_m = lazy_cls.try_get_method("ping", "()I")?;
+        let ping_mid = runtime.ids.intern_method(Arc::clone(&lazy_cls), ping_m);
+        let lazy_cls_obj = lazy_cls.to_object(&*env_box.thread).await?;
+        let lazy_cls_ref = env_box.new_local_ref(&lazy_cls_obj);
+        let ping_res = invoke_method_core(
+            env_box,
+            CallMode::Static,
+            lazy_cls_ref,
+            None,
+            ping_mid,
+            vec![],
+        );
+        assert_eq!(ping_res, Some(Value::Int(9)));
 
         drop(guard);
         Ok(())

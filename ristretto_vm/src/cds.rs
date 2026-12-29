@@ -1978,4 +1978,220 @@ mod tests {
         assert!(decode_section2(&sec2_bytes).is_err());
         Ok(())
     }
+
+    #[expect(
+        clippy::too_many_lines,
+        clippy::indexing_slicing,
+        clippy::unwrap_in_result,
+        reason = "tests structural CDS archive corruption at exact byte offsets"
+    )]
+    #[test]
+    fn cds_reader_eof_module_descriptor_roundtrip_and_corruption_paths() -> Result<()> {
+        use ristretto_classloader::module::{Exports, Opens, Provides, Requires, RequiresFlags};
+
+        // 1. Truncated Reader error paths
+        let mut r_empty = Reader::new(&[]);
+        assert!(r_empty.read_u8().is_err());
+        assert!(r_empty.read_u16().is_err());
+        assert!(r_empty.read_u32().is_err());
+        assert!(r_empty.read_u64().is_err());
+        assert!(r_empty.read_bytes(1).is_err());
+        assert!(r_empty.read_str().is_err());
+        assert!(r_empty.read_str_vec().is_err());
+
+        // 2. Full ModuleDescriptor write + read roundtrip with requires/exports/opens/uses/provides/packages
+        let desc = ModuleDescriptor {
+            name: "com.full.mod".to_owned(),
+            version: Some("1.2.3".to_owned()),
+            flags: ModuleFlags::OPEN,
+            main_class: Some("com/full/Main".to_owned()),
+            requires: vec![Requires {
+                name: "java.base".to_owned(),
+                flags: RequiresFlags::MANDATED,
+                version: Some("25".to_owned()),
+            }],
+            exports: vec![
+                Exports {
+                    package: "com/full/api".to_owned(),
+                    targets: None,
+                },
+                Exports {
+                    package: "com/full/internal".to_owned(),
+                    targets: Some(vec!["com.friend".to_owned()]),
+                },
+            ],
+            opens: vec![
+                Opens {
+                    package: "com/full/open".to_owned(),
+                    targets: None,
+                },
+                Opens {
+                    package: "com/full/qopen".to_owned(),
+                    targets: Some(vec!["com.friend".to_owned()]),
+                },
+            ],
+            uses: vec!["com/full/Spi".to_owned()],
+            provides: vec![Provides {
+                service: "com/full/Spi".to_owned(),
+                implementations: vec!["com/full/SpiImpl".to_owned()],
+            }],
+            packages: ["com/full/api".to_owned(), "com/full/open".to_owned()]
+                .into_iter()
+                .collect(),
+        };
+        let mut w = Writer::with_capacity(256);
+        write_module_descriptor(&mut w, &desc)?;
+        let mut r = Reader::new(&w.buf);
+        let decoded_desc = read_module_descriptor(&mut r)?;
+        assert_eq!(decoded_desc.name, "com.full.mod");
+        assert_eq!(decoded_desc.requires.len(), 1);
+        assert_eq!(decoded_desc.exports.len(), 2);
+        assert_eq!(decoded_desc.opens.len(), 2);
+        assert_eq!(decoded_desc.uses.len(), 1);
+        assert_eq!(decoded_desc.provides.len(), 1);
+        assert_eq!(decoded_desc.packages.len(), 2);
+
+        // 3. Path / I/O helpers: default_archive_path, next_sibling_temp_path, load_archive_file missing, write_archive_file bad dir
+        #[cfg(target_family = "wasm")]
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        #[cfg(not(target_family = "wasm"))]
+        let tmp = tempfile::tempdir()?;
+        let _ = default_archive_path(tmp.path(), &sample_fingerprint());
+        let p = tmp.path().join("test.jsa");
+        let _ = next_sibling_temp_path(&p, "tmp");
+        assert!(load_archive_file(&p, &tmp.path().join("modules"), "25").is_err());
+        // Writing to a path whose parent is a file fails cleanly
+        let blocker = tmp.path().join("blocker");
+        fs::write(&blocker, b"x")?;
+        assert!(write_archive_file(&blocker.join("child.jsa"), b"data").is_err());
+        // Invalid archive path without filename (`/` -> `next_sibling_temp_path` error)
+        assert!(next_sibling_temp_path(Path::new("/"), "tmp").is_err());
+        // Replacing a directory path with a file fails cleanly in `write_archive_file`
+        let dir_target = tmp.path().join("target_is_dir");
+        fs::create_dir_all(&dir_target)?;
+        assert!(write_archive_file(&dir_target, b"data").is_err());
+
+        // Corrupted section 4 lambda proxy tag / OOB offset rejected in `decode_archive_owned`.
+        let fp = sample_fingerprint();
+        let modules = vec!["java.base".to_owned()];
+        let packages = vec![("java/lang".to_owned(), 0u16)];
+        let resolved = sample_resolved_config();
+        let classes = vec![("java/lang/Object".to_owned(), vec![1, 2, 3, 4], vec![])];
+        let lambdas = vec![ArchivedLambdaProxy {
+            caller: "Test".to_owned(),
+            interface_method_name: "run".to_owned(),
+            interface_method_type: "()V".to_owned(),
+            factory_type: "()Ljava/lang/Runnable;".to_owned(),
+            implementation_member: "Test.lambda$0:()V#6".to_owned(),
+            dynamic_method_type: "()V".to_owned(),
+            caller_fingerprint: 0,
+            is_bootstrap_caller: false,
+            class_bytes: vec![0xCA, 0xFE, 0xBA, 0xBE],
+        }];
+        let (encoded, _) = encode_archive(&fp, &modules, &packages, &resolved, &classes, &lambdas)?;
+        let decoded = decode_archive(&encoded, &fp)?;
+        assert_eq!(decoded.lambda_proxies.len(), 1);
+
+        // Helper to resign payload checksum after mutating payload bytes so we reach structural checks.
+        let payload_start = CDS_MAGIC.len() + 4 + 4 + 8 + 8 + 4 + 4 + fp.java_version.len() + 8;
+        let checksum_off = payload_start - 8;
+        let resign = |buf: &mut [u8]| {
+            let cs = checksum_64(&buf[payload_start..]);
+            buf[checksum_off..payload_start].copy_from_slice(&cs.to_le_bytes());
+        };
+
+        // Bad magic, bad version, bad flags, fingerprint mismatch, checksum mismatch.
+        let mut bad_magic = encoded.clone();
+        bad_magic[0] ^= 0xFF;
+        assert!(decode_archive(&bad_magic, &fp).is_err());
+
+        let mut bad_ver = encoded.clone();
+        bad_ver[8..12].copy_from_slice(&999u32.to_le_bytes());
+        assert!(decode_archive(&bad_ver, &fp).is_err());
+
+        let mut bad_flags = encoded.clone();
+        bad_flags[12..16].copy_from_slice(&1u32.to_le_bytes());
+        assert!(decode_archive(&bad_flags, &fp).is_err());
+
+        let mut wrong_fp = fp.clone();
+        wrong_fp.jimage_size += 1;
+        assert!(decode_archive(&encoded, &wrong_fp).is_err());
+
+        let mut bad_cs = encoded.clone();
+        bad_cs[payload_start] ^= 1;
+        assert!(decode_archive(&bad_cs, &fp).is_err());
+
+        // Section offsets out of bounds (`sec2_rel < 24`).
+        let mut bad_sec_off = encoded.clone();
+        bad_sec_off[payload_start..payload_start + 8].copy_from_slice(&8u64.to_le_bytes());
+        resign(&mut bad_sec_off);
+        assert!(decode_archive(&bad_sec_off, &fp).is_err());
+
+        // Trailing bytes after section 4.
+        let mut trailing = encoded.clone();
+        trailing.push(0x99);
+        resign(&mut trailing);
+        assert!(decode_archive(&trailing, &fp).is_err());
+
+        // Read section 3 & section 4 offsets from the valid payload header.
+        let sec3_rel = usize::try_from(u64::from_le_bytes(
+            encoded[payload_start + 8..payload_start + 16]
+                .try_into()
+                .expect("sec3"),
+        ))
+        .expect("sec3 usize");
+        let sec4_rel = usize::try_from(u64::from_le_bytes(
+            encoded[payload_start + 16..payload_start + 24]
+                .try_into()
+                .expect("sec4"),
+        ))
+        .expect("sec4 usize");
+        let sec3_abs = payload_start + sec3_rel;
+        let sec4_abs = payload_start + sec4_rel;
+
+        // Class module index out of bounds (in section 3: count(4) + name_len(4) + "java/lang/Object"(16) + off(4) + len(4) -> mod_idx(2)).
+        let class_mod_idx_off = sec3_abs + 4 + 4 + "java/lang/Object".len() + 4 + 4;
+        let mut bad_mod_idx = encoded.clone();
+        bad_mod_idx[class_mod_idx_off..class_mod_idx_off + 2].copy_from_slice(&5u16.to_le_bytes());
+        resign(&mut bad_mod_idx);
+        assert!(decode_archive(&bad_mod_idx, &fp).is_err());
+
+        // Class entry out of blob bounds (`len` > blob_len).
+        let class_len_off = sec3_abs + 4 + 4 + "java/lang/Object".len() + 4;
+        let mut bad_cls_len = encoded.clone();
+        bad_cls_len[class_len_off..class_len_off + 4].copy_from_slice(&999u32.to_le_bytes());
+        resign(&mut bad_cls_len);
+        assert!(decode_archive(&bad_cls_len, &fp).is_err());
+
+        // Section 3 does not match section 4 offset (bump sec4_rel by 1 while keeping payload valid? Shrink blob_len by 1).
+        let blob_len_off = class_mod_idx_off + 2 + 2;
+        let mut bad_sec3_end = encoded.clone();
+        bad_sec3_end[blob_len_off..blob_len_off + 4].copy_from_slice(&3u32.to_le_bytes());
+        resign(&mut bad_sec3_end);
+        assert!(decode_archive(&bad_sec3_end, &fp).is_err());
+
+        // Section 4 invalid lambda proxy bootstrap flag (`2`) and OOB lambda proxy entry.
+        let mut p_off = sec4_abs + 4; // skip proxy_count
+        for s in [
+            "Test",
+            "run",
+            "()Ljava/lang/Runnable;",
+            "()V",
+            "Test.lambda$0:()V#6",
+            "()V",
+        ] {
+            p_off += 4 + s.len();
+        }
+        p_off += 8; // caller_fingerprint
+        let mut bad_proxy_flag = encoded.clone();
+        bad_proxy_flag[p_off] = 2;
+        resign(&mut bad_proxy_flag);
+        assert!(decode_archive(&bad_proxy_flag, &fp).is_err());
+
+        let mut bad_proxy_len = encoded;
+        bad_proxy_len[p_off + 5..p_off + 9].copy_from_slice(&999u32.to_le_bytes());
+        resign(&mut bad_proxy_len);
+        assert!(decode_archive(&bad_proxy_len, &fp).is_err());
+        Ok(())
+    }
 }

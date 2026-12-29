@@ -1354,3 +1354,280 @@ async fn test_ldc_slow_and_try_sync_ldc_cached_bail_on_invalidated_table() -> Re
 
     Ok(())
 }
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "covers array faults, cold ops, and invoke error paths"
+)]
+#[tokio::test]
+async fn exec_array_faults_cold_ops_and_invoke_error_paths() -> Result<()> {
+    let config = ConfigurationBuilder::new().interpreted(true).build()?;
+    let vm = VM::new(config).await?;
+    let thread = crate::Thread::new(&Arc::downgrade(&vm), 3);
+    let gc = vm.garbage_collector();
+    let code = vec![
+        Instruction::Nop,
+        Instruction::Nop,
+        Instruction::Nop,
+        Instruction::Nop,
+        Instruction::Return,
+    ];
+    let (class, method) = make_synthetic_class(code)?;
+    let frame = Frame::new(&Arc::downgrade(&thread), &class, &method);
+    let fast_code = empty_fast_code();
+    let refs = build_refs(&vm, &class, &method, &frame);
+    let ctx = FastExecCtx {
+        thread: &thread,
+        thread_arc: Some(&thread),
+        vm: &vm,
+        gc,
+        frame: &frame,
+        fast_code: &fast_code,
+        refs: &refs,
+        cfg: FastDispatchConfig {
+            allow_inline_calls: true,
+            allow_inline_intrinsics: true,
+            finalization_enabled: false,
+            jit_cold_gate: false,
+        },
+    };
+    let mut locals = [FrameValue::Int(0); 8];
+
+    // 1. All array load/store fault branches (null receiver & underflow).
+    let load_ops = [
+        FastOpcode::Iaload,
+        FastOpcode::Laload,
+        FastOpcode::Faload,
+        FastOpcode::Daload,
+        FastOpcode::Aaload,
+        FastOpcode::Baload,
+        FastOpcode::Caload,
+        FastOpcode::Saload,
+    ];
+    for op in load_ops {
+        let mut stack = [
+            FrameValue::Object(HeapRef::NULL),
+            FrameValue::Int(0),
+            FrameValue::Int(0),
+            FrameValue::Int(0),
+        ];
+        let out = execute_fast_ops(&[op_simple(op)], &mut locals, &mut stack, 0, 2, 1, &ctx);
+        assert!(matches!(out.exit, OpsExit::Fault(_)));
+        let under = execute_fast_ops(&[op_simple(op)], &mut locals, &mut stack, 0, 1, 1, &ctx);
+        assert!(matches!(under.exit, OpsExit::Fault(OperandStackUnderflow)));
+    }
+    let store_ops = [
+        (FastOpcode::Iastore, FrameValue::Int(1)),
+        (FastOpcode::Lastore, FrameValue::Long(1)),
+        (FastOpcode::Fastore, FrameValue::Float(1.0)),
+        (FastOpcode::Dastore, FrameValue::Double(1.0)),
+        (FastOpcode::Bastore, FrameValue::Int(1)),
+        (FastOpcode::Castore, FrameValue::Int(1)),
+        (FastOpcode::Sastore, FrameValue::Int(1)),
+        (FastOpcode::Aastore, FrameValue::Object(HeapRef::NULL)),
+    ];
+    for (op, val) in store_ops {
+        let mut stack = [
+            FrameValue::Object(HeapRef::NULL),
+            FrameValue::Int(0),
+            val,
+            FrameValue::Int(0),
+        ];
+        let out = execute_fast_ops(&[op_simple(op)], &mut locals, &mut stack, 0, 3, 1, &ctx);
+        assert!(matches!(out.exit, OpsExit::Fault(_)));
+        let under = execute_fast_ops(&[op_simple(op)], &mut locals, &mut stack, 0, 2, 1, &ctx);
+        if op == FastOpcode::Aastore {
+            assert!(matches!(under.exit, OpsExit::Async(Instruction::Aastore)));
+        } else {
+            assert!(matches!(under.exit, OpsExit::Fault(OperandStackUnderflow)));
+        }
+    }
+
+    // Aastore out-of-bounds and subtype slow path
+    let obj_cls = thread.class("java/lang/Object").await?;
+    let str_arr_cls = thread.class("[Ljava/lang/String;").await?;
+    let str_arr = Value::try_new_reference_array_async(gc, &str_arr_cls, 1).await?;
+    let obj_inst =
+        Value::try_from_object_async(gc, Object::new_in_async(gc, obj_cls).await?).await?;
+    let mut aastore_stack = [
+        FrameValue::Object(heap_ref_of(&str_arr)),
+        FrameValue::Int(5),
+        FrameValue::Object(HeapRef::NULL),
+    ];
+    let oob = execute_fast_ops(
+        &[op_simple(FastOpcode::Aastore)],
+        &mut locals,
+        &mut aastore_stack,
+        0,
+        3,
+        1,
+        &ctx,
+    );
+    assert!(matches!(oob.exit, OpsExit::Fault(_)));
+    let mut slow_stack = [
+        FrameValue::Object(heap_ref_of(&str_arr)),
+        FrameValue::Int(0),
+        FrameValue::Object(heap_ref_of(&obj_inst)),
+    ];
+    let slow = execute_fast_ops(
+        &[op_simple(FastOpcode::Aastore)],
+        &mut locals,
+        &mut slow_stack,
+        0,
+        3,
+        1,
+        &ctx,
+    );
+    assert!(matches!(slow.exit, OpsExit::Async(Instruction::Aastore)));
+
+    // 2. Swap, MonitorEnter/MonitorExit wrong type, Getfield/Putfield wrong receiver
+    let mut swap_stack = [FrameValue::Int(10), FrameValue::Int(20)];
+    let sw = execute_fast_ops(
+        &[op_simple(FastOpcode::Swap)],
+        &mut locals,
+        &mut swap_stack,
+        0,
+        2,
+        1,
+        &ctx,
+    );
+    assert!(matches!(sw.exit, OpsExit::SliceDone));
+    assert!(matches!(swap_stack.first(), Some(FrameValue::Int(20))));
+
+    let mut mon_stack = [FrameValue::Int(1)];
+    let me = execute_fast_ops(
+        &[op_simple(FastOpcode::Monitorenter)],
+        &mut locals,
+        &mut mon_stack,
+        0,
+        1,
+        1,
+        &ctx,
+    );
+    assert!(matches!(me.exit, OpsExit::Fault(_)));
+    let mx = execute_fast_ops(
+        &[op_simple(FastOpcode::Monitorexit)],
+        &mut locals,
+        &mut mon_stack,
+        0,
+        1,
+        1,
+        &ctx,
+    );
+    assert!(matches!(mx.exit, OpsExit::Fault(_)));
+
+    // 3. exec_cold_op covering DupX2, Dup2, Dup2X1, Dup2X2, Jsr, Jsr_w, Ret, Athrow, LdcSlow, Ldc2Slow, unexpected
+    let mut state = FrameState {
+        locals: crate::LocalVariables::with_max_size(8),
+        stack: crate::OperandStack::with_max_size(8),
+    };
+    state.stack.push_int(1)?;
+    state.stack.push_int(2)?;
+    state.stack.push_int(3)?;
+    assert!(exec_cold_op(&frame, &mut state, 0, op_simple(FastOpcode::DupX2))?.is_none());
+    state.stack.clear();
+    state.stack.push_int(1)?;
+    state.stack.push_int(2)?;
+    assert!(exec_cold_op(&frame, &mut state, 0, op_simple(FastOpcode::Dup2))?.is_none());
+    state.stack.clear();
+    state.stack.push_int(1)?;
+    state.stack.push_int(2)?;
+    state.stack.push_int(3)?;
+    assert!(exec_cold_op(&frame, &mut state, 0, op_simple(FastOpcode::Dup2X1))?.is_none());
+    state.stack.clear();
+    for v in 1..=4 {
+        state.stack.push_int(v)?;
+    }
+    assert!(exec_cold_op(&frame, &mut state, 0, op_simple(FastOpcode::Dup2X2))?.is_none());
+
+    // Jsr (aux=3) and Jsr_w (aux=5) and Ret
+    state.stack.clear();
+    let jsr_op = FastOp {
+        op: FastOpcode::Jsr,
+        aux: 3,
+        u16_arg: 0,
+        imm: 1,
+    };
+    assert!(exec_cold_op(&frame, &mut state, 0, jsr_op)?.is_none());
+    let wide_jsr_op = FastOp {
+        op: FastOpcode::Jsr,
+        aux: 5,
+        u16_arg: 0,
+        imm: 2,
+    };
+    assert!(exec_cold_op(&frame, &mut state, 0, wide_jsr_op)?.is_none());
+    state.locals.set_int(0, 1)?;
+    assert!(exec_cold_op(&frame, &mut state, 0, op_u16(FastOpcode::Ret, 0))?.is_none());
+    state.locals.set_int(0, 999)?;
+    assert!(exec_cold_op(&frame, &mut state, 0, op_u16(FastOpcode::Ret, 0)).is_err());
+
+    // Athrow (null) and unexpected cold op
+    state.stack.clear();
+    state.stack.push(Value::Object(None))?;
+    assert!(exec_cold_op(&frame, &mut state, 0, op_simple(FastOpcode::Athrow)).is_err());
+    assert!(exec_cold_op(&frame, &mut state, 0, op_simple(FastOpcode::Nop)).is_err());
+
+    // LdcSlow (invalid/async/u8/u16) and Ldc2Slow
+    let mut cp2 = ConstantPool::default();
+    let tc2 = cp2.add_class("ColdLdcTest")?;
+    let sc2 = cp2.add_class("java/lang/Object")?;
+    let int_c = cp2.add_integer(123)?;
+    let long_c = cp2.add_long(456)?;
+    let str_c = cp2.add_string("cold")?;
+    let n2 = cp2.add_utf8("m")?;
+    let d2 = cp2.add_utf8("()V")?;
+    let c2 = cp2.add_utf8("Code")?;
+    let cls2 = Class::from(
+        None,
+        ClassFile {
+            constant_pool: cp2,
+            this_class: tc2,
+            super_class: sc2,
+            methods: vec![ristretto_classfile::Method {
+                access_flags: MethodAccessFlags::PUBLIC,
+                name_index: n2,
+                descriptor_index: d2,
+                attributes: vec![Attribute::Code {
+                    name_index: c2,
+                    max_stack: 8,
+                    max_locals: 2,
+                    code: vec![Instruction::Return],
+                    exception_table: Vec::new(),
+                    attributes: Vec::new(),
+                }],
+            }],
+            ..Default::default()
+        },
+    )?;
+    let m2 = cls2.try_get_method("m", "()V")?;
+    let f2 = Frame::new(&Arc::downgrade(&thread), &cls2, &m2);
+    state.stack.clear();
+    assert!(exec_cold_op(&f2, &mut state, 0, op_u16(FastOpcode::LdcSlow, int_c))?.is_none());
+    assert!(exec_cold_op(&f2, &mut state, 0, op_u16(FastOpcode::LdcSlow, str_c))?.is_some());
+    assert!(exec_cold_op(&f2, &mut state, 0, op_u16(FastOpcode::LdcSlow, 300)).is_err());
+    assert!(exec_cold_op(&f2, &mut state, 0, op_u16(FastOpcode::Ldc2Slow, long_c))?.is_none());
+    assert!(exec_cold_op(&f2, &mut state, 0, op_u16(FastOpcode::Ldc2Slow, 300)).is_err());
+
+    // 4. exec_invoke_op invalidated method_refs path
+    refs.method_refs.invalidate();
+    let mut inv_stack = [FrameValue::Object(HeapRef::NULL); 2];
+    for inv_op in [
+        FastOpcode::Invokestatic,
+        FastOpcode::Invokespecial,
+        FastOpcode::Invokevirtual,
+        FastOpcode::Invokeinterface,
+    ] {
+        let out = execute_fast_ops(
+            &[op_u16(inv_op, 1)],
+            &mut locals,
+            &mut inv_stack,
+            0,
+            1,
+            1,
+            &ctx,
+        );
+        assert!(matches!(out.exit, OpsExit::Async(_)));
+    }
+
+    Ok(())
+}

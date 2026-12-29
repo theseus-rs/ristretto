@@ -128,5 +128,29 @@ mod tests {
             );
         }
         assert!(parse_memory_size("99999999999999999999999t").is_err());
+        assert!(parse_memory_size("18446744073709551615k").is_err());
+    }
+
+    #[test]
+    fn configuration_builder_agents_and_module_options() -> crate::Result<()> {
+        let cfg = crate::ConfigurationBuilder::new()
+            .add_java_agent(crate::JavaAgent::new(
+                std::path::PathBuf::from("agent.jar"),
+                Some("opts".to_owned()),
+            ))
+            .add_native_agent(crate::JvmtiAgentSpec::from_agentlib(
+                "libagent",
+                Some("x=1".to_owned()),
+            ))
+            .add_read(crate::ModuleRead::new("m.a", "m.b"))
+            .add_export(crate::ModuleExport::new("m.a", "p.a", "m.b"))
+            .add_opens(crate::ModuleOpens::new("m.a", "p.a", "m.b"))
+            .add_patch(crate::ModulePatch::new("m.a", "/tmp/patch"))
+            .main_module(crate::MainModule::with_main_class("m.a", "p.a.Main"))
+            .build()?;
+        assert_eq!(cfg.java_agents().len(), 1);
+        assert_eq!(cfg.native_agents().len(), 1);
+        assert!(cfg.main_module().is_some());
+        Ok(())
     }
 }

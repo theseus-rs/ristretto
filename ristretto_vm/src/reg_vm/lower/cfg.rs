@@ -951,3 +951,63 @@ pub(super) fn compute_param_local_slots(method: &Method) -> Option<Box<[u8]>> {
     }
     Some(slots.into_boxed_slice())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ristretto_classfile::ConstantPool;
+
+    #[test]
+    fn cfg_descriptor_and_abstract_frame_error_paths() -> crate::Result<()> {
+        // descriptor_field_cat
+        assert_eq!(descriptor_field_cat(b"J"), Some(SlotCat::Cat2));
+        assert_eq!(descriptor_field_cat(b"D"), Some(SlotCat::Cat2));
+        assert_eq!(descriptor_field_cat(b"I"), Some(SlotCat::Cat1));
+        assert_eq!(
+            descriptor_field_cat(b"Ljava/lang/String;"),
+            Some(SlotCat::Cat1)
+        );
+        assert_eq!(descriptor_field_cat(b"[I"), Some(SlotCat::Cat1));
+        assert_eq!(descriptor_field_cat(b"X"), None);
+        assert_eq!(descriptor_field_cat(b""), None);
+
+        // parse_method_desc_cats valid & malformed descriptors
+        assert_eq!(parse_method_desc_cats(b"()V"), Some((0, None)));
+        assert_eq!(
+            parse_method_desc_cats(b"(I[Ljava/lang/String;J)D"),
+            Some((3, Some(SlotCat::Cat2)))
+        );
+        assert_eq!(parse_method_desc_cats(b"I)V"), None);
+        assert_eq!(parse_method_desc_cats(b"(L;)V"), None);
+        assert_eq!(parse_method_desc_cats(b"(?)V"), None);
+        assert_eq!(parse_method_desc_cats(b"()VV"), None);
+
+        // lookup_field_cat / lookup_method_sig / lookup_method_return_kind on non-matching CP entries
+        let mut cp = ConstantPool::default();
+        let cls = cp.add_class("CfgTest")?;
+        let bad_utf = cp.add_utf8("bad")?;
+        let bad_m = cp.add_method_ref(cls, "m", "()X")?;
+        let cf = ClassFile {
+            constant_pool: cp,
+            this_class: cls,
+            ..Default::default()
+        };
+        assert!(lookup_field_cat(&cf, bad_utf).is_none());
+        assert!(lookup_method_sig(&cf, bad_utf, false).is_none());
+        assert!(lookup_method_return_kind(&cf, bad_utf).is_none());
+        assert!(lookup_method_return_kind(&cf, bad_m).is_none());
+
+        // StackCats boundary error paths
+        let mut sc = StackCats::EMPTY;
+        sc.set(0, SlotCat::Cat2);
+        sc.set(0, SlotCat::Cat1);
+        assert!(sc.pop().is_none());
+        assert!(sc.pop_n(1).is_none());
+        assert!(sc.swap_top().is_none());
+        for _ in 0..254 {
+            assert!(sc.push(SlotCat::Cat1).is_some());
+        }
+        assert!(sc.push(SlotCat::Cat1).is_none());
+        Ok(())
+    }
+}
