@@ -1055,4 +1055,371 @@ mod tests {
         eocd.extend_from_slice(&[0u8; 2]);
         assert_eq!(count_central_directory_headers(&eocd), BTreeMap::new());
     }
+
+    fn build_lfh(name: &[u8], flags: u16, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0x50, 0x4B, 0x03, 0x04]);
+        out.extend_from_slice(&20u16.to_le_bytes()); // version
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // method
+        out.extend_from_slice(&[0u8; 8]); // time, date, crc
+        let len = u32::try_from(data.len()).unwrap_or(0);
+        out.extend_from_slice(&len.to_le_bytes()); // comp
+        out.extend_from_slice(&len.to_le_bytes()); // uncomp
+        let nlen = u16::try_from(name.len()).unwrap_or(0);
+        out.extend_from_slice(&nlen.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra
+        out.extend_from_slice(name);
+        out.extend_from_slice(data);
+        out
+    }
+
+    #[test]
+    fn test_validate_duplicate_lfh_only_and_corrupt_zip() -> Result<()> {
+        // 1. Valid ZIP where only the local file headers have a duplicate name (`a.txt` twice),
+        //    while central directory still has `a.txt` and `b.txt`.
+        let mut raw = raw_zip(&[("a.txt", b"1"), ("b.txt", b"2")])?;
+        // Replace only the FIRST occurrence of "b.txt" (which is in the LFH, not CD).
+        if let Some(pos) = raw.windows(5).position(|w| w == b"b.txt")
+            && let Some(slot) = raw.get_mut(pos..pos + 5)
+        {
+            slot.copy_from_slice(b"a.txt");
+        }
+        let report = validate_jar_bytes(&raw)?;
+        assert!(!report.is_valid());
+        assert!(
+            report
+                .errors()
+                .iter()
+                .any(|m| m.contains("2 local file headers found for a.txt"))
+        );
+
+        // 2. Duplicate LFH in truncated non-ZIP bytes -> ZipArchive fails, returns Ok(report).
+        let mut dup_non_zip = build_lfh(b"x.txt", 0, b"1");
+        dup_non_zip.extend_from_slice(&build_lfh(b"x.txt", 0, b"2"));
+        let partial_report = validate_jar_bytes(&dup_non_zip)?;
+        assert!(!partial_report.is_valid());
+
+        // 3. Pure non-ZIP bytes -> returns Err.
+        assert!(validate_jar_bytes(b"not a zip archive").is_err());
+        Ok(())
+    }
+
+    fn build_simple_module_bytes(version: Version, module_name: Option<&str>) -> Result<Vec<u8>> {
+        use ristretto_classfile::attributes::{ModuleAccessFlags, ModuleAttribute};
+
+        let mut cp = ConstantPool::default();
+        let this_class = cp.add_class("module-info")?;
+        let mod_idx = match module_name {
+            Some(name) => cp.add_module(name)?,
+            None => 999,
+        };
+        let attr_name = cp.add_utf8("Module")?;
+        let cf = ClassFile {
+            version,
+            constant_pool: cp,
+            access_flags: ClassAccessFlags::MODULE,
+            this_class,
+            attributes: vec![Attribute::Module {
+                name_index: attr_name,
+                module: Box::new(ModuleAttribute {
+                    module_name_index: mod_idx,
+                    flags: ModuleAccessFlags::empty(),
+                    version_index: 0,
+                    requires: vec![],
+                    exports: vec![],
+                    opens: vec![],
+                    uses: vec![],
+                    provides: vec![],
+                }),
+            }],
+            ..ClassFile::default()
+        };
+        let mut out = Vec::new();
+        cf.to_bytes(&mut out)?;
+        Ok(out)
+    }
+
+    #[test]
+    fn test_validate_invalid_manifest_classes_and_versioned_modules() -> Result<()> {
+        let bad_mod_bytes = build_simple_module_bytes(JAVA_11, None)?;
+        let v21_mod_bytes = build_simple_module_bytes(JAVA_21, Some("demo"))?;
+
+        // Class with invalid super_class index (passes path check, fails ClassApiSnapshot).
+        let bad_super_bytes = {
+            let mut cp = ConstantPool::default();
+            let this_class = cp.add_class("p/BadSuper")?;
+            let cf = ClassFile {
+                version: JAVA_11,
+                constant_pool: cp,
+                access_flags: ClassAccessFlags::PUBLIC,
+                this_class,
+                super_class: 999,
+                ..ClassFile::default()
+            };
+            let mut out = Vec::new();
+            cf.to_bytes(&mut out)?;
+            out
+        };
+
+        // Class with invalid this_class index (fails verify_class_path_matches).
+        let bad_this_bytes = {
+            let cf = ClassFile {
+                version: JAVA_11,
+                constant_pool: ConstantPool::default(),
+                access_flags: ClassAccessFlags::PUBLIC,
+                this_class: 999,
+                ..ClassFile::default()
+            };
+            let mut out = Vec::new();
+            cf.to_bytes(&mut out)?;
+            out
+        };
+
+        let jar = raw_zip(&[
+            ("META-INF/MANIFEST.MF", b"Bad Header!: invalid\n"),
+            ("module-info.class", &bad_mod_bytes),
+            ("p/Corrupt.class", b"not-a-class"),
+            ("p/BadSuper.class", &bad_super_bytes),
+            ("p/BadThis.class", &bad_this_bytes),
+            ("META-INF/versions/11/module-info.class", &v21_mod_bytes),
+            ("META-INF/versions/17/module-info.class", &bad_mod_bytes),
+            ("META-INF/versions/11/config.properties", b"k=v"),
+            ("META-INF/versions/11/p/Corrupt.class", b"not-a-class"),
+        ])?;
+
+        let report = validate_jar_bytes(&jar)?;
+        let errors = report.errors();
+        for expected in [
+            "invalid manifest",
+            "invalid module-info.class",
+            "p/Corrupt.class, invalid class file",
+            "p/BadThis.class, invalid class name",
+            "META-INF/versions/11/module-info.class has class file version 65",
+            "META-INF/versions/17/module-info.class, invalid module-info.class",
+            "META-INF/versions/11/p/Corrupt.class, invalid class file",
+        ] {
+            assert!(
+                errors.iter().any(|m| m.contains(expected)),
+                "missing {expected} in {errors:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_entry_name_validation_and_raw_zip_scanners() {
+        assert!(!is_valid_jar_entry_name(""));
+        assert!(!is_valid_jar_entry_name("/abs/path"));
+        assert!(!is_valid_jar_entry_name("a\\b.txt"));
+        assert!(!is_valid_jar_entry_name("a\0b.txt"));
+        assert!(!is_valid_jar_entry_name("C:foo.txt"));
+        assert!(is_valid_jar_entry_name("com/example/App.class"));
+
+        // count_central_directory_headers edge cases:
+        assert_eq!(count_central_directory_headers(b"short"), BTreeMap::new());
+        assert_eq!(count_central_directory_headers(&[0u8; 30]), BTreeMap::new());
+
+        // EOCD pointing to non-CD signature.
+        let mut bad_cd_sig = vec![0u8; 50];
+        let mut eocd = Vec::new();
+        eocd.extend_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
+        eocd.extend_from_slice(&[0u8; 8]);
+        eocd.extend_from_slice(&46u32.to_le_bytes()); // cd_size
+        eocd.extend_from_slice(&0u32.to_le_bytes()); // cd_offset
+        eocd.extend_from_slice(&[0u8; 2]);
+        bad_cd_sig.extend_from_slice(&eocd);
+        // Trailing archive comment forces EOCD scan loop to decrement pos.
+        bad_cd_sig.extend_from_slice(b"comment");
+        assert_eq!(
+            count_central_directory_headers(&bad_cd_sig),
+            BTreeMap::new()
+        );
+
+        // CD entry with truncated name.
+        let mut trunc_cd = Vec::new();
+        trunc_cd.extend_from_slice(&[0x50, 0x4B, 0x01, 0x02]);
+        trunc_cd.extend_from_slice(&[0u8; 24]);
+        trunc_cd.extend_from_slice(&100u16.to_le_bytes()); // name_len = 100 > remaining
+        trunc_cd.extend_from_slice(&[0u8; 16]);
+        let cd_len = u32::try_from(trunc_cd.len()).unwrap_or(0);
+        trunc_cd.extend_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
+        trunc_cd.extend_from_slice(&[0u8; 8]);
+        trunc_cd.extend_from_slice(&cd_len.to_le_bytes());
+        trunc_cd.extend_from_slice(&0u32.to_le_bytes());
+        trunc_cd.extend_from_slice(&[0u8; 2]);
+        assert_eq!(count_central_directory_headers(&trunc_cd), BTreeMap::new());
+
+        // CD entry with non-UTF-8 name.
+        let mut non_utf8_cd = Vec::new();
+        non_utf8_cd.extend_from_slice(&[0x50, 0x4B, 0x01, 0x02]);
+        non_utf8_cd.extend_from_slice(&[0u8; 24]);
+        non_utf8_cd.extend_from_slice(&2u16.to_le_bytes());
+        non_utf8_cd.extend_from_slice(&[0u8; 16]);
+        non_utf8_cd.extend_from_slice(&[0xFF, 0xFE]);
+        let non_utf8_len = u32::try_from(non_utf8_cd.len()).unwrap_or(0);
+        non_utf8_cd.extend_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
+        non_utf8_cd.extend_from_slice(&[0u8; 8]);
+        non_utf8_cd.extend_from_slice(&non_utf8_len.to_le_bytes());
+        non_utf8_cd.extend_from_slice(&0u32.to_le_bytes());
+        non_utf8_cd.extend_from_slice(&[0u8; 2]);
+        assert_eq!(
+            count_central_directory_headers(&non_utf8_cd),
+            BTreeMap::new()
+        );
+
+        // count_local_file_headers edge cases: truncated name, non-UTF-8 name, data-descriptor EOF.
+        let mut trunc_lfh = Vec::new();
+        trunc_lfh.extend_from_slice(&[0x50, 0x4B, 0x03, 0x04]);
+        trunc_lfh.extend_from_slice(&[0u8; 22]);
+        trunc_lfh.extend_from_slice(&50u16.to_le_bytes());
+        trunc_lfh.extend_from_slice(&[0u8; 2]);
+        assert_eq!(count_local_file_headers(&trunc_lfh), BTreeMap::new());
+
+        let non_utf8_lfh = build_lfh(&[0xFF, 0xFE], 0, b"");
+        assert_eq!(count_local_file_headers(&non_utf8_lfh), BTreeMap::new());
+
+        let dd_eof = build_lfh(b"streamed.txt", 0x0008, b"payload_no_sig");
+        assert_eq!(
+            count_local_file_headers(&dd_eof).get("streamed.txt"),
+            Some(&1)
+        );
+    }
+
+    fn build_rich_module_bytes(
+        name: &str,
+        export_pkg: Option<&str>,
+        main_cls: &str,
+        impl_cls: &str,
+    ) -> Result<Vec<u8>> {
+        use ristretto_classfile::attributes::{
+            Exports, ExportsFlags, ModuleAccessFlags, ModuleAttribute, Provides, Requires,
+        };
+
+        let mut mcp = ConstantPool::default();
+        let tc = mcp.add_class("module-info")?;
+        let m_idx = mcp.add_module(name)?;
+        let req_mod = mcp.add_module("java.base")?;
+        let req_ver = mcp.add_utf8("25")?;
+        let svc = mcp.add_class("java/lang/Runnable")?;
+        let imp = mcp.add_class(impl_cls)?;
+        let main_idx = mcp.add_class(main_cls)?;
+        let mod_attr_name = mcp.add_utf8("Module")?;
+        let main_attr_name = mcp.add_utf8("ModuleMainClass")?;
+        let mut exports = Vec::new();
+        if let Some(pkg) = export_pkg {
+            let p_idx = mcp.add_package(pkg)?;
+            exports.push(Exports {
+                index: p_idx,
+                flags: ExportsFlags::empty(),
+                to_index: vec![],
+            });
+        }
+        let cf = ClassFile {
+            version: JAVA_11,
+            constant_pool: mcp,
+            access_flags: ClassAccessFlags::MODULE,
+            this_class: tc,
+            attributes: vec![
+                Attribute::Module {
+                    name_index: mod_attr_name,
+                    module: Box::new(ModuleAttribute {
+                        module_name_index: m_idx,
+                        flags: ModuleAccessFlags::empty(),
+                        version_index: 0,
+                        requires: vec![Requires {
+                            index: req_mod,
+                            flags: RequiresFlags::MANDATED,
+                            version_index: req_ver,
+                        }],
+                        exports,
+                        opens: vec![],
+                        uses: vec![],
+                        provides: vec![Provides {
+                            index: svc,
+                            with_index: vec![imp],
+                        }],
+                    }),
+                },
+                Attribute::ModuleMainClass {
+                    name_index: main_attr_name,
+                    main_class_index: main_idx,
+                },
+            ],
+            ..ClassFile::default()
+        };
+        let mut out = Vec::new();
+        cf.to_bytes(&mut out)?;
+        Ok(out)
+    }
+
+    #[test]
+    fn test_class_and_module_snapshots_and_versioned_mismatches() -> Result<()> {
+        // Class with super_class == 0, private field, private method, and an interface.
+        let mut cp = ConstantPool::default();
+        let this_class = cp.add_class("java/lang/Object")?;
+        let iface = cp.add_class("java/io/Serializable")?;
+        let f_name = cp.add_utf8("secret")?;
+        let f_desc = cp.add_utf8("I")?;
+        let m_name = cp.add_utf8("helper")?;
+        let m_desc = cp.add_utf8("()V")?;
+        let obj_cf = ClassFile {
+            version: JAVA_11,
+            constant_pool: cp,
+            access_flags: ClassAccessFlags::PUBLIC,
+            this_class,
+            super_class: 0,
+            interfaces: vec![iface],
+            fields: vec![Field {
+                access_flags: FieldAccessFlags::PRIVATE,
+                name_index: f_name,
+                descriptor_index: f_desc,
+                field_type: FieldType::Base(BaseType::Int),
+                attributes: vec![],
+            }],
+            methods: vec![Method {
+                access_flags: MethodAccessFlags::PRIVATE,
+                name_index: m_name,
+                descriptor_index: m_desc,
+                attributes: vec![],
+            }],
+            ..ClassFile::default()
+        };
+        let snap = ClassApiSnapshot::from_class_file(&obj_cf)?;
+        assert_eq!(snap.super_class, None);
+        assert!(snap.fields.is_empty());
+        assert!(snap.methods.is_empty());
+
+        // ModuleApiSnapshot fails when Module attribute is missing.
+        assert!(ModuleApiSnapshot::from_class_file(&obj_cf).is_err());
+
+        let base_mod =
+            build_rich_module_bytes("mod.one", Some("com/api"), "com/priv/Main", "DefaultImpl")?;
+        let diff_mod =
+            build_rich_module_bytes("mod.two", Some("com/other"), "RootMain", "com/impl/SvcImpl")?;
+
+        let jar = raw_zip(&[
+            (
+                "META-INF/MANIFEST.MF",
+                b"Manifest-Version: 1.0\r\nMulti-Release: true\r\n\r\n",
+            ),
+            ("module-info.class", &base_mod),
+            ("META-INF/versions/17/module-info.class", &diff_mod),
+        ])?;
+        let report = validate_jar_bytes(&jar)?;
+        assert!(!report.is_valid());
+        assert!(
+            report
+                .errors()
+                .iter()
+                .any(|m| m.contains("module name mod.two differs from base module mod.one"))
+        );
+        assert!(
+            report
+                .errors()
+                .iter()
+                .any(|m| m.contains("module descriptor with different api"))
+        );
+        Ok(())
+    }
 }

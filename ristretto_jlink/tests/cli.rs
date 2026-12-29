@@ -9,7 +9,8 @@
 )]
 
 use ristretto_classfile::attributes::{
-    Attribute, Instruction, LineNumber, ModuleAccessFlags, ModuleAttribute, Requires, RequiresFlags,
+    Attribute, Instruction, LineNumber, ModuleAccessFlags, ModuleAttribute, Provides, Requires,
+    RequiresFlags,
 };
 use ristretto_classfile::{
     ClassAccessFlags, ClassFile, ConstantPool, JAVA_25, Method, MethodAccessFlags,
@@ -758,5 +759,300 @@ fn automatic_module_diagnostics_use_the_same_identity_as_openjdk() -> std::io::R
             }
         }
     }
+    Ok(())
+}
+
+fn build_service_module_info(
+    name: &str,
+    requires: &[&str],
+    uses: &[&str],
+    provides: &[(&str, &str)],
+) -> Vec<u8> {
+    let mut cp = ConstantPool::default();
+    let this_class = cp.add_class("module-info").unwrap_or(0);
+    let attr_name = cp.add_utf8("Module").unwrap_or(0);
+    let mod_idx = cp.add_module(name).unwrap_or(0);
+    let reqs = requires
+        .iter()
+        .map(|req| Requires {
+            index: cp.add_module(req).unwrap_or(0),
+            flags: RequiresFlags::empty(),
+            version_index: 0,
+        })
+        .collect();
+    let uses_idx = uses
+        .iter()
+        .map(|svc| cp.add_class(svc.replace('.', "/")).unwrap_or(0))
+        .collect();
+    let provs = provides
+        .iter()
+        .map(|(svc, imp)| Provides {
+            index: cp.add_class(svc.replace('.', "/")).unwrap_or(0),
+            with_index: vec![cp.add_class(imp.replace('.', "/")).unwrap_or(0)],
+        })
+        .collect();
+    let cf = ClassFile {
+        version: JAVA_25,
+        constant_pool: cp,
+        access_flags: ClassAccessFlags::MODULE,
+        this_class,
+        super_class: 0,
+        interfaces: Vec::new(),
+        fields: Vec::new(),
+        methods: Vec::new(),
+        attributes: vec![Attribute::Module {
+            name_index: attr_name,
+            module: Box::new(ModuleAttribute {
+                module_name_index: mod_idx,
+                flags: ModuleAccessFlags::empty(),
+                version_index: 0,
+                requires: reqs,
+                exports: Vec::new(),
+                opens: Vec::new(),
+                uses: uses_idx,
+                provides: provs,
+            }),
+        }],
+        code_source_url: None,
+    };
+    let mut out = Vec::new();
+    let _ = cf.to_bytes(&mut out);
+    out
+}
+
+#[test]
+fn cli_flag_parsing_error_cases() {
+    // Missing argfile -> EXIT_CMDERR
+    let (code, _out, err) = run_cli(&["@/nonexistent/path/jlink.args"]);
+    assert_eq!(code, EXIT_CMDERR);
+    assert!(err.contains("Error:"));
+
+    // Missing option value -> EXIT_CMDERR
+    let (code, _out, err) = run_cli(&["--output"]);
+    assert_eq!(code, EXIT_CMDERR);
+    assert!(err.contains("no value given"));
+
+    // Empty CSV list -> EXIT_CMDERR
+    let (code, _out, err) = run_cli(&["--add-modules", " , "]);
+    assert_eq!(code, EXIT_CMDERR);
+    assert!(err.contains("empty module or tag list"));
+
+    // Invalid --exclude-jmod-section value -> EXIT_CMDERR
+    let (code, _out, err) = run_cli(&["--exclude-jmod-section=bogus"]);
+    assert_eq!(code, EXIT_CMDERR);
+    assert!(err.contains("invalid --exclude-jmod-section"));
+
+    // Invalid --dedup-legal-notices=value -> EXIT_CMDERR
+    let (code, _out, err) = run_cli(&["--dedup-legal-notices=bogus"]);
+    assert_eq!(code, EXIT_CMDERR);
+    assert!(err.contains("invalid argument for --dedup-legal-notices"));
+}
+
+#[test]
+fn cli_service_dedup_and_section_flags() -> ristretto_jlink::Result<()> {
+    let tmp = create_tempdir()?;
+    let mp = tmp.path().join("mods");
+    fs::create_dir_all(mp.join("java.base"))?;
+    fs::create_dir_all(mp.join("com.prov"))?;
+    fs::write(
+        mp.join("java.base/module-info.class"),
+        build_service_module_info("java.base", &[], &["com.svc.Used"], &[]),
+    )?;
+    fs::write(
+        mp.join("com.prov/module-info.class"),
+        build_service_module_info(
+            "com.prov",
+            &["java.base"],
+            &[],
+            &[
+                ("com.svc.Used", "com.prov.UsedImpl"),
+                ("com.svc.Unused", "com.prov.UnusedImpl"),
+            ],
+        ),
+    )?;
+    let mp_str = mp.display().to_string();
+
+    // --verbose + --bind-services + --exclude-jmod-section + --dedup-legal-notices + --disable-plugin
+    let out1 = tmp.path().join("out1");
+    let (code, stdout, stderr) = run_cli(&[
+        "-p",
+        &mp_str,
+        "--add-modules",
+        "java.base",
+        "--bind-services",
+        "--verbose",
+        "--exclude-jmod-section=headers",
+        "--exclude-jmod-section=man",
+        "--dedup-legal-notices",
+        "--disable-plugin",
+        "strip-debug",
+        "--vendor-bug-url=https://bugs.example",
+        "--vendor-vm-bug-url=https://vm.example",
+        "--output",
+        &out1.display().to_string(),
+    ]);
+    assert_eq!(code, EXIT_OK, "stderr: {stderr}");
+    assert!(stdout.contains("Providers:"));
+    assert!(stdout.contains("com.prov provides com.svc.Used used by java.base"));
+
+    // Space-separated and `=` forms of --dedup-legal-notices error-if-not-same-content.
+    let out2 = tmp.path().join("out2");
+    let (code, _out, stderr) = run_cli(&[
+        "--module-path",
+        &mp_str,
+        "--add-modules",
+        "java.base",
+        "--dedup-legal-notices",
+        "error-if-not-same-content",
+        "--output",
+        &out2.display().to_string(),
+    ]);
+    assert_eq!(code, EXIT_OK, "stderr: {stderr}");
+
+    let out3 = tmp.path().join("out3");
+    let (code, _out, stderr) = run_cli(&[
+        "--module-path",
+        &mp_str,
+        "--add-modules",
+        "java.base",
+        "--dedup-legal-notices=error-if-not-same-content",
+        "--output",
+        &out3.display().to_string(),
+    ]);
+    assert_eq!(code, EXIT_OK, "stderr: {stderr}");
+    Ok(())
+}
+
+#[test]
+fn cli_suggest_providers_unused_inline_and_discovery_error() -> ristretto_jlink::Result<()> {
+    let tmp = create_tempdir()?;
+    let mp = tmp.path().join("mods");
+    fs::create_dir_all(mp.join("java.base"))?;
+    fs::create_dir_all(mp.join("com.prov"))?;
+    fs::write(
+        mp.join("java.base/module-info.class"),
+        build_service_module_info("java.base", &[], &["com.svc.Used"], &[]),
+    )?;
+    fs::write(
+        mp.join("com.prov/module-info.class"),
+        build_service_module_info(
+            "com.prov",
+            &["java.base"],
+            &[],
+            &[
+                ("com.svc.Used", "com.prov.UsedImpl"),
+                ("com.svc.Unused", "com.prov.UnusedImpl"),
+            ],
+        ),
+    )?;
+    let mp_str = mp.display().to_string();
+
+    // --suggest-providers with unused service, inline `=` syntax, and no-argument form.
+    let (code, stdout, stderr) = run_cli(&[
+        "--module-path",
+        &mp_str,
+        "--suggest-providers=com.svc.Unused",
+    ]);
+    assert_eq!(code, EXIT_OK, "stderr: {stderr}");
+    assert!(stdout.contains("com.prov provides com.svc.Unused not used by any observable module"));
+
+    let (code, stdout, stderr) = run_cli(&["--suggest-providers", "--module-path", &mp_str]);
+    assert_eq!(code, EXIT_OK, "stderr: {stderr}");
+    assert!(stdout.contains("com.prov provides com.svc.Used used by java.base"));
+
+    // --suggest-providers error when module discovery fails (duplicate modules in one directory).
+    let dup_dir = tmp.path().join("dup_mods");
+    fs::create_dir_all(dup_dir.join("m1"))?;
+    fs::create_dir_all(dup_dir.join("m2"))?;
+    let dup_mi = build_minimal_module_info("dup.mod", "1.0", &[]);
+    fs::write(dup_dir.join("m1/module-info.class"), &dup_mi)?;
+    fs::write(dup_dir.join("m2/module-info.class"), &dup_mi)?;
+    let (code, _out, err) = run_cli(&[
+        "--module-path",
+        &dup_dir.display().to_string(),
+        "--suggest-providers",
+    ]);
+    assert_eq!(code, EXIT_ERROR);
+    assert!(err.contains("two versions of module dup.mod"));
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn cli_binary_resolve_default_module_paths_variants() -> ristretto_jlink::Result<()> {
+    let tmp = create_tempdir()?;
+
+    // 1. JAVA_HOME unset -> resolve_default_module_paths returns explicit paths unchanged.
+    let no_env = Command::new(jlink_bin())
+        .env_remove("JAVA_HOME")
+        .args(["--suggest-providers", "com.svc.Missing"])
+        .output()?;
+    assert!(no_env.status.success());
+    assert!(String::from_utf8_lossy(&no_env.stdout).contains("No provider found for service"));
+
+    // 2. JAVA_HOME set to dir without jmods/ subdir.
+    let empty_home = tmp.path().join("empty_home");
+    fs::create_dir_all(&empty_home)?;
+    let no_jmods = Command::new(jlink_bin())
+        .env("JAVA_HOME", &empty_home)
+        .args(["--suggest-providers", "com.svc.Missing"])
+        .output()?;
+    assert!(no_jmods.status.success());
+
+    // 3. JAVA_HOME with synthetic jmods/java.base.jmod providing a service.
+    let fake_home = tmp.path().join("fake_jdk");
+    let fake_jmods = fake_home.join("jmods");
+    let stage = tmp.path().join("stage_fake_base/classes");
+    fs::create_dir_all(&fake_jmods)?;
+    fs::create_dir_all(&stage)?;
+    fs::write(
+        stage.join("module-info.class"),
+        build_service_module_info(
+            "java.base",
+            &[],
+            &[],
+            &[("com.fake.DefaultSvc", "com.fake.DefaultImpl")],
+        ),
+    )?;
+    let _ = create_jmod(
+        fake_jmods.join("java.base.jmod"),
+        &CreateOptions {
+            class_path: vec![stage],
+            ..CreateOptions::default()
+        },
+    )?;
+
+    // 3a. Empty --module-path uses $JAVA_HOME/jmods automatically.
+    let implicit = Command::new(jlink_bin())
+        .env("JAVA_HOME", &fake_home)
+        .args(["--suggest-providers", "com.fake.DefaultSvc"])
+        .output()?;
+    assert!(implicit.status.success());
+    assert!(
+        String::from_utf8_lossy(&implicit.stdout)
+            .contains("java.base provides com.fake.DefaultSvc")
+    );
+
+    // 3b. Explicit --module-path lacking java.base appends $JAVA_HOME/jmods automatically.
+    let extra_mp = tmp.path().join("extra_mp");
+    fs::create_dir_all(extra_mp.join("com.only"))?;
+    fs::write(
+        extra_mp.join("com.only/module-info.class"),
+        build_minimal_module_info("com.only", "1.0", &[]),
+    )?;
+    let fallback = Command::new(jlink_bin())
+        .env("JAVA_HOME", &fake_home)
+        .args([
+            "--module-path",
+            &extra_mp.display().to_string(),
+            "--suggest-providers",
+            "com.fake.DefaultSvc",
+        ])
+        .output()?;
+    assert!(fallback.status.success());
+    assert!(
+        String::from_utf8_lossy(&fallback.stdout)
+            .contains("java.base provides com.fake.DefaultSvc")
+    );
     Ok(())
 }

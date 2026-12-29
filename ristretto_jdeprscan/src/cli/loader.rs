@@ -453,3 +453,299 @@ pub(crate) fn find_system_jdk_home() -> Option<PathBuf> {
 fn has_jimage(path: &Path) -> bool {
     path.join("lib").join("modules").is_file()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ristretto_classfile::attributes::{
+        Exports, ExportsFlags, ModuleAccessFlags, ModuleAttribute,
+    };
+    use ristretto_classfile::{ClassAccessFlags, ConstantPool, JAVA_21};
+    use std::io::Write;
+    use zip::ZipWriter;
+    use zip::write::SimpleFileOptions;
+
+    fn make_class_bytes(internal_name: &str) -> Vec<u8> {
+        let mut cp = ConstantPool::default();
+        let this_cls = cp.add_class(internal_name).unwrap();
+        let super_cls = cp.add_class("java/lang/Object").unwrap();
+        let cf = ClassFile {
+            version: JAVA_21,
+            constant_pool: cp,
+            access_flags: ClassAccessFlags::PUBLIC,
+            this_class: this_cls,
+            super_class: super_cls,
+            interfaces: Vec::new(),
+            fields: Vec::new(),
+            methods: Vec::new(),
+            attributes: Vec::new(),
+            code_source_url: None,
+        };
+        let mut out = Vec::new();
+        cf.to_bytes(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn test_jimage_index_open_and_load_fallbacks() {
+        // Build a synthetic java.base module-info.class with valid + invalid package indexes
+        // in BOTH Attribute::ModulePackages and Attribute::Module::exports.
+        let mut cp = ConstantPool::default();
+        let this_cls = cp.add_class("module-info").unwrap();
+        let mod_name_idx = cp.add_module("java.base").unwrap();
+        let pkg_idx_1 = cp.add_package("java/lang").unwrap();
+        let pkg_idx_2 = cp.add_package("java/util").unwrap();
+        let pkg_attr = cp.add_utf8("ModulePackages").unwrap();
+        let mod_attr = cp.add_utf8("Module").unwrap();
+        let cf = ClassFile {
+            version: JAVA_21,
+            constant_pool: cp,
+            access_flags: ClassAccessFlags::MODULE,
+            this_class: this_cls,
+            super_class: 0,
+            interfaces: Vec::new(),
+            fields: Vec::new(),
+            methods: Vec::new(),
+            attributes: vec![
+                Attribute::ModulePackages {
+                    name_index: pkg_attr,
+                    package_indexes: vec![pkg_idx_1, 999],
+                },
+                Attribute::Module {
+                    name_index: mod_attr,
+                    module: Box::new(ModuleAttribute {
+                        module_name_index: mod_name_idx,
+                        flags: ModuleAccessFlags::empty(),
+                        version_index: 0,
+                        requires: Vec::new(),
+                        exports: vec![
+                            Exports {
+                                index: pkg_idx_2,
+                                flags: ExportsFlags::empty(),
+                                to_index: Vec::new(),
+                            },
+                            Exports {
+                                index: 999,
+                                flags: ExportsFlags::empty(),
+                                to_index: Vec::new(),
+                            },
+                        ],
+                        opens: Vec::new(),
+                        uses: Vec::new(),
+                        provides: Vec::new(),
+                    }),
+                },
+            ],
+            code_source_url: None,
+        };
+        let mut mod_info_bytes = Vec::new();
+        cf.to_bytes(&mut mod_info_bytes).unwrap();
+
+        let indexed_cls = make_class_bytes("java/lang/Indexed");
+        let base_fallback_cls = make_class_bytes("unindexed/BaseOnly");
+        let other_mod_cls = make_class_bytes("other/CustomCls");
+
+        #[cfg(target_family = "wasm")]
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        #[cfg(not(target_family = "wasm"))]
+        let dir = tempfile::tempdir().unwrap();
+        let jimage_path = dir.path().join("modules");
+        let mut writer = ristretto_jimage::ImageWriter::new();
+        writer
+            .add_resource("/java.base/module-info.class", mod_info_bytes)
+            .unwrap();
+        writer
+            .add_resource("/java.base/java/lang/Indexed.class", indexed_cls.clone())
+            .unwrap();
+        writer
+            .add_resource(
+                "/java.base/unindexed/BaseOnly.class",
+                base_fallback_cls.clone(),
+            )
+            .unwrap();
+        // Invalid module-info.class exercises the parse-failure path in JImageIndex::open
+        writer
+            .add_resource("/custom.mod/module-info.class", b"corrupt".to_vec())
+            .unwrap();
+        writer
+            .add_resource("/custom.mod/other/CustomCls.class", other_mod_cls.clone())
+            .unwrap();
+        writer.write_to_file(&jimage_path).unwrap();
+
+        let index = JImageIndex::open(&jimage_path).unwrap();
+        assert_eq!(index.load_bytes("java/lang/Indexed"), Some(indexed_cls));
+        // Indexed package but missing class falls through to fallback loops
+        assert!(index.load_bytes("java/lang/Missing").is_none());
+        // Unindexed package in java.base hits java.base fast fallback
+        assert_eq!(
+            index.load_bytes("unindexed/BaseOnly"),
+            Some(base_fallback_cls)
+        );
+        // Unindexed package in non-java.base module hits module loop fallback
+        assert_eq!(index.load_bytes("other/CustomCls"), Some(other_mod_cls));
+        assert!(index.load_bytes("does/not/Exist").is_none());
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises AllEntries, ReleaseOverlay, and classpath indexing across multi-release and non-MR JAR edge cases"
+    )]
+    fn test_jar_loaders_release_overlay_and_classpath_indexing() {
+        #[cfg(target_family = "wasm")]
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        #[cfg(not(target_family = "wasm"))]
+        let dir = tempfile::tempdir().unwrap();
+        let c_base = make_class_bytes("p/App");
+        let c_v11 = make_class_bytes("p/AppV11");
+        let c_v17 = make_class_bytes("p/AppV17");
+        let c_v21 = make_class_bytes("p/AppV21");
+        let c_only_base = make_class_bytes("p/BaseOnly");
+
+        // Multi-release JAR exercising every branch of ReleaseOverlay and index_jar_for_classpath
+        let mr_jar = dir.path().join("mr.jar");
+        {
+            let file = File::create(&mr_jar).unwrap();
+            let mut zip = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default();
+            zip.add_directory("p/", opts).unwrap();
+            zip.start_file("META-INF/MANIFEST.MF", opts).unwrap();
+            zip.write_all(b"Manifest-Version: 1.0\r\nMulti-Release: true\r\n\r\n")
+                .unwrap();
+            zip.start_file("module-info.class", opts).unwrap();
+            zip.write_all(b"skip").unwrap();
+            zip.start_file("META-INF/extra.class", opts).unwrap();
+            zip.write_all(&c_base).unwrap();
+            // Malformed version paths under META-INF/versions/
+            zip.start_file("META-INF/versions/orphan.class", opts)
+                .unwrap();
+            zip.write_all(&c_base).unwrap();
+            zip.start_file("META-INF/versions/notanum/p/A.class", opts)
+                .unwrap();
+            zip.write_all(&c_base).unwrap();
+            zip.start_file("META-INF/versions/8/p/TooOld.class", opts)
+                .unwrap();
+            zip.write_all(&c_base).unwrap();
+            zip.start_file("META-INF/versions/21/p/App.class", opts)
+                .unwrap();
+            zip.write_all(&c_v21).unwrap();
+            // Version 17 BEFORE version 11 AND BEFORE base -> covers replace=true, replace=false, and base already present
+            zip.start_file("META-INF/versions/17/p/App.class", opts)
+                .unwrap();
+            zip.write_all(&c_v17).unwrap();
+            zip.start_file("META-INF/versions/11/p/App.class", opts)
+                .unwrap();
+            zip.write_all(&c_v11).unwrap();
+            zip.start_file("META-INF/versions/17/p/UPPER.CLASS", opts)
+                .unwrap();
+            zip.write_all(&c_v17).unwrap();
+            zip.start_file("p/App.class", opts).unwrap();
+            zip.write_all(&c_base).unwrap();
+            zip.start_file("p/BaseOnly.class", opts).unwrap();
+            zip.write_all(&c_only_base).unwrap();
+            zip.finish().unwrap();
+        }
+
+        // AllEntries scans every non-module-info .class entry
+        let all = load_jar_classes(&mr_jar, MultiReleaseMode::AllEntries).unwrap();
+        assert!(all.len() >= 9);
+
+        // ReleaseOverlay(17) picks v17 for p/App and base for p/BaseOnly
+        let overlay = load_jar_classes(&mr_jar, MultiReleaseMode::ReleaseOverlay(17)).unwrap();
+        assert!(overlay.contains(&c_v17));
+        assert!(overlay.contains(&c_only_base));
+        assert!(!overlay.contains(&c_v11));
+        assert!(!overlay.contains(&c_v21));
+
+        // index_jar_for_classpath & ClasspathProvider on MR JAR + deleted JAR fallback
+        let mut provider = ClasspathProvider::new(&[], 17);
+        provider.add_path(&mr_jar);
+        assert_eq!(provider.load_class_bytes("p/App"), Some(c_v17));
+        assert_eq!(
+            provider.load_class_bytes("p/BaseOnly"),
+            Some(c_only_base.clone())
+        );
+
+        // Corrupting the stored entry's CRC triggers read_to_end failure in load_class_bytes
+        let crc_jar = dir.path().join("bad_crc.jar");
+        {
+            let file = File::create(&crc_jar).unwrap();
+            let mut zip = ZipWriter::new(file);
+            let opts =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            zip.start_file("p/BadCrc.class", opts).unwrap();
+            zip.write_all(&c_only_base).unwrap();
+            zip.finish().unwrap();
+        }
+        let mut crc_provider = ClasspathProvider::new(&[], 17);
+        crc_provider.add_path(&crc_jar);
+        let mut crc_raw = fs::read(&crc_jar).unwrap();
+        // Flip a byte in the stored class payload (`0xCAFEBABE`) so `by_name` succeeds and
+        // `read_to_end` fails CRC-32 verification against the central directory.
+        let payload_pos = crc_raw
+            .windows(4)
+            .position(|w| w == [0xCA, 0xFE, 0xBA, 0xBE])
+            .unwrap();
+        if let Some(payload_byte) = crc_raw.get_mut(payload_pos) {
+            *payload_byte ^= 0xFF;
+        }
+        fs::write(&crc_jar, &crc_raw).unwrap();
+        assert!(crc_provider.load_class_bytes("p/BadCrc").is_none());
+
+        // Removing the JAR after indexing exercises the failed reopen/read path
+        fs::remove_file(&mr_jar).unwrap();
+        assert!(provider.load_class_bytes("p/App").is_none());
+
+        // Non-multi-release JAR containing META-INF/versions/17/p/App.class ignores versioned entry
+        let plain_jar = dir.path().join("plain.jar");
+        {
+            let file = File::create(&plain_jar).unwrap();
+            let mut zip = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default();
+            zip.start_file("META-INF/versions/17/p/App.class", opts)
+                .unwrap();
+            zip.write_all(&c_v11).unwrap();
+            zip.start_file("p/BaseOnly.class", opts).unwrap();
+            zip.write_all(&c_only_base).unwrap();
+            zip.finish().unwrap();
+        }
+        let plain_overlay =
+            load_jar_classes(&plain_jar, MultiReleaseMode::ReleaseOverlay(17)).unwrap();
+        assert_eq!(plain_overlay, vec![c_only_base.clone()]);
+        let plain_entry = index_jar_for_classpath(&plain_jar, 17).unwrap();
+        assert!(matches!(
+            plain_entry,
+            ClasspathEntry::Jar {
+                is_multi_release: false,
+                ..
+            }
+        ));
+
+        // Corrupt local file header with intact central directory -> by_index Err in all JAR readers
+        let corrupt_jar = dir.path().join("corrupt_lfh.jar");
+        let mut raw = fs::read(&plain_jar).unwrap();
+        if let Some(sig) = raw.get_mut(0..4) {
+            sig.copy_from_slice(b"XXXX");
+        }
+        fs::write(&corrupt_jar, &raw).unwrap();
+        assert!(load_jar_classes(&corrupt_jar, MultiReleaseMode::AllEntries).is_err());
+        assert!(load_jar_classes(&corrupt_jar, MultiReleaseMode::ReleaseOverlay(17)).is_err());
+        assert!(index_jar_for_classpath(&corrupt_jar, 17).is_some());
+
+        // Directory loader skips module-info.class and non-.class files
+        let cls_dir = dir.path().join("cls_dir");
+        fs::create_dir_all(cls_dir.join("p")).unwrap();
+        fs::write(cls_dir.join("module-info.class"), b"skip").unwrap();
+        fs::write(cls_dir.join("README.txt"), b"skip").unwrap();
+        fs::write(cls_dir.join("p/BaseOnly.class"), &c_only_base).unwrap();
+        let dir_classes = load_directory_classes(&cls_dir).unwrap();
+        assert_eq!(dir_classes, vec![c_only_base]);
+
+        // is_zip_file on missing file, plain text, and empty ZIP signature
+        assert!(!is_zip_file(&dir.path().join("nope.jar")));
+        assert!(!is_zip_file(&cls_dir.join("README.txt")));
+        let empty_zip = dir.path().join("empty.zip");
+        fs::write(&empty_zip, b"PK\x05\x06").unwrap();
+        assert!(is_zip_file(&empty_zip));
+    }
+}

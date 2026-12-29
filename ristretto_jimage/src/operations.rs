@@ -618,4 +618,126 @@ Offset       Size       Compressed Entry
         );
         Ok(())
     }
+
+    struct FailAfterNLines(usize);
+
+    impl Write for FailAfterNLines {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.0 == 0 {
+                return Err(std::io::Error::other("simulated write failure"));
+            }
+            for &b in buf {
+                if b == b'\n' {
+                    self.0 = self.0.saturating_sub(1);
+                }
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_entry_info_getters_padding_split_and_directory_checks() -> Result<()> {
+        let entry = EntryInfo::new(
+            "/java.base/java/lang/Object.class".to_string(),
+            100,
+            2412,
+            512,
+            3,
+        );
+        assert_eq!(entry.module(), "java.base");
+        assert_eq!(entry.name(), "java/lang/Object.class");
+        assert_eq!(entry.full_name(), "/java.base/java/lang/Object.class");
+        assert_eq!(entry.offset(), 100);
+        assert_eq!(entry.uncompressed_size(), 2412);
+        assert_eq!(entry.compressed_size(), 512);
+        assert_eq!(entry.clone(), entry);
+        assert_ne!(format!("{entry:?}"), "");
+
+        // split_module_and_name edge cases
+        assert_eq!(
+            split_module_and_name("/mod/"),
+            ("mod".to_string(), "/mod/".to_string())
+        );
+        assert_eq!(
+            split_module_and_name("bare"),
+            ("<unknown>".to_string(), "bare".to_string())
+        );
+
+        // pad_str truncation when len > width and exact fit when len == width
+        assert_eq!(pad_str("abcdefgh", 4, false), "abcd");
+        assert_eq!(pad_str("abcd", 4, false), "abcd");
+
+        // format_list without image_label and with a failing writer
+        let mut buf = Vec::new();
+        format_list(
+            &mut buf,
+            None,
+            std::slice::from_ref(&entry),
+            &ListOptions::default(),
+        )?;
+        assert!(String::from_utf8_lossy(&buf).starts_with("\nModule: java.base\n"));
+
+        for lines in [0, 1, 2, 3] {
+            let _ = format_list(
+                &mut FailAfterNLines(lines),
+                Some("img"),
+                std::slice::from_ref(&entry),
+                &ListOptions { verbose: true },
+            );
+            let _ = format_list(
+                &mut FailAfterNLines(lines),
+                None,
+                std::slice::from_ref(&entry),
+                &ListOptions { verbose: false },
+            );
+        }
+
+        // absolute_display with a relative path
+        let rel = absolute_display(Path::new("relative/sub"));
+        assert!(rel.ends_with("relative/sub") || rel.ends_with(r"relative\sub"));
+
+        // ensure_directory fails when path exists as a regular file
+        ristretto_test_util::init_wasi_tempdir();
+        let tmp = tempfile::tempdir()?;
+        let file_path = tmp.path().join("existing_file");
+        fs::write(&file_path, b"x")?;
+        assert!(matches!(
+            ensure_directory(&file_path),
+            Err(Error::CannotCreateDirectory(_))
+        ));
+
+        // extract_entries skips tree info resources
+        let mut writer = crate::ImageWriter::new();
+        writer.add_resource("/demo.mod/a.txt", b"hi".to_vec())?;
+        let image = Image::from_bytes(writer.to_bytes()?)?;
+        let tree_entry = EntryInfo::new("/modules/demo.mod".to_string(), 0, 0, 0, 0);
+        let report = extract_entries(&image, tmp.path(), &[tree_entry])?;
+        assert_eq!(report, ExtractReport::default());
+        Ok(())
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn test_verify_entries_records_resource_read_error_and_reason() -> Result<()> {
+        let mut writer = crate::ImageWriter::new().include_tree_resources(false);
+        writer.add_resource("/demo.mod/Broken.class", vec![0u8; 32])?;
+        let mut bytes = writer.to_bytes()?;
+        // Truncate payload so resource_at_slot fails with an InvalidIndex error
+        bytes.truncate(bytes.len() - 10);
+        let image = Image::from_bytes(bytes)?;
+        let report = image.verify(None)?;
+        assert!(!report.is_ok());
+        assert_eq!(report.failures().len(), 1);
+        let failure = &report.failures()[0];
+        assert_eq!(failure.entry(), "/demo.mod/Broken.class");
+        assert_ne!(failure.reason(), "");
+        assert_eq!(failure.clone(), *failure);
+        assert_ne!(format!("{failure:?}"), "");
+        assert_ne!(format!("{report:?}"), "");
+        Ok(())
+    }
 }

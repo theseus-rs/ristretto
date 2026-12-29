@@ -196,5 +196,26 @@ mod tests {
         assert!(JarTimestamp::parse_iso8601("2022-02-12").is_err());
         assert!(JarTimestamp::parse_iso8601("1970-01-01T00:00:00Z").is_err());
         assert!(JarTimestamp::parse_iso8601("2105-01-01T00:00:00Z").is_err());
+        assert!(JarTimestamp::parse_iso8601("2022-02-12T12:30:00Z[Invalid/Zone]").is_err());
+        assert!(JarTimestamp::parse_iso8601("not-a-date[UTC]").is_err());
+    }
+
+    #[test]
+    fn test_instant_format_verbose_and_from_zip_datetime() -> Result<()> {
+        let ts = JarTimestamp::parse_iso8601("2022-02-12T12:30:00Z")?;
+        let expected_instant: Timestamp = "2022-02-12T12:30:00Z"
+            .parse()
+            .map_err(|_| Error::InvalidDate("test instant".to_string()))?;
+        assert_eq!(ts.instant(), expected_instant);
+
+        let verbose = ts.format_verbose();
+        assert_eq!(verbose, format_zip_datetime_verbose(ts.to_zip_datetime()));
+        assert!(verbose.contains("2022"));
+        assert!(verbose.contains("Feb 12"));
+
+        let roundtrip = JarTimestamp::from_zip_datetime(ts.to_zip_datetime());
+        assert_eq!(roundtrip.to_zip_datetime(), ts.to_zip_datetime());
+        assert_eq!(roundtrip.instant(), expected_instant);
+        Ok(())
     }
 }

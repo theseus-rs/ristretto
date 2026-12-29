@@ -185,4 +185,49 @@ mod tests {
         assert!(bat.contains("set JLINK_VM_OPTIONS=-Xmx64m\r\n"));
         assert!(bat.contains("-m demo.app/demo.app.Main %*\r\n"));
     }
+
+    #[test]
+    fn test_write_launcher_script_windows_and_unix() -> Result<()> {
+        #[cfg(target_family = "wasm")]
+        let dir = tempfile::tempdir_in("/tmp")?;
+        #[cfg(not(target_family = "wasm"))]
+        let dir = tempfile::tempdir()?;
+
+        let plain_win = ResolvedLauncher {
+            name: "hello".to_string(),
+            module: "demo.app".to_string(),
+            main_class: "demo.app.Main".to_string(),
+        };
+        let bat_path =
+            write_launcher_script(dir.path(), &plain_win, &["-Xmx64m".to_string()], true)?;
+        assert_eq!(bat_path, dir.path().join("bin/hello.bat"));
+        let bat_content = fs::read_to_string(&bat_path)?;
+        assert!(bat_content.contains("set JLINK_VM_OPTIONS=-Xmx64m\r\n"));
+        assert!(bat_content.contains("-m demo.app/demo.app.Main %*\r\n"));
+
+        let existing_ext_win = ResolvedLauncher {
+            name: "RunApp.BAT".to_string(),
+            module: "demo.app".to_string(),
+            main_class: "demo.app.Main".to_string(),
+        };
+        let bat_existing = write_launcher_script(dir.path(), &existing_ext_win, &[], true)?;
+        assert_eq!(bat_existing, dir.path().join("bin/RunApp.BAT"));
+        assert!(fs::read_to_string(&bat_existing)?.contains("set JLINK_VM_OPTIONS=\r\n"));
+
+        let unix_launcher = ResolvedLauncher {
+            name: "unixapp".to_string(),
+            module: "demo.app".to_string(),
+            main_class: "demo.app.Main".to_string(),
+        };
+        let unix_path = write_launcher_script(
+            dir.path(),
+            &unix_launcher,
+            &["   ".to_string(), r"-Dval=$HOME`id`\x".to_string()],
+            false,
+        )?;
+        assert_eq!(unix_path, dir.path().join("bin/unixapp"));
+        let unix_content = fs::read_to_string(&unix_path)?;
+        assert!(unix_content.contains(r#"JLINK_VM_OPTIONS="-Dval=\$HOME\`id\`\\x""#));
+        Ok(())
+    }
 }

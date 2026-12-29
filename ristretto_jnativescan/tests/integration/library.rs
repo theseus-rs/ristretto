@@ -473,3 +473,56 @@ fn builtin_jdk25_restricted_methods_match_host_openjdk25_jimage() {
         "Built-in JDK 25 restricted method table must match every @Restricted method in OpenJDK 25 lib/modules"
     );
 }
+
+#[test]
+fn model_scanner_and_clean_class_helpers() {
+    // MethodRef helpers & ScanOptions::with_release
+    let mref = MethodRef::new("java.lang.System", "loadLibrary", "(Ljava/lang/String;)V");
+    assert_eq!(mref.owner_internal(), "java/lang/System");
+    assert_eq!(mref.display_descriptor(), "(String)void");
+
+    let opts = ScanOptions::default().with_release(24);
+    assert_eq!(opts.release, 24);
+
+    let scanner = Scanner::new(opts.clone()).unwrap();
+    assert_eq!(scanner.options(), &opts);
+    assert_eq!(scanner.restricted_methods().len(), 14);
+
+    // Clean class with non-Code attribute (Deprecated) and Invoke pointing at non-MethodRef CP entry
+    let mut cp = ConstantPool::default();
+    let this_cls = cp.add_class("com/example/CleanEdge").unwrap();
+    let super_cls = cp.add_class("java/lang/Object").unwrap();
+    let dep_attr = cp.add_utf8("Deprecated").unwrap();
+    let code_attr = cp.add_utf8("Code").unwrap();
+    let m_name = cp.add_utf8("noop").unwrap();
+    let m_desc = cp.add_utf8("()V").unwrap();
+    let cf = ClassFile {
+        version: JAVA_25,
+        constant_pool: cp,
+        access_flags: ClassAccessFlags::PUBLIC,
+        this_class: this_cls,
+        super_class: super_cls,
+        methods: vec![Method {
+            access_flags: MethodAccessFlags::PUBLIC,
+            name_index: m_name,
+            descriptor_index: m_desc,
+            attributes: vec![
+                Attribute::Deprecated {
+                    name_index: dep_attr,
+                },
+                Attribute::Code {
+                    name_index: code_attr,
+                    max_stack: 1,
+                    max_locals: 1,
+                    code: vec![Instruction::Invokestatic(dep_attr), Instruction::Return],
+                    exception_table: Vec::new(),
+                    attributes: Vec::new(),
+                },
+            ],
+        }],
+        ..ClassFile::default()
+    };
+
+    let report = scan_class_file(&cf, &ScanOptions::default()).unwrap();
+    assert!(report.is_empty());
+}

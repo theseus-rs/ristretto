@@ -603,4 +603,30 @@ mod tests {
         ));
         Ok(())
     }
+
+    #[test]
+    #[cfg_attr(
+        target_family = "wasm",
+        expect(clippy::unnecessary_wraps, reason = "native mmap assertions use ?")
+    )]
+    fn test_get_bytes_range_out_of_bounds_for_bytes_and_mmap() -> Result<()> {
+        let bytes_source = ByteSource::Bytes(vec![1, 2, 3]);
+        assert!(matches!(
+            bytes_source.get_bytes_range(0, 10),
+            Err(InvalidIndex(0))
+        ));
+
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let mut temp_file = make_named_tempfile()?;
+            temp_file.write_all(b"abc")?;
+            temp_file.flush()?;
+            let mmap_source = ByteSource::from(temp_file.path())?;
+            assert!(matches!(
+                mmap_source.get_bytes_range(0, 10),
+                Err(InvalidIndex(0))
+            ));
+        }
+        Ok(())
+    }
 }

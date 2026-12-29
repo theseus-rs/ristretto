@@ -361,6 +361,86 @@ mod tests {
             derive_automatic_module_name("something-1.0.jar", Some("custom.auto.mod")),
             "custom.auto.mod"
         );
+        assert_eq!(
+            derive_automatic_module_name("PLAIN.JAR", Some("   ")),
+            "PLAIN"
+        );
+        assert_eq!(
+            derive_automatic_module_name("foo--bar_.jar", None),
+            "foo.bar"
+        );
+        assert_eq!(derive_automatic_module_name("---.jar", None), "unnamed");
+    }
+
+    #[test]
+    fn test_module_descriptor_uses_provides_and_none() {
+        use ristretto_classfile::attributes::{
+            ModuleAccessFlags, ModuleAttribute, Provides, Requires,
+        };
+        use ristretto_classfile::{ClassAccessFlags, ConstantPool, JAVA_25};
+
+        // Regular class file without Module attribute -> Ok(None)
+        let mut pool = ConstantPool::default();
+        let plain_this = pool.add_class("com/example/Plain").unwrap();
+        let class_file = ClassFile {
+            version: JAVA_25,
+            constant_pool: pool,
+            access_flags: ClassAccessFlags::PUBLIC,
+            this_class: plain_this,
+            ..ClassFile::default()
+        };
+        assert_eq!(
+            ModuleDescriptor::from_class_file(&class_file).unwrap(),
+            None
+        );
+
+        // module-info with SourceFile (skipped), requires, uses, and provides
+        let mut cp = ConstantPool::default();
+        let this_cls = cp.add_class("module-info").unwrap();
+        let sf_attr = cp.add_utf8("SourceFile").unwrap();
+        let sf_val = cp.add_utf8("module-info.java").unwrap();
+        let mod_attr = cp.add_utf8("Module").unwrap();
+        let mod_name = cp.add_module("com.full").unwrap();
+        let req_mod = cp.add_module("java.base").unwrap();
+        let spi_cls = cp.add_class("com/spi/Service").unwrap();
+        let impl_cls = cp.add_class("com/full/ServiceImpl").unwrap();
+        let cf = ClassFile {
+            version: JAVA_25,
+            constant_pool: cp,
+            access_flags: ClassAccessFlags::MODULE,
+            this_class: this_cls,
+            attributes: vec![
+                Attribute::SourceFile {
+                    name_index: sf_attr,
+                    source_file_index: sf_val,
+                },
+                Attribute::Module {
+                    name_index: mod_attr,
+                    module: Box::new(ModuleAttribute {
+                        module_name_index: mod_name,
+                        flags: ModuleAccessFlags::empty(),
+                        version_index: 0,
+                        requires: vec![Requires {
+                            index: req_mod,
+                            flags: RequiresFlags::MANDATED,
+                            version_index: 0,
+                        }],
+                        exports: Vec::new(),
+                        opens: Vec::new(),
+                        uses: vec![spi_cls],
+                        provides: vec![Provides {
+                            index: spi_cls,
+                            with_index: vec![impl_cls],
+                        }],
+                    }),
+                },
+            ],
+            ..ClassFile::default()
+        };
+        let desc = ModuleDescriptor::from_class_file(&cf).unwrap().unwrap();
+        assert_eq!(desc.name, "com.full");
+        assert!(desc.uses.contains("com.spi.Service"));
+        assert!(desc.provides.contains("com.spi.Service"));
     }
 
     #[test]
@@ -411,6 +491,7 @@ mod tests {
             "com.unused".to_string(),
             ModuleDescriptor {
                 name: "com.unused".to_string(),
+                provides: BTreeSet::from(["com.spi.Other".to_string()]),
                 ..ModuleDescriptor::default()
             },
         );
@@ -429,5 +510,46 @@ mod tests {
 
         let missing = resolve_modules(&available, &["no.such.mod".to_string()]).unwrap_err();
         assert!(matches!(missing, Error::ModuleNotFound(_)));
+    }
+
+    #[test]
+    fn test_resolve_modules_missing_dep_and_automatic_expansion() {
+        let mut available = BTreeMap::new();
+        available.insert(
+            "com.broken".to_string(),
+            ModuleDescriptor {
+                name: "com.broken".to_string(),
+                requires: vec![ModuleRequires {
+                    module: "com.missing.dep".to_string(),
+                    is_static: false,
+                    is_transitive: false,
+                }],
+                ..ModuleDescriptor::default()
+            },
+        );
+        let missing_dep = resolve_modules(&available, &["com.broken".to_string()]).unwrap_err();
+        assert!(
+            matches!(missing_dep, Error::ModuleNotFound(msg) if msg.contains("required by com.broken"))
+        );
+
+        let mut auto_map = BTreeMap::new();
+        auto_map.insert(
+            "auto.one".to_string(),
+            ModuleDescriptor {
+                name: "auto.one".to_string(),
+                is_automatic: true,
+                ..ModuleDescriptor::default()
+            },
+        );
+        auto_map.insert(
+            "auto.two".to_string(),
+            ModuleDescriptor {
+                name: "auto.two".to_string(),
+                is_automatic: true,
+                ..ModuleDescriptor::default()
+            },
+        );
+        let auto_resolved = resolve_modules(&auto_map, &["auto.one".to_string()]).unwrap();
+        assert_eq!(auto_resolved, vec!["auto.one", "auto.two"]);
     }
 }

@@ -104,3 +104,53 @@ fn jarsigner_error_exit_code(error: &JarSignerError) -> ExitCode {
     }
     u8::try_from(error.exit_code()).map_or_else(|_| ExitCode::from(1), ExitCode::from)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_jarsigner_error_exit_code() {
+        assert_eq!(
+            format!("{:?}", ExitCode::from(1)),
+            format!("{:?}", jarsigner_error_exit_code(&JarSignerError::Failed))
+        );
+        assert_eq!(
+            format!("{:?}", ExitCode::from(1)),
+            format!(
+                "{:?}",
+                jarsigner_error_exit_code(&JarSignerError::InvalidVmOption("bad".to_string()))
+            )
+        );
+        assert_eq!(
+            format!("{:?}", ExitCode::from(1)),
+            format!(
+                "{:?}",
+                jarsigner_error_exit_code(&JarSignerError::Vm(ristretto_vm::Error::InternalError(
+                    "boom".to_string()
+                )))
+            )
+        );
+        assert_eq!(
+            format!("{:?}", ExitCode::from(4)),
+            format!(
+                "{:?}",
+                jarsigner_error_exit_code(&JarSignerError::StrictWarning(4))
+            )
+        );
+        assert_eq!(
+            format!("{:?}", ExitCode::from(42)),
+            format!(
+                "{:?}",
+                jarsigner_error_exit_code(&JarSignerError::UnknownExitCode(42))
+            )
+        );
+        assert_eq!(
+            format!("{:?}", ExitCode::from(1)),
+            format!(
+                "{:?}",
+                jarsigner_error_exit_code(&JarSignerError::UnknownExitCode(-1))
+            )
+        );
+    }
+}

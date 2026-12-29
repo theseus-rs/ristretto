@@ -1512,4 +1512,477 @@ mod tests {
         assert!(text.contains("hashes com.example.client SHA-256 "));
         Ok(())
     }
+
+    fn module_info_with_requires(name: &str, reqs: &[&str]) -> Result<Vec<u8>> {
+        let mut cp = ConstantPool::default();
+        let this_class = cp.add_class("module-info")?;
+        let mod_idx = cp.add_module(name)?;
+        let attr_name = cp.add_utf8("Module")?;
+        let mut requires = Vec::new();
+        for req in reqs {
+            let req_idx = cp.add_module(req)?;
+            requires.push(ristretto_classfile::attributes::Requires {
+                index: req_idx,
+                flags: RequiresFlags::empty(),
+                version_index: 0,
+            });
+        }
+        let cf = ClassFile {
+            version: JAVA_25,
+            constant_pool: cp,
+            access_flags: ClassAccessFlags::MODULE,
+            this_class,
+            attributes: vec![Attribute::Module {
+                name_index: attr_name,
+                module: Box::new(ModuleAttribute {
+                    module_name_index: mod_idx,
+                    flags: ModuleAccessFlags::empty(),
+                    version_index: 0,
+                    requires,
+                    exports: vec![],
+                    opens: vec![],
+                    uses: vec![],
+                    provides: vec![],
+                }),
+            }],
+            ..ClassFile::default()
+        };
+        let mut bytes = Vec::new();
+        cf.to_bytes(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn class_without_module_attr(with_module_flag: bool) -> Result<Vec<u8>> {
+        let mut cp = ConstantPool::default();
+        let this_class = cp.add_class("module-info")?;
+        let cf = ClassFile {
+            version: JAVA_25,
+            constant_pool: cp,
+            access_flags: if with_module_flag {
+                ClassAccessFlags::MODULE
+            } else {
+                ClassAccessFlags::PUBLIC
+            },
+            this_class,
+            ..ClassFile::default()
+        };
+        let mut bytes = Vec::new();
+        cf.to_bytes(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    #[test]
+    fn test_warn_if_resolved_and_resolution_flags() -> Result<()> {
+        assert_eq!(
+            WarnIfResolved::parse("deprecated")?,
+            WarnIfResolved::Deprecated
+        );
+        assert_eq!(
+            WarnIfResolved::parse("deprecated-for-removal")?,
+            WarnIfResolved::DeprecatedForRemoval
+        );
+        assert_eq!(
+            WarnIfResolved::parse("incubating")?,
+            WarnIfResolved::Incubating
+        );
+        assert!(matches!(
+            WarnIfResolved::parse("unknown"),
+            Err(Error::InvalidOption(_))
+        ));
+
+        let empty = ModuleResolutionFlags::default();
+        assert_eq!(empty.to_bits(), 0);
+        assert_eq!(ModuleResolutionFlags::from_bits(0), empty);
+
+        let only_do_not = ModuleResolutionFlags {
+            do_not_resolve_by_default: true,
+            warn_if_resolved: None,
+        };
+        assert_eq!(only_do_not.to_bits(), 0x0001);
+        assert_eq!(ModuleResolutionFlags::from_bits(0x0001), only_do_not);
+
+        let only_removal = ModuleResolutionFlags {
+            do_not_resolve_by_default: false,
+            warn_if_resolved: Some(WarnIfResolved::DeprecatedForRemoval),
+        };
+        assert_eq!(only_removal.to_bits(), 0x0004);
+        assert_eq!(ModuleResolutionFlags::from_bits(0x0004), only_removal);
+        Ok(())
+    }
+
+    #[test]
+    fn test_format_openjdk_variants_and_describe_apis() -> Result<()> {
+        #[cfg(target_family = "wasm")]
+        let dir = tempfile::tempdir_in("/tmp")?;
+        #[cfg(not(target_family = "wasm"))]
+        let dir = tempfile::tempdir()?;
+
+        let auto_desc = ModuleDescription {
+            name: "demo.auto".to_string(),
+            version: None,
+            open: false,
+            automatic: true,
+            location: None,
+            requires: vec![],
+            exports: vec![],
+            opens: vec![],
+            uses: vec![],
+            provides: vec![],
+            contains: vec!["demo.pkg".to_string()],
+            main_class: None,
+            hashes: None,
+            resolution: ModuleResolutionFlags::default(),
+        };
+        let auto_text = auto_desc.format_openjdk();
+        assert!(auto_text.contains("demo.auto automatic\n"));
+
+        let explicit_desc = ModuleDescription {
+            name: "demo.explicit".to_string(),
+            version: None,
+            open: false,
+            automatic: false,
+            location: None,
+            requires: vec![ModuleRequire {
+                module: "java.base".to_string(),
+                version: None,
+                transitive: false,
+                is_static: false,
+                mandated: false,
+                synthetic: true,
+            }],
+            exports: vec![],
+            opens: vec![],
+            uses: vec![],
+            provides: vec![],
+            contains: vec![],
+            main_class: None,
+            hashes: None,
+            resolution: ModuleResolutionFlags::default(),
+        };
+        let exp_text = explicit_desc.format_openjdk();
+        assert!(exp_text.starts_with("demo.explicit\n"));
+        assert!(exp_text.contains("requires java.base synthetic\n"));
+
+        // describe_module & describe_module_bytes on JAR without manifest.
+        let jar_path = dir.path().join("plain-lib.jar");
+        crate::archive::JarBuilder::new()
+            .no_manifest(true)
+            .add_bytes("com/plain/App.class", b"x")
+            .write_to_file(&jar_path)?;
+        let desc_disk = describe_module(&jar_path, None)?;
+        assert!(desc_disk.automatic);
+        assert_eq!(desc_disk.name, "plain.lib");
+        assert_eq!(desc_disk.contains, vec!["com.plain".to_string()]);
+
+        // Non-UTF-8 ZIP entry name ignored by ModuleArchive::open and collect_archive_packages.
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("x.txt", opts)?;
+            std::io::Write::write_all(&mut zip, b"x")?;
+            zip.finish()?;
+        }
+        let mut raw = cursor.into_inner();
+        let cd_sig = [0x50u8, 0x4B, 0x01, 0x02];
+        let mut pos = 0usize;
+        while pos + 46 <= raw.len() {
+            if raw.get(pos..pos + 4) == Some(cd_sig.as_slice()) {
+                if let Some(flags) = raw.get_mut(pos + 8..pos + 10) {
+                    let f = u16::from_le_bytes([
+                        flags.first().copied().unwrap_or(0),
+                        flags.get(1).copied().unwrap_or(0),
+                    ]) | 0x0800;
+                    flags.copy_from_slice(&f.to_le_bytes());
+                }
+                if let Some(byte) = raw.get_mut(pos + 46) {
+                    *byte = 0xFF;
+                }
+                break;
+            }
+            pos += 1;
+        }
+        let desc_non_utf8 = describe_module_bytes(&raw, None, Some("safe.jar"), None)?;
+        assert_eq!(desc_non_utf8.name, "safe");
+
+        assert_eq!(package_from_entry_name("/Root.class", false, None), None);
+        Ok(())
+    }
+
+    #[test]
+    fn test_parse_and_update_module_info_errors_and_edge_cases() -> Result<()> {
+        let no_flag = class_without_module_attr(false)?;
+        let no_attr = class_without_module_attr(true)?;
+
+        assert!(parse_module_info_description(&no_flag, None, &BTreeSet::new()).is_err());
+        assert!(parse_module_info_description(&no_attr, None, &BTreeSet::new()).is_err());
+        assert!(update_module_info_bytes(&no_flag, &ModuleInfoUpdates::default()).is_err());
+        assert!(
+            update_module_info_bytes(
+                &no_attr,
+                &ModuleInfoUpdates {
+                    version: Some("1.0".to_string()),
+                    ..ModuleInfoUpdates::default()
+                },
+            )
+            .is_err()
+        );
+        // Updating packages on a class with ACC_MODULE but no Module attribute succeeds cleanly
+        // (exercises the None branch of finding Module attribute during package collection).
+        let updated_no_attr = update_module_info_bytes(
+            &no_attr,
+            &ModuleInfoUpdates {
+                packages: BTreeSet::from(["com.only".to_string()]),
+                ..ModuleInfoUpdates::default()
+            },
+        )?;
+        assert_ne!(updated_no_attr.len(), 0);
+
+        assert!(module_name_from_bytes(&no_attr).is_err());
+        assert!(parse_module_class_file(&no_attr).is_err());
+
+        // Parse module-info.class with version_index == 0 and an unrecognized Unknown attribute.
+        let base = sample_module_info("com.example.noversion")?;
+        let mut cf = ClassFile::from_bytes(&base)?;
+        let custom_name = cf.constant_pool.add_utf8("CustomUnknownAttr")?;
+        cf.attributes.push(Attribute::Unknown {
+            name_index: custom_name,
+            info: vec![1, 2],
+        });
+        let mut with_unknown = Vec::new();
+        cf.to_bytes(&mut with_unknown)?;
+        let desc = parse_module_info_description(&with_unknown, None, &BTreeSet::new())?;
+        assert_eq!(desc.version, None);
+
+        // Update with empty packages skips ModulePackages update.
+        let untouched = update_module_info_bytes(&base, &ModuleInfoUpdates::default())?;
+        assert_eq!(module_name_from_bytes(&untouched)?, "com.example.noversion");
+
+        // Update a module-info.class whose exports/opens carry invalid CP indexes.
+        let mut bad_idx_cf = ClassFile::from_bytes(&base)?;
+        if let Some(Attribute::Module { module, .. }) = bad_idx_cf
+            .attributes
+            .iter_mut()
+            .find(|a| matches!(a, Attribute::Module { .. }))
+        {
+            module
+                .exports
+                .push(ristretto_classfile::attributes::Exports {
+                    index: 0,
+                    flags: ristretto_classfile::attributes::ExportsFlags::empty(),
+                    to_index: vec![],
+                });
+            module.opens.push(ristretto_classfile::attributes::Opens {
+                index: 0,
+                flags: ristretto_classfile::attributes::OpensFlags::empty(),
+                to_index: vec![],
+            });
+        }
+        let mut bad_idx_bytes = Vec::new();
+        bad_idx_cf.to_bytes(&mut bad_idx_bytes)?;
+        let updated_bad_idx = update_module_info_bytes(
+            &bad_idx_bytes,
+            &ModuleInfoUpdates {
+                packages: BTreeSet::from(["com.valid".to_string()]),
+                ..ModuleInfoUpdates::default()
+            },
+        )?;
+        assert_ne!(updated_bad_idx.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_module_attributes_parsing_and_encoding_edge_cases() -> Result<()> {
+        assert!(parse_module_resolution_attr(&[0x00]).is_err());
+
+        let mut cp = ConstantPool::default();
+        let algo_idx = cp.add_utf8("SHA-256")?;
+        let utf8_mod_idx = cp.add_utf8("legacy.mod")?;
+
+        // Too short (< 4 bytes).
+        assert!(parse_module_hashes_attr(&cp, &[0, 1, 2]).is_err());
+
+        // Count = 1 but truncated immediately after header (triggers read_be_u16 error).
+        let mut trunc_u16 = Vec::new();
+        trunc_u16.extend_from_slice(&algo_idx.to_be_bytes());
+        trunc_u16.extend_from_slice(&1u16.to_be_bytes());
+        assert!(parse_module_hashes_attr(&cp, &trunc_u16).is_err());
+
+        // Valid UTF-8 fallback for module_name_index.
+        let mut utf8_fallback = Vec::new();
+        utf8_fallback.extend_from_slice(&algo_idx.to_be_bytes());
+        utf8_fallback.extend_from_slice(&1u16.to_be_bytes());
+        utf8_fallback.extend_from_slice(&utf8_mod_idx.to_be_bytes());
+        utf8_fallback.extend_from_slice(&2u16.to_be_bytes());
+        utf8_fallback.extend_from_slice(&[0xDE, 0xAD]);
+        let parsed = parse_module_hashes_attr(&cp, &utf8_fallback)?;
+        assert_eq!(parsed.hashes.get("legacy.mod"), Some(&vec![0xDE, 0xAD]));
+
+        // Truncated digest payload.
+        let mut trunc_digest = Vec::new();
+        trunc_digest.extend_from_slice(&algo_idx.to_be_bytes());
+        trunc_digest.extend_from_slice(&1u16.to_be_bytes());
+        trunc_digest.extend_from_slice(&utf8_mod_idx.to_be_bytes());
+        trunc_digest.extend_from_slice(&16u16.to_be_bytes());
+        trunc_digest.extend_from_slice(&[0x01, 0x02]);
+        assert!(parse_module_hashes_attr(&cp, &trunc_digest).is_err());
+
+        // Digest too large for u16.
+        let mut huge_digest_map = BTreeMap::new();
+        huge_digest_map.insert("m".to_string(), vec![0u8; usize::from(u16::MAX) + 1]);
+        assert!(
+            encode_module_hashes_attr(
+                &mut cp,
+                &ModuleHashes {
+                    algorithm: "SHA-256".to_string(),
+                    hashes: huge_digest_map,
+                },
+            )
+            .is_err()
+        );
+
+        // Too many entries for u16 count.
+        let mut too_many = BTreeMap::new();
+        for i in 0..=usize::from(u16::MAX) {
+            too_many.insert(format!("m{i}"), Vec::new());
+        }
+        assert!(
+            encode_module_hashes_attr(
+                &mut cp,
+                &ModuleHashes {
+                    algorithm: "SHA-256".to_string(),
+                    hashes: too_many,
+                },
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_compute_module_hashes_files_jmods_diamonds_and_errors() -> Result<()> {
+        #[cfg(target_family = "wasm")]
+        let dir = tempfile::tempdir_in("/tmp")?;
+        #[cfg(not(target_family = "wasm"))]
+        let dir = tempfile::tempdir()?;
+
+        // Invalid regex pattern.
+        assert!(matches!(
+            compute_module_hashes("mod.a", "[unclosed", &[]),
+            Err(Error::InvalidPattern(_))
+        ));
+
+        let mods_dir = dir.path().join("mods");
+        fs::create_dir_all(&mods_dir)?;
+
+        // Non-modular text file, plain JAR without module-info, and raw JAR with bad module-info.
+        fs::write(mods_dir.join("notes.txt"), b"ignore")?;
+        crate::archive::JarBuilder::new()
+            .add_bytes("plain.txt", b"no module-info")
+            .write_to_file(&mods_dir.join("plain.jar"))?;
+        {
+            let f = File::create(mods_dir.join("broken.jar"))?;
+            let mut z = zip::ZipWriter::new(f);
+            z.start_file(
+                "module-info.class",
+                zip::write::SimpleFileOptions::default(),
+            )?;
+            std::io::Write::write_all(&mut z, &class_without_module_attr(false)?)?;
+            z.finish()?;
+        }
+
+        // Diamond: mod.base <- mod.left, mod.right <- mod.top; plus mod.skip (unmatched by regex).
+        crate::archive::JarBuilder::new()
+            .add_bytes(
+                "module-info.class",
+                module_info_with_requires("mod.left", &["mod.base"])?,
+            )
+            .write_to_file(&mods_dir.join("left.jar"))?;
+        crate::archive::JarBuilder::new()
+            .add_bytes(
+                "module-info.class",
+                module_info_with_requires("mod.right", &["mod.base"])?,
+            )
+            .write_to_file(&mods_dir.join("right.jar"))?;
+        crate::archive::JarBuilder::new()
+            .add_bytes(
+                "module-info.class",
+                module_info_with_requires("mod.top", &["mod.left", "mod.right"])?,
+            )
+            .write_to_file(&mods_dir.join("top.jar"))?;
+        crate::archive::JarBuilder::new()
+            .add_bytes(
+                "module-info.class",
+                module_info_with_requires("other.skip", &["mod.base"])?,
+            )
+            .write_to_file(&mods_dir.join("skip.jar"))?;
+
+        // Direct JMOD file on module_path (uses classes/module-info.class).
+        let direct_jmod = dir.path().join("extra.jmod");
+        crate::archive::JarBuilder::new()
+            .no_manifest(true)
+            .add_bytes(
+                "classes/module-info.class",
+                module_info_with_requires("mod.jmoddep", &["mod.base"])?,
+            )
+            .write_to_file(&direct_jmod)?;
+
+        // Direct non-modular JAR file on module_path (ignored cleanly).
+        let direct_plain = dir.path().join("direct_plain.jar");
+        crate::archive::JarBuilder::new()
+            .add_bytes("a.txt", b"a")
+            .write_to_file(&direct_plain)?;
+
+        let result = compute_module_hashes(
+            "mod.base",
+            r"^mod\.",
+            &[
+                mods_dir,
+                direct_jmod,
+                direct_plain,
+                dir.path().join("missing.jar"),
+            ],
+        )?;
+        assert!(result.hashes.contains_key("mod.left"));
+        assert!(result.hashes.contains_key("mod.right"));
+        assert!(result.hashes.contains_key("mod.top"));
+        assert!(result.hashes.contains_key("mod.jmoddep"));
+        assert!(!result.hashes.contains_key("other.skip"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_automatic_module_identity_name_validation_and_file_url() -> Result<()> {
+        let mut bad_mf = Manifest::default_jar();
+        bad_mf.set_attribute(crate::manifest::AUTOMATIC_MODULE_NAME, "123.bad");
+        assert!(derive_automatic_module_identity(Some(&bad_mf), Some("ok.jar")).is_err());
+
+        assert!(derive_automatic_module_identity(None, None).is_err());
+        assert!(derive_automatic_module_identity(None, Some("123-1.0.jar")).is_err());
+        assert!(derive_automatic_module_identity(None, Some("class.jar")).is_err());
+
+        // Uppercase .JAR suffix, consecutive non-alnum chars, and trailing non-alnum chars.
+        let (name, ver) = derive_automatic_module_identity(None, Some("foo--bar_-.JAR"))?;
+        assert_eq!(name, "foo.bar");
+        assert_eq!(ver, None);
+
+        assert!(!is_valid_module_name(""));
+        assert!(!is_valid_module_name("com..example"));
+        assert!(!is_valid_module_name("1abc"));
+        assert!(!is_valid_module_name("a-b"));
+        assert!(!is_valid_module_name("com.class.foo"));
+        assert!(is_valid_module_name("com.example_1.$ok"));
+
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+
+            let non_utf8 = Path::new(OsStr::from_bytes(b"/tmp/foo bar\xff.jar"));
+            let url = path_to_file_url(non_utf8);
+            assert!(url.starts_with("file:///"));
+            assert!(url.contains("foo%20bar%FF.jar"));
+        }
+        Ok(())
+    }
 }

@@ -342,4 +342,107 @@ mod tests {
             "class com/demo/App overrides deprecated method java/lang/Object::finalize()V (forRemoval=true)"
         );
     }
+
+    struct FailingFmtWriter;
+
+    impl Write for FailingFmtWriter {
+        fn write_str(&mut self, _s: &str) -> fmt::Result {
+            Err(fmt::Error)
+        }
+    }
+
+    #[test]
+    fn test_format_extended_usage_kinds_and_verbose_fallback() {
+        let target =
+            DeprecatedEntry::new_type(DeprecatedKind::Class, "java/util/Observable", "9", false);
+        let rem_target = DeprecatedEntry::new_type(
+            DeprecatedKind::Annotation,
+            "javax/jws/soap/SOAPMessageHandlers",
+            "9",
+            true,
+        );
+
+        let anno = DeprecationUsage {
+            source_kind: TypeKind::Class,
+            source_class: "p/A".to_string(),
+            usage_kind: UsageKind::Annotation,
+            target: rem_target,
+        };
+        assert_eq!(
+            format_usage(&anno),
+            "class p/A uses deprecated annotation javax/jws/soap/SOAPMessageHandlers (forRemoval=true)"
+        );
+
+        let sig = DeprecationUsage {
+            source_kind: TypeKind::Class,
+            source_class: "p/A".to_string(),
+            usage_kind: UsageKind::GenericSignature,
+            target: target.clone(),
+        };
+        assert_eq!(
+            format_usage(&sig),
+            "class p/A references deprecated class java/util/Observable in signature "
+        );
+
+        let mt = DeprecationUsage {
+            source_kind: TypeKind::Interface,
+            source_class: "p/B".to_string(),
+            usage_kind: UsageKind::MethodType,
+            target: target.clone(),
+        };
+        assert_eq!(
+            format_usage(&mt),
+            "interface p/B references deprecated class java/util/Observable in method type "
+        );
+
+        let rec = DeprecationUsage {
+            source_kind: TypeKind::Class,
+            source_class: "p/B".to_string(),
+            usage_kind: UsageKind::RecordComponent {
+                component_name: "obs".to_string(),
+            },
+            target: target.clone(),
+        };
+        assert_eq!(
+            format_usage(&rec),
+            "class p/B has record component named obs of deprecated type java/util/Observable "
+        );
+
+        let permitted = DeprecationUsage {
+            source_kind: TypeKind::Class,
+            source_class: "p/C".to_string(),
+            usage_kind: UsageKind::PermittedSubclass,
+            target,
+        };
+        assert_eq!(
+            format_usage(&permitted),
+            "class p/C permits deprecated subclass java/util/Observable "
+        );
+
+        // Mismatched class_usage_counts triggers the source_class fallback loop AND trailing loop
+        let report = ScanReport {
+            targets: vec![crate::model::TargetScanResult {
+                header: TargetHeader::Directory("classes".to_string()),
+                classes_scanned: vec!["p/A".to_string(), "p/B".to_string()],
+                class_usage_counts: Vec::new(),
+                usages: vec![anno, sig, mt, rec, permitted],
+                missing_classes: Vec::new(),
+            }],
+        };
+        let rendered = format_report(&report, true);
+        assert!(rendered.contains("Directory classes:\n"));
+        assert!(rendered.contains("Processing class p/A...\n"));
+        assert!(rendered.contains("Processing class p/B...\n"));
+        assert!(rendered.contains("permits deprecated subclass java/util/Observable "));
+
+        // Failing writer exercises error propagation in write_list_entry
+        let mut entry =
+            DeprecatedEntry::new_type(DeprecatedKind::Class, "java/net/URLPermission", "25", true);
+        assert!(write_list_entry(&mut FailingFmtWriter, &entry).is_err());
+        entry.list_display_override = Some("custom override".to_string());
+        assert_eq!(
+            format_list_entry(&entry),
+            "@Deprecated(since=\"25\", forRemoval=true) custom override"
+        );
+    }
 }

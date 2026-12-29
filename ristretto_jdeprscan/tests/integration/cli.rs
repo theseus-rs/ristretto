@@ -222,15 +222,174 @@ impl Write for FailingWriter {
 
 #[test]
 fn cli_reports_error_on_stdout_write_failure() {
-    let args = vec![
-        "--list".to_string(),
-        "--release".to_string(),
-        "25".to_string(),
-    ];
+    for args in [
+        &["--help"][..],
+        &["--version"][..],
+        &["--full-version"][..],
+        &["--list", "--release", "25"][..],
+    ] {
+        let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        let mut stderr = Vec::new();
+        let code = run(&owned, &mut FailingWriter, &mut stderr);
+        assert_eq!(EXIT_ERROR, code, "args={args:?}");
+        assert!(String::from_utf8_lossy(&stderr).contains("simulated write error"));
+    }
+
+    let dir = create_tempdir().unwrap();
+    let min_path = dir.path().join("Minimum.class");
+    fs::write(&min_path, include_bytes!("../../../classes/Minimum.class")).unwrap();
+    let owned = vec!["-v".to_string(), min_path.to_str().unwrap().to_string()];
     let mut stderr = Vec::new();
-    let code = run(&args, &mut FailingWriter, &mut stderr);
+    let code = run(&owned, &mut FailingWriter, &mut stderr);
     assert_eq!(EXIT_ERROR, code);
     assert!(String::from_utf8_lossy(&stderr).contains("simulated write error"));
+}
+
+#[test]
+fn cli_error_paths_and_argument_edge_cases() {
+    let dir = create_tempdir().unwrap();
+    let min_bytes = include_bytes!("../../../classes/Minimum.class");
+
+    // `-v` with no targets -> EXIT_ERROR
+    let (code, _, err) = run_cli(&["-v"]);
+    assert_eq!(EXIT_ERROR, code);
+    assert!(err.contains("Usage: jdeprscan"));
+
+    // `--` separator and empty `--class-path ""`
+    let min_path = dir.path().join("Minimum.class");
+    fs::write(&min_path, min_bytes).unwrap();
+    let (code, _, err) = run_cli(&["--class-path", "", "--", min_path.to_str().unwrap()]);
+    assert_eq!(EXIT_OK, code, "err={err}");
+
+    // Directory containing a corrupt .class file
+    let bad_dir = dir.path().join("bad_dir");
+    fs::create_dir_all(&bad_dir).unwrap();
+    fs::write(bad_dir.join("Corrupt.class"), b"not a class").unwrap();
+    let (code, _, err) = run_cli(&[bad_dir.to_str().unwrap()]);
+    assert_eq!(EXIT_ERROR, code);
+    assert!(err.contains("error:"));
+
+    // Class name resolved via --class-path whose .class bytes are corrupt
+    let (code, _, err) = run_cli(&["--class-path", bad_dir.to_str().unwrap(), "Corrupt"]);
+    assert_eq!(EXIT_ERROR, code);
+    assert!(err.contains("error:"));
+
+    // JAR containing a corrupt .class file
+    let bad_jar = dir.path().join("bad_entry.jar");
+    {
+        let file = File::create(&bad_jar).unwrap();
+        let mut zip = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default();
+        zip.start_file("Bad.class", opts).unwrap();
+        zip.write_all(b"corrupt").unwrap();
+        zip.finish().unwrap();
+    }
+    let (code, _, err) = run_cli(&[bad_jar.to_str().unwrap()]);
+    assert_eq!(EXIT_ERROR, code);
+    assert!(err.contains("error:"));
+
+    // Directory containing a broken symlink `.class` triggers load_directory_classes I/O error
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let sym_dir = dir.path().join("sym_dir");
+        fs::create_dir_all(&sym_dir).unwrap();
+        std::os::unix::fs::symlink(
+            dir.path().join("nonexistent_target"),
+            sym_dir.join("Broken.class"),
+        )
+        .unwrap();
+        let (code, _, err) = run_cli(&[sym_dir.to_str().unwrap()]);
+        assert_eq!(EXIT_ERROR, code);
+        assert!(err.contains("error:"));
+
+        // Unreadable .class file triggers fs::read error in single-class branch (for non-root)
+        let locked = dir.path().join("Locked.class");
+        fs::write(&locked, min_bytes).unwrap();
+        let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o000));
+        let _ = run_cli(&[locked.to_str().unwrap()]);
+        let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o644));
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn cli_binary_jdk_home_discovery_paths() {
+    let dir = create_tempdir().unwrap();
+    let our_bin = PathBuf::from(env!("CARGO_BIN_EXE_jdeprscan"));
+    let min_path = dir.path().join("Minimum.class");
+    fs::write(&min_path, include_bytes!("../../../classes/Minimum.class")).unwrap();
+    let min_str = min_path.to_str().unwrap();
+
+    // Build a minimal valid synthetic JImage file
+    let mut writer = ristretto_jimage::ImageWriter::new();
+    writer
+        .add_resource(
+            "/java.base/Minimum.class",
+            include_bytes!("../../../classes/Minimum.class").to_vec(),
+        )
+        .unwrap();
+    let jimage_bytes = writer.to_bytes().unwrap();
+
+    // 1. RISTRETTO_JDK_25_HOME valid
+    let jdk_env = dir.path().join("jdk_env");
+    fs::create_dir_all(jdk_env.join("lib")).unwrap();
+    fs::write(jdk_env.join("lib/modules"), &jimage_bytes).unwrap();
+    let out = Command::new(&our_bin)
+        .env("RISTRETTO_JDK_25_HOME", &jdk_env)
+        .arg(min_str)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+
+    // 2. RISTRETTO_JDK_25_HOME & JAVA_HOME missing/invalid, HOME has no .ristretto dir
+    let empty_home = dir.path().join("empty_home");
+    fs::create_dir_all(&empty_home).unwrap();
+    let out = Command::new(&our_bin)
+        .env("RISTRETTO_JDK_25_HOME", &empty_home)
+        .env("JAVA_HOME", &empty_home)
+        .env("HOME", &empty_home)
+        .arg(min_str)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+
+    // 3. HOME/.ristretto with a non-dir file AND preferred version "25"
+    let pref_home = dir.path().join("pref_home");
+    fs::create_dir_all(pref_home.join(".ristretto/linux-x64/25/lib")).unwrap();
+    fs::write(pref_home.join(".ristretto/not_a_dir"), b"x").unwrap();
+    fs::write(
+        pref_home.join(".ristretto/linux-x64/25/lib/modules"),
+        &jimage_bytes,
+    )
+    .unwrap();
+    let out = Command::new(&our_bin)
+        .env_remove("RISTRETTO_JDK_25_HOME")
+        .env_remove("JAVA_HOME")
+        .env("HOME", &pref_home)
+        .arg(min_str)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+
+    // 4. HOME/.ristretto with only a non-preferred version "24" and a non-JDK sibling dir
+    let alt_home = dir.path().join("alt_home");
+    fs::create_dir_all(alt_home.join(".ristretto/linux-x64/24/lib")).unwrap();
+    fs::create_dir_all(alt_home.join(".ristretto/linux-x64/not_a_jdk")).unwrap();
+    fs::write(
+        alt_home.join(".ristretto/linux-x64/24/lib/modules"),
+        &jimage_bytes,
+    )
+    .unwrap();
+    let out = Command::new(&our_bin)
+        .env_remove("RISTRETTO_JDK_25_HOME")
+        .env_remove("JAVA_HOME")
+        .env("HOME", &alt_home)
+        .arg(min_str)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
 }
 
 #[cfg(not(target_family = "wasm"))]

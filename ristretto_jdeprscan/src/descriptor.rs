@@ -500,4 +500,128 @@ mod tests {
         assert!(out.contains("java/util/List"));
         assert!(out.contains("java/util/Map"));
     }
+
+    #[test]
+    fn test_descriptor_edge_and_malformed_cases() {
+        assert_eq!(class_from_constant_name("[L;"), None);
+        assert_eq!(class_from_field_descriptor("L;"), None);
+
+        // Malformed method descriptors
+        let no_open = parse_method_descriptor_classes("IV");
+        assert_eq!(no_open.parameter_classes, Vec::<&str>::new());
+        assert_eq!(no_open.return_class, None);
+        assert_eq!(no_open.clone(), no_open);
+        assert_ne!(format!("{no_open:?}"), "");
+
+        let no_close = parse_method_descriptor_classes("(Ljava/lang/String;");
+        assert_eq!(no_close.parameter_classes, Vec::<&str>::new());
+        assert_eq!(no_close.return_class, None);
+
+        let empty_cls = parse_method_descriptor_classes("(L;Ljava/util/Date;)V");
+        assert_eq!(empty_cls.parameter_classes, vec!["java/util/Date"]);
+
+        let missing_semi = parse_method_descriptor_classes("(Ljava/util/Date)V");
+        assert_eq!(missing_semi.parameter_classes, Vec::<&str>::new());
+
+        let trailing_array = parse_method_descriptor_classes("([)V");
+        assert_eq!(trailing_array.parameter_classes, Vec::<&str>::new());
+
+        // Primitive & invalid descriptor types
+        for (desc, expected) in [
+            ("B", "byte"),
+            ("C", "char"),
+            ("D", "double"),
+            ("F", "float"),
+            ("I", "int"),
+            ("J", "long"),
+            ("S", "short"),
+            ("Z", "boolean"),
+            ("V", "void"),
+            ("[[I", "int[][]"),
+        ] {
+            let (ty, next) = format_descriptor_type(desc, 0).unwrap();
+            assert_eq!(ty, expected);
+            assert_eq!(next, desc.len());
+        }
+        assert_eq!(format_descriptor_type("X", 0), None);
+        assert_eq!(format_descriptor_type("", 0), None);
+
+        // format_member_list_signature fallbacks
+        assert_eq!(format_member_list_signature("a/B", "m", ""), "a.B.m");
+        assert_eq!(format_member_list_signature("a/B", "m", "I"), "a.B.m");
+        assert_eq!(
+            format_member_list_signature("a/B", "m", "(X)V"),
+            "void a.B.m()"
+        );
+        assert_eq!(
+            format_member_list_signature("a/B", "m", "()"),
+            "void a.B.m()"
+        );
+    }
+
+    #[test]
+    fn test_extract_signature_internal_classes_edge_cases() {
+        let mut out = BTreeSet::new();
+
+        // Void return, primitive params, unexpected chars, malformed throws
+        extract_signature_internal_classes("(?IJ[Ljava/util/Date;[I)V^?", &mut out);
+        assert!(out.contains("java/util/Date"));
+
+        // Non-method signature with unexpected leading characters
+        out.clear();
+        extract_signature_internal_classes("???Ljava/util/Observable;", &mut out);
+        assert!(out.contains("java/util/Observable"));
+
+        // Interface-only bound `::`, missing colon `<T>`, malformed bound `<T:?>`
+        out.clear();
+        extract_signature_internal_classes(
+            "<T::Ljava/io/Serializable;>Ljava/lang/Object;",
+            &mut out,
+        );
+        assert!(out.contains("java/io/Serializable"));
+
+        out.clear();
+        extract_signature_internal_classes("<T>", &mut out);
+        assert!(out.is_empty());
+
+        out.clear();
+        extract_signature_internal_classes("<T:?>Ljava/util/Observer;", &mut out);
+        assert!(out.is_empty());
+
+        // Unterminated type var, malformed bounded wildcard, inner class `.Entry`, empty segment, unterminated class, wildcards
+        out.clear();
+        extract_signature_internal_classes("TT", &mut out);
+        assert!(out.is_empty());
+
+        out.clear();
+        extract_signature_internal_classes("Ljava/util/List<+?>;", &mut out);
+        assert!(out.contains("java/util/List"));
+
+        out.clear();
+        extract_signature_internal_classes(
+            "Ljava/util/Map<*-Ljava/util/Date;?Ljava/util/Observer;>.Entry<Ljava/util/Observable;>;",
+            &mut out,
+        );
+        assert!(out.contains("java/util/Map"));
+        assert!(out.contains("java/util/Map$Entry"));
+        assert!(out.contains("java/util/Date"));
+        assert!(out.contains("java/util/Observer"));
+        assert!(out.contains("java/util/Observable"));
+
+        out.clear();
+        extract_signature_internal_classes("L;", &mut out);
+        assert!(out.is_empty());
+
+        out.clear();
+        extract_signature_internal_classes("Ljava/util/Date", &mut out);
+        assert!(out.contains("java/util/Date"));
+
+        // Defensive guards on SigParser helper methods when peek doesn't match
+        out.clear();
+        let mut parser = SigParser::new("X", &mut out);
+        parser.parse_type_parameters();
+        assert!(!parser.parse_class_type_signature());
+        parser.parse_type_arguments();
+        assert!(!parser.parse_reference_type_signature());
+    }
 }

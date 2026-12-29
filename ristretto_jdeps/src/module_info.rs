@@ -578,5 +578,224 @@ mod tests {
             derive_automatic_module_name("ignored-1.0.jar", Some("com.example.custom")),
             "com.example.custom"
         );
+        assert_eq!(
+            derive_automatic_module_name("UPPER-1.0.JAR", Some("   ")),
+            "UPPER"
+        );
+        assert_eq!(
+            derive_automatic_module_name("sample-mod.jmod", None),
+            "sample.mod"
+        );
+        assert_eq!(
+            derive_automatic_module_name("foo--bar_.jar", None),
+            "foo.bar"
+        );
+        assert_eq!(derive_automatic_module_name("---.jar", None), "unnamed");
+    }
+
+    #[test]
+    fn test_module_descriptor_none_on_regular_class() {
+        use ristretto_classfile::{ClassAccessFlags, ConstantPool, JAVA_25};
+
+        let mut pool = ConstantPool::default();
+        let plain_this = pool.add_class("com/example/Plain").unwrap();
+        let class_file = ClassFile {
+            version: JAVA_25,
+            constant_pool: pool,
+            access_flags: ClassAccessFlags::PUBLIC,
+            this_class: plain_this,
+            ..ClassFile::default()
+        };
+        assert_eq!(
+            ModuleDescriptor::from_class_file(&class_file).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn test_module_descriptor_from_class_file_and_exports() {
+        use ristretto_classfile::attributes::{
+            Exports, ExportsFlags, ModuleAttribute, Opens, OpensFlags, Provides, Requires,
+        };
+        use ristretto_classfile::{ClassAccessFlags, ConstantPool, JAVA_25};
+
+        let mut cp = ConstantPool::default();
+        let this_class = cp.add_class("module-info").unwrap();
+        let mod_attr = cp.add_utf8("Module").unwrap();
+        let mod_pkgs_attr = cp.add_utf8("ModulePackages").unwrap();
+        let mod_main_attr = cp.add_utf8("ModuleMainClass").unwrap();
+        let mod_name = cp.add_module("demo.full").unwrap();
+        let mod_ver = cp.add_utf8("1.2.3").unwrap();
+        let req_mod = cp.add_module("java.sql").unwrap();
+        let req_ver = cp.add_utf8("25").unwrap();
+        let exp_pkg = cp.add_package("demo/api").unwrap();
+        let qual_pkg = cp.add_package("demo/friend").unwrap();
+        let friend_mod = cp.add_module("demo.consumer").unwrap();
+        let open_pkg = cp.add_package("demo/reflect").unwrap();
+        let extra_pkg = cp.add_package("demo/extra").unwrap();
+        let uses_cls = cp.add_class("demo/api/Spi").unwrap();
+        let impl_cls = cp.add_class("demo/extra/SpiImpl").unwrap();
+        let main_cls = cp.add_class("demo/api/Main").unwrap();
+
+        let mod_cf = ClassFile {
+            version: JAVA_25,
+            constant_pool: cp,
+            access_flags: ClassAccessFlags::MODULE,
+            this_class,
+            attributes: vec![
+                Attribute::Module {
+                    name_index: mod_attr,
+                    module: Box::new(ModuleAttribute {
+                        module_name_index: mod_name,
+                        flags: ModuleAccessFlags::OPEN,
+                        version_index: mod_ver,
+                        requires: vec![Requires {
+                            index: req_mod,
+                            flags: RequiresFlags::TRANSITIVE | RequiresFlags::STATIC_PHASE,
+                            version_index: req_ver,
+                        }],
+                        exports: vec![
+                            Exports {
+                                index: exp_pkg,
+                                flags: ExportsFlags::empty(),
+                                to_index: Vec::new(),
+                            },
+                            Exports {
+                                index: qual_pkg,
+                                flags: ExportsFlags::empty(),
+                                to_index: vec![friend_mod],
+                            },
+                        ],
+                        opens: vec![Opens {
+                            index: open_pkg,
+                            flags: OpensFlags::empty(),
+                            to_index: vec![friend_mod],
+                        }],
+                        uses: vec![uses_cls],
+                        provides: vec![Provides {
+                            index: uses_cls,
+                            with_index: vec![impl_cls],
+                        }],
+                    }),
+                },
+                Attribute::ModulePackages {
+                    name_index: mod_pkgs_attr,
+                    package_indexes: vec![extra_pkg, 0],
+                },
+                Attribute::ModuleMainClass {
+                    name_index: mod_main_attr,
+                    main_class_index: main_cls,
+                },
+                Attribute::ModuleMainClass {
+                    name_index: mod_main_attr,
+                    main_class_index: 0,
+                },
+            ],
+            ..ClassFile::default()
+        };
+
+        let desc = ModuleDescriptor::from_class_file(&mod_cf)
+            .unwrap()
+            .expect("expected module descriptor");
+        assert_eq!(desc.name, "demo.full");
+        assert!(desc.is_open);
+        assert_eq!(desc.version.as_deref(), Some("1.2.3"));
+        assert_eq!(desc.requires.len(), 1);
+        assert_eq!(desc.opens.len(), 1);
+        assert_eq!(desc.uses, vec!["demo.api.Spi"]);
+        assert_eq!(desc.provides.len(), 1);
+        assert!(desc.packages.contains("demo.extra"));
+        assert_eq!(desc.main_class.as_deref(), Some("demo.api.Main"));
+        assert!(desc.is_unconditionally_exported("demo.api"));
+        assert!(!desc.is_unconditionally_exported("demo.friend"));
+        assert!(desc.is_exported_to("demo.friend", Some("demo.consumer")));
+        assert!(!desc.is_exported_to("demo.friend", Some("other.mod")));
+        assert!(!desc.is_exported_to("demo.friend", None));
+    }
+
+    #[test]
+    fn test_module_index_re_registration_encapsulation_and_transitive_closure() {
+        let mut index = ModuleIndex::builtin_jdk();
+        assert!(index.modules().count() > 10);
+
+        // Re-registration after another module claims an overlapping package
+        index.register_module(ModuleDescriptor {
+            name: "app.a".to_string(),
+            packages: BTreeSet::from(["shared.pkg".to_string(), "only.a".to_string()]),
+            requires: vec![ModuleRequires {
+                module: "app.b".to_string(),
+                is_transitive: true,
+                is_static: false,
+                is_mandated: false,
+                is_synthetic: false,
+                version: None,
+            }],
+            ..ModuleDescriptor::default()
+        });
+        index.register_module(ModuleDescriptor {
+            name: "app.b".to_string(),
+            packages: BTreeSet::from(["shared.pkg".to_string()]),
+            requires: vec![ModuleRequires {
+                module: "app.c".to_string(),
+                is_transitive: true,
+                is_static: false,
+                is_mandated: false,
+                is_synthetic: false,
+                version: None,
+            }],
+            ..ModuleDescriptor::default()
+        });
+        index.register_module(ModuleDescriptor {
+            name: "app.c".to_string(),
+            requires: vec![ModuleRequires {
+                module: "app.a".to_string(),
+                is_transitive: true,
+                is_static: false,
+                is_mandated: false,
+                is_synthetic: false,
+                version: None,
+            }],
+            ..ModuleDescriptor::default()
+        });
+        // Re-register app.a: shared.pkg now owned by app.b, only.a removed
+        index.register_module(ModuleDescriptor {
+            name: "app.a".to_string(),
+            packages: BTreeSet::from(["new.a".to_string()]),
+            requires: vec![ModuleRequires {
+                module: "app.b".to_string(),
+                is_transitive: true,
+                is_static: false,
+                is_mandated: false,
+                is_synthetic: false,
+                version: None,
+            }],
+            ..ModuleDescriptor::default()
+        });
+        assert_eq!(index.package_owner("shared.pkg"), Some("app.b"));
+        assert_eq!(index.package_owner("only.a"), None);
+        assert_eq!(index.package_owner("new.a"), Some("app.a"));
+
+        // is_jdk_internal edge cases
+        assert!(!index.is_jdk_internal("unknown.pkg", None));
+        assert!(!index.is_jdk_internal("new.a", None));
+        assert!(!index.is_jdk_internal("sun.security.x509", Some("java.base")));
+
+        // is_package_encapsulated edge cases
+        assert!(!index.is_package_encapsulated("no.such.mod", "p", None));
+        assert!(!index.is_package_encapsulated(
+            "java.base",
+            "sun.security.x509",
+            Some("java.base")
+        ));
+
+        // Multi-hop and cyclic transitive closure
+        let closure = index.transitive_closure("app.a");
+        assert_eq!(
+            closure,
+            BTreeSet::from(["app.b".to_string(), "app.c".to_string()])
+        );
+        let rowset_closure = index.transitive_closure("java.sql.rowset");
+        assert!(rowset_closure.contains("java.sql"));
+        assert!(rowset_closure.contains("java.xml"));
     }
 }

@@ -351,6 +351,14 @@ mod tests {
         Ok(())
     }
 
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "matches decompress_resource get_string callback signature"
+    )]
+    fn zip_plugin_name(_offset: usize) -> Result<Cow<'static, str>> {
+        Ok(Cow::Borrowed(ZIP_DECOMPRESSOR_NAME))
+    }
+
     #[test]
     fn test_decompress_rejects_unknown_plugin_and_bad_header() -> Result<()> {
         let compressed = compress_zip_resource(b"hello world", 6, Endian::Little, 7)?;
@@ -360,16 +368,12 @@ mod tests {
         .expect_err("unknown plugin should fail");
         assert!(matches!(err, Error::UnsupportedDecompressor(name) if name == "compact-cp"));
 
-        let bad = decompress_resource(Endian::Little, b"not-a-header", 12, |_| {
-            Ok(Cow::Borrowed("zip"))
-        })
-        .expect_err("missing header should fail");
+        let bad = decompress_resource(Endian::Little, b"not-a-header", 12, zip_plugin_name)
+            .expect_err("missing header should fail");
         assert!(matches!(bad, Error::Compression(_)));
 
-        let wrong_size = decompress_resource(Endian::Little, &compressed, 999, |_| {
-            Ok(Cow::Borrowed("zip"))
-        })
-        .expect_err("size mismatch should fail");
+        let wrong_size = decompress_resource(Endian::Little, &compressed, 999, zip_plugin_name)
+            .expect_err("size mismatch should fail");
         assert!(matches!(wrong_size, Error::Compression(_)));
 
         let forged_header = CompressedResourceHeader {
@@ -380,10 +384,117 @@ mod tests {
         };
         let mut forged = forged_header.to_bytes(Endian::Little).to_vec();
         forged.extend_from_slice(&[0x78, 0x9C, 0x03, 0x00]);
-        let oversized =
-            decompress_resource(Endian::Little, &forged, 0, |_| Ok(Cow::Borrowed("zip")))
-                .expect_err("oversized declared uncompressed length should fail");
+        let oversized = decompress_resource(Endian::Little, &forged, 0, zip_plugin_name)
+            .expect_err("oversized declared uncompressed length should fail");
         assert!(matches!(oversized, Error::Compression(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn test_compression_error_paths_and_stacked_layers() -> Result<()> {
+        // Exercise Debug/Clone derives
+        let comp = Compression::ZIP_DEFAULT;
+        #[expect(clippy::clone_on_copy)]
+        let comp_cloned = comp.clone();
+        assert_eq!(comp_cloned, comp);
+        assert_ne!(format!("{comp:?}"), "");
+
+        for endian in [Endian::Little, Endian::Big] {
+            // Invalid compression level in compress_zip_resource
+            assert!(matches!(
+                compress_zip_resource(b"data", 10, endian, 7),
+                Err(Error::InvalidCompressionLevel(10))
+            ));
+
+            // Short and wrong-magic buffers for both endians
+            assert_eq!(
+                CompressedResourceHeader::read_from(endian, &[0u8; 4])?,
+                None
+            );
+            assert_eq!(
+                CompressedResourceHeader::read_from(endian, &[0u8; 29])?,
+                None
+            );
+
+            // Direct truncated header check in read_from_with
+            let trunc_err = match endian {
+                Endian::Little => CompressedResourceHeader::read_from_with::<LittleEndian>(&[0; 4]),
+                Endian::Big => CompressedResourceHeader::read_from_with::<BigEndian>(&[0; 4]),
+            };
+            assert!(matches!(trunc_err, Err(Error::Compression(_))));
+
+            // Negative decompressor_name_offset (-1i32) in header
+            let mut neg_hdr = CompressedResourceHeader {
+                compressed_size: 0,
+                uncompressed_size: 0,
+                decompressor_name_offset: u32::MAX,
+                is_terminal: false,
+            }
+            .to_bytes(endian);
+            assert_eq!(neg_hdr[28], 0);
+            let neg_err = CompressedResourceHeader::read_from(endian, &neg_hdr);
+            assert!(matches!(neg_err, Err(Error::Compression(_))));
+            neg_hdr[28] = 1;
+
+            // Stacked compression: 2 valid layers decompress cleanly
+            let original = b"stacked-layer-payload-0123456789";
+            let layer1 = compress_zip_resource(original, 6, endian, 7)?;
+            let layer2 = compress_zip_resource(&layer1, 6, endian, 7)?;
+            let roundtrip = decompress_resource(endian, &layer2, original.len(), zip_plugin_name)?;
+            assert_eq!(roundtrip, original);
+
+            // Exceeding MAX_DECOMPRESS_LAYERS returns an error
+            let mut deep = original.to_vec();
+            for _ in 0..=MAX_DECOMPRESS_LAYERS {
+                deep = compress_zip_resource(&deep, 1, endian, 7)?;
+            }
+            let deep_err = decompress_resource(endian, &deep, original.len(), zip_plugin_name);
+            assert!(matches!(deep_err, Err(Error::Compression(_))));
+
+            // Corrupt zlib stream fails inflation
+            let corrupt_hdr = CompressedResourceHeader {
+                compressed_size: 4,
+                uncompressed_size: 16,
+                decompressor_name_offset: 7,
+                is_terminal: true,
+            };
+            #[expect(clippy::clone_on_copy)]
+            let corrupt_hdr_cloned = corrupt_hdr.clone();
+            assert_eq!(corrupt_hdr_cloned, corrupt_hdr);
+            assert_ne!(format!("{corrupt_hdr:?}"), "");
+            let mut corrupt = corrupt_hdr.to_bytes(endian).to_vec();
+            corrupt.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
+            let corrupt_err = decompress_resource(endian, &corrupt, 16, zip_plugin_name);
+            assert!(matches!(corrupt_err, Err(Error::Compression(_))));
+
+            // Valid zlib payload whose actual length differs from header.uncompressed_size
+            let mut mismatch = compress_zip_resource(b"hello", 6, endian, 7)?;
+            match endian {
+                Endian::Little => LittleEndian::write_u64(&mut mismatch[12..20], 99),
+                Endian::Big => BigEndian::write_u64(&mut mismatch[12..20], 99),
+            }
+            let mismatch_err = decompress_resource(endian, &mismatch, 99, zip_plugin_name);
+            assert!(matches!(mismatch_err, Err(Error::Compression(_))));
+
+            // Error from get_string callback propagates cleanly
+            let cb_err = decompress_resource(endian, &layer1, original.len(), |off| {
+                Err(Error::InvalidIndex(off))
+            });
+            assert!(matches!(cb_err, Err(Error::InvalidIndex(7))));
+        }
+
+        // Truncated input passed directly to decompress_layer
+        let hdr = CompressedResourceHeader {
+            compressed_size: 4,
+            uncompressed_size: 4,
+            decompressor_name_offset: 7,
+            is_terminal: true,
+        };
+        let mut get_str = zip_plugin_name;
+        assert!(matches!(
+            decompress_layer(&[0u8; 4], hdr, &mut get_str),
+            Err(Error::Compression(_))
+        ));
         Ok(())
     }
 }

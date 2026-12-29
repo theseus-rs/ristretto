@@ -121,3 +121,64 @@ fn keytool_error_exit_code(error: &KeyToolError) -> ExitCode {
     }
     u8::try_from(error.exit_code()).map_or_else(|_| ExitCode::from(1), ExitCode::from)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_launcher_class_path() {
+        let separator = if cfg!(windows) { ";" } else { ":" };
+        let empty = launcher_class_path(OsStr::new(""));
+        assert_eq!(0, empty.iter().count());
+
+        let combined = format!("a.jar{separator}{separator}b.jar");
+        let parsed = launcher_class_path(OsStr::new(&combined));
+        assert_eq!(2, parsed.iter().count());
+    }
+
+    #[test]
+    fn test_keytool_error_exit_code() {
+        assert_eq!(
+            format!("{:?}", ExitCode::from(1)),
+            format!("{:?}", keytool_error_exit_code(&KeyToolError::Error))
+        );
+        assert_eq!(
+            format!("{:?}", ExitCode::from(1)),
+            format!(
+                "{:?}",
+                keytool_error_exit_code(&KeyToolError::InvalidVmOption("bad".to_string()))
+            )
+        );
+        assert_eq!(
+            format!("{:?}", ExitCode::from(1)),
+            format!(
+                "{:?}",
+                keytool_error_exit_code(&KeyToolError::Vm(ristretto_vm::Error::InternalError(
+                    "boom".to_string()
+                )))
+            )
+        );
+        assert_eq!(
+            format!("{:?}", ExitCode::from(7)),
+            format!(
+                "{:?}",
+                keytool_error_exit_code(&KeyToolError::Vm(ristretto_vm::Error::Exit(7)))
+            )
+        );
+        assert_eq!(
+            format!("{:?}", ExitCode::from(42)),
+            format!(
+                "{:?}",
+                keytool_error_exit_code(&KeyToolError::UnknownExitCode(42))
+            )
+        );
+        assert_eq!(
+            format!("{:?}", ExitCode::from(1)),
+            format!(
+                "{:?}",
+                keytool_error_exit_code(&KeyToolError::UnknownExitCode(-1))
+            )
+        );
+    }
+}

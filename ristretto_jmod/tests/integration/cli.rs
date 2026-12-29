@@ -927,3 +927,161 @@ fn unnamed_classes_in_directories_and_jars_are_rejected_before_exclusion() {
         }
     }
 }
+
+#[test]
+fn cli_describe_extract_and_option_error_paths() {
+    let dir = create_tempdir().unwrap();
+    let bad_file = dir.path().join("bad.jmod");
+    fs::write(&bad_file, b"NOT_JMOD").unwrap();
+    let bad_str = bad_file.to_str().unwrap();
+
+    let (code, _, _) = run_cli(&["describe", bad_str]);
+    assert_eq!(code, EXIT_ABNORMAL);
+    let (code, _, _) = run_cli(&["extract", bad_str]);
+    assert_eq!(code, EXIT_ABNORMAL);
+
+    let mut zip_buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut w = zip::ZipWriter::new(&mut zip_buf);
+        w.start_file("conf/a.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        w.write_all(b"hi").unwrap();
+        w.finish().unwrap();
+    }
+    let mut no_mi = Vec::from(ristretto_jmod::JMOD_MAGIC);
+    no_mi.extend_from_slice(zip_buf.get_ref());
+    let no_mi_path = dir.path().join("no_mi.jmod");
+    fs::write(&no_mi_path, &no_mi).unwrap();
+    let (code, _, err) = run_cli(&["describe", no_mi_path.to_str().unwrap()]);
+    assert_eq!(code, ristretto_jmod::cli::EXIT_ERROR, "err={err}");
+
+    let mut bad_sec_zip = std::io::Cursor::new(Vec::new());
+    {
+        let mut w = zip::ZipWriter::new(&mut bad_sec_zip);
+        w.start_file("bogus/x.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        w.write_all(b"hi").unwrap();
+        w.finish().unwrap();
+    }
+    let mut bad_sec = Vec::from(ristretto_jmod::JMOD_MAGIC);
+    bad_sec.extend_from_slice(bad_sec_zip.get_ref());
+    let bad_sec_path = dir.path().join("bad_sec.jmod");
+    fs::write(&bad_sec_path, &bad_sec).unwrap();
+    let (code, _, err) = run_cli(&[
+        "extract",
+        "--dir",
+        dir.path().join("ex").to_str().unwrap(),
+        bad_sec_path.to_str().unwrap(),
+    ]);
+    assert_eq!(code, ristretto_jmod::cli::EXIT_ERROR, "err={err}");
+
+    let empty_args = dir.path().join("empty.args");
+    fs::write(&empty_args, "# only a comment\n").unwrap();
+    let (code, _, err) = run_cli(&[&format!("@{}", empty_args.display())]);
+    assert_eq!(code, EXIT_CMDERR);
+    assert!(err.contains("one of create, extract, list, describe, or hash"));
+
+    let (code, _, err) = run_cli(&["-p", "/tmp"]);
+    assert_eq!(code, EXIT_CMDERR);
+    assert!(err.contains("one of create, extract, list, describe, or hash"));
+
+    let (code, out, err) = run_cli(&["list", "-J-Xmx64m", "--", no_mi_path.to_str().unwrap()]);
+    assert_eq!(code, EXIT_OK, "err={err}");
+    assert!(out.contains("conf/a.txt"));
+
+    let (code, _, err) = run_cli(&["list", "-J", no_mi_path.to_str().unwrap()]);
+    assert_eq!(code, EXIT_CMDERR);
+    assert!(err.contains("invalid use of option: -J"));
+
+    let (code, _, err) = run_cli(&["list", "-p", "/tmp", no_mi_path.to_str().unwrap()]);
+    assert_eq!(code, EXIT_CMDERR);
+    assert!(err.contains("--module-path and --hash-modules"));
+
+    let (code, _, err) = run_cli(&["list", "a.jmod", "b.jmod"]);
+    assert_eq!(code, EXIT_CMDERR);
+    assert!(err.contains("too many arguments"));
+
+    let (code, _, err) = run_cli(&["hash", "--dry-run=true"]);
+    assert_eq!(code, EXIT_CMDERR);
+    assert!(err.contains("does not accept an argument"));
+    let (code, _, err) = run_cli(&["create", "--do-not-resolve-by-default=true", "a.jmod"]);
+    assert_eq!(code, EXIT_CMDERR);
+    assert!(err.contains("does not accept an argument"));
+
+    let (code, _, err) = run_cli(&["create", "--class-path"]);
+    assert_eq!(code, EXIT_CMDERR);
+    assert!(err.contains("requires an argument"));
+
+    let (code, _, err) = run_cli(&["create", "--exclude", "glob:[unclosed", "a.jmod"]);
+    assert_eq!(code, EXIT_CMDERR);
+    assert!(err.contains("unclosed"), "err={err}");
+}
+
+#[test]
+fn cli_create_warnings_extra_sections_and_hash_errors() {
+    let dir = create_tempdir().unwrap();
+    let cls = dir.path().join("cls");
+    let hdr = dir.path().join("hdr");
+    let man = dir.path().join("man");
+    let empty_mp = dir.path().join("empty_mp");
+    fs::create_dir_all(&cls).unwrap();
+    fs::create_dir_all(&hdr).unwrap();
+    fs::create_dir_all(&man).unwrap();
+    fs::create_dir_all(&empty_mp).unwrap();
+    fs::write(
+        cls.join("module-info.class"),
+        build_module_info(
+            "demo.warn",
+            &[("java.base", RequiresFlags::MANDATED)],
+            &[],
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(hdr.join("demo.h"), b"// h\n").unwrap();
+    fs::write(man.join("demo.1"), b".TH DEMO 1\n").unwrap();
+    let warn_jmod = dir.path().join("warn.jmod");
+    let (code, _, err) = run_cli(&[
+        "create",
+        "--class-path=",
+        "--class-path",
+        cls.to_str().unwrap(),
+        "--header-files",
+        hdr.to_str().unwrap(),
+        "--man-pages",
+        man.to_str().unwrap(),
+        "-p",
+        empty_mp.to_str().unwrap(),
+        "--hash-modules",
+        "nonexistent_.*",
+        warn_jmod.to_str().unwrap(),
+    ]);
+    assert_eq!(code, EXIT_OK, "err={err}");
+    assert!(err.contains("Warning: No hashes recorded"));
+
+    let (code, _, err) = run_cli(&[
+        "hash",
+        "-p",
+        empty_mp.to_str().unwrap(),
+        "--hash-modules",
+        ".*",
+    ]);
+    assert_eq!(code, EXIT_CMDERR);
+    assert!(err.contains("No hashes recorded"));
+
+    let mut err_buf = Vec::new();
+    let code = run(
+        &[
+            "hash".to_string(),
+            "-p".to_string(),
+            empty_mp.to_string_lossy().into_owned(),
+            "--hash-modules".to_string(),
+            ".*".to_string(),
+            "--dry-run".to_string(),
+        ],
+        &mut FailingWriter,
+        &mut err_buf,
+    );
+    assert_eq!(code, EXIT_SYSERR);
+}

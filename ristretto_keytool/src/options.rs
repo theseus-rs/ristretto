@@ -572,6 +572,7 @@ mod tests {
 
     #[test]
     fn test_command_constructors() {
+        assert_eq!(Vec::<OsString>::new(), KeyToolOptions::new().to_arguments());
         assert_eq!(
             vec![OsString::from("-genkeypair")],
             KeyToolOptions::genkeypair().to_arguments()

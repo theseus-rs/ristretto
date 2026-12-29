@@ -816,3 +816,49 @@ pub(crate) const BUILTIN_JDK25_MODULES: &[BuiltinModuleSpec] = &[
         internal_packages: &[],
     },
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_suggested_replacement_exact_package_prefix_and_fallback() {
+        assert_eq!(
+            suggested_replacement("sun.misc.Unsafe"),
+            "See https://openjdk.org/jeps/260"
+        );
+        assert_eq!(
+            suggested_replacement("sun.misc.OtherClass"),
+            "Removed / unsupported internal API; see https://openjdk.org/jeps/260"
+        );
+        assert_eq!(
+            suggested_replacement("jdk.internal.misc.Unsafe"),
+            "Use supported java.* API"
+        );
+        assert_eq!(
+            suggested_replacement("sun.misc2.NotMatched"),
+            "Remove dependency on JDK internal API"
+        );
+        assert_eq!(
+            suggested_replacement("com.example.internal.Foo"),
+            "Remove dependency on JDK internal API"
+        );
+    }
+
+    #[test]
+    fn test_unsupported_jdk_module_and_compact_profiles() {
+        assert!(is_unsupported_jdk_module("jdk.unsupported"));
+        assert!(is_unsupported_jdk_module("jdk.unsupported.desktop"));
+        assert!(!is_unsupported_jdk_module("java.base"));
+
+        assert_eq!(compact_profile_for_package("java.lang"), Some("compact1"));
+        assert_eq!(compact_profile_for_package("java.sql"), Some("compact2"));
+        assert_eq!(
+            compact_profile_for_package("java.lang.management"),
+            Some("compact3")
+        );
+        assert_eq!(compact_profile_for_package("java.awt"), Some("full JRE"));
+        assert_eq!(compact_profile_for_package("javax.swing"), Some("full JRE"));
+        assert_eq!(compact_profile_for_package("com.example"), None);
+    }
+}

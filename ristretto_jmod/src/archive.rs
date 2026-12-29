@@ -445,3 +445,32 @@ impl<R: Read + Seek> JmodArchive<R> {
         Ok(extracted_files)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offset_reader_seek_modes_and_errors() {
+        let data = b"JM\x01\x00hello world".to_vec();
+        let mut reader = OffsetReader::new(Cursor::new(data), 4).unwrap();
+
+        let mut buf = [0u8; 5];
+        reader.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"hello");
+
+        // SeekFrom::Current forward and backward within payload
+        assert_eq!(reader.seek(SeekFrom::Current(1)).unwrap(), 6);
+        assert_eq!(reader.seek(SeekFrom::Current(-6)).unwrap(), 0);
+
+        // SeekFrom::Start overflow
+        let err = reader.seek(SeekFrom::Start(u64::MAX)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        // Seek before payload start via Current and End
+        let err = reader.seek(SeekFrom::Current(-2)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let err = reader.seek(SeekFrom::End(-14)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+}

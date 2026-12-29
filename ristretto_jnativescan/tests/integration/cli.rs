@@ -1078,3 +1078,61 @@ public class AllCases {
     let at_arg = format!("@{}", argfile.display());
     assert_exact_parity("@argfile + =value syntax", &[&at_arg], None);
 }
+
+#[test]
+fn cli_covers_help_write_failure_empty_segments_and_relative_manifest_classpath() {
+    // --help write error -> EXIT_ERROR
+    let args = vec!["--help".to_string()];
+    let mut stderr = Vec::new();
+    let code = run(&args, &mut FailingWriter, &mut stderr);
+    assert_eq!(code, EXIT_ERROR);
+    assert!(String::from_utf8_lossy(&stderr).contains("simulated write error"));
+
+    // Empty segments in --class-path and --add-modules, single `-`, and `--bogus=val`
+    let empty_cp = if cfg!(windows) { ";;" } else { "::" };
+    let (code, out, err) = run_cli(&["--class-path", empty_cp, "--add-modules", ",java.base,"]);
+    assert_eq!(code, EXIT_OK);
+    assert_eq!(out, "  <no restricted methods>\n");
+    assert_eq!(err, "");
+
+    let (code, _, err) = run_cli(&["-"]);
+    assert_eq!(code, EXIT_ERROR);
+    assert!(err.contains("positional arguments"));
+
+    let (code, _, err) = run_cli(&["--bogus=val"]);
+    assert_eq!(code, EXIT_ERROR);
+    assert!(err.contains("bogus is not a recognized option"));
+
+    // Relative JAR with empty parent() and Class-Path manifest entry
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let dir = create_tempdir().unwrap();
+        let dep_jar = dir.path().join("dep.jar");
+        {
+            let file = File::create(&dep_jar).unwrap();
+            let mut zip = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default();
+            zip.start_file("pkg/Dep.class", opts).unwrap();
+            zip.write_all(&make_native_class("pkg/Dep", "depNative").unwrap())
+                .unwrap();
+            zip.finish().unwrap();
+        }
+        let app_jar = dir.path().join("app.jar");
+        {
+            let file = File::create(&app_jar).unwrap();
+            let mut zip = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default();
+            zip.start_file("META-INF/MANIFEST.MF", opts).unwrap();
+            zip.write_all(b"Manifest-Version: 1.0\nClass-Path: dep.jar\n")
+                .unwrap();
+            zip.start_file("pkg/App.class", opts).unwrap();
+            zip.write_all(&make_clean_class("pkg/App").unwrap())
+                .unwrap();
+            zip.finish().unwrap();
+        }
+        let our_bin = PathBuf::from(env!("CARGO_BIN_EXE_jnativescan"));
+        let (status, out, err) = run_bin(&our_bin, &["--class-path", "app.jar"], Some(dir.path()));
+        assert_eq!(status, 0, "{err}");
+        assert!(out.contains("dep.jar (ALL-UNNAMED):"));
+    }
+}

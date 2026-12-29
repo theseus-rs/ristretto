@@ -724,3 +724,26 @@ fn split_path_list(value: &str) -> Vec<PathBuf> {
         .map(PathBuf::from)
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn execute_helpers_report_missing_jmod_file() {
+        for mode in [Mode::List, Mode::Describe, Mode::Extract, Mode::Create] {
+            let cmd = ParsedCommand {
+                mode,
+                jmod_file: None,
+                dir: None,
+                dry_run: false,
+                create: CreateOptions::default(),
+            };
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let code = execute_command(&cmd, &mut stdout, &mut stderr);
+            assert_eq!(code, EXIT_CMDERR, "mode={mode:?}");
+            assert!(String::from_utf8_lossy(&stderr).contains("jmod-file must be specified"));
+        }
+    }
+}

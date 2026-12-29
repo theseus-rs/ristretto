@@ -1126,3 +1126,131 @@ fn cached_system_modules_match_an_explicit_jdk() -> std::io::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn cli_covers_all_remaining_flags_and_error_paths() {
+    let dir = create_tempdir().unwrap();
+    let min_bytes = include_bytes!("../../../classes/Minimum.class");
+    let min_path = dir.path().join("Minimum.class");
+    fs::write(&min_path, min_bytes).unwrap();
+    let min_str = min_path.to_str().unwrap();
+
+    // Missing @argfile -> EXIT_CMDERR
+    let (code, _, err) = run_cli(&["@/definitely/nonexistent/argfile.txt"]);
+    assert_eq!(code, EXIT_CMDERR);
+    assert!(err.contains("Error:"));
+
+    // Invalid --system -> EXIT_CMDERR
+    let (code, _, err) = run_cli(&["--system", "/definitely/missing/jdk", min_str]);
+    assert_eq!(code, EXIT_CMDERR);
+    assert!(err.contains("invalid value for --system"));
+
+    // Unknown module (-m) -> EXIT_ERROR
+    let (code, _, err) = run_cli(&["--system", "none", "-m", "no.such.mod"]);
+    assert_eq!(code, EXIT_ERROR);
+    assert!(err.contains("Module not found"));
+
+    // Invalid regex (-e) -> EXIT_ERROR
+    let (code, _, err) = run_cli(&["--system", "none", "-e", "[unclosed", min_str]);
+    assert_eq!(code, EXIT_ERROR);
+    assert!(err.contains("Error:"));
+
+    // --generate-module-info and -dotoutput pointing to a regular file -> EXIT_SYSERR
+    let blocker = dir.path().join("blocker_file");
+    fs::write(&blocker, "not a directory").unwrap();
+    let blocker_str = blocker.to_str().unwrap();
+    let (code, _, err) = run_cli(&["--generate-module-info", blocker_str, min_str]);
+    assert_eq!(code, EXIT_SYSERR);
+    assert!(err.contains("Error:"));
+
+    let (code, _, err) = run_cli(&["-dotoutput", blocker_str, min_str]);
+    assert_eq!(code, EXIT_SYSERR);
+    assert!(err.contains("Error:"));
+
+    // Bare `-J` and unexpected inline `=value` on boolean flag -> EXIT_CMDERR
+    let (code, _, err) = run_cli(&["-J"]);
+    assert_eq!(code, EXIT_CMDERR);
+    assert!(err.contains("invalid use of option: -J"));
+
+    let (code, _, err) = run_cli(&["--help=unexpected"]);
+    assert_eq!(code, EXIT_CMDERR);
+    assert!(err.contains("invalid use of option: --help"));
+
+    // --missing-deps with -p -> conflict error
+    let (code, _, err) = run_cli(&["--missing-deps", "-p", "java.lang", min_str]);
+    assert_eq!(code, EXIT_CMDERR);
+    assert!(err.contains("--missing-deps"));
+
+    // Precedence of -h over -version and -version over -fullversion
+    let (code, out, _) = run_cli(&["-h", "-version"]);
+    assert_eq!(code, EXIT_OK);
+    assert!(out.contains("Usage: jdeps"));
+
+    let (code, out, _) = run_cli(&["-version", "-fullversion"]);
+    assert_eq!(code, EXIT_OK);
+    assert!(!out.contains("ristretto"));
+
+    // `--`, `-filter:*`, `-filter:archive -v`, `-filter:archive -R`, `--no-recursive`,
+    // `--compile-time`, `--require`, empty `-cp ""`, and `--multi-release runtime`
+    for args in [
+        &["-s", "--", min_str][..],
+        &["-filter:archive", "-v", min_str][..],
+        &["-filter:archive", "-R", min_str][..],
+        &["-filter:package", min_str][..],
+        &["-filter:module", min_str][..],
+        &["-filter:none", min_str][..],
+        &["--no-recursive", "--list-deps", min_str][..],
+        &["--compile-time", "-s", min_str][..],
+        &["--require", "java.base", min_str][..],
+        &["-cp", "", "-s", min_str][..],
+        &["--multi-release", "runtime", "-s", min_str][..],
+    ] {
+        let (code, _, err) = run_cli(args);
+        assert_eq!(code, EXIT_OK, "args={args:?}, err={err}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn fallback_to_builtin_jdk_when_no_java_home_or_cache_exists() {
+    let dir = create_tempdir().unwrap();
+    let min_path = dir.path().join("Minimum.class");
+    fs::write(&min_path, include_bytes!("../../../classes/Minimum.class")).unwrap();
+    let empty_home = dir.path().join("empty_home");
+    fs::create_dir_all(&empty_home).unwrap();
+    let binary = env!("CARGO_BIN_EXE_jdeps");
+
+    // 1. Neither JAVA_HOME nor ~/.ristretto exists -> built-in JDK fallback
+    let out1 = Command::new(binary)
+        .env("HOME", &empty_home)
+        .env_remove("JAVA_HOME")
+        .args(["-s", min_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out1.status.success());
+    assert!(String::from_utf8_lossy(&out1.stdout).contains("Minimum.class -> java.base"));
+
+    // 2. JAVA_HOME points to a non-JDK dir -> skips JAVA_HOME and falls back
+    let out2 = Command::new(binary)
+        .env("HOME", &empty_home)
+        .env("JAVA_HOME", &empty_home)
+        .args(["-s", min_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out2.status.success());
+
+    // 3. ~/.ristretto has non-JDK subdirs and a JDK 8 rt.jar layout
+    let rt_home = dir.path().join("rt_home");
+    let platform = rt_home.join(".ristretto/platform");
+    fs::create_dir_all(platform.join("not_a_jdk")).unwrap();
+    fs::create_dir_all(platform.join("jdk8/lib")).unwrap();
+    fs::write(platform.join("jdk8/lib/rt.jar"), b"").unwrap();
+    let out3 = Command::new(binary)
+        .env("HOME", &rt_home)
+        .env_remove("JAVA_HOME")
+        .args(["-s", min_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out3.status.success());
+    assert!(String::from_utf8_lossy(&out3.stdout).contains("Minimum.class -> java.base"));
+}

@@ -301,4 +301,40 @@ mod tests {
             Err(Error::InvalidPattern(_))
         ));
     }
+
+    #[test]
+    fn test_glob_escapes_braces_and_bracket_special_chars() -> Result<()> {
+        // Escaped metacharacters in glob
+        let escaped = IncludeFilter::parse(r"glob:/java.base/\*\.class")?;
+        assert!(escaped.matches("/java.base/*.class"));
+        assert!(!escaped.matches("/java.base/Object.class"));
+
+        // Stray '}' outside a group is treated as a literal character
+        let stray_brace = IncludeFilter::parse("glob:/java.base/a}.class")?;
+        assert!(stray_brace.matches("/java.base/a}.class"));
+        assert!(!stray_brace.matches("/java.base/a.class"));
+
+        // '/' inside non-negated bracket class is ignored (never matches '/')
+        let slash_in_bracket = IncludeFilter::parse("glob:/java.base/[a/b].class")?;
+        assert!(slash_in_bracket.matches("/java.base/a.class"));
+        assert!(slash_in_bracket.matches("/java.base/b.class"));
+        assert!(!slash_in_bracket.matches("/java.base//.class"));
+
+        // Bracket class containing only '/' never matches any character
+        let only_slash = IncludeFilter::parse("glob:/java.base/[/].class")?;
+        assert!(!only_slash.matches("/java.base//.class"));
+        assert!(!only_slash.matches("/java.base/a.class"));
+
+        // Special regex characters inside bracket class: leading '-', ']', '^', '\', '['
+        let leading_dash = IncludeFilter::parse("glob:/java.base/[-a].class")?;
+        assert!(leading_dash.matches("/java.base/-.class"));
+        assert!(leading_dash.matches("/java.base/a.class"));
+
+        let special_bracket = IncludeFilter::parse(r"glob:/java.base/[]a^\[].class")?;
+        assert!(special_bracket.matches("/java.base/].class"));
+        assert!(special_bracket.matches("/java.base/^.class"));
+        assert!(special_bracket.matches(r"/java.base/\.class"));
+        assert!(special_bracket.matches("/java.base/[.class"));
+        Ok(())
+    }
 }

@@ -1224,4 +1224,212 @@ mod tests {
         .expect_err("different legal content should fail when error_if_not_same_content is set");
         assert!(matches!(err, Error::Plugin { .. }));
     }
+
+    #[test]
+    fn test_plugin_metadata_and_resource_kind_helpers() -> Result<()> {
+        assert_eq!(ResourceKind::ClassOrResource.image_dir(), None);
+        assert_eq!(ResourceKind::Top.image_dir(), None);
+
+        let mut pool = ResourcePool::new(vec!["demo.mod".to_string()]);
+        pool.add_vm_option("   ");
+        assert_eq!(pool.vm_options(), Vec::<String>::new());
+
+        let strip_java = StripDebugPlugin::java_debug_attributes();
+        assert_eq!(strip_java.name(), "strip-java-debug-attributes");
+        assert_ne!(strip_java.description(), "");
+        assert_eq!(strip_java.category(), PluginCategory::Transformer);
+
+        let plugins: Vec<Box<dyn Plugin>> = vec![
+            Box::new(StripDebugPlugin::new()),
+            Box::new(CompressPlugin::new(Compression::Zip(6), None)),
+            Box::new(ExcludeJmodSectionPlugin {
+                exclude_headers: true,
+                exclude_man_pages: false,
+            }),
+            Box::new(StripNativeCommandsPlugin),
+            Box::new(ExcludeFilesPlugin::new(PatternList::new())),
+            Box::new(ExcludeResourcesPlugin::new(PatternList::new())),
+            Box::new(IncludeLocalesPlugin::new(vec!["en".to_string()])?),
+            Box::new(AddOptionsPlugin::new(vec!["-Xmx32m".to_string()])),
+            Box::new(VendorInfoPlugin::default()),
+            Box::new(DedupLegalNoticesPlugin::default()),
+        ];
+        for plugin in plugins {
+            assert_ne!(plugin.name(), "");
+            assert_ne!(plugin.description(), "");
+            let _ = plugin.category();
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_compress_plugin_with_filter_and_add_options_edges() -> Result<()> {
+        let mut pool = ResourcePool::new(vec!["demo.mod".to_string()]);
+        pool.insert(ResourcePoolEntry::new(
+            "demo.mod",
+            "/demo.mod/pkg/App.class",
+            ResourceKind::ClassOrResource,
+            b"class".to_vec(),
+        ));
+        pool.insert(ResourcePoolEntry::new(
+            "demo.mod",
+            "/demo.mod/pkg/data.txt",
+            ResourceKind::ClassOrResource,
+            b"text".to_vec(),
+        ));
+        pool.insert(ResourcePoolEntry::new(
+            "demo.mod",
+            "app.properties",
+            ResourceKind::Config,
+            b"k=v".to_vec(),
+        ));
+
+        let compress =
+            CompressPlugin::new(Compression::Zip(9), Some(PatternList::parse("**.class")?));
+        compress.transform(&mut pool)?;
+
+        assert_eq!(
+            pool.get_class_or_resource("demo.mod", "/demo.mod/pkg/App.class")
+                .and_then(|e| e.compression),
+            Some(Compression::Zip(9))
+        );
+        assert_eq!(
+            pool.get_class_or_resource("demo.mod", "/demo.mod/pkg/data.txt")
+                .and_then(|e| e.compression),
+            None
+        );
+
+        // Blank options are a no-op.
+        AddOptionsPlugin::new(vec!["   ".to_string()]).transform(&mut pool)?;
+        assert_eq!(pool.vm_options(), Vec::<String>::new());
+
+        // Pool without java.base stages lib/options but skips /java.base/jdk/internal/vm/options.
+        AddOptionsPlugin::new(vec!["-Xmx32m".to_string()]).transform(&mut pool)?;
+        assert!(
+            pool.get_class_or_resource("java.base", "/java.base/jdk/internal/vm/options")
+                .is_none()
+        );
+        assert!(
+            pool.get(&ResourceKey {
+                kind: ResourceKind::NativeLibrary,
+                module: "java.base".to_string(),
+                path: "options".to_string(),
+            })
+            .is_some()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_include_locales_validation_wildcards_and_edge_cases() -> Result<()> {
+        assert!(IncludeLocalesPlugin::new(Vec::new()).is_err());
+        assert!(IncludeLocalesPlugin::new(vec![String::new()]).is_err());
+        assert!(IncludeLocalesPlugin::new(vec!["en-123456789".to_string()]).is_err());
+        assert!(IncludeLocalesPlugin::new(vec!["en--US".to_string()]).is_err());
+
+        let wildcard = IncludeLocalesPlugin::new(vec!["*".to_string()])?;
+        assert!(wildcard.should_keep_localedata_path("/jdk.localedata/FormatData_de.class"));
+        assert!(wildcard.should_keep_localedata_path("/jdk.localedata/FormatData_.class"));
+        assert!(wildcard.should_keep_localedata_path("/jdk.localedata/FormatData_en__US.class"));
+        assert!(
+            wildcard.should_keep_localedata_path("/jdk.localedata/FormatData_en_123456789.class")
+        );
+
+        assert_eq!(
+            extract_locale_tag_from_path("/jdk.localedata/FormatData_.class"),
+            None
+        );
+        assert_eq!(
+            extract_locale_tag_from_path("/jdk.localedata/FormatData_en__US.class"),
+            None
+        );
+        assert_eq!(
+            extract_locale_tag_from_path("/jdk.localedata/FormatData_en_123456789.class"),
+            None
+        );
+
+        // Pool without jdk.localedata returns immediately without altering entries.
+        let mut pool = ResourcePool::new(vec!["java.base".to_string()]);
+        pool.insert(ResourcePoolEntry::new(
+            "java.base",
+            "/java.base/java/lang/Object.class",
+            ResourceKind::ClassOrResource,
+            vec![1],
+        ));
+        IncludeLocalesPlugin::new(vec!["en".to_string()])?.transform(&mut pool)?;
+        assert_eq!(pool.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn test_vendor_info_and_dedup_legal_notices_edge_cases() -> Result<()> {
+        let mut pool = ResourcePool::new(vec!["java.base".to_string(), "java.logging".to_string()]);
+        // Empty vendor plugin is a no-op.
+        VendorInfoPlugin::default().transform(&mut pool)?;
+        assert!(pool.release_properties().is_empty());
+
+        // Build a minimal valid VersionProps class with no <clinit> so patch_version_props returns changed = false.
+        let mut cp = ristretto_classfile::ConstantPool::default();
+        let this_class = cp.add_class("java/lang/VersionProps")?;
+        let super_class = cp.add_class("java/lang/Object")?;
+        let cf = ristretto_classfile::ClassFile {
+            version: ristretto_classfile::JAVA_25,
+            constant_pool: cp,
+            access_flags: ristretto_classfile::ClassAccessFlags::SUPER,
+            this_class,
+            super_class,
+            interfaces: Vec::new(),
+            fields: Vec::new(),
+            methods: Vec::new(),
+            attributes: Vec::new(),
+            code_source_url: None,
+        };
+        let mut class_bytes = Vec::new();
+        cf.to_bytes(&mut class_bytes)?;
+        pool.insert(ResourcePoolEntry::new(
+            "java.base",
+            "/java.base/java/lang/VersionProps.class",
+            ResourceKind::ClassOrResource,
+            class_bytes.clone(),
+        ));
+
+        VendorInfoPlugin {
+            vendor_version: None,
+            vendor_bug_url: Some("https://bugs.example.org".to_string()),
+            vendor_vm_bug_url: None,
+        }
+        .transform(&mut pool)?;
+        assert_eq!(
+            pool.release_properties()
+                .get("VENDOR_URL_BUG")
+                .map(String::as_str),
+            Some("https://bugs.example.org")
+        );
+        assert!(pool.release_properties().get("VENDOR_VERSION").is_none());
+        assert_eq!(
+            pool.get_class_or_resource("java.base", "/java.base/java/lang/VersionProps.class")
+                .map(|e| e.data.as_slice()),
+            Some(class_bytes.as_slice())
+        );
+
+        // DedupLegalNoticesPlugin skips non-legal entries and keeps differing notices when error_if_not_same_content = false.
+        pool.insert(ResourcePoolEntry::new(
+            "java.base",
+            "LICENSE",
+            ResourceKind::LegalNotice,
+            b"GPLv2".to_vec(),
+        ));
+        pool.insert(ResourcePoolEntry::new(
+            "java.logging",
+            "LICENSE",
+            ResourceKind::LegalNotice,
+            b"MIT".to_vec(),
+        ));
+        DedupLegalNoticesPlugin {
+            error_if_not_same_content: false,
+        }
+        .transform(&mut pool)?;
+        assert_eq!(pool.len(), 3);
+        Ok(())
+    }
 }

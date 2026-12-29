@@ -585,5 +585,49 @@ mod tests {
         assert!(Manifest::parse(" leading continuation without header\n").is_err());
         assert!(Manifest::parse("NoColonHere\n").is_err());
         assert!(Manifest::parse("Bad Header!: value\n").is_err());
+        assert!(Manifest::parse(": empty-key\n").is_err());
+        assert!(Manifest::parse("-LeadingDash: value\n").is_err());
+        let too_long_key = format!("{}: value\n", "A".repeat(MAX_LINE_CONTENT_BYTES + 1));
+        assert!(Manifest::parse(&too_long_key).is_err());
+        assert!(Manifest::from_bytes(&[0xFF, 0xFE]).is_err());
+    }
+
+    #[test]
+    fn test_manifest_accessors_removal_display_from_str_and_edge_cases() -> Result<()> {
+        // Empty manifest serializes to empty string.
+        assert_eq!(Manifest::new().to_manifest_string(), "");
+        assert_eq!(format!("{}", Manifest::new()), "");
+
+        // Parse without trailing newline, duplicate main/section keys (case-insensitive),
+        // bare CR endings, and orphan header after blank line without Name:.
+        let raw = "Manifest-Version: 1.0\rMain-Class: first.Main\rmain-class: second.Main\r\rOrphan-Header: ignored\r\rName: entry.class\rSealed: false\rsealed: true";
+        let mut parsed: Manifest = raw.parse()?;
+        assert_eq!(parsed.main_class(), Some("second.Main"));
+        assert_eq!(parsed.attribute("Orphan-Header"), None);
+        assert_eq!(
+            parsed.section_attribute("entry.class", SEALED),
+            Some("true")
+        );
+        assert!(parsed.section("entry.class").is_some());
+        assert!(parsed.section("missing.class").is_none());
+
+        // Overwrite existing section attribute case-insensitively.
+        parsed.set_section_attribute("entry.class", "SEALED", "false");
+        assert_eq!(
+            parsed.section_attribute("entry.class", SEALED),
+            Some("false")
+        );
+
+        // Remove attribute case-insensitively (present and absent).
+        assert_eq!(
+            parsed.remove_attribute("MAIN-CLASS"),
+            Some("second.Main".to_string())
+        );
+        assert_eq!(parsed.remove_attribute("MAIN-CLASS"), None);
+        assert_eq!(parsed.main_class(), None);
+
+        // Display impl matches to_manifest_string.
+        assert_eq!(format!("{parsed}"), parsed.to_manifest_string());
+        Ok(())
     }
 }

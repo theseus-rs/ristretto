@@ -1422,3 +1422,506 @@ fn test_duplicate_shadowing_automatic_jar_launcher_errors_and_mr_jar() -> Result
     );
     Ok(())
 }
+
+#[test]
+fn test_error_display_and_options_validation_and_debug() -> Result<()> {
+    let not_found = Error::ModuleNotFound {
+        module: "com.missing".to_string(),
+        required_by: None,
+    };
+    assert_eq!(not_found.to_string(), "Module com.missing not found");
+
+    let not_found_req = Error::ModuleNotFound {
+        module: "com.missing".to_string(),
+        required_by: Some("com.app".to_string()),
+    };
+    assert_eq!(
+        not_found_req.to_string(),
+        "Module com.missing not found, required by com.app"
+    );
+
+    // LauncherSpec validation & FromStr
+    assert!(LauncherSpec::new("app", "", None).is_err());
+    assert!(LauncherSpec::new("app", "demo.mod", Some(String::new())).is_err());
+    assert!(LauncherSpec::parse("no-equals-sign").is_err());
+    for bad_name in ["", ".", "..", "a/b", r"a\b", "a\0b"] {
+        assert!(LauncherSpec::new(bad_name, "demo.mod", None).is_err());
+    }
+    let parsed: LauncherSpec = "run=demo.mod/demo.Main".parse()?;
+    assert_eq!(parsed.name, "run");
+    assert_eq!(parsed.module, "demo.mod");
+    assert_eq!(parsed.main_class.as_deref(), Some("demo.Main"));
+
+    // CompressionSpec::default & invalid filter syntax
+    let def = CompressionSpec::default();
+    assert_eq!(def.compression, Compression::None);
+    assert_eq!(def.raw, "zip-0");
+    assert!(!def.legacy);
+    assert!(CompressionSpec::parse("zip-6:invalid=foo").is_err());
+
+    // parse_endian
+    assert_eq!(parse_endian("little")?, Endian::Little);
+    assert_eq!(parse_endian("big")?, Endian::Big);
+    assert!(parse_endian("middle").is_err());
+
+    // JlinkBuilder::build errors, compression(None), dedup_legal_notices, Debug impls
+    assert!(matches!(
+        JlinkBuilder::new().build(),
+        Err(Error::MissingOutput)
+    ));
+    assert!(matches!(
+        JlinkBuilder::new()
+            .compression(Compression::Zip(10))
+            .output("out")
+            .build(),
+        Err(Error::InvalidOption(_))
+    ));
+
+    let builder = JlinkBuilder::new()
+        .compression(Compression::None)
+        .dedup_legal_notices(true, false)
+        .output("out");
+    let builder_dbg = format!("{builder:?}");
+    assert!(builder_dbg.contains("JlinkBuilder"));
+
+    let options = builder.build()?;
+    let options_dbg = format!("{options:?}");
+    assert!(options_dbg.contains("JlinkOptions"));
+
+    let linker = ImageLinker::new(options);
+    let linker_dbg = format!("{linker:?}");
+    assert!(linker_dbg.contains("ImageLinker"));
+    Ok(())
+}
+
+#[test]
+fn test_discover_direct_sources_and_jmod_dir_entries() -> Result<()> {
+    let tmp = create_tempdir()?;
+
+    // Direct exploded module dir, direct .jmod file, direct modular .jar file, ignored non-module file, and nonexistent path.
+    let exp_dir = tmp.path().join("direct.exploded");
+    write_exploded_module(
+        &exp_dir,
+        &ModuleSpec {
+            name: "direct.exploded",
+            version: Some("1.0"),
+            requires: &[],
+            uses: &[],
+            provides: &[],
+            packages: &["direct.exp"],
+            main_class: None,
+            target_platform: None,
+            resolution: None,
+        },
+        &[],
+    )?;
+
+    let direct_jar = tmp.path().join("direct.jar");
+    write_modular_jar(
+        &direct_jar,
+        &ModuleSpec {
+            name: "direct.jar",
+            version: Some("1.0"),
+            requires: &[],
+            uses: &[],
+            provides: &[],
+            packages: &["direct.jar"],
+            main_class: None,
+            target_platform: None,
+            resolution: None,
+        },
+        &[],
+    )?;
+
+    // Build a synthetic JMOD containing an explicit directory entry to exercise `entry.is_dir`.
+    let direct_jmod = tmp.path().join("direct.jmod");
+    {
+        let mut zip_buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = ZipWriter::new(&mut zip_buf);
+            let opts = SimpleFileOptions::default();
+            zip.add_directory("classes/direct/jmod/", opts)?;
+            zip.start_file("classes/module-info.class", opts)?;
+            zip.write_all(&build_module_info(&ModuleSpec {
+                name: "direct.jmod",
+                version: Some("1.0"),
+                requires: &[],
+                uses: &[],
+                provides: &[],
+                packages: &["direct.jmod"],
+                main_class: None,
+                target_platform: None,
+                resolution: None,
+            })?)?;
+            zip.finish()?;
+        }
+        let mut raw_jmod = b"JM\x01\x00".to_vec();
+        raw_jmod.extend_from_slice(&zip_buf.into_inner());
+        fs::write(&direct_jmod, raw_jmod)?;
+    }
+
+    // Container directory with ignored regular file & non-module subdir.
+    let misc_dir = tmp.path().join("misc");
+    fs::create_dir_all(misc_dir.join("not_a_module"))?;
+    let ignored_file = misc_dir.join("README.txt");
+    fs::write(&ignored_file, b"hello")?;
+
+    let missing_path = tmp.path().join("does_not_exist");
+    let discovery = discover_modules(&[
+        missing_path,
+        exp_dir,
+        direct_jmod.clone(),
+        direct_jar,
+        ignored_file,
+        misc_dir,
+    ])?;
+    assert!(discovery.modules.contains_key("direct.exploded"));
+    assert!(discovery.modules.contains_key("direct.jmod"));
+    assert!(discovery.modules.contains_key("direct.jar"));
+
+    // Link direct.jmod so read_jmod_entries exercises `entry.is_dir`.
+    let jmod_out = tmp.path().join("jmod_dir_out");
+    let opts = JlinkBuilder::new()
+        .module_path(&direct_jmod)
+        .add_module("direct.jmod")
+        .output(&jmod_out)
+        .build()?;
+    let _ = ImageLinker::new(opts).link()?;
+    assert!(jmod_out.join("lib/modules").is_file());
+    Ok(())
+}
+
+#[test]
+fn test_mr_jar_version_order_and_invalid_auto_jar_errors() -> Result<()> {
+    let tmp = create_tempdir()?;
+
+    // Multi-release modular JAR with higher version entry appearing BEFORE lower version entry.
+    let mr_jar = tmp.path().join("mr-order.jar");
+    write_modular_jar(
+        &mr_jar,
+        &ModuleSpec {
+            name: "mr.order",
+            version: Some("1.0"),
+            requires: &[],
+            uses: &[],
+            provides: &[],
+            packages: &["mr.order"],
+            main_class: None,
+            target_platform: None,
+            resolution: None,
+        },
+        &[
+            (
+                "META-INF/MANIFEST.MF",
+                b"Manifest-Version: 1.0\r\nMulti-Release: true\r\n",
+            ),
+            ("META-INF/versions/21/mr/order/data.txt", b"v21"),
+            ("META-INF/versions/17/mr/order/data.txt", b"v17"),
+        ],
+    )?;
+    let mr_out = tmp.path().join("mr_order_out");
+    let opts = JlinkBuilder::new()
+        .module_path(&mr_jar)
+        .add_module("mr.order")
+        .output(&mr_out)
+        .build()?;
+    let _ = ImageLinker::new(opts).link()?;
+    let img = Image::from_file(&mr_out.join("lib/modules"))?;
+    assert_eq!(
+        img.get_resource("/mr.order/mr/order/data.txt")?.data(),
+        b"v21"
+    );
+
+    // Non-modular JAR with invalid UTF-8 MANIFEST.MF -> InvalidModule.
+    let bad_mf_jar = tmp.path().join("bad-mf.jar");
+    {
+        let mut zip = ZipWriter::new(File::create(&bad_mf_jar)?);
+        zip.start_file("META-INF/MANIFEST.MF", SimpleFileOptions::default())?;
+        zip.write_all(&[0xFF, 0xFE, 0x00])?;
+        zip.finish()?;
+    }
+    assert!(matches!(
+        ModuleSource::from_path(&bad_mf_jar),
+        Err(Error::InvalidModule(_))
+    ));
+
+    // Non-modular JAR with invalid Automatic-Module-Name -> InvalidModule.
+    let bad_auto_jar = tmp.path().join("bad-auto.jar");
+    {
+        let mut zip = ZipWriter::new(File::create(&bad_auto_jar)?);
+        zip.start_file("META-INF/MANIFEST.MF", SimpleFileOptions::default())?;
+        zip.write_all(b"Manifest-Version: 1.0\r\nAutomatic-Module-Name: 123.invalid\r\n")?;
+        zip.finish()?;
+    }
+    assert!(matches!(
+        ModuleSource::from_path(&bad_auto_jar),
+        Err(Error::InvalidModule(_))
+    ));
+    Ok(())
+}
+
+fn build_service_warning_discovery(mp: &Path) -> Result<ModuleDiscovery> {
+    fs::create_dir_all(mp)?;
+    write_exploded_module(
+        &mp.join("java.base"),
+        &ModuleSpec {
+            name: "java.base",
+            version: Some("25.0.0"),
+            requires: &[],
+            uses: &["com.svc.Alpha"],
+            provides: &[],
+            packages: &["java.lang"],
+            main_class: None,
+            target_platform: Some("linux-amd64"),
+            resolution: None,
+        },
+        &[],
+    )?;
+    write_exploded_module(
+        &mp.join("com.multi"),
+        &ModuleSpec {
+            name: "com.multi",
+            version: Some("1.0"),
+            requires: &[("java.base", RequiresFlags::MANDATED)],
+            uses: &[],
+            provides: &[
+                ("com.svc.Beta", &["com.multi.BetaImpl"]),
+                ("com.svc.Alpha", &["com.multi.AlphaImpl"]),
+            ],
+            packages: &["com.multi"],
+            main_class: None,
+            target_platform: None,
+            resolution: Some(ModuleResolution::new(
+                false,
+                Some(WarnIfResolved::DeprecatedForRemoval),
+            )),
+        },
+        &[],
+    )?;
+    write_exploded_module(
+        &mp.join("com.incubator"),
+        &ModuleSpec {
+            name: "com.incubator",
+            version: Some("1.0"),
+            requires: &[("java.base", RequiresFlags::MANDATED)],
+            uses: &[],
+            provides: &[],
+            packages: &["com.incubator"],
+            main_class: None,
+            target_platform: None,
+            resolution: Some(ModuleResolution::new(
+                false,
+                Some(WarnIfResolved::Incubating),
+            )),
+        },
+        &[],
+    )?;
+    {
+        let mut zip = ZipWriter::new(File::create(mp.join("auto-helper-1.0.jar"))?);
+        zip.start_file("META-INF/MANIFEST.MF", SimpleFileOptions::default())?;
+        zip.write_all(b"Manifest-Version: 1.0\r\n")?;
+        zip.finish()?;
+    }
+    discover_modules(&[mp.to_path_buf()])
+}
+
+#[test]
+fn test_resolver_edge_cases_and_warnings() -> Result<()> {
+    let empty_disc = ModuleDiscovery::default();
+    assert!(matches!(
+        ModuleGraph::resolve(&empty_disc, &[], &[], false),
+        Err(Error::NoRootModules)
+    ));
+    assert!(matches!(
+        ModuleGraph::resolve(&empty_disc, &[ALL_MODULE_PATH.to_string()], &[], false),
+        Err(Error::NoRootModules)
+    ));
+
+    let tmp = create_tempdir()?;
+    let disc = build_service_warning_discovery(&tmp.path().join("mods"))?;
+
+    // Duplicate explicit root, ALL-MODULE-PATH + explicit root, provider already resolved,
+    // unused provided service (Beta), DeprecatedForRemoval + Incubating warnings.
+    let g1 = ModuleGraph::resolve(
+        &disc,
+        &[
+            ALL_MODULE_PATH.to_string(),
+            "com.multi".to_string(),
+            "com.multi".to_string(),
+        ],
+        &[],
+        true,
+    )?;
+    assert!(g1.warnings.iter().any(|w| w.contains("slated for removal")));
+    assert!(g1.warnings.iter().any(|w| w.contains("incubator module")));
+    assert_eq!(g1.service_bindings.len(), 1);
+
+    // limit_modules referencing missing module and automatic module (hits ensure_module_exists errors).
+    assert!(matches!(
+        ModuleGraph::resolve(
+            &disc,
+            &["java.base".to_string()],
+            &["no.such.mod".to_string()],
+            false
+        ),
+        Err(Error::ModuleNotFound { module, .. }) if module == "no.such.mod"
+    ));
+    assert!(matches!(
+        ModuleGraph::resolve(
+            &disc,
+            &["java.base".to_string()],
+            &["auto.helper".to_string()],
+            false
+        ),
+        Err(Error::AutomaticModule { module, .. }) if module == "auto.helper"
+    ));
+    Ok(())
+}
+
+#[test]
+fn test_resolver_self_cycle_and_suggest_providers() -> Result<()> {
+    let tmp = create_tempdir()?;
+    let disc = build_service_warning_discovery(&tmp.path().join("mods"))?;
+
+    // suggest_providers: empty services, valid root_modules, invalid limit/root fallback, and multi-service sort tiebreaker.
+    let s1 = suggest_providers(&disc, &[], &["java.base".to_string()], &[]);
+    assert_eq!(s1.len(), 1);
+    let s2 = suggest_providers(
+        &disc,
+        &["com.svc.Beta".to_string(), "com.svc.Alpha".to_string()],
+        &["missing.root".to_string()],
+        &["missing.limit".to_string()],
+    );
+    assert_eq!(s2.len(), 2);
+    assert_eq!(
+        s2.first().map(|s| s.service.as_str()),
+        Some("com.svc.Alpha")
+    );
+    assert_eq!(s2.get(1).map(|s| s.service.as_str()), Some("com.svc.Beta"));
+
+    // Self-cycle: mod.self requires mod.self.
+    let self_dir = tmp.path().join("self_cyc");
+    write_exploded_module(
+        &self_dir.join("mod.self"),
+        &ModuleSpec {
+            name: "mod.self",
+            version: None,
+            requires: &[("mod.self", RequiresFlags::empty())],
+            uses: &[],
+            provides: &[],
+            packages: &["mod.self"],
+            main_class: None,
+            target_platform: None,
+            resolution: None,
+        },
+        &[],
+    )?;
+    let d_self = discover_modules(&[self_dir])?;
+    assert!(matches!(
+        ModuleGraph::resolve(&d_self, &["mod.self".to_string()], &[], false),
+        Err(Error::ModuleCycle(cyc)) if cyc == vec!["mod.self", "mod.self"]
+    ));
+    Ok(())
+}
+
+#[derive(Debug)]
+struct TopFilePlugin;
+
+#[expect(
+    clippy::unnecessary_literal_bound,
+    reason = "Plugin trait returns &str for custom owned-name implementations"
+)]
+impl Plugin for TopFilePlugin {
+    fn name(&self) -> &str {
+        "top-file"
+    }
+    fn description(&self) -> &str {
+        "Writes a top-level file into the image root"
+    }
+    fn transform(&self, pool: &mut ResourcePool) -> Result<()> {
+        pool.insert(ResourcePoolEntry::new(
+            "",
+            "CUSTOM_TOP.txt",
+            ResourceKind::Top,
+            b"top-level-ok".to_vec(),
+        ));
+        Ok(())
+    }
+}
+
+#[test]
+fn test_linker_disabled_vendor_custom_plugins_dedup_and_top_entry() -> Result<()> {
+    let tmp = create_tempdir()?;
+    let mp = tmp.path().join("mp");
+    fs::create_dir_all(&mp)?;
+
+    write_jmod_module(
+        &mp.join("java.base.jmod"),
+        &ModuleSpec {
+            name: "java.base",
+            version: Some("25.0.0"),
+            requires: &[],
+            uses: &[],
+            provides: &[],
+            packages: &["java.lang"],
+            main_class: None,
+            target_platform: Some("linux-amd64"),
+            resolution: None,
+        },
+        &tmp.path().join("stage_base"),
+        true,
+    )?;
+    write_jmod_module(
+        &mp.join("java.extra.jmod"),
+        &ModuleSpec {
+            name: "java.extra",
+            version: Some("25.0.0"),
+            requires: &[("java.base", RequiresFlags::MANDATED)],
+            uses: &[],
+            provides: &[],
+            packages: &["java.extra"],
+            main_class: None,
+            target_platform: Some("linux-amd64"),
+            resolution: None,
+        },
+        &tmp.path().join("stage_extra"),
+        true,
+    )?;
+
+    let out_dir = tmp.path().join("out");
+    let opts = JlinkBuilder::new()
+        .module_path(&mp)
+        .add_modules(["java.base", "java.extra"])
+        .vendor_version("DisabledVer")
+        .vendor_bug_url("https://disabled.bug")
+        .vendor_vm_bug_url("https://disabled.vm.bug")
+        .disable_plugin("vendor-version")
+        .disable_plugin("vendor-bug-url")
+        .disable_plugin("vendor-vm-bug-url")
+        .disable_plugin("marker")
+        .dedup_legal_notices(true, true)
+        .plugin(MarkerPlugin)
+        .plugin(TopFilePlugin)
+        .output(&out_dir)
+        .build()?;
+
+    let report = ImageLinker::new(opts).link()?;
+    assert!(
+        report
+            .plugins_applied
+            .iter()
+            .any(|p| p == "dedup-legal-notices")
+    );
+    assert!(report.plugins_applied.iter().any(|p| p == "top-file"));
+    assert!(!report.plugins_applied.iter().any(|p| p == "marker"));
+    assert!(!report.plugins_applied.iter().any(|p| p == "vendor-version"));
+    assert_eq!(
+        fs::read_to_string(out_dir.join("CUSTOM_TOP.txt"))?,
+        "top-level-ok"
+    );
+
+    // Identical legal/LICENSE deduplicated to one copy.
+    assert!(out_dir.join("legal/java.base/LICENSE").is_file());
+    assert!(!out_dir.join("legal/java.extra/LICENSE").exists());
+    Ok(())
+}

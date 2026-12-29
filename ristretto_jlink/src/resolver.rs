@@ -619,3 +619,47 @@ fn collect_resolution_warnings(ordered: &[String], discovery: &ModuleDiscovery) 
     }
     warnings
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_topological_order_diamond_and_fallback() {
+        // Diamond DAG: top requires left & right; left & right require java.base.
+        let resolved: BTreeSet<String> = ["java.base", "left", "right", "top"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let mut edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        edges.insert(
+            "left".to_string(),
+            BTreeSet::from(["java.base".to_string(), "ignored.external".to_string()]),
+        );
+        edges.insert(
+            "right".to_string(),
+            BTreeSet::from(["java.base".to_string()]),
+        );
+        edges.insert(
+            "top".to_string(),
+            BTreeSet::from(["left".to_string(), "right".to_string()]),
+        );
+        // Edge whose source is not in `resolved` exercises the missing `in_degree` branch.
+        edges.insert(
+            "orphan".to_string(),
+            BTreeSet::from(["java.base".to_string()]),
+        );
+
+        let order = topological_order(&resolved, &edges);
+        assert_eq!(order, vec!["java.base", "left", "right", "top"]);
+
+        // Cyclic input exercises the fallback loop for remaining nodes.
+        let cyclic_resolved: BTreeSet<String> =
+            ["a", "b"].into_iter().map(str::to_string).collect();
+        let mut cyclic_edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        cyclic_edges.insert("a".to_string(), BTreeSet::from(["b".to_string()]));
+        cyclic_edges.insert("b".to_string(), BTreeSet::from(["a".to_string()]));
+        let cyclic_order = topological_order(&cyclic_resolved, &cyclic_edges);
+        assert_eq!(cyclic_order, vec!["a", "b"]);
+    }
+}

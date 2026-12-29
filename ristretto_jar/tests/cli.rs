@@ -1519,3 +1519,315 @@ fn compact_extract_honors_keep_old_files_in_the_requested_directory() -> TestRes
     assert_eq!(fs::read(&entry)?, b"archive contents");
     Ok(())
 }
+
+struct FailingWriter;
+
+impl std::io::Write for FailingWriter {
+    fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "simulated write failure",
+        ))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "simulated flush failure",
+        ))
+    }
+}
+
+fn run_cli_failing_stdout(args: &[&str], input: &[u8]) -> (u8, String) {
+    let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+    let mut stdin = Cursor::new(input);
+    let mut stdout = FailingWriter;
+    let mut stderr = Vec::new();
+    let code = run(&owned, &mut stdin, &mut stdout, &mut stderr);
+    (code, String::from_utf8_lossy(&stderr).into_owned())
+}
+
+fn build_minimal_module_info_bytes(name: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    use ristretto_classfile::attributes::{Attribute, ModuleAccessFlags, ModuleAttribute};
+    use ristretto_classfile::{ClassAccessFlags, ClassFile, ConstantPool, JAVA_25};
+
+    let mut cp = ConstantPool::default();
+    let this_class = cp.add_class("module-info")?;
+    let mod_idx = cp.add_module(name)?;
+    let attr_name = cp.add_utf8("Module")?;
+    let cf = ClassFile {
+        version: JAVA_25,
+        constant_pool: cp,
+        access_flags: ClassAccessFlags::MODULE,
+        this_class,
+        attributes: vec![Attribute::Module {
+            name_index: attr_name,
+            module: Box::new(ModuleAttribute {
+                module_name_index: mod_idx,
+                flags: ModuleAccessFlags::empty(),
+                version_index: 0,
+                requires: vec![],
+                exports: vec![],
+                opens: vec![],
+                uses: vec![],
+                provides: vec![],
+            }),
+        }],
+        ..ClassFile::default()
+    };
+    let mut bytes = Vec::new();
+    cf.to_bytes(&mut bytes)?;
+    Ok(bytes)
+}
+
+#[test]
+fn cli_create_list_extract_validate_and_index_error_paths() -> TestResult {
+    let dir = create_tempdir()?;
+    let root = dir.path();
+    let sample = root.join("sample.txt");
+    fs::write(&sample, b"hello")?;
+    let root_str = root.to_str().ok_or("non-utf8")?;
+
+    let bad_mf = root.join("bad.mf");
+    fs::write(&bad_mf, b"Bad Header!: value\n")?;
+    let bad_mf_str = bad_mf.to_str().ok_or("non-utf8")?;
+
+    let out_jar = root.join("out.jar");
+    let out_str = out_jar.to_str().ok_or("non-utf8")?;
+
+    let (code, plain_jar, err) = run_cli_bytes(&["-c", "-C", root_str, "sample.txt"], &[]);
+    assert_eq!(code, EXIT_OK, "{err}");
+    let (code, _, err) = run_cli_bytes(&["-d"], &plain_jar);
+    assert_eq!(code, EXIT_OK);
+    assert!(err.contains("Module descriptor not found"));
+
+    // Error paths across argfile, describe, create, extract, index, and validate.
+    let blocked_path = sample.join("sub/blocked.jar");
+    let blocked_str = blocked_path.to_str().ok_or("non-utf8")?;
+    for args in [
+        &["@/definitely/nonexistent/argfile.list"][..],
+        &["-d", "-f", "/definitely/nonexistent.jar"][..],
+        &["-c", "-f", out_str, "-m", "/nonexistent.mf"][..],
+        &["-c", "-f", out_str, "-m", bad_mf_str][..],
+        &["-c", "-f", out_str, "/definitely/missing_input.txt"][..],
+        &[
+            "-c",
+            "-f",
+            out_str,
+            "--module-version",
+            "1.0",
+            "-C",
+            root_str,
+            "sample.txt",
+        ][..],
+        &["-c", "-f", blocked_str, "-C", root_str, "sample.txt"][..],
+        &["-c", "-f", root_str, "-C", root_str, "sample.txt"][..],
+        &["-x", "-f", "/definitely/nonexistent.jar"][..],
+        &["-i", "/definitely/nonexistent.jar"][..],
+        &["--validate", "-f", "/definitely/nonexistent.jar"][..],
+    ] {
+        let (code, _, err) = run_cli(args);
+        assert_eq!(code, EXIT_ERROR, "{args:?}");
+        assert_ne!(err, "", "{args:?}");
+    }
+
+    // Invalid multi-release JAR streaming to stdout (no -f).
+    fs::write(root.join("Bad.class"), b"not-a-class")?;
+    let (code, _, err) =
+        run_cli_bytes(&["-c", "--release", "11", "-C", root_str, "Bad.class"], &[]);
+    assert_eq!(code, EXIT_ERROR);
+    assert!(err.contains("invalid class file"));
+
+    // Failing stdout writer on create and list.
+    let (code, err) = run_cli_failing_stdout(&["-c", "-C", root_str, "sample.txt"], &[]);
+    assert_eq!(code, EXIT_ERROR);
+    assert!(err.contains("simulated write failure"));
+
+    let (code, err) = run_cli_failing_stdout(&["-t"], &plain_jar);
+    assert_eq!(code, EXIT_ERROR);
+    assert!(err.contains("simulated write failure"));
+
+    // List and validate on invalid ZIP bytes from stdin.
+    let (code, _, err) = run_cli_bytes(&["-t"], b"not a zip");
+    assert_eq!(code, EXIT_ERROR);
+    assert_ne!(err, "");
+
+    let (code, _, err) = run_cli_bytes(&["--validate"], b"not a zip");
+    assert_eq!(code, EXIT_ERROR);
+    assert_ne!(err, "");
+
+    // Extract with default target dir (".") and a non-matching filter writes nothing to disk.
+    let (code, _, err) = run_cli_bytes(&["-x", "does_not_exist_entry"], &plain_jar);
+    assert_eq!(code, EXIT_OK, "{err}");
+    Ok(())
+}
+
+#[test]
+fn cli_update_error_paths_and_hash_modules() -> TestResult {
+    let dir = create_tempdir()?;
+    let root = dir.path();
+    let root_str = root.to_str().ok_or("non-utf8")?;
+    fs::write(root.join("a.txt"), b"a")?;
+
+    let valid_jar = root.join("valid.jar");
+    let valid_str = valid_jar.to_str().ok_or("non-utf8")?;
+    let (code, _, err) = run_cli(&["-c", "-f", valid_str, "-C", root_str, "a.txt"]);
+    assert_eq!(code, EXIT_OK, "{err}");
+
+    let bad_mf = root.join("bad.mf");
+    fs::write(&bad_mf, b"Bad Header!: x\n")?;
+    let conflict_mf = root.join("main.mf");
+    fs::write(&conflict_mf, b"Main-Class: first.Main\n")?;
+
+    for args in [
+        &["-u", "-f", "/definitely/nonexistent.jar", "-e", "Main"][..],
+        &["-u", "-f", valid_str, "-m", "/definitely/missing.mf"][..],
+        &[
+            "-u",
+            "-f",
+            valid_str,
+            "-m",
+            bad_mf.to_str().ok_or("non-utf8")?,
+        ][..],
+        &["-u", "-f", valid_str, "/definitely/missing_input.txt"][..],
+        &[
+            "-u",
+            "-f",
+            valid_str,
+            "-m",
+            conflict_mf.to_str().ok_or("non-utf8")?,
+            "-e",
+            "other.Main",
+        ][..],
+        &["-u", "-f", valid_str, "--module-version", "1.0"][..],
+    ] {
+        let (code, _, err) = run_cli(args);
+        assert_eq!(code, EXIT_ERROR, "{args:?}");
+        assert_ne!(err, "", "{args:?}");
+    }
+
+    // Update with --hash-modules on a modular JAR exercises CLI hash_modules wiring.
+    let mod_jar = root.join("mod.jar");
+    let mod_str = mod_jar.to_str().ok_or("non-utf8")?;
+    fs::write(
+        root.join("module-info.class"),
+        build_minimal_module_info_bytes("demo.mod")?,
+    )?;
+    let (code, _, err) = run_cli(&["-c", "-f", mod_str, "-C", root_str, "module-info.class"]);
+    assert_eq!(code, EXIT_OK, "{err}");
+    let (code, _, err) = run_cli(&[
+        "-u",
+        "-f",
+        mod_str,
+        "--hash-modules",
+        r"demo\..*",
+        "-p",
+        root_str,
+    ]);
+    assert_eq!(code, EXIT_OK, "{err}");
+
+    // Streaming update to FailingWriter stdout.
+    let jar_bytes = fs::read(&valid_jar)?;
+    let (code, err) = run_cli_failing_stdout(&["-u", "-e", "com.Main"], &jar_bytes);
+    assert_eq!(code, EXIT_ERROR);
+    assert!(err.contains("simulated write failure"));
+
+    // Read-only JAR file makes fs::write fail on update (Unix non-root).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let ro_jar = root.join("readonly.jar");
+        fs::write(&ro_jar, &jar_bytes)?;
+        fs::set_permissions(&ro_jar, fs::Permissions::from_mode(0o444))?;
+        let (code, _, _err) = run_cli(&[
+            "-u",
+            "-f",
+            ro_jar.to_str().ok_or("non-utf8")?,
+            "-e",
+            "com.Main",
+        ]);
+        fs::set_permissions(&ro_jar, fs::Permissions::from_mode(0o644))?;
+        assert_eq!(code, EXIT_ERROR);
+    }
+    Ok(())
+}
+
+#[test]
+fn cli_flag_parsing_clusters_separators_and_edge_cases() -> TestResult {
+    let dir = create_tempdir()?;
+    let root = dir.path();
+    let root_str = root.to_str().ok_or("non-utf8")?;
+    fs::write(root.join("item.txt"), b"item")?;
+
+    // Unrecognized single-dash multi-letter option, invalid --warn-if-resolved.
+    let (code, _, err) = run_cli(&["-xyz"]);
+    assert_eq!(code, EXIT_ERROR);
+    assert!(err.contains("unrecognized option : -xyz"));
+
+    let (code, _, err) = run_cli(&["-c", "--warn-if-resolved", "bogus"]);
+    assert_eq!(code, EXIT_ERROR);
+    assert!(err.contains("invalid value for --warn-if-resolved"));
+
+    // Dangling -C with --help succeeds cleanly (ignored for help modes).
+    let (code, out, _) = run_cli(&["-C", root_str, "--help"]);
+    assert_eq!(code, EXIT_OK);
+    assert!(out.contains("--create"));
+
+    // Help flag inside short cluster and repeated same mode (-c -c).
+    let (code, out, _) = run_cli(&["hv"]);
+    assert_eq!(code, EXIT_OK);
+    assert!(out.contains("--create"));
+
+    let first_jar = root.join("cluster.jar");
+    let first_jar_str = first_jar.to_str().ok_or("non-utf8")?;
+
+    // Create using standalone -P, repeated -c, and -- literal separator.
+    let (code, _, err) = run_cli(&[
+        "-c",
+        "-c",
+        "-P",
+        "-f",
+        first_jar_str,
+        "-C",
+        root_str,
+        "--",
+        "item.txt",
+    ]);
+    assert_eq!(code, EXIT_OK, "{err}");
+
+    // Short clusters for cPf, cpf, uf, df, iv.
+    let preserve_jar = root.join("cluster_preserve.jar");
+    let preserve_jar_str = preserve_jar.to_str().ok_or("non-utf8")?;
+    let (code, _, err) = run_cli(&["cPf", preserve_jar_str, "-C", root_str, "item.txt"]);
+    assert_eq!(code, EXIT_OK, "{err}");
+
+    let modpath_jar = root.join("cluster_modpath.jar");
+    let modpath_jar_str = modpath_jar.to_str().ok_or("non-utf8")?;
+    let (code, _, err) = run_cli(&["cpf", root_str, modpath_jar_str, "-C", root_str, "item.txt"]);
+    assert_eq!(code, EXIT_OK, "{err}");
+
+    let (code, _, err) = run_cli(&["uf", modpath_jar_str, "-e", "com.ClusterMain"]);
+    assert_eq!(code, EXIT_OK, "{err}");
+
+    let (code, out, err) = run_cli(&["df", modpath_jar_str]);
+    assert_eq!(code, EXIT_OK, "{err}");
+    assert!(out.contains("cluster.modpath automatic"));
+
+    let (code, _, err) = run_cli(&["iv", modpath_jar_str]);
+    assert_eq!(code, EXIT_OK, "{err}");
+    assert!(err.contains("deprecated"));
+
+    // Dangling `-C dir` appearing BEFORE `-x` extracts into `dir`.
+    let ext_dir = root.join("before_x");
+    let (code, _, err) = run_cli(&[
+        "-C",
+        ext_dir.to_str().ok_or("non-utf8")?,
+        "-x",
+        "-f",
+        modpath_jar_str,
+    ]);
+    assert_eq!(code, EXIT_OK, "{err}");
+    assert_eq!(fs::read(ext_dir.join("item.txt"))?, b"item");
+    Ok(())
+}

@@ -639,3 +639,105 @@ fn path_to_posix(path: &Path) -> Result<String> {
     }
     Ok(parts.join("/"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ristretto_classfile::attributes::ModuleAccessFlags;
+
+    fn dummy_source(path: PathBuf, kind: ModuleSourceKind) -> ModuleSource {
+        ModuleSource {
+            name: "demo.mod".to_string(),
+            kind,
+            path,
+            description: ModuleDescription {
+                name: "demo.mod".to_string(),
+                version: None,
+                flags: ModuleAccessFlags::empty(),
+                requires: Vec::new(),
+                exports: Vec::new(),
+                opens: Vec::new(),
+                uses: Vec::new(),
+                provides: Vec::new(),
+                packages: Vec::new(),
+                main_class: None,
+                target_platform: None,
+                resolution: None,
+                hashes: None,
+            },
+            packages: BTreeSet::new(),
+            is_signed: false,
+        }
+    }
+
+    #[test]
+    fn test_location_uri_fallback_paths() {
+        // Empty path fails both fs::canonicalize and std::path::absolute, exercising the fallback.
+        let empty = dummy_source(PathBuf::new(), ModuleSourceKind::Jmod);
+        assert_eq!(empty.location_uri(), "file:///");
+
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+
+            let raw = PathBuf::from(OsStr::from_bytes(b"/nonexistent/a b/\xff/mod"));
+            let dir_src = dummy_source(raw.clone(), ModuleSourceKind::Exploded);
+            assert_eq!(dir_src.location_uri(), "file:///nonexistent/a%20b/%FF/mod/");
+
+            let file_src = dummy_source(raw, ModuleSourceKind::Jmod);
+            assert_eq!(file_src.location_uri(), "file:///nonexistent/a%20b/%FF/mod");
+        }
+    }
+
+    #[test]
+    fn test_package_mr_and_path_validation_helpers() -> Result<()> {
+        assert_eq!(package_from_entry_path("/Foo.class"), None);
+        assert_eq!(package_from_entry_path("pkg/"), None);
+        assert_eq!(package_from_entry_path("a//Foo.class"), None);
+        assert_eq!(package_from_entry_path("1bad/Foo.class"), None);
+        assert_eq!(package_from_entry_path(".hidden/Foo.class"), None);
+        assert_eq!(package_from_entry_path("META-INF/MANIFEST.MF"), None);
+        assert_eq!(
+            package_from_entry_path("com/example/Foo.class"),
+            Some("com.example".to_string())
+        );
+
+        assert_eq!(parse_mr_entry("META-INF/versions/8/Foo.class"), None);
+        assert_eq!(
+            parse_mr_entry("META-INF/versions/21/Foo.class"),
+            Some((21, "Foo.class"))
+        );
+
+        let names = vec![
+            "META-INF/versions/11/module-info.class".to_string(),
+            "META-INF/versions/21/module-info.class".to_string(),
+            "META-INF/versions/99/module-info.class".to_string(),
+            "module-info.class".to_string(),
+        ];
+        assert_eq!(
+            find_jar_module_info(&names, true),
+            Some("META-INF/versions/21/module-info.class".to_string())
+        );
+
+        for invalid in ["", "/abs", r"\abs", "a\0b", "a/../b", "a/./b", "a//b"] {
+            assert!(
+                validate_safe_relative_path(invalid).is_err(),
+                "expected invalid path: {invalid:?}"
+            );
+        }
+
+        assert_eq!(path_to_posix(Path::new("./a/b"))?, "a/b");
+        assert!(path_to_posix(Path::new("../a")).is_err());
+        assert!(path_to_posix(Path::new("/a")).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let invalid_utf8 = Path::new(OsStr::from_bytes(b"a/\xff"));
+            assert!(path_to_posix(invalid_utf8).is_err());
+        }
+        Ok(())
+    }
+}

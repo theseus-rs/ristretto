@@ -1776,4 +1776,285 @@ mod tests {
         assert!(!dir.path().join("b/two.txt").exists());
         Ok(())
     }
+
+    fn minimal_module_info(name: &str, reqs: &[&str]) -> Result<Vec<u8>> {
+        use ristretto_classfile::attributes::{
+            Attribute, ModuleAccessFlags, ModuleAttribute, Requires, RequiresFlags,
+        };
+        use ristretto_classfile::{ClassAccessFlags, ClassFile, ConstantPool, JAVA_25};
+
+        let mut cp = ConstantPool::default();
+        let this_class = cp.add_class("module-info")?;
+        let mod_idx = cp.add_module(name)?;
+        let attr_name = cp.add_utf8("Module")?;
+        let mut requires = Vec::new();
+        for req in reqs {
+            let idx = cp.add_module(req)?;
+            requires.push(Requires {
+                index: idx,
+                flags: RequiresFlags::empty(),
+                version_index: 0,
+            });
+        }
+        let cf = ClassFile {
+            version: JAVA_25,
+            constant_pool: cp,
+            access_flags: ClassAccessFlags::MODULE,
+            this_class,
+            attributes: vec![Attribute::Module {
+                name_index: attr_name,
+                module: Box::new(ModuleAttribute {
+                    module_name_index: mod_idx,
+                    flags: ModuleAccessFlags::empty(),
+                    version_index: 0,
+                    requires,
+                    exports: vec![],
+                    opens: vec![],
+                    uses: vec![],
+                    provides: vec![],
+                }),
+            }],
+            ..ClassFile::default()
+        };
+        let mut bytes = Vec::new();
+        cf.to_bytes(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    #[test]
+    fn test_archive_event_display_and_path_helpers() -> Result<()> {
+        assert_eq!(
+            ArchiveEvent::AddedModuleInfo("module-info.class".to_string()).to_string(),
+            "added module-info: module-info.class"
+        );
+        assert_eq!(
+            ArchiveEvent::UpdatedModuleInfo("module-info.class".to_string()).to_string(),
+            "updated module-info: module-info.class"
+        );
+        assert_eq!(
+            ArchiveEvent::Adding {
+                name: "empty.txt".to_string(),
+                uncompressed: 0,
+                compressed: 0,
+                stored: false,
+            }
+            .to_string(),
+            "adding: empty.txt(in = 0) (out= 0)(deflated 0%)"
+        );
+        assert_eq!(
+            ArchiveEvent::Extracted("stored.txt".to_string()).to_string(),
+            "extracted: stored.txt"
+        );
+
+        assert_eq!(
+            normalize_entry_name("C:/foo/bar.txt", false, false),
+            "foo/bar.txt"
+        );
+        assert_eq!(
+            normalize_entry_name("a/b/../c.txt", false, false),
+            "a/c.txt"
+        );
+        assert_eq!(
+            normalize_entry_name("../kept.txt", false, true),
+            "../kept.txt"
+        );
+        assert_eq!(parent_directories("/a//b.txt"), vec!["a/".to_string()]);
+        assert!(matches_entry_prefix("a/b.txt", &["a\\b".to_string()]));
+        assert_eq!(
+            safe_extract_path(Path::new("/tmp/r"), "a/./b//c.txt")?,
+            PathBuf::from("/tmp/r/a/b/c.txt")
+        );
+
+        let no_main = create_jar_bytes([("x.txt", b"x".as_slice())], None)?;
+        assert!(list_jar_bytes(&no_main)?.iter().any(|e| e.name == "x.txt"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_jar_builder_edge_cases_conflicts_and_versioned_modules() -> Result<()> {
+        #[cfg(target_family = "wasm")]
+        let dir = tempfile::tempdir_in("/tmp")?;
+        #[cfg(not(target_family = "wasm"))]
+        let dir = tempfile::tempdir()?;
+
+        let sample_file = dir.path().join("leaf.txt");
+        fs::write(&sample_file, b"leaf")?;
+
+        // Empty/root names ignored, explicit META-INF/ dir deduplicated, add_file with empty name,
+        // and add_path on a regular file.
+        let mut builder = JarBuilder::new();
+        builder.push_bytes("", b"ignored", None);
+        builder.push_directory("/", None);
+        builder.add_file(&sample_file, "", None)?;
+        builder.add_path(Some(dir.path()), Path::new("leaf.txt"), None)?;
+        builder = builder.add_directory(META_INF_DIR);
+        let (bytes, _) = builder.finish_bytes_with_events()?;
+        let entries = list_jar_bytes(&bytes)?;
+        assert!(entries.iter().any(|e| e.name == "leaf.txt"));
+        assert_eq!(entries.iter().filter(|e| e.name == META_INF_DIR).count(), 1);
+
+        // Empty JAR with no regular entries.
+        let (_, empty_events) = JarBuilder::new().finish_bytes_with_events()?;
+        assert_eq!(empty_events, vec![ArchiveEvent::AddedManifest]);
+
+        // Staged MANIFEST.MF skipped when no_manifest is set.
+        let nomf_bytes = JarBuilder::new()
+            .no_manifest(true)
+            .add_bytes(MANIFEST_ENTRY_NAME, b"Manifest-Version: 1.0\r\n\r\n")
+            .add_bytes("a.txt", b"a")
+            .finish_bytes()?;
+        assert!(
+            !list_jar_bytes(&nomf_bytes)?
+                .iter()
+                .any(|e| e.name == MANIFEST_ENTRY_NAME)
+        );
+
+        // Staged MANIFEST.MF conflicting with -e under strict_main_class_conflict.
+        let conflict = JarBuilder::new()
+            .strict_main_class_conflict(true)
+            .main_class("new.Main")
+            .add_bytes(
+                MANIFEST_ENTRY_NAME,
+                b"Manifest-Version: 1.0\r\nMain-Class: old.Main\r\n\r\n",
+            )
+            .finish_bytes();
+        assert!(matches!(conflict, Err(Error::ConflictingOptions(_))));
+
+        // Modular option without module-info.class fails.
+        let non_mod = JarBuilder::new()
+            .module_version("1.0")
+            .add_bytes("a.txt", b"a")
+            .finish_bytes();
+        assert!(matches!(non_mod, Err(Error::InvalidModule(_))));
+
+        // Modular JAR with unmatched --hash-modules and versioned module-info.class.
+        let mi_base = minimal_module_info("com.base", &[])?;
+        let mi_v11 = minimal_module_info("com.base", &[])?;
+        let empty_mods = dir.path().join("empty_mods");
+        fs::create_dir_all(&empty_mods)?;
+        let mod_bytes = JarBuilder::new()
+            .module_version("1.0")
+            .hash_modules("nomatch.*", vec![empty_mods])
+            .add_bytes(MODULE_INFO_ENTRY_NAME, mi_base)
+            .add_bytes_for_release(11, MODULE_INFO_ENTRY_NAME, mi_v11)?
+            .finish_bytes()?;
+        let desc11 = crate::module::describe_module_bytes(&mod_bytes, None, None, Some(11))?;
+        assert_eq!(desc11.version.as_deref(), Some("1.0"));
+        assert_eq!(desc11.hashes, None);
+        Ok(())
+    }
+
+    #[test]
+    fn test_update_jar_bytes_modular_versioned_hashes_and_directories() -> Result<()> {
+        #[cfg(target_family = "wasm")]
+        let dir = tempfile::tempdir_in("/tmp")?;
+        #[cfg(not(target_family = "wasm"))]
+        let dir = tempfile::tempdir()?;
+
+        // 1. UpdateOptions::add_bytes with empty name and invalid release.
+        let mut opts_check = UpdateOptions::new();
+        opts_check.add_bytes("", b"skip", None)?;
+        assert!(opts_check.add_bytes("a.txt", b"x", Some(8)).is_err());
+
+        // 2. Build a raw ZIP without parent dir entries, then update with:
+        //    - staged MANIFEST.MF (ignored)
+        //    - module-info.class added to non-modular JAR
+        //    - main_class
+        //    - add_path with release=Some(17) on a nested directory (emits parent dirs + dir)
+        let mut raw_cursor = Cursor::new(Vec::new());
+        {
+            let mut z = ZipWriter::new(&mut raw_cursor);
+            let opts = SimpleFileOptions::default();
+            z.start_file("existing/old.txt", opts)?;
+            z.write_all(b"old")?;
+            z.add_directory("existing/", opts)?;
+            z.finish()?;
+        }
+        let raw_base = raw_cursor.into_inner();
+
+        let disk_sub = dir.path().join("sub");
+        fs::create_dir_all(disk_sub.join("inner"))?;
+        fs::write(disk_sub.join("inner/v17.txt"), b"v17")?;
+
+        let mi_base = minimal_module_info("com.core", &[])?;
+        let mut up = UpdateOptions {
+            main_class: Some("com.core.Main".to_string()),
+            ..UpdateOptions::default()
+        };
+        up.add_bytes(MANIFEST_ENTRY_NAME, b"Manifest-Version: 1.0\r\n\r\n", None)?;
+        up.add_bytes(MODULE_INFO_ENTRY_NAME, mi_base.clone(), None)?;
+        up.add_bytes(MODULE_INFO_ENTRY_NAME, mi_base, Some(11))?;
+        up.add_path(Some(dir.path()), Path::new("sub"), Some(17))?;
+
+        let (modular_jar, events) = update_jar_bytes(&raw_base, up)?;
+        assert!(events.contains(&ArchiveEvent::UpdatedManifest));
+        assert!(events.contains(&ArchiveEvent::AddedModuleInfo(
+            MODULE_INFO_ENTRY_NAME.to_string()
+        )));
+
+        // 3. Manifest-only update on modular JAR (should_rewrite == false, verbose_entries empty).
+        let mut extra_mf = Manifest::new();
+        extra_mf.set_attribute("X-Note", "kept");
+        let (re_jar, re_events) = update_jar_bytes(
+            &modular_jar,
+            UpdateOptions {
+                manifest: Some(extra_mf),
+                ..UpdateOptions::default()
+            },
+        )?;
+        assert_eq!(re_events, vec![ArchiveEvent::UpdatedManifest]);
+
+        // 4. Update modular JAR with --hash-modules (both matching a dependent and matching none)
+        //    plus versioned module-info.class update and no_manifest=true check.
+        let mods_dir = dir.path().join("mods");
+        fs::create_dir_all(&mods_dir)?;
+        JarBuilder::new()
+            .add_bytes(
+                MODULE_INFO_ENTRY_NAME,
+                minimal_module_info("com.client", &["com.core"])?,
+            )
+            .write_to_file(&mods_dir.join("client.jar"))?;
+
+        let (hashed_jar, hash_events) = update_jar_bytes(
+            &re_jar,
+            UpdateOptions {
+                module_version: Some("3.0".to_string()),
+                hash_modules: Some(HashModulesConfig {
+                    pattern: r"com\.client".to_string(),
+                    module_path: vec![mods_dir.clone()],
+                }),
+                ..UpdateOptions::default()
+            },
+        )?;
+        assert!(hash_events.contains(&ArchiveEvent::UpdatedModuleInfo(
+            MODULE_INFO_ENTRY_NAME.to_string()
+        )));
+        let desc = crate::module::describe_module_bytes(&hashed_jar, None, None, None)?;
+        assert!(
+            desc.hashes
+                .as_ref()
+                .is_some_and(|h| h.hashes.contains_key("com.client"))
+        );
+        let desc11 = crate::module::describe_module_bytes(&hashed_jar, None, None, Some(11))?;
+        assert_eq!(desc11.version.as_deref(), Some("3.0"));
+
+        // Non-matching hash pattern + no_manifest=true.
+        let (nomf_updated, _) = update_jar_bytes(
+            &hashed_jar,
+            UpdateOptions {
+                no_manifest: true,
+                hash_modules: Some(HashModulesConfig {
+                    pattern: "nomatch".to_string(),
+                    module_path: vec![mods_dir],
+                }),
+                ..UpdateOptions::default()
+            },
+        )?;
+        assert!(
+            !list_jar_bytes(&nomf_updated)?
+                .iter()
+                .any(|e| e.name == MANIFEST_ENTRY_NAME)
+        );
+        Ok(())
+    }
 }

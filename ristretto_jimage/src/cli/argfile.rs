@@ -121,3 +121,41 @@ fn tokenize_argfile(content: &str) -> Vec<String> {
 
     tokens
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_expand_bare_at_and_missing_error_debug() {
+        let args = vec!["@".to_string(), "info".to_string()];
+        let expanded = expand_args(&args).unwrap();
+        assert_eq!(expanded, vec!["@".to_string(), "info".to_string()]);
+
+        let err = expand_args(&["@/definitely/missing/argfile".to_string()]).unwrap_err();
+        assert_ne!(format!("{err:?}"), "");
+        assert!(err.message.contains("could not open"));
+    }
+
+    #[test]
+    fn test_tokenize_argfile_escapes_and_continuations() {
+        // \n, \r, \t, \f, generic escape \x, line continuations \\\n and \\\r (without \n)
+        let content = concat!(
+            "# leading comment\n",
+            "\"a\\nb\\rc\\td\\fe\\\"g\\xh\" ",
+            "'single\\\n   \tcontinued' ",
+            "\"cr\\\r   \tcontinued\" ",
+            "\"trailing\\",
+        );
+        let tokens = tokenize_argfile(content);
+        assert_eq!(
+            tokens,
+            vec![
+                "a\nb\rc\td\u{000C}e\"gxh".to_string(),
+                "singlecontinued".to_string(),
+                "crcontinued".to_string(),
+                "trailing".to_string(),
+            ]
+        );
+    }
+}
