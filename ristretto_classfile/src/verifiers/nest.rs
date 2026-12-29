@@ -307,4 +307,59 @@ mod tests {
         let class_file = ClassFile::default();
         assert!(verify(&class_file).is_ok());
     }
+
+    #[test]
+    fn test_non_nest_attribute_and_runtime_mode_class_index() {
+        use crate::verifiers::attributes::AttributeVerificationMode;
+
+        let mut class_file = ClassFile::default();
+        let cls = class_file.constant_pool.add_class("Host").unwrap();
+        let utf8 = class_file.constant_pool.add_utf8("NotAClass").unwrap();
+
+        assert!(
+            verify_with_mode(
+                &class_file,
+                &Attribute::Deprecated { name_index: 0 },
+                &[],
+                AttributeVerificationMode::Strict,
+            )
+            .is_ok()
+        );
+        assert!(
+            verify_with_mode(
+                &class_file,
+                &Attribute::NestHost {
+                    name_index: 0,
+                    host_class_index: cls,
+                },
+                &[],
+                AttributeVerificationMode::Runtime,
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            verify_with_mode(
+                &class_file,
+                &Attribute::NestHost {
+                    name_index: 0,
+                    host_class_index: utf8,
+                },
+                &[],
+                AttributeVerificationMode::Runtime,
+            ),
+            Err(InvalidConstantPoolIndexType(_))
+        ));
+        assert!(matches!(
+            verify_with_mode(
+                &class_file,
+                &Attribute::NestHost {
+                    name_index: 0,
+                    host_class_index: 9999,
+                },
+                &[],
+                AttributeVerificationMode::Runtime,
+            ),
+            Err(InvalidConstantPoolIndex(9999))
+        ));
+    }
 }

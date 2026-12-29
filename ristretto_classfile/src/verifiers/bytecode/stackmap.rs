@@ -851,4 +851,55 @@ mod tests {
             DecodedStackMapTable::decode(&stack_frames, &initial_frame, &class_file, 0).is_err()
         );
     }
+
+    #[test]
+    fn test_validate_format_all_frame_variants() {
+        let class_file = create_test_class_file();
+        let valid_obj = attributes::VerificationType::Object { cpool_index: 2 };
+        let invalid_obj = attributes::VerificationType::Object { cpool_index: 99 };
+
+        let valid_frames = vec![
+            StackFrame::SameFrame { frame_type: 0 },
+            StackFrame::AppendFrame {
+                frame_type: 252,
+                offset_delta: 1,
+                locals: vec![valid_obj.clone()],
+            },
+            StackFrame::SameLocals1StackItemFrame {
+                frame_type: 64,
+                stack: [valid_obj.clone()],
+            },
+            StackFrame::SameLocals1StackItemFrameExtended {
+                frame_type: 247,
+                offset_delta: 2,
+                stack: [valid_obj.clone()],
+            },
+            StackFrame::FullFrame {
+                frame_type: 255,
+                offset_delta: 3,
+                locals: vec![valid_obj.clone()],
+                stack: vec![valid_obj],
+            },
+        ];
+        assert!(validate_format(&valid_frames, &class_file).is_ok());
+
+        for bad_frame in [
+            StackFrame::AppendFrame {
+                frame_type: 252,
+                offset_delta: 0,
+                locals: vec![invalid_obj.clone()],
+            },
+            StackFrame::SameLocals1StackItemFrame {
+                frame_type: 64,
+                stack: [invalid_obj.clone()],
+            },
+            StackFrame::SameLocals1StackItemFrameExtended {
+                frame_type: 247,
+                offset_delta: 0,
+                stack: [invalid_obj],
+            },
+        ] {
+            assert!(validate_format(&[bad_frame], &class_file).is_err());
+        }
+    }
 }

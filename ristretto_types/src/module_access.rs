@@ -309,6 +309,8 @@ mod tests {
             None
         );
         assert!(module_access.resolved_configuration().is_empty());
+        assert!(module_access.resolved_configuration_arc().is_empty());
+        assert!(module_access.is_resolved_configuration_materialized());
         assert_eq!(
             module_access.all_defined_packages(),
             vec!["defined/package".to_string()]

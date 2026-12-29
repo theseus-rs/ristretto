@@ -872,4 +872,75 @@ mod tests {
 
         assert!(frame.peek_at(3).is_err());
     }
+
+    #[test]
+    fn test_exception_source_merge_and_category2_clobbering() {
+        let ctx = MockContext::PERMISSIVE;
+        let mut src = Frame::new(4, 4);
+        src.set_local(0, VerificationType::Uninitialized(0))
+            .unwrap();
+        src.set_local(1, VerificationType::Integer).unwrap();
+        src.this_uninitialized = true;
+
+        // from_exception_source with max_stack == 0 fails
+        assert!(
+            Frame::from_exception_source(&src, 0, VerificationType::java_lang_throwable(), None,)
+                .is_err()
+        );
+
+        let target = Frame::from_exception_source(
+            &src,
+            4,
+            VerificationType::java_lang_throwable(),
+            Some(&VerificationType::Uninitialized(0)),
+        )
+        .unwrap();
+        assert_eq!(*target.get_local(0).unwrap(), VerificationType::Top);
+
+        // merge_exception_from error paths: stack len != 1, locals len < src.locals.len()
+        let mut bad_stack = Frame::new(4, 4);
+        assert!(
+            bad_stack
+                .merge_exception_from(&src, &VerificationType::java_lang_throwable(), None, &ctx)
+                .is_err()
+        );
+        let mut small_locals = Frame::new(2, 4);
+        small_locals
+            .push(VerificationType::java_lang_throwable())
+            .unwrap();
+        assert!(
+            small_locals
+                .merge_exception_from(&src, &VerificationType::java_lang_throwable(), None, &ctx)
+                .is_err()
+        );
+
+        // merge_exception_from with invalidated_local and differing exception types
+        let mut exc_target = Frame::new(4, 4);
+        exc_target.set_local(0, VerificationType::Integer).unwrap();
+        exc_target.set_local(1, VerificationType::Integer).unwrap();
+        exc_target
+            .push(VerificationType::object("java/lang/RuntimeException"))
+            .unwrap();
+        let changed = exc_target
+            .merge_exception_from(
+                &src,
+                &VerificationType::object("java/io/IOException"),
+                Some(&VerificationType::Uninitialized(0)),
+                &ctx,
+            )
+            .unwrap();
+        assert!(changed);
+        assert_eq!(*exc_target.get_local(0).unwrap(), VerificationType::Top);
+
+        // set_local & set_local_category2 clobbering second slot of a category-2 local
+        let mut f = Frame::new(4, 4);
+        f.set_local_category2(0, VerificationType::Long).unwrap();
+        f.set_local(1, VerificationType::Integer).unwrap();
+        assert_eq!(*f.get_local(0).unwrap(), VerificationType::Top);
+
+        f.set_local_category2(0, VerificationType::Double).unwrap();
+        f.set_local_category2(1, VerificationType::Long).unwrap();
+        assert_eq!(*f.get_local(0).unwrap(), VerificationType::Top);
+        assert_eq!(*f.get_local(1).unwrap(), VerificationType::Long);
+    }
 }

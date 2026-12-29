@@ -831,4 +831,24 @@ mod tests {
         let doubles = value.as_double_vec_ref().expect("doubles");
         assert_eq!(doubles.len(), 2);
     }
+
+    #[tokio::test]
+    async fn test_value_conversion_debug_and_as_rust_string() -> crate::Result<()> {
+        let collector = GarbageCollector::new();
+        let ready = 42i32.try_to_value_async(&collector);
+        assert!(format!("{ready:?}").contains("Ready"));
+        assert_eq!(ready.await?, Value::Int(42));
+
+        let data = vec![1i32, 2i32];
+        let async_conv = data.try_to_value_async(&collector);
+        assert_eq!(format!("{async_conv:?}"), "Async(..)");
+        assert!(async_conv.await?.is_object());
+
+        assert_eq!("hello".as_rust_string(), Some("hello"));
+        let owned = "world".to_string();
+        assert_eq!(owned.as_rust_string(), Some("world"));
+        assert!(owned.try_to_value(&collector)?.is_object());
+        assert_eq!(42i32.as_rust_string(), None);
+        Ok(())
+    }
 }

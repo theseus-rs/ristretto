@@ -745,6 +745,15 @@ mod tests {
 
         assert!(worklist.is_empty());
         assert_eq!(worklist.pop(), None);
+
+        // Out-of-bounds add is ignored
+        worklist.add(999);
+        assert!(worklist.is_empty());
+
+        // Conditional branch falling off the end of code
+        let info = make_code_info();
+        assert!(compute_successors(10, &Instruction::Ifeq(-10), 12, &info).is_err());
+        assert_eq!(CodeInfo::new(vec![], 0).code_length(), 0);
     }
 
     #[test]

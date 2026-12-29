@@ -736,4 +736,83 @@ mod tests {
         assert_eq!(error.class_name(), "java.lang.VerifyError");
         assert_eq!(error.message(), "Invalid bytecode");
     }
+
+    #[test]
+    fn test_additional_java_error_class_names() {
+        let cases = [
+            (
+                JavaError::HeadlessException("no display".to_string()),
+                "java.awt.HeadlessException",
+            ),
+            (
+                JavaError::IllegalClassFormatException("bad class".to_string()),
+                "java.lang.instrument.IllegalClassFormatException",
+            ),
+            (
+                JavaError::LinkageError("link".to_string()),
+                "java.lang.LinkageError",
+            ),
+            (JavaError::AwtError("awt".to_string()), "java.awt.AWTError"),
+            (
+                JavaError::SecurityException("denied".to_string()),
+                "java.lang.SecurityException",
+            ),
+            (
+                JavaError::UnmodifiableClassException("unmod".to_string()),
+                "java.lang.instrument.UnmodifiableClassException",
+            ),
+            (
+                JavaError::UnsupportedClassVersionError("ver".to_string()),
+                "java.lang.UnsupportedClassVersionError",
+            ),
+            (
+                JavaError::UnknownHostException("host".to_string()),
+                "java.net.UnknownHostException",
+            ),
+            (
+                JavaError::WrongMethodTypeException("wmt".to_string()),
+                "java.lang.invoke.WrongMethodTypeException",
+            ),
+            (
+                JavaError::AccessControlException("denied".to_string()),
+                "java.security.AccessControlException",
+            ),
+            (
+                JavaError::InaccessibleObjectException("inaccessible".to_string()),
+                "java.lang.reflect.InaccessibleObjectException",
+            ),
+            (
+                JavaError::NoRouteToHostException("no route".to_string()),
+                "java.net.NoRouteToHostException",
+            ),
+            (
+                JavaError::PortUnreachableException("unreachable".to_string()),
+                "java.net.PortUnreachableException",
+            ),
+            (
+                JavaError::InterruptedIoException("interrupted".to_string()),
+                "java.io.InterruptedIOException",
+            ),
+            (
+                JavaError::ProtocolException("protocol".to_string()),
+                "java.net.ProtocolException",
+            ),
+            (
+                JavaError::SyncFailedException("sync".to_string()),
+                "java.io.SyncFailedException",
+            ),
+            (
+                JavaError::IllegalStateException("state".to_string()),
+                "java.lang.IllegalStateException",
+            ),
+            (
+                JavaError::ConnectionResetException("reset".to_string()),
+                "sun.net.ConnectionResetException",
+            ),
+        ];
+        for (err, expected) in cases {
+            assert_eq!(err.class_name(), expected);
+            assert_ne!(err.message(), "");
+        }
+    }
 }

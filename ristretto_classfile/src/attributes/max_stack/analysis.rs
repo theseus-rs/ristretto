@@ -537,3 +537,167 @@ fn stored_local(instruction: &Instruction) -> Option<(u16, u16)> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ConstantPool;
+
+    #[test]
+    #[expect(clippy::too_many_lines)]
+    fn covers_straight_line_depths_and_legacy_subroutine_analysis() {
+        let cp = ConstantPool::default();
+
+        // Empty code (line 92)
+        assert_eq!(analyze(&[], &cp, &[]).unwrap(), 0);
+
+        // Non-legacy depths: exception handler, stack underflow, incompatible stack heights
+        let handler_code = [
+            Instruction::Nop,
+            Instruction::Return,
+            Instruction::Pop,
+            Instruction::Return,
+        ];
+        let handlers = [ExceptionTableEntry {
+            range_pc: 0..2,
+            handler_pc: 2,
+            catch_type: 0,
+        }];
+        assert_eq!(analyze(&handler_code, &cp, &handlers).unwrap(), 1);
+
+        let underflow_depths = [Instruction::Goto(3), Instruction::Pop, Instruction::Return];
+        assert!(analyze(&underflow_depths, &cp, &[]).is_err());
+
+        let mismatch_depths = [
+            Instruction::Iconst_0,
+            Instruction::Ifeq(4),
+            Instruction::Iconst_1,
+            Instruction::Return,
+        ];
+        assert!(analyze(&mismatch_depths, &cp, &[]).is_err());
+
+        // Legacy JSR/RET with exception handler, Jsr_w, Ret_w, nested subroutine skip-return,
+        // dup/swap return-address propagation, and all stored_local variants
+        let legacy_code = [
+            Instruction::Jsr(8),    // 0 (3 bytes) -> target 8, return_pc = 3
+            Instruction::Jsr_w(16), // 3 (5 bytes) -> target 16, return_pc = 8? Wait: 3+5=8!
+            Instruction::Return,    // 8 (1 byte)
+        ];
+        let _ = analyze(&legacy_code, &cp, &[]);
+
+        // Valid Jsr + Jsr_w + exception handler + Dup/Swap + Ret + Ret_w
+        let valid_jsr = [
+            Instruction::Jsr(9),    // 0 (3 bytes) -> target 9, ret = 3
+            Instruction::Jsr_w(11), // 3 (5 bytes) -> target 3+11=14, ret = 8
+            Instruction::Return,    // 8 (1 byte)
+            // sub1 at 9:
+            Instruction::Dup,      // 9 (1)
+            Instruction::Pop,      // 10 (1)
+            Instruction::Astore_1, // 11 (1)
+            Instruction::Ret(1),   // 12 (2 bytes -> next 14)
+            // sub2 at 14:
+            Instruction::Astore_w(2), // 14 (4 bytes -> next 18)
+            Instruction::Ret_w(2),    // 18 (4 bytes -> next 22)
+        ];
+        let jsr_handlers = [ExceptionTableEntry {
+            range_pc: 9..14,
+            handler_pc: 22,
+            catch_type: 0,
+        }];
+        let mut valid_jsr_with_handler = valid_jsr.to_vec();
+        valid_jsr_with_handler.push(Instruction::Pop); // 22
+        valid_jsr_with_handler.push(Instruction::Return); // 23
+        assert!(analyze(&valid_jsr_with_handler, &cp, &jsr_handlers).is_ok());
+
+        // Nested subroutine returning directly to outer call (invalidates inner skipped call)
+        let nested_skip = [
+            Instruction::Jsr(4),   // 0 (3) -> target 4, ret = 3
+            Instruction::Return,   // 3 (1)
+            Instruction::Astore_1, // 4 (1)
+            Instruction::Jsr(4),   // 5 (3) -> target 9, ret = 8
+            Instruction::Return,   // 8 (1)
+            Instruction::Astore_2, // 9 (1)
+            Instruction::Ret(1),   // 10 (2) -> returns to outer 3, skipping inner call!
+        ];
+        assert!(analyze(&nested_skip, &cp, &[]).is_ok());
+
+        // Error paths in legacy analyzer:
+        // 1. Underflow
+        let jsr_underflow = [
+            Instruction::Jsr(4),
+            Instruction::Return,
+            Instruction::Pop,
+            Instruction::Pop,
+            Instruction::Return,
+        ];
+        assert!(analyze(&jsr_underflow, &cp, &[]).is_err());
+        // 2. Recursive JSR
+        let jsr_recursive = [Instruction::Jsr(0), Instruction::Return];
+        assert!(analyze(&jsr_recursive, &cp, &[]).is_err());
+        // 3. JSR at end of code (return_pc >= code_length)
+        let jsr_at_end = [Instruction::Return, Instruction::Jsr(-1)];
+        let _ = analyze(&jsr_at_end, &cp, &[]);
+        // 4. Ret local does not contain return address
+        let bad_ret = [
+            Instruction::Jsr(4),
+            Instruction::Return,
+            Instruction::Astore_1,
+            Instruction::Ret(2),
+        ];
+        assert!(analyze(&bad_ret, &cp, &[]).is_err());
+        // 5. Incompatible stack heights at merge in legacy mode
+        let jsr_mismatch = [
+            Instruction::Iconst_0, // 0 (1): depth 1
+            Instruction::Ifeq(4),  // 1 (3): depth 0 -> target 5
+            Instruction::Iconst_1, // 4 (1): depth 1 -> falls through to 5
+            Instruction::Return,   // 5 (1): reached with depth 0 and depth 1
+            Instruction::Jsr(-1),  // 6 (3): activates legacy subroutine analyzer
+        ];
+        assert!(analyze(&jsr_mismatch, &cp, &[]).is_err());
+
+        // StackAnalysisState::apply for Dup_x1/Dup_x2/Dup2/Dup2_x1/Dup2_x2/Swap & cat2 store
+        let mut st = StackAnalysisState {
+            depth: 4,
+            stack_addresses: BTreeMap::from([(0, 10), (1, 11), (2, 12), (3, 13)]),
+            local_addresses: BTreeMap::from([(0, 10), (1, 11)]),
+        };
+        st.apply(&Instruction::Lstore_0, 2, 2);
+        assert!(!st.local_addresses.contains_key(&0));
+        assert!(!st.local_addresses.contains_key(&1));
+        for (instr, rem, dep) in [
+            (Instruction::Dup, 1, 3),
+            (Instruction::Dup_x1, 0, 3),
+            (Instruction::Dup_x2, 0, 4),
+            (Instruction::Dup2, 0, 4),
+            (Instruction::Dup2_x1, 0, 5),
+            (Instruction::Dup2_x2, 0, 6),
+            (Instruction::Swap, 0, 2),
+        ] {
+            let mut s = StackAnalysisState {
+                depth: 4,
+                stack_addresses: BTreeMap::from([(0, 10), (1, 11), (2, 12), (3, 13)]),
+                local_addresses: BTreeMap::new(),
+            };
+            s.apply(&instr, rem, dep);
+        }
+
+        // Cover all stored_local arms
+        for instr in [
+            Instruction::Istore(0),
+            Instruction::Lstore(0),
+            Instruction::Istore_w(0),
+            Instruction::Lstore_w(0),
+            Instruction::Istore_0,
+            Instruction::Istore_1,
+            Instruction::Istore_2,
+            Instruction::Istore_3,
+            Instruction::Lstore_0,
+            Instruction::Lstore_1,
+            Instruction::Lstore_2,
+            Instruction::Lstore_3,
+            Instruction::Nop,
+        ] {
+            let _ = stored_local(&instr);
+        }
+    }
+}

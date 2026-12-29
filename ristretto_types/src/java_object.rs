@@ -1415,4 +1415,178 @@ mod tests {
         assert_eq!(cached.as_object_ref()?.value("componentType")?, component);
         Ok(())
     }
+
+    fn class_with_static_fields(name: &str, fields: &[(&str, &str)]) -> Result<Arc<Class>> {
+        let mut cf = test_utils::class_file(name, fields, None)?;
+        for field in &mut cf.fields {
+            field.access_flags |= ristretto_classfile::FieldAccessFlags::STATIC;
+        }
+        Ok(Class::from(None, cf)?)
+    }
+
+    #[expect(clippy::too_many_lines)]
+    #[tokio::test]
+    async fn test_java_object_system_loader_and_module_branches() -> Result<()> {
+        // Java 8: non-failing ClassLoader::to_object + System loader reusing `ClassLoader.scl`.
+        let vm8 = test_utils::MockVm::new(JAVA_8);
+        let thread8 = test_utils::MockThread::new(vm8.clone());
+        let app8 = ClassLoader::new("app", ClassPath::new(Vec::new()));
+        let app8_obj = app8.to_object(&*thread8).await?;
+        assert_eq!(app8.object().await, Some(app8_obj));
+
+        let cl_cls = class_with_static_fields(
+            "java/lang/ClassLoader",
+            &[("scl", "Ljava/lang/ClassLoader;")],
+        )?;
+        let scl_obj = vm8.object_value("java/lang/ClassLoader")?;
+        cl_cls.set_static_value("scl", scl_obj.clone())?;
+        vm8.class_loader().read().await.register(cl_cls).await?;
+        let sys8 = ClassLoader::new_builtin(ClassLoaderType::System, ClassPath::new(Vec::new()));
+        assert_eq!(sys8.to_object(&*thread8).await?, scl_obj);
+
+        // Java 17: System loader reusing `ClassLoaders.APP_LOADER`.
+        let vm17 = test_utils::MockVm::new(JAVA_17);
+        let thread17 = test_utils::MockThread::new(vm17.clone());
+        let loaders_cls = class_with_static_fields(
+            "jdk/internal/loader/ClassLoaders",
+            &[("APP_LOADER", "Ljava/lang/ClassLoader;")],
+        )?;
+        let app_loader_obj = vm17.object_value("java/lang/ClassLoader")?;
+        loaders_cls.set_static_value("APP_LOADER", app_loader_obj.clone())?;
+        vm17.class_loader()
+            .read()
+            .await
+            .register(loaders_cls)
+            .await?;
+        let sys17 = ClassLoader::new_builtin(ClassLoaderType::System, ClassPath::new(Vec::new()));
+        assert_eq!(sys17.to_object(&*thread17).await?, app_loader_obj);
+
+        // Package module lookup from ClassRegistry on class mirror creation.
+        let named_mod = vm17.object_value("java/lang/Module")?;
+        let mod_name = "custom.mod".to_object(&*thread17).await?;
+        {
+            let mut m = named_mod.as_object_mut()?;
+            m.set_value_unchecked("name", mod_name)?;
+            m.set_value_unchecked("loader", app_loader_obj.clone())?;
+        }
+        let pkg = "reg.pkg".to_string();
+        crate::ClassRegistry::for_vm(&*vm17)?.register_module_packages(
+            vm17.garbage_collector(),
+            &named_mod,
+            std::iter::once(&pkg),
+        )?;
+        let reg_cls = class_with_loader("reg/pkg/Widget", &sys17)?;
+        let reg_mirror = reg_cls.to_object(&*thread17).await?;
+        assert_eq!(reg_mirror.as_object_ref()?.value("module")?, named_mod);
+        assert_eq!(reg_cls.module_name()?.as_deref(), Some("custom.mod"));
+
+        // Bootstrap class with pre-assigned module_name:
+        // 1) cached mirror update using existing defined module_object.
+        let mut def_mod = DefinedModule::new("boot.named".to_string(), false);
+        let boot_mod_obj = vm17.object_value("java/lang/Module")?;
+        def_mod.module_object = Some(boot_mod_obj.clone());
+        vm17.module_system().define_module(def_mod);
+        let cached_named = test_utils::class("boot/named/Cached", &[])?;
+        cached_named.set_module_name(Some("boot.named".to_string()))?;
+        cached_named.set_object(Some(class_object_with_null_module(&*thread17).await?))?;
+        let cached_mirror = cached_named.to_object(&*thread17).await?;
+        assert_eq!(
+            cached_mirror.as_object_ref()?.value("module")?,
+            boot_mod_obj
+        );
+
+        // 2) uncached bootstrap class with module_name not yet defined -> create_named_boot_module.
+        let uncached_named = test_utils::class("fresh/modpkg/Item", &[])?;
+        uncached_named.set_module_name(Some("fresh.named".to_string()))?;
+        let uncached_mirror = uncached_named.to_object(&*thread17).await?;
+        assert!(!uncached_mirror.as_object_ref()?.value("module")?.is_null());
+
+        // 3) primitive class resolving java/lang module via get_module_for_package("java/lang").
+        let java_base_mod = vm17.object_value("java/lang/Module")?;
+        vm17.module_system()
+            .set_module_for_package("java/lang", java_base_mod.clone());
+        let prim_cls = test_utils::class("boolean", &[])?;
+        let prim_mirror = prim_cls.to_object(&*thread17).await?;
+        assert_eq!(prim_mirror.as_object_ref()?.value("module")?, java_base_mod);
+
+        // 4) Additional branches: non-null module on cached mirror, custom loader unnamed module,
+        //    get_class_module with named module on java.base and builtin loader, and Java 25 constructor.
+        let already_mod = prim_cls.to_object(&*thread17).await?;
+        assert_eq!(already_mod.as_object_ref()?.value("module")?, java_base_mod);
+
+        // Cached mirror on custom loader with null module -> update_cached_class_module loader path.
+        let custom_cl = ClassLoader::new_custom("modcl", ClassPath::new(Vec::new()));
+        let custom_cl_obj = vm17.object_value("java/lang/ClassLoader")?;
+        custom_cl.set_object(Some(custom_cl_obj.clone())).await;
+        let cached_custom_cls = class_with_loader("custom/CachedNoMod", &custom_cl)?;
+        cached_custom_cls.set_object(Some(class_object_with_null_module(&*thread17).await?))?;
+        let cached_custom_mirror = cached_custom_cls.to_object(&*thread17).await?;
+        assert!(
+            !cached_custom_mirror
+                .as_object_ref()?
+                .value("module")?
+                .is_null()
+        );
+
+        // Builtin System loader class whose package has a registered module -> returns that module.
+        let builtin_pkg_mod = vm17.object_value("java/lang/Module")?;
+        vm17.module_system()
+            .set_module_for_package("sys/pkg", builtin_pkg_mod.clone());
+        let sys_pkg_cls = class_with_loader("sys/pkg/App", &sys17)?;
+        let sys_pkg_mirror = sys_pkg_cls.to_object(&*thread17).await?;
+        assert_eq!(
+            sys_pkg_mirror.as_object_ref()?.value("module")?,
+            builtin_pkg_mod
+        );
+
+        // Array class inheriting component's classLoader and module.
+        let arr_cls = sys17.array_class(&sys_pkg_cls, 1).await?;
+        thread17.register_class(sys_pkg_cls.clone()).await?;
+        vm17.class_loader()
+            .read()
+            .await
+            .register(sys_pkg_cls)
+            .await?;
+        let arr_mirror = arr_cls.to_object(&*thread17).await?;
+        assert!(!arr_mirror.as_object_ref()?.value("module")?.is_null());
+
+        // Java 25 class constructor params & protection domain (with code_source_url + signers).
+        let vm25 = test_utils::MockVm::new(JAVA_25);
+        let thread25 = test_utils::MockThread::new(vm25.clone());
+        let mut cf25 = test_utils::class_file("app/Signed", &[], None)?;
+        cf25.code_source_url = Some("file:///tmp/app.jar".to_string());
+        let app_cl25 = ClassLoader::new_custom("app25", ClassPath::new(Vec::new()));
+        let app_cl25_obj = vm25.object_value("java/lang/ClassLoader")?;
+        app_cl25.set_object(Some(app_cl25_obj)).await;
+        let cls25 = Class::from(Some(Arc::downgrade(&app_cl25)), cf25)?;
+        let mirror25 = cls25.to_object(&*thread25).await?;
+        assert!(mirror25.is_object());
+        let signers = vm25.object_value("java/lang/Object")?;
+        let pd_signed =
+            build_protection_domain_for_class(&*thread25, &cls25, Some(signers)).await?;
+        assert!(pd_signed.is_object());
+        // Cached protection domain fast path.
+        let pd_cached = build_protection_domain_for_class(&*thread25, &cls25, None).await?;
+        assert_eq!(pd_cached, pd_signed);
+        // Primitive/array/bootstrap return null protection domain.
+        let boot_loader25 =
+            ClassLoader::new_builtin(ClassLoaderType::Bootstrap, ClassPath::new(Vec::new()));
+        let boot_type25 = class_with_loader("boot/Cls", &boot_loader25)?;
+        assert!(
+            build_protection_domain_for_class(&*thread25, &boot_type25, None)
+                .await?
+                .is_null()
+        );
+        assert!(
+            build_protection_domain_for_class(&*thread25, &prim_cls, None)
+                .await?
+                .is_null()
+        );
+        // Java 17 ClassLoader::to_object with parent chain (bootstrap -> child).
+        let child_cl = ClassLoader::new("child", ClassPath::new(Vec::new()));
+        child_cl.set_parent(Some(boot_loader25)).await;
+        let child_obj = child_cl.to_object(&*thread17).await?;
+        assert!(child_obj.is_object());
+        Ok(())
+    }
 }

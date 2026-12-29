@@ -278,3 +278,22 @@ pub fn handle_arraylength(frame: &mut Frame) -> Result<()> {
 
     frame.push(VerificationType::Integer)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::JavaStr;
+
+    #[test]
+    fn rejects_array_new_excessive_anewarray_and_invalid_multianewarray() {
+        let mut frame = Frame::new(2, 4);
+        assert!(handle_new(&mut frame, 0, &JavaStr::cow_from_str("[I")).is_err());
+
+        frame.push(VerificationType::Integer).unwrap();
+        let dims_255 = format!("{}I", "[".repeat(255));
+        assert!(handle_anewarray(&mut frame, &JavaStr::cow_from_str(&dims_255)).is_err());
+
+        assert!(handle_multianewarray(&mut frame, &JavaStr::cow_from_str("[[I"), 0).is_err());
+        assert!(handle_multianewarray(&mut frame, &JavaStr::cow_from_str("[[I"), 3).is_err());
+    }
+}

@@ -671,3 +671,213 @@ fn test_missing_post_transfer_frame_rejects_permissive_modern_verification() {
         FastPathResult::Failed(_)
     ));
 }
+
+#[test]
+#[expect(clippy::too_many_lines)]
+fn test_java6_stackmap_errors_fallback_unhandled_op_and_handler_edges() {
+    let mut class6 = create_mock_class_file();
+    class6.version = JAVA_6;
+    let string_cls = class6.constant_pool.add_class("java/lang/String").unwrap();
+    let permissive = VerifierConfig::permissive();
+    let strict_cfg = VerifierConfig::default();
+
+    // 1. Java 6 validate_format rejects malformed Object cpool index inside StackMapTable
+    let bad_obj_method = method_with(
+        MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+        4,
+        vec![Instruction::Nop, Instruction::Return],
+        1,
+        1,
+        vec![Attribute::StackMapTable {
+            name_index: 5,
+            frames: vec![StackFrame::SameLocals1StackItemFrame {
+                frame_type: 64,
+                stack: [attributes::VerificationType::Object { cpool_index: 999 }],
+            }],
+        }],
+        vec![],
+    );
+    assert!(
+        TestFastPathVerifier::new(
+            &class6,
+            &bad_obj_method,
+            &MockContext::PERMISSIVE,
+            &strict_cfg
+        )
+        .is_err()
+    );
+
+    // 2. Java 6 stale stack map offset -> FastPathVerifier::new retains stack_map_error, verify() returns Failed
+    let stale_smt_method = method_with(
+        MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+        4,
+        vec![Instruction::Nop, Instruction::Return],
+        1,
+        1,
+        vec![Attribute::StackMapTable {
+            name_index: 5,
+            frames: vec![StackFrame::SameFrame { frame_type: 50 }],
+        }],
+        vec![],
+    );
+    let mut stale_v = fast_verifier(
+        &class6,
+        &stale_smt_method,
+        &MockContext::PERMISSIVE,
+        &permissive,
+    );
+    assert!(matches!(stale_v.verify(), FastPathResult::Failed(_)));
+
+    // 3. Java 6 permissive: missing frame after control transfer -> NeedsFallback
+    let post_transfer = method_with(
+        MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+        4,
+        vec![Instruction::Return, Instruction::Nop, Instruction::Return],
+        0,
+        0,
+        vec![Attribute::StackMapTable {
+            name_index: 5,
+            frames: vec![StackFrame::SameFrame { frame_type: 0 }],
+        }],
+        vec![],
+    );
+    assert!(matches!(
+        fast_verifier(
+            &class6,
+            &post_transfer,
+            &MockContext::PERMISSIVE,
+            &permissive
+        )
+        .verify(),
+        FastPathResult::NeedsFallback(_)
+    ));
+
+    // 4. execute_instruction with unhandled instruction (Wide) -> Err
+    let simple = static_method(vec![Instruction::Return], 1, 1);
+    let simple_v = fast_verifier(&class6, &simple, &MockContext::PERMISSIVE, &strict_cfg);
+    assert!(
+        simple_v
+            .execute_instruction(0, 0, &Instruction::Wide, Frame::new(1, 1))
+            .is_err()
+    );
+
+    // 5. process_exception_handlers: non-Throwable catch_type (STRICT context) & missing StackMapTable frame
+    let non_throwable_handler = method_with(
+        MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+        4,
+        vec![Instruction::Nop, Instruction::Return],
+        1,
+        1,
+        vec![Attribute::StackMapTable {
+            name_index: 5,
+            frames: vec![StackFrame::FullFrame {
+                frame_type: 255,
+                offset_delta: 1,
+                locals: vec![],
+                stack: vec![attributes::VerificationType::Object {
+                    cpool_index: string_cls,
+                }],
+            }],
+        }],
+        vec![ExceptionTableEntry {
+            range_pc: 0..1,
+            handler_pc: 1,
+            catch_type: string_cls,
+        }],
+    );
+    let strict_v = fast_verifier(
+        &class6,
+        &non_throwable_handler,
+        &MockContext::STRICT,
+        &strict_cfg,
+    );
+    assert!(
+        strict_v
+            .process_exception_handlers(0, &Frame::new(1, 1), &mut [None, None], &mut Vec::new())
+            .is_err()
+    );
+
+    let missing_handler_frame = method_with(
+        MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+        4,
+        vec![Instruction::Nop, Instruction::Return],
+        1,
+        1,
+        vec![],
+        vec![ExceptionTableEntry {
+            range_pc: 0..1,
+            handler_pc: 1,
+            catch_type: 0,
+        }],
+    );
+    let missing_v = fast_verifier(
+        &class6,
+        &missing_handler_frame,
+        &MockContext::PERMISSIVE,
+        &strict_cfg,
+    );
+    assert!(
+        missing_v
+            .process_exception_handlers(0, &Frame::new(1, 1), &mut [None, None], &mut Vec::new())
+            .is_err()
+    );
+
+    // 6. Frame at offset 0 incompatible with initial frame (stackmap_walk.rs lines 48-49)
+    let bad_entry_frame = method_with(
+        MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+        4,
+        vec![Instruction::Return],
+        1,
+        1,
+        vec![Attribute::StackMapTable {
+            name_index: 5,
+            frames: vec![StackFrame::FullFrame {
+                frame_type: 255,
+                offset_delta: 0,
+                locals: vec![],
+                stack: vec![attributes::VerificationType::Integer],
+            }],
+        }],
+        vec![],
+    );
+    assert!(matches!(
+        fast_verifier(
+            &class6,
+            &bad_entry_frame,
+            &MockContext::PERMISSIVE,
+            &strict_cfg
+        )
+        .verify(),
+        FastPathResult::Failed(_)
+    ));
+
+    // 7. Java 6 permissive merge without StackMapTable triggers reset_visited on widened frame
+    // 0: iconst_0; 1: istore_0; 2: iconst_0; 3: ifeq +5 (->8); 6: fconst_0; 7: fstore_0; 8: return
+    let merge_no_smt = method_with(
+        MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+        4,
+        vec![
+            Instruction::Iconst_0, // 0
+            Instruction::Istore_0, // 1
+            Instruction::Iconst_0, // 2
+            Instruction::Ifeq(5),  // 3..6 -> 8
+            Instruction::Fconst_0, // 6
+            Instruction::Fstore_0, // 7
+            Instruction::Return,   // 8
+        ],
+        2,
+        2,
+        vec![Attribute::StackMapTable {
+            name_index: 5,
+            frames: vec![StackFrame::SameFrame { frame_type: 0 }],
+        }],
+        vec![],
+    );
+    let mut merge_v = fast_verifier(
+        &class6,
+        &merge_no_smt,
+        &MockContext::PERMISSIVE,
+        &permissive,
+    );
+    assert!(matches!(merge_v.verify(), FastPathResult::Success));
+}

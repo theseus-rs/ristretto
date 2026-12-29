@@ -356,3 +356,95 @@ impl ThreadMetrics {
         self.waited_time_ns.store(0, Ordering::Relaxed);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_vm_metrics_counters_and_metaspace_reservation() {
+        let metrics = VmMetrics::default();
+        assert!(metrics.startup_ms() >= 0);
+        assert!(metrics.started_at().is_some());
+        assert!(metrics.uptime_ms() >= 0);
+        let _ = metrics.uptime_ns();
+
+        // Unlimited metaspace reservation.
+        assert!(metrics.try_reserve_class_loaded(100, 40, 2_000_000, None));
+        assert_eq!(metrics.total_loaded_classes.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.loaded_class_bytes.load(Ordering::Relaxed), 100);
+        assert_eq!(metrics.class_load_time_ms(), 2);
+
+        // Bounded reservation: fits, exceeds, overflows, and reclaims after unload.
+        assert!(metrics.try_reserve_class_loaded(50, 10, 1_000_000, Some(150)));
+        assert!(!metrics.try_reserve_class_loaded(1, 0, 0, Some(150)));
+        assert!(!metrics.try_reserve_class_loaded(u64::MAX, 0, 0, Some(u64::MAX)));
+
+        metrics.record_class_unloaded(50);
+        assert_eq!(metrics.unloaded_classes.load(Ordering::Relaxed), 1);
+        assert!(metrics.try_reserve_class_loaded(50, 5, 0, Some(150)));
+
+        // Force `current.checked_add(total_bytes)` overflow branch while active_next <= limit.
+        metrics
+            .loaded_class_bytes
+            .store(u64::MAX - 5, Ordering::Release);
+        metrics
+            .unloaded_class_bytes
+            .store(u64::MAX - 10, Ordering::Release);
+        assert!(!metrics.try_reserve_class_loaded(10, 0, 0, Some(100)));
+
+        metrics.record_class_verified(3_000_000);
+        assert_eq!(metrics.class_verify_time_ms(), 3);
+        metrics.record_class_initialized(4_000_000);
+        assert_eq!(metrics.initialized_classes.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.class_init_time_ms(), 4);
+
+        metrics.record_thread_started(5);
+        assert_eq!(metrics.peak_thread_count.load(Ordering::Relaxed), 5);
+        metrics.reset_peak_thread_count(0);
+        assert_eq!(metrics.peak_thread_count.load(Ordering::Relaxed), 1);
+
+        metrics.record_compile(5_000_000, 1024, true);
+        metrics.record_compile(2_000_000, 0, false);
+        assert_eq!(metrics.total_compiles.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.total_bailouts.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.compiled_code_bytes.load(Ordering::Relaxed), 1024);
+        assert_eq!(metrics.total_compile_time_ms(), 7);
+
+        // Overflow guard on `loaded_class_bytes.checked_add(total_bytes)`.
+        metrics.record_class_loaded(10, 0, 0);
+        metrics.record_class_unloaded(10);
+        assert!(!metrics.try_reserve_class_loaded(u64::MAX, 0, 0, Some(u64::MAX)));
+    }
+
+    #[test]
+    fn test_thread_metrics_tracking_and_reset() {
+        let tm = ThreadMetrics::new();
+        assert!(tm.waiting_monitor().is_none());
+
+        tm.set_waiting_monitor(7, Value::Object(None), true);
+        let info = tm.waiting_monitor().expect("waiting monitor");
+        assert_eq!(info.monitor_id, 7);
+        assert!(info.is_blocked);
+        tm.clear_waiting_monitor();
+        assert!(tm.waiting_monitor().is_none());
+
+        tm.record_blocked(100, false);
+        assert_eq!(tm.blocked_count.load(Ordering::Relaxed), 1);
+        assert_eq!(tm.blocked_time_ns.load(Ordering::Relaxed), 0);
+        tm.record_blocked(250, true);
+        assert_eq!(tm.blocked_count.load(Ordering::Relaxed), 2);
+        assert_eq!(tm.blocked_time_ns.load(Ordering::Relaxed), 250);
+
+        tm.record_waited(100, false);
+        assert_eq!(tm.waited_count.load(Ordering::Relaxed), 1);
+        assert_eq!(tm.waited_time_ns.load(Ordering::Relaxed), 0);
+        tm.record_waited(400, true);
+        assert_eq!(tm.waited_count.load(Ordering::Relaxed), 2);
+        assert_eq!(tm.waited_time_ns.load(Ordering::Relaxed), 400);
+
+        tm.reset_contention_times();
+        assert_eq!(tm.blocked_time_ns.load(Ordering::Relaxed), 0);
+        assert_eq!(tm.waited_time_ns.load(Ordering::Relaxed), 0);
+    }
+}

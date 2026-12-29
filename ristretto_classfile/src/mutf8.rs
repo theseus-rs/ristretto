@@ -770,6 +770,7 @@ mod tests {
         }
         assert_eq!(to_utf16(&[0xED, 0xA0, 0x80])?, vec![0xD800]);
         assert_eq!(to_utf16(&[0xED, 0xB0, 0x80])?, vec![0xDC00]);
+        assert!(decode_mutf8(&[0xF0, 0x90, 0x80, 0x80]).is_err());
         Ok(())
     }
 }

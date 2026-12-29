@@ -1039,3 +1039,106 @@ fn truncated_attribute_tables_with_maximum_counts_fail() {
     let data = [high, low, 0, 0, 0, 2, 255, 255];
     assert!(Attribute::from_bytes(&pool, &mut ByteReader::new(&data)).is_err());
 }
+
+#[test]
+fn covers_codec_heap_bitset_code_errors_java6_smt_and_fixed_lengths() -> Result<()> {
+    use byteorder::{BigEndian, WriteBytesExt};
+
+    let mut pool = ConstantPool::new();
+    let code_name = pool.add_utf8("Code")?;
+    let smt_name = pool.add_utf8("StackMapTable")?;
+
+    // >512 bytes code with exception handler exercises BoundaryBitset::Heap
+    let mut big_code = vec![Instruction::Nop; 600];
+    big_code.push(Instruction::Return);
+    let big_attr = Attribute::Code {
+        name_index: code_name,
+        max_stack: 1,
+        max_locals: 1,
+        code: big_code,
+        exception_table: vec![ExceptionTableEntry {
+            range_pc: 0..600,
+            handler_pc: 600,
+            catch_type: 0,
+        }],
+        attributes: vec![],
+    };
+    let mut big_bytes = Vec::new();
+    big_attr.to_bytes(&mut big_bytes)?;
+    let decoded = Attribute::from_bytes(&pool, &mut ByteReader::new(&big_bytes))?;
+    assert_eq!(decoded, big_attr);
+
+    // Code length == 0 error
+    let mut zero_code = Vec::new();
+    zero_code.write_u16::<BigEndian>(code_name)?;
+    zero_code.write_u32::<BigEndian>(12)?;
+    zero_code.write_u16::<BigEndian>(0)?; // max_stack
+    zero_code.write_u16::<BigEndian>(0)?; // max_locals
+    zero_code.write_u32::<BigEndian>(0)?; // code_length = 0
+    zero_code.write_u16::<BigEndian>(0)?;
+    zero_code.write_u16::<BigEndian>(0)?;
+    assert!(Attribute::from_bytes(&pool, &mut ByteReader::new(&zero_code)).is_err());
+
+    // Exception handler with mid-instruction handler_pc (1) and invalid end_pc (2)
+    let code_bytes = Instruction::encode(&[Instruction::Goto(3), Instruction::Return])?;
+    for (start, end, handler) in [(0u16, 4u16, 1u16), (0, 2, 3), (3, 3, 3)] {
+        let mut buf = Vec::new();
+        buf.write_u16::<BigEndian>(code_name)?;
+        buf.write_u32::<BigEndian>(u32::try_from(8 + code_bytes.len() + 2 + 8 + 2)?)?;
+        buf.write_u16::<BigEndian>(1)?;
+        buf.write_u16::<BigEndian>(1)?;
+        buf.write_u32::<BigEndian>(u32::try_from(code_bytes.len())?)?;
+        buf.extend_from_slice(&code_bytes);
+        buf.write_u16::<BigEndian>(1)?; // exception_length
+        buf.write_u16::<BigEndian>(start)?;
+        buf.write_u16::<BigEndian>(end)?;
+        buf.write_u16::<BigEndian>(handler)?;
+        buf.write_u16::<BigEndian>(0)?;
+        buf.write_u16::<BigEndian>(0)?; // attributes_count
+        assert!(Attribute::from_bytes(&pool, &mut ByteReader::new(&buf)).is_err());
+    }
+
+    // Java 6 skips StackMapTable offset validation during Attribute::from_bytes
+    let stale_smt = Attribute::StackMapTable {
+        name_index: smt_name,
+        frames: vec![StackFrame::SameFrame { frame_type: 50 }],
+    };
+    let java6_code = Attribute::Code {
+        name_index: code_name,
+        max_stack: 1,
+        max_locals: 1,
+        code: vec![Instruction::Return],
+        exception_table: vec![],
+        attributes: vec![stale_smt],
+    };
+    let mut j6_bytes = Vec::new();
+    java6_code.to_bytes(&mut j6_bytes)?;
+    let mut reader = ByteReader::new(&j6_bytes);
+    reader.class_major_version = crate::JAVA_6.major();
+    assert!(Attribute::from_bytes(&pool, &mut reader).is_ok());
+
+    // Wrong lengths for fixed-length attributes
+    for (attr_name, bad_len, major) in [
+        ("EnclosingMethod", 2u32, 49u16),
+        ("Synthetic", 1, 45),
+        ("Signature", 0, 49),
+        ("SourceFile", 0, 45),
+        ("Deprecated", 1, 45),
+        ("ModuleMainClass", 0, 53),
+        ("NestHost", 0, 55),
+    ] {
+        let name_idx = pool.add_utf8(attr_name)?;
+        let mut buf = Vec::new();
+        buf.write_u16::<BigEndian>(name_idx)?;
+        buf.write_u32::<BigEndian>(bad_len)?;
+        buf.extend(std::iter::repeat_n(0u8, bad_len as usize));
+        let mut r = ByteReader::new(&buf);
+        r.class_major_version = major;
+        assert!(
+            Attribute::from_bytes(&pool, &mut r).is_err(),
+            "{attr_name} with len {bad_len} should fail"
+        );
+    }
+
+    Ok(())
+}

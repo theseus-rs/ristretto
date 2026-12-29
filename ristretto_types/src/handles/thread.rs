@@ -143,5 +143,36 @@ mod tests {
         let handle: ThreadHandle<MockThread> = thread.into();
         let debug = format!("{handle:?}");
         assert!(debug.contains("ThreadHandle"));
+        handle.abort();
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_thread_handle_abort_via_join_handle_fallback() {
+        let thread = Arc::new(MockThread { id: 9 });
+        let join_handle = tokio::spawn(async {
+            std::future::pending::<()>().await;
+        });
+        tokio::task::yield_now().await;
+        let handle = ThreadHandle {
+            thread,
+            daemon: true,
+            join_handle: Some(join_handle),
+            abort_handle: None,
+            completed: None,
+        };
+        handle.abort();
+        let res = handle.join_handle.expect("join").await;
+        assert!(res.is_err());
+
+        // Exercise abort via `abort_handle` directly.
+        let thread2 = Arc::new(MockThread { id: 10 });
+        let join_handle2 = tokio::spawn(async {
+            std::future::pending::<()>().await;
+        });
+        tokio::task::yield_now().await;
+        let handle2: ThreadHandle<MockThread> = (thread2, join_handle2, true).into();
+        handle2.abort();
+        assert!(handle2.join_handle.expect("join2").await.is_err());
     }
 }

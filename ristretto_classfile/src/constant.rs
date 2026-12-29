@@ -1374,5 +1374,26 @@ mod test {
             assert!(Constant::Class(1).valid_for_version(&version));
             assert!(!Constant::MethodType(1).valid_for_version(&version));
         }
+        for (bytes, expected) in [
+            (
+                &[17u8, 0, 1, 0, 2][..],
+                Constant::Dynamic {
+                    bootstrap_method_attr_index: 1,
+                    name_and_type_index: 2,
+                },
+            ),
+            (
+                &[18u8, 0, 3, 0, 4][..],
+                Constant::InvokeDynamic {
+                    bootstrap_method_attr_index: 3,
+                    name_and_type_index: 4,
+                },
+            ),
+            (&[19u8, 0, 5][..], Constant::Module(5)),
+            (&[20u8, 0, 6][..], Constant::Package(6)),
+        ] {
+            let mut reader = ByteReader::new(bytes);
+            assert_eq!(Constant::from_bytes(&mut reader).unwrap(), expected);
+        }
     }
 }

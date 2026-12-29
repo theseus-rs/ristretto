@@ -1019,4 +1019,90 @@ mod tests {
         assert!(thread_ref.intern_string("value").await?.is_object());
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_arc_thread_default_control_and_privileged_guard() -> Result<()> {
+        let vm = test_utils::MockVm::new(JAVA_17);
+        let thread: Arc<test_utils::MockThread> = test_utils::MockThread::new_with_id(vm, 456);
+        let thread_ref: &dyn Thread<Vm = test_utils::MockVm, Frame = test_utils::MockFrame> =
+            &thread;
+        let class = thread_ref.class("java/lang/Object").await?;
+        let java_str = JavaStr::try_from_str("java/lang/Object")?;
+
+        assert!(thread_ref.java_object_fast_return().is_none());
+        assert!(thread_ref.carrier_object_fast_return().is_none());
+        assert!(thread_ref.scoped_value_cache_fast_return().is_none());
+        thread_ref.request_stop(Value::Object(None));
+        assert!(!thread_ref.has_pending_stop());
+        thread_ref.suspend_thread();
+        thread_ref.resume_thread();
+        thread_ref.poll_thread_control().await?;
+        assert_eq!(
+            thread_ref
+                .load_referenced_class(&class, java_str)
+                .await?
+                .name(),
+            class.name()
+        );
+        assert_eq!(
+            thread_ref.resolve_class(&class, false).await?.name(),
+            class.name()
+        );
+        thread_ref.verify_class(&class).await?;
+        thread_ref.invalidate_method_caches()?;
+        let mut ran = false;
+        thread_ref.detach_gc_scope(&mut || ran = true);
+        assert!(ran);
+        assert!(thread_ref.metrics().waiting_monitor().is_none());
+        assert_eq!(thread_ref.logical_thread_id(), thread_ref.id());
+        assert_eq!(thread_ref.allocated_bytes(), 0);
+        assert_eq!(thread_ref.held_monitors(), Vec::<(i64, Value, i32)>::new());
+
+        let scope = Value::Object(None);
+        assert_eq!(thread_ref.continuation_is_pinned(&scope), 0);
+        assert!(thread_ref.continuation_frames(&scope).await?.is_empty());
+        assert!(
+            thread_ref
+                .frames_for_current_continuation(None)
+                .await?
+                .is_empty()
+        );
+        assert!(
+            !thread_ref
+                .try_unmount_for_wait(Arc::new(Monitor::new()), 0)
+                .await?
+        );
+        assert!(
+            thread_ref
+                .continuation_enter_special(scope, false, false)
+                .await
+                .is_err()
+        );
+        assert!(thread_ref.continuation_do_yield().is_err());
+        assert!(thread_ref.continuation_pin().is_err());
+        assert!(thread_ref.continuation_unpin().is_err());
+
+        let null = Value::Object(None);
+        let (t_bytes, b_bytes) = thread_ref
+            .transform_class_file_bytes(crate::ClassTransformRequest {
+                class_loader: &null,
+                module: &null,
+                class_name: "Test",
+                class_being_redefined: &null,
+                protection_domain: &null,
+                classfile_buffer: vec![1, 2],
+                is_retransform: false,
+            })
+            .await?;
+        assert_eq!(t_bytes, vec![1, 2]);
+        assert_eq!(b_bytes, vec![1, 2]);
+        assert!(thread_ref.redefine_classes(1, Vec::new()).await.is_err());
+        assert!(thread_ref.retransform_classes(1, Vec::new()).await.is_err());
+        assert!(thread_ref.load_agent("a.jar", None, false).await.is_err());
+
+        let guard = PrivilegedFrameGuard::enter(thread_ref, Some(class), None);
+        assert!(format!("{guard:?}").contains("PrivilegedFrameGuard"));
+        drop(guard);
+        Ok(())
+    }
 }

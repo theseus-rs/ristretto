@@ -895,9 +895,89 @@ mod tests {
                         .try_create_java_str_tlab(&class, &gc, &oversized)
                         .is_none()
                 );
+
+                // Exercise cached_string_layout and resolve_string_layout_spec.
+                let fresh_factory = StringFactory::new(&version);
+                assert!(fresh_factory.cached_string_layout().is_none());
+                let resolved = fresh_factory
+                    .resolve_string_layout_spec(&class, &gc)
+                    .expect("string layout spec");
+                assert!(fresh_factory.cached_string_layout().is_some());
+                let _ = resolved;
             }
             Ok(())
         })?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn create_utf8_and_utf16_async_cover_all_encodings() -> Result<()> {
+        let gc = collector(false, 8 * 1024 * 1024);
+        let compact = StringFactory::new(&JAVA_17);
+        let compact_cls = string_class(JAVA_17)?;
+        let legacy = StringFactory::new(&JAVA_8);
+        let legacy_cls = string_class(JAVA_8)?;
+
+        // > 64 KiB ASCII bypasses fast path into Layout::Compact ASCII payload branch.
+        let big_ascii = "a".repeat(65 * 1024);
+        assert_eq!(
+            compact
+                .create_utf8_async(compact_cls.clone(), &gc, &big_ascii)
+                .await?
+                .as_string()?,
+            big_ascii
+        );
+        // Short ASCII TLAB fast path + Latin-1 + UTF-16 in Compact, and UTF-8 in Legacy.
+        assert_eq!(
+            compact
+                .create_utf8_async(compact_cls.clone(), &gc, "short")
+                .await?
+                .as_string()?,
+            "short"
+        );
+        assert_eq!(
+            compact
+                .create_utf8_async(compact_cls.clone(), &gc, "caf\u{00e9}")
+                .await?
+                .as_string()?,
+            "caf\u{00e9}"
+        );
+        assert_eq!(
+            compact
+                .create_utf8_async(compact_cls.clone(), &gc, "\u{20ac}10")
+                .await?
+                .as_string()?,
+            "\u{20ac}10"
+        );
+        assert_eq!(
+            legacy
+                .create_utf8_async(legacy_cls.clone(), &gc, "leg\u{00e9}")
+                .await?
+                .as_string()?,
+            "leg\u{00e9}"
+        );
+        // create_utf16_async across Legacy, Compact Latin-1, Compact UTF-16.
+        assert_eq!(
+            legacy
+                .create_utf16_async(legacy_cls, &gc, vec![u16::from(b'A'), 0x00E9])
+                .await?
+                .as_string()?,
+            "A\u{00e9}"
+        );
+        assert_eq!(
+            compact
+                .create_utf16_async(compact_cls.clone(), &gc, vec![u16::from(b'B'), 0x00E9])
+                .await?
+                .as_string()?,
+            "B\u{00e9}"
+        );
+        assert_eq!(
+            compact
+                .create_utf16_async(compact_cls, &gc, vec![0x20AC, u16::from(b'1')])
+                .await?
+                .as_string()?,
+            "\u{20ac}1"
+        );
         Ok(())
     }
 }

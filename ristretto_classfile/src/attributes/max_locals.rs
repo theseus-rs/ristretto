@@ -308,4 +308,56 @@ mod tests {
         assert_eq!(4, max_locals);
         Ok(())
     }
+
+    #[test]
+    fn test_code_attrs_with_excessive_params_and_non_local_type_annotation() -> Result<()> {
+        use crate::attributes::{Attribute, TargetType, TypeAnnotation};
+
+        let mut cp = ConstantPool::new();
+        let code_name = cp.add_utf8("Code")?;
+        let ta_name = cp.add_utf8("RuntimeVisibleTypeAnnotations")?;
+        let type_idx = cp.add_utf8("LMarker;")?;
+        let ok_desc = cp.add_utf8("(I)V")?;
+        let too_many_desc = cp.add_utf8(format!("({})V", "I".repeat(256)))?;
+
+        let code_with_ta = Attribute::Code {
+            name_index: code_name,
+            max_stack: 0,
+            max_locals: 0,
+            code: vec![Instruction::Return],
+            exception_table: vec![],
+            attributes: vec![Attribute::RuntimeVisibleTypeAnnotations {
+                name_index: ta_name,
+                type_annotations: vec![TypeAnnotation {
+                    target_type: TargetType::Catch {
+                        target_type: 0x42,
+                        exception_table_index: 0,
+                    },
+                    type_path: vec![],
+                    type_index: type_idx,
+                    elements: vec![],
+                }],
+            }],
+        };
+
+        let ok_method = Method {
+            access_flags: MethodAccessFlags::STATIC,
+            descriptor_index: ok_desc,
+            attributes: vec![code_with_ta.clone()],
+            ..Default::default()
+        };
+        assert_eq!([Instruction::Return].max_locals(&cp, &ok_method)?, 1);
+
+        let too_many_method = Method {
+            access_flags: MethodAccessFlags::STATIC,
+            descriptor_index: too_many_desc,
+            attributes: vec![code_with_ta],
+            ..Default::default()
+        };
+        assert!(matches!(
+            [Instruction::Return].max_locals(&cp, &too_many_method),
+            Err(Error::InvalidMethodDescriptor(_))
+        ));
+        Ok(())
+    }
 }

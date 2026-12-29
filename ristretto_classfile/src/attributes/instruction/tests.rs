@@ -18,6 +18,38 @@ fn test_invalid_instructions() {
             Instruction::from_bytes(&mut ByteReader::new(&bytes))
         );
     }
+
+    // Tableswitch with high < low (codec.rs line 226)
+    let mut bad_table = vec![170, 0, 0, 0];
+    bad_table.extend_from_slice(&0i32.to_be_bytes()); // default
+    bad_table.extend_from_slice(&5i32.to_be_bytes()); // low = 5
+    bad_table.extend_from_slice(&2i32.to_be_bytes()); // high = 2
+    assert_eq!(
+        Err(InvalidInstruction(170)),
+        Instruction::from_bytes(&mut ByteReader::new(&bad_table))
+    );
+
+    // Lookupswitch with negative npairs (codec.rs line 250)
+    let mut bad_lookup_neg = vec![171, 0, 0, 0];
+    bad_lookup_neg.extend_from_slice(&0i32.to_be_bytes());
+    bad_lookup_neg.extend_from_slice(&(-1i32).to_be_bytes());
+    assert_eq!(
+        Err(InvalidInstruction(171)),
+        Instruction::from_bytes(&mut ByteReader::new(&bad_lookup_neg))
+    );
+
+    // Lookupswitch with unsorted keys (codec.rs line 257)
+    let mut bad_lookup_order = vec![171, 0, 0, 0];
+    bad_lookup_order.extend_from_slice(&0i32.to_be_bytes());
+    bad_lookup_order.extend_from_slice(&2i32.to_be_bytes());
+    bad_lookup_order.extend_from_slice(&10i32.to_be_bytes());
+    bad_lookup_order.extend_from_slice(&0i32.to_be_bytes());
+    bad_lookup_order.extend_from_slice(&5i32.to_be_bytes());
+    bad_lookup_order.extend_from_slice(&0i32.to_be_bytes());
+    assert_eq!(
+        Err(InvalidInstruction(171)),
+        Instruction::from_bytes(&mut ByteReader::new(&bad_lookup_order))
+    );
 }
 
 fn test_instruction(instruction: &Instruction, expected_bytes: &[u8], code: u8) -> Result<()> {

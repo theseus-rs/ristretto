@@ -336,6 +336,7 @@ mod tests {
     fn test_no_record_attribute() {
         let class_file = ClassFile::default();
         assert!(verify(&class_file).is_ok());
+        assert!(super::verify(&class_file, &Attribute::Deprecated { name_index: 0 }, &[]).is_ok());
     }
 
     #[test]

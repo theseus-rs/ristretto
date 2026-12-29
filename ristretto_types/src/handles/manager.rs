@@ -561,4 +561,90 @@ mod tests {
         let debug = format!("{manager:?}");
         assert!(debug.contains("HandleManager"));
     }
+
+    #[tokio::test]
+    async fn test_try_with_sync_and_lease_contention_paths() -> Result<()> {
+        let manager: HandleManager<u64, String> = HandleManager::new();
+        manager.insert(1, "alpha".to_string()).await?;
+        manager.insert(2, "beta".to_string()).await?;
+
+        // Fast sync lookup succeeds before any lease table is initialized.
+        assert_eq!(manager.try_with_sync(&1, String::len), Some(Some(5)));
+        assert_eq!(manager.try_with_sync(&99, String::len), Some(None));
+        // Contended write lock causes try_with_sync to return None.
+        let write_guard = manager.write().await;
+        assert_eq!(manager.try_with_sync(&1, String::len), None);
+        drop(write_guard);
+
+        // Lease key 1 and exercise Deref + DerefMut on Reservation.
+        let mut lease = manager.lease(1).await.expect("lease");
+        assert_eq!(&*lease, "alpha");
+        lease.push('!');
+        // Once pending table is initialized, try_with_sync returns None.
+        assert_eq!(manager.try_with_sync(&2, String::len), None);
+
+        // Concurrent read & write wait for active lease on key 1.
+        let mgr_ref = &manager;
+        let read_fut = mgr_ref.get(&1);
+        tokio::pin!(read_fut);
+        tokio::select! {
+            biased;
+            _ = &mut read_fut => panic!("read completed while leased"),
+            () = tokio::task::yield_now() => {}
+        }
+
+        // Hold an unrelated read guard while dropping lease so key 1 is parked in `returned`.
+        let other = manager.get(&2).await.expect("key 2");
+        drop(lease);
+        drop(other);
+
+        // Resuming read_fut triggers the `else` branch in lock_read_for draining `returned`.
+        let val = read_fut.await.expect("restored key 1");
+        assert_eq!(&*val, "alpha!");
+        drop(val);
+
+        // Lease key 1 again and contend a write_for(None) (`write()`) against the active lease.
+        let lease2 = manager.lease(1).await.expect("lease 2");
+        let write_fut = mgr_ref.write();
+        tokio::pin!(write_fut);
+        tokio::select! {
+            biased;
+            _ = &mut write_fut => panic!("write completed while leased"),
+            () = tokio::task::yield_now() => {}
+        }
+        drop(lease2);
+        let guard = write_fut.await;
+        assert_eq!(guard.get(&1).map(String::as_str), Some("alpha!"));
+        drop(guard);
+
+        // Exercise try_read_sync and try_write_sync with active lease and parked `returned` entry.
+        let lease3 = manager.lease(1).await.expect("lease 3");
+        assert!(manager.try_read_sync().is_none());
+        assert!(manager.try_write_sync().is_none());
+        let hold_read = manager.get(&2).await.expect("hold key 2");
+        drop(lease3);
+        drop(hold_read);
+        // Key 1 is now parked in `returned`; try_read_sync drains via try_write_sync downgrade.
+        let sync_read = manager.try_read_sync().expect("drain via try_read_sync");
+        assert_eq!(sync_read.get(&1).map(String::as_str), Some("alpha!"));
+        drop(sync_read);
+
+        // Park again and drain via lock_write_for (`write()`).
+        let lease4 = manager.lease(1).await.expect("lease 4");
+        let hold_read2 = manager.get(&2).await.expect("hold key 2 again");
+        drop(lease4);
+        drop(hold_read2);
+        let write_guard2 = manager.write().await;
+        assert_eq!(write_guard2.get(&1).map(String::as_str), Some("alpha!"));
+        drop(write_guard2);
+
+        // Drain via try_write_sync directly.
+        let lease5 = manager.lease(1).await.expect("lease 5");
+        let hold_read3 = manager.get(&2).await.expect("hold key 2 third");
+        drop(lease5);
+        drop(hold_read3);
+        let sync_write = manager.try_write_sync().expect("drain via try_write_sync");
+        assert_eq!(sync_write.get(&1).map(String::as_str), Some("alpha!"));
+        Ok(())
+    }
 }

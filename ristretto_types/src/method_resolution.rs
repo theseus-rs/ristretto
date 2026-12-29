@@ -92,3 +92,152 @@ pub async fn nest_host<T: Thread + ?Sized>(thread: &T, class: &Arc<Class>) -> Re
     }
     Ok(class.clone())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Error, VM, test_utils};
+    use ristretto_classfile::{ClassFile, ConstantPool, JAVA_17};
+    use ristretto_classloader::{Object, Reference};
+
+    fn class_with_attributes(
+        name: &str,
+        configure: impl FnOnce(&mut ConstantPool<'_>) -> Result<Vec<Attribute>>,
+    ) -> Result<Arc<Class>> {
+        let mut constant_pool = ConstantPool::default();
+        let this_class = constant_pool.add_class(name)?;
+        let attributes = configure(&mut constant_pool)?;
+        Ok(Class::from(
+            None,
+            ClassFile {
+                constant_pool,
+                this_class,
+                attributes,
+                ..Default::default()
+            },
+        )?)
+    }
+
+    #[tokio::test]
+    async fn test_receiver_class_variants() -> Result<()> {
+        let vm = test_utils::MockVm::new(JAVA_17);
+        let thread = test_utils::MockThread::new(vm.clone());
+        let gc = vm.garbage_collector();
+
+        // Null receiver throws NullPointerException.
+        assert!(matches!(
+            receiver_class(&*thread, &Value::Object(None)).await,
+            Err(Error::JavaError(JavaError::NullPointerException(_)))
+        ));
+
+        // Object receiver returns its exact class.
+        let foo_cls = test_utils::class("example/Foo", &[])?;
+        let foo_obj = Value::try_from_object(gc, Object::new(foo_cls.clone())?)?;
+        assert!(Arc::ptr_eq(
+            &receiver_class(&*thread, &foo_obj).await?,
+            &foo_cls
+        ));
+
+        // Reference array receiver returns its array class.
+        let arr_cls = test_utils::class("[Ljava/lang/Object;", &[])?;
+        let arr_ref =
+            crate::array::allocate_null_reference_array_in_async(gc, arr_cls.clone(), 1).await?;
+        let arr_val = Value::try_new_object(gc, arr_ref)?;
+        assert!(Arc::ptr_eq(
+            &receiver_class(&*thread, &arr_val).await?,
+            &arr_cls
+        ));
+
+        // Primitive array receiver resolves class via thread.class().
+        let int_arr = Value::try_new_object(gc, Reference::IntArray(vec![1, 2]))?;
+        assert_eq!(receiver_class(&*thread, &int_arr).await?.name(), "[I");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_nest_host_and_are_nestmates() -> Result<()> {
+        let vm = test_utils::MockVm::new(JAVA_17);
+        let thread = test_utils::MockThread::new(vm.clone());
+
+        let host = class_with_attributes("pkg/Host", |cp| {
+            let name_index = cp.add_utf8("NestMembers")?;
+            let m0 = cp.add_class("pkg/OtherMember")?;
+            let m1 = cp.add_class("pkg/Member")?;
+            Ok(vec![Attribute::NestMembers {
+                name_index,
+                class_indexes: vec![m0, m1],
+            }])
+        })
+        .expect("host");
+        let member = class_with_attributes("pkg/Member", |cp| {
+            let name_index = cp.add_utf8("NestHost")?;
+            let host_class_index = cp.add_class("pkg/Host")?;
+            Ok(vec![Attribute::NestHost {
+                name_index,
+                host_class_index,
+            }])
+        })
+        .expect("member");
+        let outsider_same_pkg = class_with_attributes("pkg/Outsider", |cp| {
+            let name_index = cp.add_utf8("NestHost")?;
+            let host_class_index = cp.add_class("pkg/Host")?;
+            Ok(vec![Attribute::NestHost {
+                name_index,
+                host_class_index,
+            }])
+        })
+        .expect("outsider");
+        let bad_array_host = class_with_attributes("pkg/BadArrayHost", |cp| {
+            let name_index = cp.add_utf8("NestHost")?;
+            let host_class_index = cp.add_class("[Lpkg/Host;")?;
+            Ok(vec![Attribute::NestHost {
+                name_index,
+                host_class_index,
+            }])
+        })
+        .expect("bad_array_host");
+        let cross_pkg_member = class_with_attributes("other/CrossPkg", |cp| {
+            let name_index = cp.add_utf8("NestHost")?;
+            let host_class_index = cp.add_class("pkg/Host")?;
+            Ok(vec![Attribute::NestHost {
+                name_index,
+                host_class_index,
+            }])
+        })
+        .expect("cross_pkg");
+        let other_pkg = test_utils::class("other/Cls", &[])?;
+
+        thread.register_class(host.clone()).await?;
+        thread.register_class(member.clone()).await?;
+
+        assert!(are_nestmates(&*thread, &host, &host).await?);
+        assert!(!are_nestmates(&*thread, &host, &other_pkg).await?);
+        assert!(are_nestmates(&*thread, &host, &member).await?);
+        assert!(Arc::ptr_eq(&nest_host(&*thread, &member).await?, &host));
+        assert!(matches!(
+            nest_host(&*thread, &cross_pkg_member).await,
+            Err(Error::JavaError(JavaError::IllegalAccessError(_)))
+        ));
+
+        // Array NestHost attribute is rejected with IllegalAccessError.
+        assert!(matches!(
+            nest_host(&*thread, &bad_array_host).await,
+            Err(Error::JavaError(JavaError::IllegalAccessError(_)))
+        ));
+        // Host not listing member in NestMembers is rejected with IllegalAccessError.
+        assert!(matches!(
+            nest_host(&*thread, &outsider_same_pkg).await,
+            Err(Error::JavaError(JavaError::IllegalAccessError(_)))
+        ));
+
+        // Hidden class without dynamic nest host is its own nest host.
+        let hidden_cf = test_utils::class_file("pkg/Hidden", &[], None)?;
+        let hidden = Class::from_hidden(None, hidden_cf, 1)?;
+        assert!(Arc::ptr_eq(&nest_host(&*thread, &hidden).await?, &hidden));
+
+        // Dynamic nest host takes precedence.
+        hidden.set_dynamic_nest_host(host.clone())?;
+        assert!(Arc::ptr_eq(&nest_host(&*thread, &hidden).await?, &host));
+        Ok(())
+    }
+}

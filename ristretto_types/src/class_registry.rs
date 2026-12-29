@@ -1550,4 +1550,179 @@ mod tests {
             }
         }
     }
+
+    #[expect(clippy::too_many_lines)]
+    #[tokio::test]
+    async fn test_class_registry_vm_helpers_packages_and_null_loaders() -> Result<()> {
+        let vm = crate::test_utils::MockVm::new(ristretto_classfile::JAVA_17);
+        let thread = crate::test_utils::MockThread::new(vm.clone());
+        let gc = vm.garbage_collector();
+
+        // with_for_vm falls back to ResourceManager when VM::class_registry() returns None.
+        let count = ClassRegistry::with_for_vm(&*vm, |reg| {
+            reg.initiated_classes_for(&Value::Object(None)).len()
+        })?;
+        assert_eq!(count, 0);
+
+        let registry = ClassRegistry::for_vm(&*vm)?;
+        assert!(
+            registry
+                .initiated_class(&Value::Object(None), "foo")
+                .is_none()
+        );
+        registry.register_initiated_class(gc, &Value::Object(None), "foo", &Value::Object(None));
+        registry.register_initiated_class(gc, &Value::Int(1), "foo", &Value::Object(None));
+
+        // register_module_packages + overwrite + package_module lookup + missing package.
+        let mod_cls =
+            crate::test_utils::class("java/lang/Module", &[("loader", "Ljava/lang/ClassLoader;")])?;
+        let loader_cls = crate::test_utils::class(
+            "java/lang/ClassLoader",
+            &[("parent", "Ljava/lang/ClassLoader;")],
+        )?;
+        let loader_val = alloc_obj(gc, &loader_cls)?;
+        let mut mod_obj1 = Object::new(mod_cls.clone())?;
+        mod_obj1.set_value("loader", loader_val.clone())?;
+        let mod_val1 = Value::try_from_object(gc, mod_obj1)?;
+        let mut mod_obj2 = Object::new(mod_cls)?;
+        mod_obj2.set_value("loader", loader_val.clone())?;
+        let mod_val2 = Value::try_from_object(gc, mod_obj2)?;
+
+        let pkg = "com.example".to_string();
+        registry.register_module_packages(gc, &mod_val1, std::iter::once(&pkg))?;
+        // Overwriting fires overwrite barrier on old ClassHeapValue.
+        registry.register_module_packages(gc, &mod_val2, std::iter::once(&pkg))?;
+
+        let sample_cls = crate::test_utils::class("com/example/Foo", &[])?;
+        assert_eq!(
+            registry.package_module(&sample_cls, &loader_val),
+            Some(mod_val2)
+        );
+        let other_cls = crate::test_utils::class("org/other/Bar", &[])?;
+        assert_eq!(registry.package_module(&other_cls, &loader_val), None);
+        assert_eq!(
+            registry.package_module(&sample_cls, &Value::Object(None)),
+            None
+        );
+
+        // insert_custom_loader returns existing loader on duplicate ID.
+        if let Value::Object(Some(loader_ref)) = &loader_val {
+            let l1 = ClassLoader::new_custom("dup1", ClassPath::new(Vec::new()));
+            let l2 = ClassLoader::new_custom("dup2", ClassPath::new(Vec::new()));
+            let first = registry.insert_custom_loader(
+                loader_ref.identity(),
+                l1,
+                loader_ref.heap_ref(),
+                loader_ref.downgrade(),
+            );
+            let second = registry.insert_custom_loader(
+                loader_ref.identity(),
+                l2,
+                loader_ref.heap_ref(),
+                loader_ref.downgrade(),
+            );
+            assert!(Arc::ptr_eq(&first, &second));
+        }
+
+        // ClassRegistry::loader matches existing loader object in chain and errors if bootstrap missing.
+        let root_loader = vm.class_loader().read().await.clone();
+        root_loader.set_object(Some(loader_val.clone())).await;
+        let matched = ClassRegistry::loader(&*thread, &loader_val).await?;
+        assert!(Arc::ptr_eq(&matched, &root_loader));
+
+        // Replace root loader with non-bootstrap custom loader so null java_loader hits missing bootstrap error.
+        *vm.class_loader().write().await =
+            ClassLoader::new_custom("not-boot", ClassPath::new(Vec::new()));
+        assert!(
+            ClassRegistry::loader(&*thread, &Value::Object(None))
+                .await
+                .is_err()
+        );
+
+        // Additional coverage for class_by_identity, duplicate unloadable registration,
+        // release_heap_roots across all categories, and ClassRegistry::loader custom + builtin paths.
+        let vm2 = crate::test_utils::MockVm::new(JAVA_8);
+        let thread2 = crate::test_utils::MockThread::new(vm2.clone());
+        let gc2 = vm2.garbage_collector();
+        let cl_cls = crate::test_utils::class(
+            "java/lang/ClassLoader",
+            &[("parent", "Ljava/lang/ClassLoader;")],
+        )?;
+        thread2.register_class(cl_cls.clone()).await?;
+        let custom_java_loader = alloc_obj(gc2, &cl_cls)?;
+        let resolved_custom = ClassRegistry::loader(&*thread2, &custom_java_loader).await?;
+        let resolved_again = ClassRegistry::loader(&*thread2, &custom_java_loader).await?;
+        assert!(Arc::ptr_eq(&resolved_custom, &resolved_again));
+
+        // Duplicate register_unloadable_class on custom loader & weak hidden array + register_mirror(null).
+        let reg2 = ClassRegistry::for_vm(&*vm2)?;
+        reg2.register_mirror(&Value::Object(None), cl_cls.clone());
+        let linked_cls = Class::from(
+            Some(Arc::downgrade(&resolved_custom)),
+            make_class_file("custom/Linked")?,
+        )?;
+        linked_cls.finalize_field_layout()?;
+        reg2.register_unloadable_class(linked_cls.clone());
+        reg2.register_unloadable_class(linked_cls.clone());
+        let linked_mirror = alloc_obj(gc2, &cl_cls)?;
+        reg2.register_mirror(&linked_mirror, linked_cls);
+        if let Value::Object(Some(mref)) = &linked_mirror {
+            assert!(reg2.class_by_identity(mref.identity()).is_some());
+        }
+
+        let hidden2 = Class::from_hidden(
+            Some(Arc::downgrade(&resolved_custom)),
+            make_class_file("custom/Hidden2")?,
+            1,
+        )?;
+        let hidden2_mirror = alloc_obj(gc2, &cl_cls)?;
+        reg2.register_mirror(&hidden2_mirror, hidden2.clone());
+        let hidden2_arr = resolved_custom.array_class(&hidden2, 1).await?;
+        reg2.register_unloadable_class(hidden2_arr.clone());
+        reg2.register_unloadable_class(hidden2_arr.clone());
+        let hidden2_arr_mirror = alloc_obj(gc2, &cl_cls)?;
+        reg2.register_mirror(&hidden2_arr_mirror, hidden2_arr);
+
+        // Mark all headers alive in on_full_mark_complete so nothing is reaped, then release_heap_roots.
+        reg2.on_full_mark_complete(99, &|_| true);
+        assert!(reg2.take_and_prune_pending_unload().is_empty());
+        let mut young_seen = Vec::new();
+        reg2.trace_all_for_young(&mut |h| young_seen.push(h));
+        assert_ne!(young_seen.len(), 0);
+
+        // Exercise trace_marked_full when loader_marked is true directly (and named_packages/initiated alive).
+        let mod_cls2 =
+            crate::test_utils::class("java/lang/Module", &[("loader", "Ljava/lang/ClassLoader;")])?;
+        let mut mod_obj_a = Object::new(mod_cls2)?;
+        mod_obj_a.set_value("loader", custom_java_loader.clone())?;
+        let mod_val_a = Value::try_from_object(gc2, mod_obj_a)?;
+        let pkg2 = "custom.pkg".to_string();
+        reg2.register_module_packages(gc2, &mod_val_a, std::iter::once(&pkg2))?;
+        reg2.register_initiated_class(gc2, &custom_java_loader, "custom/Linked", &linked_mirror);
+        let mut mark_hits = 0usize;
+        assert!(reg2.trace_marked_full(
+            5,
+            &|_| true,
+            &mut |_| {
+                mark_hits += 1;
+                true
+            },
+            &mut |_, _| {},
+        ));
+        assert!(mark_hits > 0);
+        // Same cycle_id skips already-traced entries.
+        assert!(!reg2.trace_marked_full(5, &|_| true, &mut |_| true, &mut |_, _| {}));
+
+        reg2.release_heap_roots();
+        assert_eq!(reg2.all_mirrors().len(), 0);
+        assert_eq!(reg2.all_loaders().len(), 0);
+        let _ = (
+            linked_mirror,
+            hidden2_mirror,
+            hidden2_arr_mirror,
+            mod_val_a,
+            custom_java_loader,
+        );
+        Ok(())
+    }
 }

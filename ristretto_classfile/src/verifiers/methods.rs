@@ -589,4 +589,59 @@ mod test {
         class_file.methods.push(method);
         assert_eq!(Ok(()), verify(&class_file));
     }
+
+    #[test]
+    fn covers_verify_format_duplicates_and_jsr_reachability() {
+        let (mut cf, m1) = create_method_with_code("()V", vec![Instruction::Return]);
+        let m2 = m1.clone();
+        cf.methods.push(m1);
+        cf.methods.push(m2);
+        assert!(verify_format(&cf).is_err());
+
+        // Method with Jsr, Jsr_w, exception handler, loop, and incompatible return in reachable & unreachable code
+        let (mut cf2, mut m_jsr) = create_method_with_code(
+            "()V",
+            vec![
+                Instruction::Jsr(9),    // 0 (3) -> 9
+                Instruction::Jsr_w(11), // 3 (5) -> 11
+                Instruction::Return,    // 8 (1)
+                Instruction::Astore_1,  // 9 (1)
+                Instruction::Ret(1),    // 10 (2) -> wait 9+1=10, Ret=2 -> next 12
+            ],
+        );
+        let code_idx = cf2.constant_pool.add_utf8("Code").unwrap();
+        m_jsr.attributes = vec![Attribute::Code {
+            name_index: code_idx,
+            max_stack: 2,
+            max_locals: 3,
+            code: vec![
+                Instruction::Jsr(9),   // 0 (3) -> 9
+                Instruction::Jsr_w(9), // 3 (5) -> 3+9=12
+                Instruction::Return,   // 8 (1)
+                Instruction::Astore_1, // 9 (1)
+                Instruction::Ret(1),   // 10 (2)
+                Instruction::Astore_2, // 12 (1)
+                Instruction::Ireturn,  // 13 (1) -> reachable incompatible ireturn!
+            ],
+            exception_table: vec![crate::attributes::ExceptionTableEntry {
+                range_pc: 0..9,
+                handler_pc: 12,
+                catch_type: 0,
+            }],
+            attributes: Vec::new(),
+        }];
+        let info = CodeInfo::from_code(
+            code_attribute_instructions(m_jsr.attributes.first().unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert!(super::verify_return_instructions(&cf2, &m_jsr, Some(&info)).is_err());
+
+        // Missing CodeInfo returns Ok(())
+        assert!(super::verify_return_instructions(&cf2, &m_jsr, None).is_ok());
+
+        // Unparseable descriptor returns Ok(())
+        let mut bad_desc_m = m_jsr;
+        bad_desc_m.descriptor_index = cf2.constant_pool.add_utf8("invalid").unwrap();
+        assert!(super::verify_return_instructions(&cf2, &bad_desc_m, Some(&info)).is_ok());
+    }
 }

@@ -746,4 +746,88 @@ mod tests {
         registry.notify_thread_start(1, Value::Object(None));
         assert_eq!(counter.events.load(Ordering::Relaxed), 8);
     }
+
+    #[test]
+    fn test_jdwp_options_builders_quoting_and_edge_cases() -> Result<()> {
+        assert_eq!(JdwpTransport::Socket.to_string(), "dt_socket");
+        let opts = JdwpOptions::default()
+            .with_server(true)
+            .with_suspend(false)
+            .with_address("127.0.0.1:5005")
+            .with_timeout(1500)
+            .with_quiet(true)
+            .with_include_virtual_threads(true);
+        assert_eq!(opts.transport, JdwpTransport::Socket);
+        assert!(opts.server);
+        assert!(!opts.suspend);
+        assert_eq!(opts.address.as_deref(), Some("127.0.0.1:5005"));
+        assert_eq!(opts.timeout, Some(1500));
+        assert!(opts.quiet);
+        assert!(opts.include_virtual_threads);
+
+        // Trailing/empty segments, empty address/allow, single quotes, commas inside quotes, uppercase Y/N.
+        let parsed = JdwpOptions::parse(
+            ",transport=dt_socket,,server=Y,suspend=N,address=,allow=,\
+             launch='/bin/cmd,arg',mutf8=Y,",
+        )?;
+        assert!(parsed.server);
+        assert!(!parsed.suspend);
+        assert_eq!(parsed.address, None);
+        assert_eq!(parsed.allow, None);
+        assert_eq!(parsed.launch.as_deref(), Some("/bin/cmd,arg"));
+
+        let lib = JvmtiAgentSpec::parse_agentlib("simple")?;
+        assert_eq!(lib.kind(), &JvmtiAgentKind::Library("simple".to_string()));
+        assert_eq!(lib.options(), None);
+        let path_with_opts = JvmtiAgentSpec::parse_agentpath("/opt/liba.so=x=1")?;
+        assert_eq!(
+            path_with_opts.kind(),
+            &JvmtiAgentKind::Path(PathBuf::from("/opt/liba.so"))
+        );
+        assert_eq!(path_with_opts.options(), Some("x=1"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_jvmti_hook_registry_vm_integration_and_inactive_paths() -> Result<()> {
+        let vm = crate::test_utils::MockVm::new(ristretto_classfile::JAVA_21);
+        assert!(JvmtiHookRegistry::try_for_vm(&*vm).is_none());
+        let reg = JvmtiHookRegistry::for_vm(&*vm)?;
+        assert!(JvmtiHookRegistry::try_for_vm(&*vm).is_some());
+        assert!(format!("{reg:?}").contains("JvmtiHookRegistry"));
+
+        let def = JvmtiHookRegistry::default();
+        assert!(!def.is_active());
+        // Exercise all inactive fast-path early returns.
+        def.notify_thread_start(1, Value::Object(None));
+        def.notify_thread_end(1, Value::Object(None));
+        def.notify_virtual_thread_start(1, Value::Object(None));
+        def.notify_virtual_thread_end(1, Value::Object(None));
+        def.notify_virtual_thread_mount(1, Value::Object(None), false);
+        def.notify_virtual_thread_unmount(1, Value::Object(None), false);
+        def.notify_virtual_thread_disable_suspend(1, true);
+        def.notify_virtual_thread_hide_frames(1, true);
+
+        // Active flag set without a notifier installed must safely no-op.
+        def.set_active(true);
+        def.notify_thread_start(1, Value::Object(None));
+        def.notify_thread_end(1, Value::Object(None));
+        def.notify_virtual_thread_start(1, Value::Object(None));
+        def.notify_virtual_thread_end(1, Value::Object(None));
+        def.notify_virtual_thread_mount(1, Value::Object(None), false);
+        def.notify_virtual_thread_unmount(1, Value::Object(None), false);
+        def.notify_virtual_thread_disable_suspend(1, true);
+        def.notify_virtual_thread_hide_frames(1, true);
+
+        // Quoted comma inside JDWP options preserves the quoted segment intact.
+        assert_eq!(
+            split_jdwp_options("transport=dt_socket,address=\"127.0.0.1,8000\",suspend=n"),
+            vec![
+                "transport=dt_socket",
+                "address=\"127.0.0.1,8000\"",
+                "suspend=n"
+            ]
+        );
+        Ok(())
+    }
 }

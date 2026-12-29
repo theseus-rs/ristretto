@@ -578,20 +578,467 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_dom_code_mapping() {
-        assert_eq!(dom_code_to_vk("KeyA"), (vk::A, vk::LOCATION_STANDARD));
-        assert_eq!(dom_code_to_vk("Digit7"), (vk::KEY_7, vk::LOCATION_STANDARD));
-        assert_eq!(dom_code_to_vk("ShiftLeft"), (vk::SHIFT, vk::LOCATION_LEFT));
-        assert_eq!(
-            dom_code_to_vk("NumpadEnter"),
-            (vk::ENTER, vk::LOCATION_NUMPAD)
-        );
+    fn test_char_to_vk_all_ascii_and_fallback() {
+        let cases = [
+            ('\n', vk::ENTER),
+            ('\r', vk::ENTER),
+            ('\t', vk::TAB),
+            ('\x08', vk::BACK_SPACE),
+            ('\x1B', vk::ESCAPE),
+            ('\x7F', vk::DELETE),
+            (' ', vk::SPACE),
+            (',', vk::COMMA),
+            ('<', vk::COMMA),
+            ('-', vk::MINUS),
+            ('_', vk::MINUS),
+            ('.', vk::PERIOD),
+            ('>', vk::PERIOD),
+            ('/', vk::SLASH),
+            ('?', vk::SLASH),
+            (';', vk::SEMICOLON),
+            (':', vk::SEMICOLON),
+            ('=', vk::EQUALS),
+            ('+', vk::EQUALS),
+            ('[', vk::OPEN_BRACKET),
+            ('{', vk::OPEN_BRACKET),
+            ('\\', vk::BACK_SLASH),
+            ('|', vk::BACK_SLASH),
+            (']', vk::CLOSE_BRACKET),
+            ('}', vk::CLOSE_BRACKET),
+            ('`', vk::BACK_QUOTE),
+            ('~', vk::BACK_QUOTE),
+            ('\'', vk::QUOTE),
+            ('"', vk::QUOTE),
+            ('!', vk::KEY_1),
+            ('@', vk::KEY_2),
+            ('#', vk::KEY_3),
+            ('$', vk::KEY_4),
+            ('%', vk::KEY_5),
+            ('^', vk::KEY_6),
+            ('&', vk::KEY_7),
+            ('*', vk::KEY_8),
+            ('(', vk::KEY_9),
+            (')', vk::KEY_0),
+            ('\0', vk::UNDEFINED),
+            ('é', vk::UNDEFINED),
+        ];
+        for (ch, expected) in cases {
+            assert_eq!(char_to_vk(ch), expected, "char={ch:?}");
+        }
+        for offset in 0..26 {
+            let lower = char::from(b'a' + u8::try_from(offset).unwrap_or(0));
+            let upper = char::from(b'A' + u8::try_from(offset).unwrap_or(0));
+            assert_eq!(char_to_vk(lower), vk::A + offset);
+            assert_eq!(char_to_vk(upper), vk::A + offset);
+        }
+        for offset in 0..10 {
+            let digit = char::from(b'0' + u8::try_from(offset).unwrap_or(0));
+            assert_eq!(char_to_vk(digit), vk::KEY_0 + offset);
+        }
     }
 
     #[test]
-    fn test_x11_roundtrip() {
-        let kc = vk_to_x11_keycode(vk::A);
-        assert_eq!(x11_keycode_to_keysym(kc, false), u64::from(b'a'));
-        assert_eq!(x11_keycode_to_keysym(kc, true), u64::from(b'A'));
+    fn test_dom_code_mapping_exhaustive() {
+        let cases = [
+            ("Backspace", (vk::BACK_SPACE, vk::LOCATION_STANDARD)),
+            ("Tab", (vk::TAB, vk::LOCATION_STANDARD)),
+            ("Enter", (vk::ENTER, vk::LOCATION_STANDARD)),
+            ("NumpadEnter", (vk::ENTER, vk::LOCATION_NUMPAD)),
+            ("ShiftLeft", (vk::SHIFT, vk::LOCATION_LEFT)),
+            ("ShiftRight", (vk::SHIFT, vk::LOCATION_RIGHT)),
+            ("ControlLeft", (vk::CONTROL, vk::LOCATION_LEFT)),
+            ("ControlRight", (vk::CONTROL, vk::LOCATION_RIGHT)),
+            ("AltLeft", (vk::ALT, vk::LOCATION_LEFT)),
+            ("AltRight", (vk::ALT, vk::LOCATION_RIGHT)),
+            ("MetaLeft", (vk::META, vk::LOCATION_LEFT)),
+            ("OSLeft", (vk::META, vk::LOCATION_LEFT)),
+            ("MetaRight", (vk::META, vk::LOCATION_RIGHT)),
+            ("OSRight", (vk::META, vk::LOCATION_RIGHT)),
+            ("Pause", (vk::PAUSE, vk::LOCATION_STANDARD)),
+            ("CapsLock", (vk::CAPS_LOCK, vk::LOCATION_STANDARD)),
+            ("Escape", (vk::ESCAPE, vk::LOCATION_STANDARD)),
+            ("Space", (vk::SPACE, vk::LOCATION_STANDARD)),
+            ("PageUp", (vk::PAGE_UP, vk::LOCATION_STANDARD)),
+            ("PageDown", (vk::PAGE_DOWN, vk::LOCATION_STANDARD)),
+            ("End", (vk::END, vk::LOCATION_STANDARD)),
+            ("Home", (vk::HOME, vk::LOCATION_STANDARD)),
+            ("ArrowLeft", (vk::LEFT, vk::LOCATION_STANDARD)),
+            ("ArrowUp", (vk::UP, vk::LOCATION_STANDARD)),
+            ("ArrowRight", (vk::RIGHT, vk::LOCATION_STANDARD)),
+            ("ArrowDown", (vk::DOWN, vk::LOCATION_STANDARD)),
+            ("Insert", (vk::INSERT, vk::LOCATION_STANDARD)),
+            ("Delete", (vk::DELETE, vk::LOCATION_STANDARD)),
+            ("PrintScreen", (vk::PRINTSCREEN, vk::LOCATION_STANDARD)),
+            ("ContextMenu", (vk::CONTEXT_MENU, vk::LOCATION_STANDARD)),
+            ("NumLock", (vk::NUM_LOCK, vk::LOCATION_NUMPAD)),
+            ("ScrollLock", (vk::SCROLL_LOCK, vk::LOCATION_STANDARD)),
+            ("Comma", (vk::COMMA, vk::LOCATION_STANDARD)),
+            ("Minus", (vk::MINUS, vk::LOCATION_STANDARD)),
+            ("Period", (vk::PERIOD, vk::LOCATION_STANDARD)),
+            ("Slash", (vk::SLASH, vk::LOCATION_STANDARD)),
+            ("Semicolon", (vk::SEMICOLON, vk::LOCATION_STANDARD)),
+            ("Equal", (vk::EQUALS, vk::LOCATION_STANDARD)),
+            ("BracketLeft", (vk::OPEN_BRACKET, vk::LOCATION_STANDARD)),
+            ("Backslash", (vk::BACK_SLASH, vk::LOCATION_STANDARD)),
+            ("BracketRight", (vk::CLOSE_BRACKET, vk::LOCATION_STANDARD)),
+            ("Backquote", (vk::BACK_QUOTE, vk::LOCATION_STANDARD)),
+            ("Quote", (vk::QUOTE, vk::LOCATION_STANDARD)),
+            ("Numpad0", (vk::NUMPAD0, vk::LOCATION_NUMPAD)),
+            ("Numpad1", (vk::NUMPAD1, vk::LOCATION_NUMPAD)),
+            ("Numpad2", (vk::NUMPAD2, vk::LOCATION_NUMPAD)),
+            ("Numpad3", (vk::NUMPAD3, vk::LOCATION_NUMPAD)),
+            ("Numpad4", (vk::NUMPAD4, vk::LOCATION_NUMPAD)),
+            ("Numpad5", (vk::NUMPAD5, vk::LOCATION_NUMPAD)),
+            ("Numpad6", (vk::NUMPAD6, vk::LOCATION_NUMPAD)),
+            ("Numpad7", (vk::NUMPAD7, vk::LOCATION_NUMPAD)),
+            ("Numpad8", (vk::NUMPAD8, vk::LOCATION_NUMPAD)),
+            ("Numpad9", (vk::NUMPAD9, vk::LOCATION_NUMPAD)),
+            ("NumpadMultiply", (vk::MULTIPLY, vk::LOCATION_NUMPAD)),
+            ("NumpadAdd", (vk::ADD, vk::LOCATION_NUMPAD)),
+            ("NumpadSubtract", (vk::SUBTRACT, vk::LOCATION_NUMPAD)),
+            ("NumpadDecimal", (vk::DECIMAL, vk::LOCATION_NUMPAD)),
+            ("NumpadDivide", (vk::DIVIDE, vk::LOCATION_NUMPAD)),
+            ("F1", (vk::F1, vk::LOCATION_STANDARD)),
+            ("F2", (vk::F2, vk::LOCATION_STANDARD)),
+            ("F3", (vk::F3, vk::LOCATION_STANDARD)),
+            ("F4", (vk::F4, vk::LOCATION_STANDARD)),
+            ("F5", (vk::F5, vk::LOCATION_STANDARD)),
+            ("F6", (vk::F6, vk::LOCATION_STANDARD)),
+            ("F7", (vk::F7, vk::LOCATION_STANDARD)),
+            ("F8", (vk::F8, vk::LOCATION_STANDARD)),
+            ("F9", (vk::F9, vk::LOCATION_STANDARD)),
+            ("F10", (vk::F10, vk::LOCATION_STANDARD)),
+            ("F11", (vk::F11, vk::LOCATION_STANDARD)),
+            ("F12", (vk::F12, vk::LOCATION_STANDARD)),
+            ("KeyA", (vk::A, vk::LOCATION_STANDARD)),
+            ("KeyZ", (vk::Z, vk::LOCATION_STANDARD)),
+            ("Digit0", (vk::KEY_0, vk::LOCATION_STANDARD)),
+            ("Digit7", (vk::KEY_7, vk::LOCATION_STANDARD)),
+            ("Key", (vk::UNDEFINED, vk::LOCATION_UNKNOWN)),
+            ("KeyAB", (vk::UNDEFINED, vk::LOCATION_UNKNOWN)),
+            ("Keya", (vk::UNDEFINED, vk::LOCATION_UNKNOWN)),
+            ("Digit", (vk::UNDEFINED, vk::LOCATION_UNKNOWN)),
+            ("Digit12", (vk::UNDEFINED, vk::LOCATION_UNKNOWN)),
+            ("DigitA", (vk::UNDEFINED, vk::LOCATION_UNKNOWN)),
+            ("Unrecognized", (vk::UNDEFINED, vk::LOCATION_UNKNOWN)),
+        ];
+        for (code, expected) in cases {
+            assert_eq!(dom_code_to_vk(code), expected, "code={code}");
+        }
+    }
+
+    #[test]
+    fn test_vk_to_x11_keysym_exhaustive() {
+        let cases = [
+            (vk::BACK_SPACE, 0xFF08u64),
+            (vk::TAB, 0xFF09),
+            (vk::ENTER, 0xFF0D),
+            (vk::PAUSE, 0xFF13),
+            (vk::SCROLL_LOCK, 0xFF14),
+            (vk::ESCAPE, 0xFF1B),
+            (vk::DELETE, 0xFFFF),
+            (vk::HOME, 0xFF50),
+            (vk::LEFT, 0xFF51),
+            (vk::UP, 0xFF52),
+            (vk::RIGHT, 0xFF53),
+            (vk::DOWN, 0xFF54),
+            (vk::PAGE_UP, 0xFF55),
+            (vk::PAGE_DOWN, 0xFF56),
+            (vk::END, 0xFF57),
+            (vk::PRINTSCREEN, 0xFF61),
+            (vk::INSERT, 0xFF63),
+            (vk::CONTEXT_MENU, 0xFF67),
+            (vk::NUM_LOCK, 0xFF7F),
+            (vk::SHIFT, 0xFFE1),
+            (vk::CONTROL, 0xFFE3),
+            (vk::CAPS_LOCK, 0xFFE5),
+            (vk::META, 0xFFE7),
+            (vk::ALT, 0xFFE9),
+            (vk::ALT_GRAPH, 0xFE03),
+            (vk::SPACE, 0x0020),
+            (vk::F1, 0xFFBE),
+            (vk::F12, 0xFFC9),
+            (vk::KEY_0, 0x0030),
+            (vk::KEY_9, 0x0039),
+            (vk::NUMPAD0, 0xFFB0),
+            (vk::NUMPAD9, 0xFFB9),
+            (vk::MULTIPLY, 0xFFAA),
+            (vk::ADD, 0xFFAB),
+            (vk::SUBTRACT, 0xFFAD),
+            (vk::DECIMAL, 0xFFAE),
+            (vk::DIVIDE, 0xFFAF),
+            (vk::COMMA, 0x002C),
+            (vk::MINUS, 0x002D),
+            (vk::PERIOD, 0x002E),
+            (vk::SLASH, 0x002F),
+            (vk::SEMICOLON, 0x003B),
+            (vk::EQUALS, 0x003D),
+            (vk::OPEN_BRACKET, 0x005B),
+            (vk::BACK_SLASH, 0x005C),
+            (vk::CLOSE_BRACKET, 0x005D),
+            (vk::BACK_QUOTE, 0x0060),
+            (vk::QUOTE, 0x0027),
+            (vk::UNDEFINED, 0),
+        ];
+        for (code, expected) in cases {
+            assert_eq!(vk_to_x11_keysym(code, false), expected, "vk={code:#X}");
+        }
+        for offset in 0..26 {
+            assert_eq!(
+                vk_to_x11_keysym(vk::A + offset, false),
+                u64::from(b'a') + u64::try_from(offset).unwrap_or(0)
+            );
+            assert_eq!(
+                vk_to_x11_keysym(vk::A + offset, true),
+                u64::from(b'A') + u64::try_from(offset).unwrap_or(0)
+            );
+        }
+    }
+
+    #[test]
+    fn test_x11_keycode_roundtrip_exhaustive() {
+        let all_vks = [
+            vk::ESCAPE,
+            vk::KEY_1,
+            vk::KEY_2,
+            vk::KEY_3,
+            vk::KEY_4,
+            vk::KEY_5,
+            vk::KEY_6,
+            vk::KEY_7,
+            vk::KEY_8,
+            vk::KEY_9,
+            vk::KEY_0,
+            vk::MINUS,
+            vk::EQUALS,
+            vk::BACK_SPACE,
+            vk::TAB,
+            vk::Q,
+            vk::W,
+            vk::E,
+            vk::R,
+            vk::T,
+            vk::Y,
+            vk::U,
+            vk::I,
+            vk::O,
+            vk::P,
+            vk::OPEN_BRACKET,
+            vk::CLOSE_BRACKET,
+            vk::ENTER,
+            vk::CONTROL,
+            vk::A,
+            vk::S,
+            vk::D,
+            vk::F,
+            vk::G,
+            vk::H,
+            vk::J,
+            vk::K,
+            vk::L,
+            vk::SEMICOLON,
+            vk::QUOTE,
+            vk::BACK_QUOTE,
+            vk::SHIFT,
+            vk::BACK_SLASH,
+            vk::Z,
+            vk::X,
+            vk::C,
+            vk::V,
+            vk::B,
+            vk::N,
+            vk::M,
+            vk::COMMA,
+            vk::PERIOD,
+            vk::SLASH,
+            vk::ALT,
+            vk::SPACE,
+            vk::CAPS_LOCK,
+            vk::F1,
+            vk::F2,
+            vk::F3,
+            vk::F4,
+            vk::F5,
+            vk::F6,
+            vk::F7,
+            vk::F8,
+            vk::F9,
+            vk::F10,
+            vk::NUM_LOCK,
+            vk::SCROLL_LOCK,
+            vk::F11,
+            vk::F12,
+            vk::HOME,
+            vk::UP,
+            vk::PAGE_UP,
+            vk::LEFT,
+            vk::RIGHT,
+            vk::END,
+            vk::DOWN,
+            vk::PAGE_DOWN,
+            vk::INSERT,
+            vk::DELETE,
+            vk::META,
+            vk::CONTEXT_MENU,
+        ];
+        for code in all_vks {
+            let kc = vk_to_x11_keycode(code);
+            assert_ne!(kc, 0, "expected non-zero keycode for vk={code:#X}");
+            assert_eq!(
+                x11_keycode_to_keysym(kc, false),
+                vk_to_x11_keysym(code, false)
+            );
+            assert_eq!(
+                x11_keycode_to_keysym(kc, true),
+                vk_to_x11_keysym(code, true)
+            );
+        }
+        assert_eq!(vk_to_x11_keycode(vk::UNDEFINED), 0);
+        assert_eq!(x11_keycode_to_keysym(0, false), 0);
+        assert_eq!(x11_keycode_to_keysym(255, true), 0);
+    }
+
+    #[cfg(all(feature = "native", not(target_family = "wasm")))]
+    #[test]
+    fn test_winit_keycode_to_vk_numpad_and_navigation() {
+        use winit::keyboard::KeyCode;
+
+        let cases = [
+            (KeyCode::NumpadEnter, (vk::ENTER, vk::LOCATION_NUMPAD)),
+            (KeyCode::NumLock, (vk::NUM_LOCK, vk::LOCATION_NUMPAD)),
+            (KeyCode::Numpad0, (vk::NUMPAD0, vk::LOCATION_NUMPAD)),
+            (KeyCode::Numpad1, (vk::NUMPAD1, vk::LOCATION_NUMPAD)),
+            (KeyCode::Numpad2, (vk::NUMPAD2, vk::LOCATION_NUMPAD)),
+            (KeyCode::Numpad3, (vk::NUMPAD3, vk::LOCATION_NUMPAD)),
+            (KeyCode::Numpad4, (vk::NUMPAD4, vk::LOCATION_NUMPAD)),
+            (KeyCode::Numpad5, (vk::NUMPAD5, vk::LOCATION_NUMPAD)),
+            (KeyCode::Numpad6, (vk::NUMPAD6, vk::LOCATION_NUMPAD)),
+            (KeyCode::Numpad7, (vk::NUMPAD7, vk::LOCATION_NUMPAD)),
+            (KeyCode::Numpad8, (vk::NUMPAD8, vk::LOCATION_NUMPAD)),
+            (KeyCode::Numpad9, (vk::NUMPAD9, vk::LOCATION_NUMPAD)),
+            (KeyCode::NumpadMultiply, (vk::MULTIPLY, vk::LOCATION_NUMPAD)),
+            (KeyCode::NumpadAdd, (vk::ADD, vk::LOCATION_NUMPAD)),
+            (KeyCode::NumpadSubtract, (vk::SUBTRACT, vk::LOCATION_NUMPAD)),
+            (KeyCode::NumpadDecimal, (vk::DECIMAL, vk::LOCATION_NUMPAD)),
+            (KeyCode::NumpadDivide, (vk::DIVIDE, vk::LOCATION_NUMPAD)),
+            (KeyCode::Backspace, (vk::BACK_SPACE, vk::LOCATION_STANDARD)),
+            (KeyCode::Tab, (vk::TAB, vk::LOCATION_STANDARD)),
+            (KeyCode::Enter, (vk::ENTER, vk::LOCATION_STANDARD)),
+            (KeyCode::ShiftLeft, (vk::SHIFT, vk::LOCATION_LEFT)),
+            (KeyCode::ShiftRight, (vk::SHIFT, vk::LOCATION_RIGHT)),
+            (KeyCode::ControlLeft, (vk::CONTROL, vk::LOCATION_LEFT)),
+            (KeyCode::ControlRight, (vk::CONTROL, vk::LOCATION_RIGHT)),
+            (KeyCode::AltLeft, (vk::ALT, vk::LOCATION_LEFT)),
+            (KeyCode::AltRight, (vk::ALT, vk::LOCATION_RIGHT)),
+            (KeyCode::SuperLeft, (vk::META, vk::LOCATION_LEFT)),
+            (KeyCode::SuperRight, (vk::META, vk::LOCATION_RIGHT)),
+            (KeyCode::Pause, (vk::PAUSE, vk::LOCATION_STANDARD)),
+            (KeyCode::CapsLock, (vk::CAPS_LOCK, vk::LOCATION_STANDARD)),
+            (KeyCode::Escape, (vk::ESCAPE, vk::LOCATION_STANDARD)),
+            (KeyCode::Space, (vk::SPACE, vk::LOCATION_STANDARD)),
+            (KeyCode::PageUp, (vk::PAGE_UP, vk::LOCATION_STANDARD)),
+            (KeyCode::PageDown, (vk::PAGE_DOWN, vk::LOCATION_STANDARD)),
+            (KeyCode::End, (vk::END, vk::LOCATION_STANDARD)),
+            (KeyCode::Home, (vk::HOME, vk::LOCATION_STANDARD)),
+            (KeyCode::ArrowLeft, (vk::LEFT, vk::LOCATION_STANDARD)),
+            (KeyCode::ArrowUp, (vk::UP, vk::LOCATION_STANDARD)),
+            (KeyCode::ArrowRight, (vk::RIGHT, vk::LOCATION_STANDARD)),
+            (KeyCode::ArrowDown, (vk::DOWN, vk::LOCATION_STANDARD)),
+            (KeyCode::Insert, (vk::INSERT, vk::LOCATION_STANDARD)),
+            (KeyCode::Delete, (vk::DELETE, vk::LOCATION_STANDARD)),
+            (
+                KeyCode::PrintScreen,
+                (vk::PRINTSCREEN, vk::LOCATION_STANDARD),
+            ),
+            (
+                KeyCode::ContextMenu,
+                (vk::CONTEXT_MENU, vk::LOCATION_STANDARD),
+            ),
+            (
+                KeyCode::ScrollLock,
+                (vk::SCROLL_LOCK, vk::LOCATION_STANDARD),
+            ),
+            (KeyCode::Comma, (vk::COMMA, vk::LOCATION_STANDARD)),
+            (KeyCode::Minus, (vk::MINUS, vk::LOCATION_STANDARD)),
+            (KeyCode::Period, (vk::PERIOD, vk::LOCATION_STANDARD)),
+            (KeyCode::Slash, (vk::SLASH, vk::LOCATION_STANDARD)),
+            (KeyCode::Semicolon, (vk::SEMICOLON, vk::LOCATION_STANDARD)),
+            (KeyCode::Equal, (vk::EQUALS, vk::LOCATION_STANDARD)),
+            (
+                KeyCode::BracketLeft,
+                (vk::OPEN_BRACKET, vk::LOCATION_STANDARD),
+            ),
+            (KeyCode::Backslash, (vk::BACK_SLASH, vk::LOCATION_STANDARD)),
+            (
+                KeyCode::BracketRight,
+                (vk::CLOSE_BRACKET, vk::LOCATION_STANDARD),
+            ),
+            (KeyCode::Backquote, (vk::BACK_QUOTE, vk::LOCATION_STANDARD)),
+            (KeyCode::Quote, (vk::QUOTE, vk::LOCATION_STANDARD)),
+        ];
+        for (code, expected) in cases {
+            assert_eq!(winit_keycode_to_vk(code), expected, "code={code:?}");
+        }
+    }
+
+    #[cfg(all(feature = "native", not(target_family = "wasm")))]
+    #[test]
+    fn test_winit_keycode_to_vk_alphanumeric_and_function() {
+        use winit::keyboard::KeyCode;
+
+        let cases = [
+            (KeyCode::Digit0, (vk::KEY_0, vk::LOCATION_STANDARD)),
+            (KeyCode::Digit1, (vk::KEY_1, vk::LOCATION_STANDARD)),
+            (KeyCode::Digit2, (vk::KEY_2, vk::LOCATION_STANDARD)),
+            (KeyCode::Digit3, (vk::KEY_3, vk::LOCATION_STANDARD)),
+            (KeyCode::Digit4, (vk::KEY_4, vk::LOCATION_STANDARD)),
+            (KeyCode::Digit5, (vk::KEY_5, vk::LOCATION_STANDARD)),
+            (KeyCode::Digit6, (vk::KEY_6, vk::LOCATION_STANDARD)),
+            (KeyCode::Digit7, (vk::KEY_7, vk::LOCATION_STANDARD)),
+            (KeyCode::Digit8, (vk::KEY_8, vk::LOCATION_STANDARD)),
+            (KeyCode::Digit9, (vk::KEY_9, vk::LOCATION_STANDARD)),
+            (KeyCode::KeyA, (vk::A, vk::LOCATION_STANDARD)),
+            (KeyCode::KeyB, (vk::B, vk::LOCATION_STANDARD)),
+            (KeyCode::KeyC, (vk::C, vk::LOCATION_STANDARD)),
+            (KeyCode::KeyD, (vk::D, vk::LOCATION_STANDARD)),
+            (KeyCode::KeyE, (vk::E, vk::LOCATION_STANDARD)),
+            (KeyCode::KeyF, (vk::F, vk::LOCATION_STANDARD)),
+            (KeyCode::KeyG, (vk::G, vk::LOCATION_STANDARD)),
+            (KeyCode::KeyH, (vk::H, vk::LOCATION_STANDARD)),
+            (KeyCode::KeyI, (vk::I, vk::LOCATION_STANDARD)),
+            (KeyCode::KeyJ, (vk::J, vk::LOCATION_STANDARD)),
+            (KeyCode::KeyK, (vk::K, vk::LOCATION_STANDARD)),
+            (KeyCode::KeyL, (vk::L, vk::LOCATION_STANDARD)),
+            (KeyCode::KeyM, (vk::M, vk::LOCATION_STANDARD)),
+            (KeyCode::KeyN, (vk::N, vk::LOCATION_STANDARD)),
+            (KeyCode::KeyO, (vk::O, vk::LOCATION_STANDARD)),
+            (KeyCode::KeyP, (vk::P, vk::LOCATION_STANDARD)),
+            (KeyCode::KeyQ, (vk::Q, vk::LOCATION_STANDARD)),
+            (KeyCode::KeyR, (vk::R, vk::LOCATION_STANDARD)),
+            (KeyCode::KeyS, (vk::S, vk::LOCATION_STANDARD)),
+            (KeyCode::KeyT, (vk::T, vk::LOCATION_STANDARD)),
+            (KeyCode::KeyU, (vk::U, vk::LOCATION_STANDARD)),
+            (KeyCode::KeyV, (vk::V, vk::LOCATION_STANDARD)),
+            (KeyCode::KeyW, (vk::W, vk::LOCATION_STANDARD)),
+            (KeyCode::KeyX, (vk::X, vk::LOCATION_STANDARD)),
+            (KeyCode::KeyY, (vk::Y, vk::LOCATION_STANDARD)),
+            (KeyCode::KeyZ, (vk::Z, vk::LOCATION_STANDARD)),
+            (KeyCode::F1, (vk::F1, vk::LOCATION_STANDARD)),
+            (KeyCode::F2, (vk::F2, vk::LOCATION_STANDARD)),
+            (KeyCode::F3, (vk::F3, vk::LOCATION_STANDARD)),
+            (KeyCode::F4, (vk::F4, vk::LOCATION_STANDARD)),
+            (KeyCode::F5, (vk::F5, vk::LOCATION_STANDARD)),
+            (KeyCode::F6, (vk::F6, vk::LOCATION_STANDARD)),
+            (KeyCode::F7, (vk::F7, vk::LOCATION_STANDARD)),
+            (KeyCode::F8, (vk::F8, vk::LOCATION_STANDARD)),
+            (KeyCode::F9, (vk::F9, vk::LOCATION_STANDARD)),
+            (KeyCode::F10, (vk::F10, vk::LOCATION_STANDARD)),
+            (KeyCode::F11, (vk::F11, vk::LOCATION_STANDARD)),
+            (KeyCode::F12, (vk::F12, vk::LOCATION_STANDARD)),
+            (KeyCode::F13, (vk::UNDEFINED, vk::LOCATION_UNKNOWN)),
+        ];
+        for (code, expected) in cases {
+            assert_eq!(winit_keycode_to_vk(code), expected, "code={code:?}");
+        }
     }
 }

@@ -353,4 +353,21 @@ mod tests {
         handle.close();
         assert!(handle.lifecycle.is_closed());
     }
+
+    #[tokio::test]
+    async fn test_socket_lifecycle_cancelled_and_with_socket_type() {
+        let handle = SocketHandle::new(crate::test_utils::raw_socket_type());
+        let lifecycle = handle.lifecycle.clone();
+        let waiter = tokio::spawn(async move {
+            lifecycle.cancelled().await;
+        });
+        tokio::task::yield_now().await;
+        let replaced = handle.with_socket_type(crate::test_utils::raw_socket_type());
+        replaced.close();
+        // Closing an already-closed lifecycle is an idempotent no-op.
+        replaced.close();
+        waiter.await.expect("cancelled waiter");
+        // Already-closed fast return path.
+        replaced.lifecycle.cancelled().await;
+    }
 }

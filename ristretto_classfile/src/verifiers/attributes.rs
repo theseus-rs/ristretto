@@ -604,12 +604,62 @@ fn verify_method_parameters(
 #[cfg(test)]
 mod code_info_tests {
     use super::*;
+    use crate::attributes::{AnnotationElement, Instruction};
 
     #[test]
     fn test_verify_with_code_info_strict_and_runtime() -> Result<()> {
-        let class_file = ClassFile::default();
+        let mut class_file = ClassFile {
+            version: JAVA_7,
+            ..ClassFile::default()
+        };
         verify_with_code_info(&class_file, &[], AttributeContext::Class, None)?;
         verify_with_code_info_runtime(&class_file, &[], AttributeContext::Class, None)?;
+
+        // Code attribute verified with code_info = None
+        let code_name = class_file.constant_pool.add_utf8("Code")?;
+        let m_name = class_file.constant_pool.add_utf8("m")?;
+        let m_desc = class_file.constant_pool.add_utf8("()V")?;
+        let method = Method {
+            access_flags: crate::MethodAccessFlags::PUBLIC | crate::MethodAccessFlags::STATIC,
+            name_index: m_name,
+            descriptor_index: m_desc,
+            attributes: vec![],
+        };
+        let code_attr = Attribute::Code {
+            name_index: code_name,
+            max_stack: 0,
+            max_locals: 0,
+            code: vec![Instruction::Return],
+            exception_table: vec![],
+            attributes: vec![],
+        };
+        verify(&class_file, &[code_attr], AttributeContext::Method(&method))?;
+
+        // AnnotationDefault skipped in Runtime mode even with invalid element index
+        let ad_name = class_file.constant_pool.add_utf8("AnnotationDefault")?;
+        let ad_attr = Attribute::AnnotationDefault {
+            name_index: ad_name,
+            element: AnnotationElement::Int {
+                const_value_index: 999,
+            },
+        };
+        verify_runtime(&class_file, &[ad_attr], AttributeContext::Method(&method))?;
+
+        // Java 7+ anonymous inner class with non-zero outer class index
+        let ic_name = class_file.constant_pool.add_utf8("InnerClasses")?;
+        let inner = class_file.constant_pool.add_class("Outer$1")?;
+        let outer = class_file.constant_pool.add_class("Outer")?;
+        let ic_attr = Attribute::InnerClasses {
+            name_index: ic_name,
+            classes: vec![InnerClass {
+                class_info_index: inner,
+                outer_class_info_index: outer,
+                name_index: 0,
+                access_flags: NestedClassAccessFlags::PUBLIC,
+            }],
+        };
+        assert!(verify(&class_file, &[ic_attr], AttributeContext::Class).is_err());
+
         Ok(())
     }
 }
