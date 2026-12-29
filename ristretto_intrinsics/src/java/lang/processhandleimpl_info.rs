@@ -220,4 +220,17 @@ mod tests {
         assert_eq!(None, result);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_info_0_nonexistent_pid_with_info_object() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let class = thread.class("java.lang.ProcessHandleImpl$Info").await?;
+        let info_object = Object::new(class)?;
+        let vm = thread.vm()?;
+        let info_value =
+            Value::try_new_object(vm.garbage_collector(), Reference::Object(info_object))?;
+        let params = Parameters::new(vec![info_value, Value::Long(i64::from(i32::MAX))]);
+        assert_eq!(info_0(thread, params).await?, None);
+        Ok(())
+    }
 }

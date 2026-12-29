@@ -81,10 +81,42 @@ mod tests {
     async fn test_unload_0() -> Result<()> {
         let (_vm, thread) = crate::test::thread().await?;
         let result = unload_0(
-            thread,
+            Arc::clone(&thread),
             Parameters::new(vec![Value::Object(None), Value::Long(0)]),
         )?;
         assert_eq!(result, None);
+        let result_nonzero = unload_0(
+            thread,
+            Parameters::new(vec![Value::Object(None), Value::Long(999_999)]),
+        )?;
+        assert_eq!(result_nonzero, None);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_load_0_valid_system_library_and_unload() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let class = thread
+            .class("jdk.internal.loader.RawNativeLibraries$RawNativeLibraryImpl")
+            .await?;
+        let raw_lib = Value::new_object(
+            vm.garbage_collector(),
+            Reference::Object(ristretto_classloader::Object::new(class)?),
+        );
+        let lib_name = "libc.so.6".to_object(&thread).await?;
+        let loaded = load_0(
+            Arc::clone(&thread),
+            Parameters::new(vec![raw_lib.clone(), lib_name]),
+        )?;
+        if loaded == Some(Value::from(true)) {
+            let handle = raw_lib.as_object_ref()?.value("handle")?.as_i64()?;
+            assert_ne!(handle, 0);
+            unload_0(
+                thread,
+                Parameters::new(vec![Value::Object(None), Value::Long(handle)]),
+            )?;
+        }
         Ok(())
     }
 }

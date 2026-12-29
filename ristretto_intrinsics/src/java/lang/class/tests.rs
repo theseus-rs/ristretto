@@ -1647,3 +1647,137 @@ async fn test_get_nest_members_0_invalid_entries_java11_and_java25() -> Result<(
     ));
     Ok(())
 }
+
+#[tokio::test]
+async fn test_get_class_fallbacks_and_resolve_referenced_class() -> Result<()> {
+    let (vm, thread) = crate::test::java25_thread().await?;
+    let gc = vm.garbage_collector();
+
+    // Non-Class object passed to get_class & get_class_no_init returns its own runtime class
+    let s = "hello".to_object(&thread).await?;
+    assert_eq!(get_class(&*thread, &s).await?.name(), "java/lang/String");
+    assert_eq!(
+        get_class_no_init(&*thread, &s).await?.name(),
+        "java/lang/String"
+    );
+
+    // Unregistered synthetic java/lang/Class mirror falls back to name lookup
+    let cls_cls = thread.class("java/lang/Class").await?;
+    let mut raw_mirror = ristretto_classloader::Object::new(cls_cls)?;
+    raw_mirror.set_value("name", "java.lang.Integer".to_object(&thread).await?)?;
+    let mirror_val = Value::from_object(gc, raw_mirror);
+    assert_eq!(
+        get_class(&*thread, &mirror_val).await?.name(),
+        "java/lang/Integer"
+    );
+    assert_eq!(
+        get_class_no_init(&*thread, &mirror_val).await?.name(),
+        "java/lang/Integer"
+    );
+
+    // resolve_referenced_class missing -> NoClassDefFoundError
+    let str_cls = thread.class("java/lang/String").await?;
+    let missing = JavaStr::cow_from_str("com/missing/NoSuchRef");
+    assert!(matches!(
+        resolve_referenced_class(&thread, &str_cls, &missing).await,
+        Err(JavaError(NoClassDefFoundError(_)))
+    ));
+    Ok(())
+}
+
+fn build_throwing_loader_class(
+    boot: &Arc<ristretto_classloader::ClassLoader>,
+    cl_base: &Arc<Class>,
+    loader_name: &str,
+    exc_cls_name: &str,
+) -> Result<Arc<Class>> {
+    let mut cp = ConstantPool::default();
+    let this_c = cp.add_class(loader_name)?;
+    let sup_c = cp.add_class("java/lang/ClassLoader")?;
+    let exc_c = cp.add_class(exc_cls_name)?;
+    let exc_init = cp.add_method_ref(exc_c, CONSTRUCTOR_NAME, "()V")?;
+    let code_name = cp.add_utf8("Code")?;
+    let load_name = cp.add_utf8("loadClass")?;
+    let load_desc = cp.add_utf8("(Ljava/lang/String;)Ljava/lang/Class;")?;
+    let l_cls = Class::from(
+        Some(Arc::downgrade(boot)),
+        ClassFile {
+            version: JAVA_17,
+            constant_pool: cp,
+            access_flags: ClassAccessFlags::PUBLIC,
+            this_class: this_c,
+            super_class: sup_c,
+            methods: vec![Method {
+                access_flags: MethodAccessFlags::PUBLIC,
+                name_index: load_name,
+                descriptor_index: load_desc,
+                attributes: vec![Attribute::Code {
+                    name_index: code_name,
+                    max_stack: 4,
+                    max_locals: 2,
+                    code: vec![
+                        Instruction::New(exc_c),
+                        Instruction::Dup,
+                        Instruction::Invokespecial(exc_init),
+                        Instruction::Athrow,
+                    ],
+                    exception_table: Vec::new(),
+                    attributes: Vec::new(),
+                }],
+            }],
+            ..Default::default()
+        },
+    )?;
+    l_cls.set_parent(Some(cl_base.clone()))?;
+    Ok(l_cls)
+}
+
+#[tokio::test]
+async fn test_resolve_referenced_class_custom_loader_throwables() -> Result<()> {
+    let (vm, thread) = crate::test::java25_thread().await?;
+    let gc = vm.garbage_collector();
+    let missing = JavaStr::cow_from_str("com/missing/NoSuchRef");
+    let boot = vm.class_loader().read().await.clone();
+    let cl_base = thread.class("java/lang/ClassLoader").await?;
+    for (loader_name, exc_cls_name, expect_ncdfe) in [
+        (
+            "com/test/CnfeLoader",
+            "java/lang/ClassNotFoundException",
+            true,
+        ),
+        ("com/test/ReLoader", "java/lang/RuntimeException", false),
+    ] {
+        let l_cls = build_throwing_loader_class(&boot, &cl_base, loader_name, exc_cls_name)?;
+        let l_obj = Value::from_object(gc, ristretto_classloader::Object::new(l_cls)?);
+        let custom_cl = ristretto_classloader::ClassLoader::new(
+            loader_name,
+            ristretto_classloader::ClassPath::from(&[] as &[&str]),
+        );
+        custom_cl.set_object(Some(l_obj)).await;
+        let mut ccp = ConstantPool::default();
+        let c_this = ccp.add_class("com/test/CallerDummy")?;
+        let c_sup = ccp.add_class("java/lang/Object")?;
+        let caller = Class::from(
+            Some(Arc::downgrade(&custom_cl)),
+            ClassFile {
+                version: JAVA_17,
+                constant_pool: ccp,
+                this_class: c_this,
+                super_class: c_sup,
+                ..Default::default()
+            },
+        )?;
+        let res = resolve_referenced_class(&thread, &caller, &missing).await;
+        if let Err(ristretto_types::Error::Throwable(t)) = res {
+            let expected_cls = if expect_ncdfe {
+                "java/lang/NoClassDefFoundError"
+            } else {
+                "java/lang/RuntimeException"
+            };
+            assert_eq!(t.as_object_ref()?.class().name(), expected_cls);
+        } else {
+            assert!(res.is_err());
+        }
+    }
+    Ok(())
+}

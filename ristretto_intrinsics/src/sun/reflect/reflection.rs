@@ -109,4 +109,89 @@ mod tests {
         assert_eq!(access_flags, 49);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_get_caller_class_with_active_frames() -> Result<()> {
+        use ristretto_classfile::attributes::{Attribute, Instruction};
+        use ristretto_classfile::{
+            ClassAccessFlags, ClassFile, ConstantPool, Method, MethodAccessFlags, Version,
+        };
+        use ristretto_classloader::Class;
+        use ristretto_types::VM;
+
+        let (vm, thread) = crate::test::java8_thread().await?;
+        let mut cp = ConstantPool::default();
+        let this_idx = cp.add_class("TestCallerHelper")?;
+        let super_idx = cp.add_class("java/lang/Object")?;
+        let code_utf8 = cp.add_utf8("Code")?;
+        let desc_cls = cp.add_utf8("()Ljava/lang/Class;")?;
+        let refl_cls = cp.add_class("sun/reflect/Reflection")?;
+        let caller1_ref = cp.add_method_ref(refl_cls, "getCallerClass", "()Ljava/lang/Class;")?;
+        let caller2_ref = cp.add_method_ref(refl_cls, "getCallerClass", "(I)Ljava/lang/Class;")?;
+        let inner1_ref = cp.add_method_ref(this_idx, "inner1", "()Ljava/lang/Class;")?;
+        let inner2_ref = cp.add_method_ref(this_idx, "inner2", "()Ljava/lang/Class;")?;
+
+        let make_method = |name_idx: u16, code: Vec<Instruction>| Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            name_index: name_idx,
+            descriptor_index: desc_cls,
+            attributes: vec![Attribute::Code {
+                name_index: code_utf8,
+                max_stack: 2,
+                max_locals: 0,
+                code,
+                exception_table: Vec::new(),
+                attributes: Vec::new(),
+            }],
+        };
+
+        let outer1_n = cp.add_utf8("outer1")?;
+        let inner1_n = cp.add_utf8("inner1")?;
+        let outer2_n = cp.add_utf8("outer2")?;
+        let inner2_n = cp.add_utf8("inner2")?;
+
+        let cf = ClassFile {
+            version: Version::Java8 { minor: 0 },
+            constant_pool: cp,
+            access_flags: ClassAccessFlags::PUBLIC,
+            this_class: this_idx,
+            super_class: super_idx,
+            methods: vec![
+                make_method(
+                    outer1_n,
+                    vec![Instruction::Invokestatic(inner1_ref), Instruction::Areturn],
+                ),
+                make_method(
+                    inner1_n,
+                    vec![Instruction::Invokestatic(caller1_ref), Instruction::Areturn],
+                ),
+                make_method(
+                    outer2_n,
+                    vec![Instruction::Invokestatic(inner2_ref), Instruction::Areturn],
+                ),
+                make_method(
+                    inner2_n,
+                    vec![
+                        Instruction::Iconst_1,
+                        Instruction::Invokestatic(caller2_ref),
+                        Instruction::Areturn,
+                    ],
+                ),
+            ],
+            ..ClassFile::default()
+        };
+        let loader = vm.class_loader().read().await.clone();
+        let class = Class::from(Some(Arc::downgrade(&loader)), cf)?;
+        loader.register(class.clone()).await?;
+
+        for name in ["outer1", "outer2"] {
+            let method = class.try_get_method(name, "()Ljava/lang/Class;")?;
+            let res = thread
+                .execute(&class, &method, &[] as &[Value])
+                .await?
+                .expect("Class mirror");
+            assert!(!res.is_null(), "{name} returned null");
+        }
+        Ok(())
+    }
 }

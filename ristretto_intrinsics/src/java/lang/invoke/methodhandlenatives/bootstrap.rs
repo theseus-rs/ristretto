@@ -364,4 +364,155 @@ mod tests {
         }
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_resolve_constant_primitives_strings_classes_dynamic_and_errors() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let caller = thread.class("java/lang/String").await?;
+        let mut pool = ConstantPool::new();
+        let i_idx = pool.add_integer(42)?;
+        let f_idx = pool.add_float(1.5)?;
+        let l_idx = pool.add_long(99)?;
+        let d_idx = pool.add_double(2.5)?;
+        let s_idx = pool.add_string("hello")?;
+        let c_idx = pool.add_class("java/lang/Integer")?;
+        let utf8_idx = pool.add_utf8("rawUtf8")?;
+        let str_cls = pool.add_class("java/lang/String")?;
+        let len_ref = pool.add_method_ref(str_cls, "length", "()I")?;
+        let mh1 = pool.add_method_handle(ReferenceKind::InvokeVirtual, len_ref)?;
+        let mh2 = pool.add_method_handle(ReferenceKind::InvokeVirtual, mh1)?;
+        let bad_mh = pool.add_method_handle(ReferenceKind::InvokeStatic, i_idx)?;
+
+        assert_eq!(
+            resolve_constant_to_value(&*thread, &caller, &pool, pool.try_get(i_idx)?).await?,
+            Value::Int(42)
+        );
+        assert_eq!(
+            resolve_constant_to_value(&*thread, &caller, &pool, pool.try_get(f_idx)?).await?,
+            Value::Float(1.5)
+        );
+        assert_eq!(
+            resolve_constant_to_value(&*thread, &caller, &pool, pool.try_get(l_idx)?).await?,
+            Value::Long(99)
+        );
+        assert_eq!(
+            resolve_constant_to_value(&*thread, &caller, &pool, pool.try_get(d_idx)?).await?,
+            Value::Double(2.5)
+        );
+        assert_eq!(
+            resolve_constant_to_value(&*thread, &caller, &pool, pool.try_get(s_idx)?)
+                .await?
+                .as_string()?,
+            "hello"
+        );
+        assert!(
+            !resolve_constant_to_value(&*thread, &caller, &pool, pool.try_get(c_idx)?)
+                .await?
+                .is_null()
+        );
+
+        // Dynamic constant placeholder returns null
+        let dyn_const = Constant::Dynamic {
+            bootstrap_method_attr_index: 0,
+            name_and_type_index: 0,
+        };
+        assert!(
+            resolve_constant_to_value(&*thread, &caller, &pool, &dyn_const)
+                .await?
+                .is_null()
+        );
+        // Unsupported constant (Utf8) returns InternalError
+        assert!(
+            resolve_constant_to_value(&*thread, &caller, &pool, pool.try_get(utf8_idx)?)
+                .await
+                .is_err()
+        );
+        // Nested MethodHandle resolves recursively
+        assert!(
+            !resolve_constant_to_value(&*thread, &caller, &pool, pool.try_get(mh2)?)
+                .await?
+                .is_null()
+        );
+        // MethodHandle with unsupported target constant returns InternalError
+        assert!(
+            resolve_constant_to_value(&*thread, &caller, &pool, pool.try_get(bad_mh)?)
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_copy_out_bootstrap_arguments_resolve_fallback_and_errors() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+        let caller_cls = thread.class("java/lang/String").await?;
+        let caller = caller_cls.to_object(&thread).await?;
+        let cp = caller_cls.constant_pool();
+        let valid_class_idx = (1..=u16::try_from(cp.len()).unwrap_or(1))
+            .find(|&i| matches!(cp.try_get(i), Ok(Constant::Class(_))))
+            .expect("class cp entry");
+        let sentinel = "MISSING".to_object(&thread).await?;
+        let obj_arr_cls = thread.class("[Ljava/lang/Object;").await?;
+
+        // 1. resolve=true with valid entry, invalid CP index (9999), and out-of-range index_info
+        let index_info = Value::new_object(
+            gc,
+            Reference::from(vec![i32::from(valid_class_idx), 9999i32]),
+        );
+        let buffer = Value::new_object(
+            gc,
+            Reference::try_from((obj_arr_cls.clone(), vec![Value::Object(None); 2]))?,
+        );
+        let params = Parameters::new(vec![
+            caller.clone(),
+            index_info.clone(),
+            Value::Int(0),
+            Value::Int(3), // end > index_info.len() tests `else { continue; }`
+            buffer.clone(),
+            Value::Int(0),
+            Value::Int(1), // resolve = true
+            sentinel.clone(),
+        ]);
+        copy_out_bootstrap_arguments(thread.clone(), params).await?;
+        {
+            let (_, elems) = buffer.as_class_vec_ref()?;
+            assert!(!elems.first().expect("0").is_null());
+            assert_eq!(elems.get(1).expect("1").as_string()?, "MISSING");
+        }
+
+        // 2. resolve=false & buffer shorter than values (`if pos >= buffer_array.len() { break; }`)
+        let small_buf = Value::new_object(
+            gc,
+            Reference::try_from((obj_arr_cls, vec![Value::Object(None)]))?,
+        );
+        let params2 = Parameters::new(vec![
+            caller.clone(),
+            index_info.clone(),
+            Value::Int(0),
+            Value::Int(2),
+            small_buf,
+            Value::Int(0),
+            Value::Int(0), // resolve = false
+            sentinel.clone(),
+        ]);
+        copy_out_bootstrap_arguments(thread.clone(), params2).await?;
+
+        // 3. Non-array buffer -> InternalError("buf is not an array")
+        let non_array = thread
+            .object("java/lang/Object", "", &[] as &[Value])
+            .await?;
+        let params3 = Parameters::new(vec![
+            caller,
+            index_info,
+            Value::Int(0),
+            Value::Int(1),
+            non_array,
+            Value::Int(0),
+            Value::Int(0),
+            sentinel,
+        ]);
+        assert!(copy_out_bootstrap_arguments(thread, params3).await.is_err());
+        Ok(())
+    }
 }

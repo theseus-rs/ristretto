@@ -234,4 +234,48 @@ mod tests {
         assert_eq!(access_flags, 49);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_get_caller_class_skips_reflection_frame() -> Result<()> {
+        let (vm, thread) = crate::test::java21_thread().await?;
+        let gc = vm.garbage_collector();
+        let class_cls = thread
+            .class("java/lang/Class")
+            .await?
+            .to_object(&thread)
+            .await?;
+        let str_cls = thread
+            .class("java/lang/String")
+            .await?
+            .to_object(&thread)
+            .await?;
+        let class_arr = thread.class("[Ljava/lang/Class;").await?;
+        let obj_arr = thread.class("[Ljava/lang/Object;").await?;
+        let params = Value::new_object(
+            gc,
+            ristretto_classloader::Reference::try_from((class_arr, vec![str_cls]))?,
+        );
+        let for_name = vm
+            .invoke(
+                "java.lang.Class",
+                "getDeclaredMethod(Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;",
+                &[class_cls, "forName".to_object(&thread).await?, params],
+            )
+            .await?
+            .expect("forName");
+        let target_name = "java.lang.Integer".to_object(&thread).await?;
+        let invoke_args = Value::new_object(
+            gc,
+            ristretto_classloader::Reference::try_from((obj_arr, vec![target_name]))?,
+        );
+        let result = vm
+            .invoke(
+                "java.lang.reflect.Method",
+                "invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
+                &[for_name, Value::Object(None), invoke_args],
+            )
+            .await?;
+        assert!(result.is_some());
+        Ok(())
+    }
 }

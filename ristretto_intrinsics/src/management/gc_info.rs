@@ -325,3 +325,207 @@ pub(crate) fn set_gc_notification_enabled<T: Thread + 'static>(
         .store(enabled, Ordering::Relaxed);
     Ok(None)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ristretto_classfile::VerifyMode;
+    use ristretto_classloader::{ClassPath, DEFAULT_JAVA_VERSION};
+    use ristretto_gc::GarbageCollector;
+    use ristretto_vm::{ConfigurationBuilder, Thread as VmThread, VM as RistrettoVm};
+    use std::path::PathBuf;
+
+    async fn bounded_thread() -> Result<(Arc<RistrettoVm>, Arc<VmThread>)> {
+        let cargo_manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let classes_path = cargo_manifest.join("..").join("classes");
+        let class_path = ClassPath::from(&[classes_path]);
+        let gc_config = ristretto_gc::ConfigurationBuilder::new()
+            .threads(1)
+            .max_heap_bytes(64 * 1024 * 1024)
+            .build();
+        let garbage_collector = GarbageCollector::with_config(gc_config);
+        let configuration = ConfigurationBuilder::new()
+            .class_path(class_path)
+            .java_version(DEFAULT_JAVA_VERSION)
+            .add_system_property("java.awt.headless", "true")
+            .verify_mode(VerifyMode::None)
+            .garbage_collector(garbage_collector)
+            .max_metaspace_size(64 * 1024 * 1024)
+            .batch_compilation(false)
+            .build()?;
+        let vm = RistrettoVm::new(configuration).await?;
+        let thread = if let Some(handle) = VM::thread_handles(vm.as_ref()).get(&1).await {
+            handle.thread.clone()
+        } else {
+            let weak_vm = Arc::downgrade(&vm);
+            VmThread::new(&weak_vm, 3)
+        };
+        Ok((vm, thread))
+    }
+
+    #[tokio::test]
+    async fn test_make_memory_usage_invariants() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let u1 = make_memory_usage(&thread, -5, -10, 100, -1).await?;
+        assert!(!u1.is_null());
+        let u2 = make_memory_usage(&thread, 500, 10, 50, 100).await?;
+        assert!(!u2.is_null());
+        let u3 = make_memory_usage(&thread, 10, 20, 30, -1).await?;
+        assert!(!u3.is_null());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_current_pool_snapshot_bounded_and_unbounded() -> Result<()> {
+        let (vm, _thread) = crate::test::thread().await?;
+        let state = ManagementState::for_vm(vm.as_ref())?;
+        state.heap_pool.write().peak_used = -1;
+        state.metaspace_pool.write().peak_used = -1;
+        let (_init, used, committed, max) = current_pool_snapshot(vm.as_ref(), true)?;
+        assert!(used >= 0);
+        assert!(committed >= used);
+        assert_eq!(max, -1);
+
+        let (_init, m_used, m_comm, m_max) = current_pool_snapshot(vm.as_ref(), false)?;
+        assert!(m_used >= 0);
+        assert_eq!(m_comm, m_used);
+        assert_eq!(m_max, -1);
+
+        let (bvm, _bthread) = bounded_thread().await?;
+        let bstate = ManagementState::for_vm(bvm.as_ref())?;
+        bstate.heap_pool.write().peak_used = -1;
+        bstate.metaspace_pool.write().peak_used = -1;
+        let (_bi, _bu, _bc, bmax) = current_pool_snapshot(bvm.as_ref(), true)?;
+        assert!(bmax > 0);
+        let (_mi, _mu, _mc, meta_max) = current_pool_snapshot(bvm.as_ref(), false)?;
+        assert!(meta_max > 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_pool_is_heap_and_managers() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        assert!(pool_is_heap(None));
+
+        let byte_arr =
+            Value::try_new_object_async(vm.garbage_collector(), Reference::from(vec![1i8, 2i8]))
+                .await?;
+        let Value::Object(Some(arr_obj)) = &byte_arr else {
+            return Ok(());
+        };
+        assert!(pool_is_heap(Some(arr_obj)));
+
+        let heap_pool = make_memory_pool(&thread, HEAP_POOL_NAME, true).await?;
+        if let Value::Object(Some(obj)) = &heap_pool {
+            assert!(pool_is_heap(Some(obj)));
+        }
+        let meta_pool = make_memory_pool(&thread, METASPACE_POOL_NAME, false).await?;
+        if let Value::Object(Some(obj)) = &meta_pool {
+            assert!(!pool_is_heap(Some(obj)));
+        }
+
+        let all_pools = get_all_memory_pools(&thread).await?;
+        assert!(!all_pools.is_null());
+        let all_mgrs = get_all_memory_managers(&thread).await?;
+        assert!(!all_mgrs.is_null());
+
+        let gc_mgr = make_gc_manager(&thread).await?;
+        let gc_pools = get_manager_memory_pools(&thread, Parameters::new(vec![gc_mgr])).await?;
+        assert!(gc_pools.is_some());
+
+        let meta_mgr = make_metaspace_manager(&thread).await?;
+        let meta_pools = get_manager_memory_pools(&thread, Parameters::new(vec![meta_mgr])).await?;
+        assert!(meta_pools.is_some());
+
+        let empty_pools =
+            get_manager_memory_pools(&thread, Parameters::new(vec![Value::Object(None)])).await?;
+        assert!(empty_pools.is_some());
+
+        let _ = set_gc_notification_enabled(
+            &thread,
+            Parameters::new(vec![
+                Value::Object(None),
+                Value::Object(None),
+                Value::from(true),
+            ]),
+        )?;
+        assert!(ManagementState::for_vm(vm.as_ref())?.gc_notifications_enabled());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_make_gc_manager_java8() -> Result<()> {
+        let (_vm, thread) = crate::test::java8_thread().await?;
+        let gc_mgr = make_gc_manager(&thread).await?;
+        assert!(!gc_mgr.is_null());
+        Ok(())
+    }
+
+    async fn run_last_gc_info_case(vm: &Arc<RistrettoVm>, thread: &Arc<VmThread>) -> Result<()> {
+        let gc_mgr = make_gc_manager(thread).await?;
+        let pool_name = HEAP_POOL_NAME.to_object(thread.as_ref()).await?;
+        let str_arr_cls = thread.class("[Ljava/lang/String;").await?;
+        let pool_names = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::try_from((str_arr_cls, vec![pool_name]))?,
+        )
+        .await?;
+        let builder = thread
+            .object(
+                "com/sun/management/internal/GcInfoBuilder",
+                "Ljava/lang/management/GarbageCollectorMXBean;[Ljava/lang/String;",
+                &[gc_mgr.clone(), pool_names],
+            )
+            .await?;
+        let mu_arr_cls = thread.class("[Ljava/lang/management/MemoryUsage;").await?;
+        let before_arr = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::try_from((mu_arr_cls.clone(), vec![Value::Object(None)]))?,
+        )
+        .await?;
+        let after_arr = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::try_from((mu_arr_cls, vec![Value::Object(None)]))?,
+        )
+        .await?;
+        let obj_arr_cls = thread.class("[Ljava/lang/Object;").await?;
+        let ext_vals = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::try_from((obj_arr_cls, Vec::<Value>::new()))?,
+        )
+        .await?;
+        let ext_types =
+            Value::try_new_object_async(vm.garbage_collector(), Reference::from(Vec::<u16>::new()))
+                .await?;
+
+        let sig = "Lcom/sun/management/internal/GcInfoBuilder;";
+        let params = Parameters::new(vec![
+            builder,
+            gc_mgr,
+            Value::Int(0),
+            ext_vals,
+            ext_types,
+            before_arr,
+            after_arr,
+        ]);
+        let info = get_last_gc_info_0(thread, params, sig).await?;
+        assert!(info.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_get_last_gc_info_none_and_after_gc() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        // Before GC runs (or if none recorded yet), verify call succeeds.
+        run_last_gc_info_case(&vm, &thread).await?;
+        // Trigger a full GC and verify a populated GcInfo is built.
+        vm.garbage_collector().collect_full()?;
+        run_last_gc_info_case(&vm, &thread).await?;
+
+        // Bounded heap exercises finite `record.max_bytes` branch.
+        let (bvm, bthread) = bounded_thread().await?;
+        bvm.garbage_collector().collect_full()?;
+        run_last_gc_info_case(&bvm, &bthread).await?;
+        Ok(())
+    }
+}

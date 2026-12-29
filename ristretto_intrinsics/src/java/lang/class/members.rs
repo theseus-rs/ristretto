@@ -551,3 +551,158 @@ pub async fn get_exceptions<T: Thread + 'static>(
     };
     Ok(exceptions)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ristretto_classfile::attributes::{Annotation, AnnotationElement, ParameterAnnotation};
+    use ristretto_classfile::{
+        ClassAccessFlags, ClassFile, ConstantPool, JAVA_17, Method as CfMethod,
+    };
+
+    fn build_annotated_member_class(
+        boot: &Arc<ristretto_classloader::ClassLoader>,
+    ) -> Result<(Arc<Class>, ClassFile<'static>)> {
+        let mut cp = ConstantPool::default();
+        let this_cls = cp.add_class("com/mem/Annotated")?;
+        let super_cls = cp.add_class("java/lang/Object")?;
+        let inner_cls = cp.add_class("java/lang/String")?;
+        let ic_name = cp.add_utf8("InnerClasses")?;
+        let em_name = cp.add_utf8("EnclosingMethod")?;
+        let em_nat = cp.add_name_and_type("outerMethod", "()V")?;
+        let rvpa_name = cp.add_utf8("RuntimeVisibleParameterAnnotations")?;
+        let ad_name = cp.add_utf8("AnnotationDefault")?;
+        let ann_ty = cp.add_utf8("Ljava/lang/Deprecated;")?;
+        let int_const = cp.add_integer(7)?;
+        let ctor_name = cp.add_utf8(CONSTRUCTOR_NAME)?;
+        let ctor_desc = cp.add_utf8("(I)V")?;
+        let m_name = cp.add_utf8("val")?;
+        let m_desc = cp.add_utf8("(I)I")?;
+        let param_ann = || Attribute::RuntimeVisibleParameterAnnotations {
+            name_index: rvpa_name,
+            parameter_annotations: vec![ParameterAnnotation {
+                annotations: vec![Annotation {
+                    type_index: ann_ty,
+                    elements: Vec::new(),
+                }],
+            }],
+        };
+        let pub_n = ristretto_classfile::attributes::NestedClassAccessFlags::PUBLIC;
+        let methods = vec![
+            CfMethod {
+                access_flags: MethodAccessFlags::PUBLIC,
+                name_index: ctor_name,
+                descriptor_index: ctor_desc,
+                attributes: vec![param_ann()],
+            },
+            CfMethod {
+                access_flags: MethodAccessFlags::PUBLIC,
+                name_index: m_name,
+                descriptor_index: m_desc,
+                attributes: vec![
+                    param_ann(),
+                    Attribute::AnnotationDefault {
+                        name_index: ad_name,
+                        element: AnnotationElement::Int {
+                            const_value_index: int_const,
+                        },
+                    },
+                ],
+            },
+        ];
+        let inners = vec![
+            InnerClass {
+                class_info_index: inner_cls,
+                outer_class_info_index: 0,
+                name_index: 0,
+                access_flags: pub_n,
+            },
+            InnerClass {
+                class_info_index: inner_cls,
+                outer_class_info_index: this_cls,
+                name_index: 0,
+                access_flags: pub_n,
+            },
+        ];
+        let cf = ClassFile {
+            version: JAVA_17,
+            constant_pool: cp.clone(),
+            access_flags: ClassAccessFlags::PUBLIC,
+            this_class: this_cls,
+            super_class: super_cls,
+            methods,
+            attributes: vec![
+                Attribute::InnerClasses {
+                    name_index: ic_name,
+                    classes: inners,
+                },
+                Attribute::EnclosingMethod {
+                    name_index: em_name,
+                    class_index: super_cls,
+                    method_index: em_nat,
+                },
+            ],
+            ..Default::default()
+        };
+        let cf_no_m = ClassFile {
+            version: JAVA_17,
+            constant_pool: cp,
+            access_flags: ClassAccessFlags::PUBLIC,
+            this_class: this_cls,
+            super_class: super_cls,
+            attributes: vec![Attribute::EnclosingMethod {
+                name_index: em_name,
+                class_index: super_cls,
+                method_index: 0,
+            }],
+            ..Default::default()
+        };
+        Ok((Class::from(Some(Arc::downgrade(boot)), cf)?, cf_no_m))
+    }
+
+    #[tokio::test]
+    async fn test_members_annotations_enclosing_and_inner_classes() -> Result<()> {
+        let (vm, thread) = crate::test::java17_thread().await?;
+        let boot = vm.class_loader().read().await.clone();
+        let (cls, cf_no_m) = build_annotated_member_class(&boot)?;
+        boot.register(cls.clone()).await?;
+        let mirror = cls.to_object(&thread).await?;
+
+        let inner_arr =
+            get_declared_classes_0(thread.clone(), Parameters::new(vec![mirror.clone()]))
+                .await?
+                .expect("declared classes");
+        assert_eq!(inner_arr.as_reference()?.as_class_vec_ref()?.1.len(), 1);
+        let ctors = get_declared_constructors_0(
+            thread.clone(),
+            Parameters::new(vec![mirror.clone(), Value::from(false)]),
+        )
+        .await?
+        .expect("ctors");
+        assert_eq!(ctors.as_reference()?.as_class_vec_ref()?.1.len(), 1);
+        let meths = get_declared_methods_0(
+            thread.clone(),
+            Parameters::new(vec![mirror.clone(), Value::from(false)]),
+        )
+        .await?
+        .expect("methods");
+        assert_eq!(meths.as_reference()?.as_class_vec_ref()?.1.len(), 1);
+        let enc = get_enclosing_method_0(thread.clone(), Parameters::new(vec![mirror]))
+            .await?
+            .expect("enclosing");
+        assert_eq!(enc.as_reference()?.as_class_vec_ref()?.1.len(), 3);
+
+        let hidden =
+            Class::from_hidden_with_options(Some(Arc::downgrade(&boot)), cf_no_m, 1, false)?;
+        let h_mirror = hidden.to_object(&thread).await?;
+        assert_eq!(
+            get_declaring_class_0(thread.clone(), Parameters::new(vec![h_mirror.clone()])).await?,
+            Some(Value::Object(None))
+        );
+        let enc0 = get_enclosing_method_0(thread, Parameters::new(vec![h_mirror]))
+            .await?
+            .expect("enclosing0");
+        assert_eq!(enc0.as_reference()?.as_class_vec_ref()?.1.len(), 3);
+        Ok(())
+    }
+}

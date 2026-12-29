@@ -319,4 +319,164 @@ mod tests {
         assert_eq!(result, None);
         Ok(())
     }
+
+    extern "C" fn add_gpr_and_vec(a: i64, b: f64) -> i64 {
+        let _ = b;
+        a + 10
+    }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_generate_adapter_and_invoke_native_round_trip() -> Result<()> {
+        use ristretto_classloader::{Object, Reference};
+
+        let (vm, thread) = crate::test::java17_thread().await?;
+        let gc = vm.garbage_collector();
+        let mem = vm.native_memory();
+
+        // decode_long_array error on non-long[]
+        let int_arr = Value::new_object(gc, Reference::from(vec![1i32]));
+        assert!(decode_long_array(&int_arr).is_err());
+
+        #[cfg(target_arch = "aarch64")]
+        let in_gpr = 0i32;
+        #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
+        let in_gpr = 7i32;
+        #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
+        let in_gpr = 1i32;
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        let in_gpr = 0i32;
+
+        let vms_cls = thread.class("jdk/internal/foreign/abi/VMStorage").await?;
+        let mk_vms = |ty: i32, idx: i32| -> Result<Value> {
+            let mut s = Object::new(vms_cls.clone())?;
+            s.set_value("type", Value::Int(ty))?;
+            s.set_value("index", Value::Int(idx))?;
+            Ok(Value::from_object(gc, s))
+        };
+        let vms_arr_cls = thread
+            .class("[Ljdk/internal/foreign/abi/VMStorage;")
+            .await?;
+        let vms_mat_cls = thread
+            .class("[[Ljdk/internal/foreign/abi/VMStorage;")
+            .await?;
+        let in_mat = Value::new_object(
+            gc,
+            Reference::try_from((
+                vms_mat_cls.clone(),
+                vec![
+                    Value::new_object(
+                        gc,
+                        Reference::try_from((vms_arr_cls.clone(), vec![mk_vms(0, in_gpr)?]))?,
+                    ),
+                    Value::new_object(
+                        gc,
+                        Reference::try_from((vms_arr_cls.clone(), vec![mk_vms(1, 0)?]))?,
+                    ),
+                    Value::new_object(
+                        gc,
+                        Reference::try_from((vms_arr_cls.clone(), vec![mk_vms(9, 0)?]))?,
+                    ),
+                    Value::new_object(
+                        gc,
+                        Reference::try_from((vms_arr_cls.clone(), vec![mk_vms(0, in_gpr)?]))?,
+                    ),
+                ],
+            ))?,
+        );
+        let out_mat = Value::new_object(
+            gc,
+            Reference::try_from((
+                vms_mat_cls,
+                vec![
+                    Value::new_object(
+                        gc,
+                        Reference::try_from((vms_arr_cls.clone(), vec![mk_vms(0, 0)?]))?,
+                    ),
+                    Value::new_object(
+                        gc,
+                        Reference::try_from((vms_arr_cls.clone(), vec![mk_vms(1, 0)?]))?,
+                    ),
+                    Value::new_object(
+                        gc,
+                        Reference::try_from((vms_arr_cls.clone(), vec![mk_vms(9, 0)?]))?,
+                    ),
+                    Value::new_object(gc, Reference::try_from((vms_arr_cls, vec![mk_vms(0, 0)?]))?),
+                ],
+            ))?,
+        );
+
+        let mut abi = Object::new(
+            thread
+                .class("jdk/internal/foreign/abi/ABIDescriptor")
+                .await?,
+        )?;
+        abi.set_value("inputStorage", in_mat)?;
+        abi.set_value("outputStorage", out_mat)?;
+        abi.set_value(
+            "shadowSpace",
+            Value::Int(if cfg!(windows) { 32 } else { 0 }),
+        )?;
+        let abi_val = Value::from_object(gc, abi);
+
+        // Null layout rejected.
+        assert!(
+            generate_adapter(
+                thread.clone(),
+                Parameters::new(vec![abi_val.clone(), Value::Object(None)])
+            )
+            .is_err()
+        );
+
+        let layout_cls = vm
+            .class_loader()
+            .read()
+            .await
+            .load(ristretto_classfile::JavaStr::try_from_str(
+                "jdk/internal/foreign/abi/BufferLayout",
+            )?)
+            .await?;
+        let mut layout = Object::new(layout_cls)?;
+        layout.set_value("size", Value::Long(128))?;
+        layout.set_value("arguments_next_pc", Value::Long(0))?;
+        layout.set_value("stack_args_bytes", Value::Long(8))?;
+        layout.set_value("stack_args", Value::Long(16))?;
+        layout.set_value(
+            "input_type_offsets",
+            Value::new_object(gc, Reference::from(vec![32i64, 48, 80])),
+        )?;
+        layout.set_value(
+            "output_type_offsets",
+            Value::new_object(gc, Reference::from(vec![32i64, 48, 80])),
+        )?;
+        let layout_val = Value::from_object(gc, layout);
+
+        let handle = generate_adapter(thread.clone(), Parameters::new(vec![abi_val, layout_val]))?
+            .expect("adapter handle")
+            .as_i64()?;
+        let buff = mem.allocate(128).expect("buff");
+        let stack_src = mem.allocate(16).expect("stack_src");
+        mem.write_i64(buff, i64::try_from((add_gpr_and_vec as *const ()).addr())?);
+        mem.write_i64(buff + 8, 8);
+        mem.write_i64(buff + 16, stack_src);
+        mem.write_i64(buff + 32, 32);
+        if crate::native_library::FFM_SUPPORTED {
+            invoke_native(
+                thread,
+                Parameters::new(vec![Value::Long(handle), Value::Long(buff)]),
+            )?;
+            assert_eq!(mem.read_i64(buff + 32), Some(42));
+        } else {
+            assert!(
+                invoke_native(
+                    thread,
+                    Parameters::new(vec![Value::Long(handle), Value::Long(buff)]),
+                )
+                .is_err()
+            );
+        }
+        mem.free(buff);
+        mem.free(stack_src);
+        Ok(())
+    }
 }

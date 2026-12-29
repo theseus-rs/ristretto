@@ -563,3 +563,205 @@ pub(crate) async fn attach_0<T: Thread + 'static>(
     validate_lvmid(lvmid)?;
     Ok(Some(build_perf_snapshot(thread).await?))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ristretto_classfile::VerifyMode;
+    use ristretto_classloader::{ClassPath, DEFAULT_JAVA_VERSION};
+    use ristretto_gc::GarbageCollector;
+    use ristretto_types::JavaObject;
+    use ristretto_vm::{ConfigurationBuilder, Thread as VmThread, VM as RistrettoVm};
+    use std::path::PathBuf;
+
+    #[tokio::test]
+    async fn test_create_long_validation_errors() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let name = "test.counter".to_object(thread.as_ref()).await?;
+
+        for (n, var, units) in [
+            (Value::Object(None), 1, 1),
+            (name.clone(), 0, 1),
+            (name, 1, 8),
+        ] {
+            let res = create_long(
+                &thread,
+                Parameters::new(vec![
+                    Value::Object(None),
+                    n,
+                    Value::Int(var),
+                    Value::Int(units),
+                    Value::Long(0),
+                ]),
+            )
+            .await;
+            assert!(res.is_err());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_create_byte_array_validation_errors() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let name = "test.bytes".to_object(thread.as_ref()).await?;
+        let data = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::from(vec![b'a'.cast_signed(), b'b'.cast_signed()]),
+        )
+        .await?;
+
+        for (n, val, max_len, var, units) in [
+            (Value::Object(None), data.clone(), 4, 1, 5),
+            (name.clone(), Value::Object(None), 4, 1, 5),
+            (name.clone(), data.clone(), -1, 1, 5),
+            (name.clone(), data.clone(), 4, 4, 5),
+            (name, data, 4, 1, 0),
+        ] {
+            let res = create_byte_array(
+                &thread,
+                Parameters::new(vec![
+                    Value::Object(None),
+                    n,
+                    Value::Int(var),
+                    Value::Int(units),
+                    val,
+                    Value::Int(max_len),
+                ]),
+            )
+            .await;
+            assert!(res.is_err());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_attach_validation_errors() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        assert!(
+            attach(
+                &thread,
+                Parameters::new(vec![
+                    Value::Object(None),
+                    Value::Object(None),
+                    Value::Int(0),
+                    Value::Int(9),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            attach_0(
+                &thread,
+                Parameters::new(vec![Value::Object(None), Value::Int(-999)]),
+            )
+            .await
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_attach_with_custom_counters() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let long_name = "custom.long".to_object(thread.as_ref()).await?;
+        let bytes_name = "custom.bytes".to_object(thread.as_ref()).await?;
+        let data = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::from(vec![b'h'.cast_signed(), b'i'.cast_signed()]),
+        )
+        .await?;
+
+        let _ = create_long(
+            &thread,
+            Parameters::new(vec![
+                Value::Object(None),
+                long_name,
+                Value::Int(2),
+                Value::Int(4),
+                Value::Long(12_345),
+            ]),
+        )
+        .await?;
+        let _ = create_byte_array(
+            &thread,
+            Parameters::new(vec![
+                Value::Object(None),
+                bytes_name,
+                Value::Int(1),
+                Value::Int(5),
+                data,
+                Value::Int(8),
+            ]),
+        )
+        .await?;
+        let short_arr = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::from(vec![b'x'.cast_signed()]),
+        )
+        .await?;
+        ManagementState::for_vm(vm.as_ref())?
+            .perf_counters
+            .write()
+            .push(PerfCounterEntry {
+                name: "custom.padded".to_string(),
+                variability: 1,
+                units: 5,
+                is_long: false,
+                max_length: 8,
+                backing_array: short_arr,
+            });
+
+        let snap = attach(
+            &thread,
+            Parameters::new(vec![
+                Value::Object(None),
+                Value::Object(None),
+                Value::Int(0),
+                Value::Int(0),
+            ]),
+        )
+        .await?;
+        assert!(snap.is_some());
+
+        let snap0 = attach_0(
+            &thread,
+            Parameters::new(vec![Value::Object(None), Value::Int(0)]),
+        )
+        .await?;
+        assert!(snap0.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_attach_interpreted_mode() -> Result<()> {
+        let cargo_manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let class_path = ClassPath::from(&[cargo_manifest.join("..").join("classes")]);
+        let gc = GarbageCollector::with_config(
+            ristretto_gc::ConfigurationBuilder::new().threads(1).build(),
+        );
+        let config = ConfigurationBuilder::new()
+            .class_path(class_path)
+            .java_version(DEFAULT_JAVA_VERSION)
+            .add_system_property("java.awt.headless", "true")
+            .verify_mode(VerifyMode::None)
+            .garbage_collector(gc)
+            .interpreted(true)
+            .batch_compilation(false)
+            .build()?;
+        let vm = RistrettoVm::new(config).await?;
+        let thread = if let Some(handle) = VM::thread_handles(vm.as_ref()).get(&1).await {
+            handle.thread.clone()
+        } else {
+            let weak_vm = Arc::downgrade(&vm);
+            VmThread::new(&weak_vm, 3)
+        };
+        let snap = attach_0(
+            &thread,
+            Parameters::new(vec![Value::Object(None), Value::Int(0)]),
+        )
+        .await?;
+        assert!(snap.is_some());
+        Ok(())
+    }
+}

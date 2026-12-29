@@ -451,3 +451,47 @@ async fn test_multi_new_array_double() -> Result<()> {
     assert_eq!(len.as_i32()?, 3);
     Ok(())
 }
+
+#[tokio::test]
+async fn test_multi_new_array_void_middle_zero_and_empty_levels() -> Result<()> {
+    let (vm, thread) = crate::test::thread().await?;
+
+    // void component fails for both multi_new_array and new_array
+    let void_class = thread.class("void").await?;
+    let void_obj = void_class.to_object(&thread).await?;
+    assert!(
+        create_multi_dimensional_array(&*thread, &void_class, &[1])
+            .await
+            .is_err()
+    );
+    assert!(
+        new_array(
+            thread.clone(),
+            Parameters::new(vec![void_obj, Value::Int(1)])
+        )
+        .await
+        .is_err()
+    );
+
+    // Dimensions exceeding 255 fail
+    let int_class = thread.class("int").await?;
+    let too_many_dims = vec![1i32; 256];
+    assert!(
+        create_multi_dimensional_array(&*thread, &int_class, &too_many_dims)
+            .await
+            .is_err()
+    );
+
+    // Middle zero dimension stops recursion at that depth
+    let middle_zero = create_multi_dimensional_array(&*thread, &int_class, &[2, 0, 3]).await?;
+    let len = get_length(thread, Parameters::new(vec![middle_zero]))?.expect("len");
+    assert_eq!(len.as_i32()?, 2);
+
+    // Direct call with empty levels hits Missing array dimension error
+    assert!(
+        allocate_array_dimensions(vm.garbage_collector(), &[])
+            .await
+            .is_err()
+    );
+    Ok(())
+}

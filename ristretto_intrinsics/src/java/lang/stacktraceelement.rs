@@ -1276,4 +1276,269 @@ mod tests {
 
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_init_stack_trace_elements_validation_errors() -> Result<()> {
+        let (vm, thread) = crate::test::java17_thread().await?;
+        let plain = thread
+            .object("java/lang/Object", "", &[] as &[Value])
+            .await?;
+        let ste_arr = create_stack_trace_array(&vm, &thread, 1).await?;
+        let bt = create_backtrace(&vm, &thread, 1).await?;
+
+        // Null throwable in init_stack_trace_elements_0 -> NPE
+        assert!(
+            init_stack_trace_elements_0(
+                thread.clone(),
+                Parameters::new(vec![ste_arr.clone(), Value::Object(None)]),
+            )
+            .await
+            .is_err()
+        );
+
+        // Non-array stack_trace_ref -> InternalError
+        let Value::Object(Some(plain_gc)) = plain.clone() else {
+            return Err(InternalError("expected object".to_string()));
+        };
+        assert!(
+            init_stack_trace_elements_impl(thread.clone(), plain_gc, bt.clone(), 1)
+                .await
+                .is_err()
+        );
+
+        // Length mismatch -> IndexOutOfBoundsException; non-array backtrace; short backtrace
+        let Value::Object(Some(ste_gc)) = ste_arr else {
+            return Err(InternalError("expected array".to_string()));
+        };
+        assert!(
+            init_stack_trace_elements_impl(thread.clone(), ste_gc.clone(), bt, 2)
+                .await
+                .is_err()
+        );
+        assert!(
+            init_stack_trace_elements_impl(thread.clone(), ste_gc.clone(), plain.clone(), 1)
+                .await
+                .is_err()
+        );
+        let empty_bt = create_backtrace(&vm, &thread, 0).await?;
+        assert!(
+            init_stack_trace_elements_impl(thread.clone(), ste_gc, empty_bt, 1)
+                .await
+                .is_err()
+        );
+
+        // back_trace_frame error cases + null descriptor / null bci
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_back_trace_frame_edge_cases() -> Result<()> {
+        let (vm, thread) = crate::test::java17_thread().await?;
+        let gc = vm.garbage_collector();
+        let plain = thread
+            .object("java/lang/Object", "", &[] as &[Value])
+            .await?;
+        assert!(back_trace_frame(&Value::Object(None), 0).is_err());
+        assert!(back_trace_frame(&plain, 0).is_err());
+        let obj_arr_cls = thread.class("[Ljava/lang/Object;").await?;
+        let short = Value::new_object(
+            gc,
+            Reference::try_from((obj_arr_cls.clone(), vec![Value::Object(None)]))?,
+        );
+        assert!(back_trace_frame(&short, 0).is_err());
+
+        let obj_mirror = thread
+            .class("java/lang/Object")
+            .await?
+            .to_object(&thread)
+            .await?;
+        let null_opt_frame = Value::new_object(
+            gc,
+            Reference::try_from((
+                obj_arr_cls,
+                vec![
+                    obj_mirror,
+                    "toString".to_object(&thread).await?,
+                    Value::Object(None),
+                    Value::Object(None),
+                ],
+            ))?,
+        );
+        let decoded = back_trace_frame(&null_opt_frame, 0)?;
+        assert_eq!(decoded.descriptor, None);
+        assert_eq!(decoded.bytecode_index, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_stack_frame_info_and_method_descriptor_edge_cases() -> Result<()> {
+        let (vm, thread) = crate::test::java25_thread().await?;
+        let gc = vm.garbage_collector();
+        let sfi_cls = thread.class("java/lang/StackFrameInfo").await?;
+
+        // Missing member info
+        let sfi_empty = Value::from_object(gc, Object::new(sfi_cls.clone())?);
+        assert!(stack_frame_info(&sfi_empty).is_err());
+
+        // Member is java/lang/Class directly, missing method name -> error; with name -> ok
+        let str_mirror = thread
+            .class("java/lang/String")
+            .await?
+            .to_object(&thread)
+            .await?;
+        let sfi_cls_member = Value::from_object(gc, Object::new(sfi_cls.clone())?);
+        sfi_cls_member
+            .as_object_mut()?
+            .set_value("classOrMemberName", str_mirror.clone())?;
+        assert!(stack_frame_info(&sfi_cls_member).is_err());
+        sfi_cls_member
+            .as_object_mut()?
+            .set_value("name", "trim".to_object(&thread).await?)?;
+        let decoded = stack_frame_info(&sfi_cls_member)?;
+        assert_eq!(decoded.method_name, "trim");
+        assert_eq!(decoded.descriptor, None);
+
+        // Member object with neither vmholder nor clazz -> error
+        let rmn_cls = thread.class("java/lang/invoke/ResolvedMethodName").await?;
+        let empty_rmn = Value::from_object(gc, Object::new(rmn_cls)?);
+        let sfi_no_holder = Value::from_object(gc, Object::new(sfi_cls)?);
+        sfi_no_holder
+            .as_object_mut()?
+            .set_value("classOrMemberName", empty_rmn)?;
+        assert!(stack_frame_info(&sfi_no_holder).is_err());
+
+        // class_mirror_name error cases
+        assert!(class_mirror_name(&Value::Object(None)).is_err());
+        let plain = thread
+            .object("java/lang/Object", "", &[] as &[Value])
+            .await?;
+        assert!(class_mirror_name(&plain).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_method_descriptor_and_class_mirror_descriptors() -> Result<()> {
+        let (vm, thread) = crate::test::java25_thread().await?;
+        let gc = vm.garbage_collector();
+        let plain = thread
+            .object("java/lang/Object", "", &[] as &[Value])
+            .await?;
+        let str_mirror = thread
+            .class("java/lang/String")
+            .await?
+            .to_object(&thread)
+            .await?;
+        // method_descriptor: null, non-matching object, MethodType without cached descriptor,
+        // Object[] [ret, ptypes] valid & invalid length, and non-array object_array_values error
+        assert_eq!(method_descriptor(&Value::Object(None))?, None);
+        assert_eq!(method_descriptor(&plain)?, None);
+        assert!(object_array_values(&plain, "test").is_err());
+
+        let cls_arr = thread.class("[Ljava/lang/Class;").await?;
+        let obj_arr = thread.class("[Ljava/lang/Object;").await?;
+        let mut ptypes_vec = Vec::new();
+        for name in [
+            "boolean",
+            "byte",
+            "char",
+            "double",
+            "float",
+            "int",
+            "long",
+            "short",
+            "[I",
+            "java/lang/String",
+        ] {
+            ptypes_vec.push(thread.class(name).await?.to_object(&thread).await?);
+        }
+        let void_mirror = thread.class("void").await?.to_object(&thread).await?;
+        let ptypes_arr = Value::new_object(gc, Reference::try_from((cls_arr, ptypes_vec))?);
+        let mt_cls = thread.class("java/lang/invoke/MethodType").await?;
+        let mt = Value::from_object(gc, Object::new(mt_cls)?);
+        mt.as_object_mut()?
+            .set_value("rtype", void_mirror.clone())?;
+        mt.as_object_mut()?
+            .set_value("ptypes", ptypes_arr.clone())?;
+        assert_eq!(
+            method_descriptor(&mt)?.as_deref(),
+            Some("(ZBCDFIJS[ILjava/lang/String;)V")
+        );
+
+        let type_arr = Value::new_object(
+            gc,
+            Reference::try_from((obj_arr.clone(), vec![void_mirror, ptypes_arr]))?,
+        );
+        assert_eq!(
+            method_descriptor(&type_arr)?.as_deref(),
+            Some("(ZBCDFIJS[ILjava/lang/String;)V")
+        );
+        let bad_type_arr = Value::new_object(gc, Reference::try_from((obj_arr, vec![str_mirror]))?);
+        assert!(method_descriptor(&bad_type_arr).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_fill_element_missing_method_loader_name_and_line_numbers() -> Result<()> {
+        let (vm, thread) = crate::test::java25_thread().await?;
+        let gc = vm.garbage_collector();
+
+        // class_loader_name with a named loader vs unnamed loader
+        let loaders = thread.class("jdk/internal/loader/ClassLoaders").await?;
+        let app_loader = loaders.static_value("APP_LOADER")?;
+        let mut cp = ristretto_classfile::ConstantPool::default();
+        let this_c = cp.add_class("com/ste/NoSource")?;
+        let sup_c = cp.add_class("java/lang/Object")?;
+        let syn_cls = Class::from(
+            None,
+            ristretto_classfile::ClassFile {
+                version: JAVA_25,
+                constant_pool: cp,
+                this_class: this_c,
+                super_class: sup_c,
+                ..Default::default()
+            },
+        )?;
+        let mirror = syn_cls.to_object(&thread).await?;
+        mirror
+            .as_object_mut()?
+            .set_value("classLoader", app_loader)?;
+        assert_eq!(class_loader_name(&mirror)?.as_deref(), Some("app"));
+
+        // fill_stack_trace_element with missing method (descriptor=None)
+        let ste_cls = thread.class("java/lang/StackTraceElement").await?;
+        let ste = Value::from_object(gc, Object::new(ste_cls)?);
+        let frame = StackTraceFrame {
+            class_mirror: mirror,
+            class_name: "com.ste.NoSource".to_string(),
+            method_name: "doesNotExist".to_string(),
+            descriptor: None,
+            bytecode_index: Some(0),
+        };
+        fill_stack_trace_element(&thread, &ste, &frame).await?;
+        assert_eq!(ste.as_object_ref()?.value("lineNumber")?.as_i32()?, -1);
+        assert!(ste.as_object_ref()?.value("fileName")?.is_null());
+
+        // resolve_frame_method with overloaded method name (descriptor=None -> None)
+        // and unique method name (descriptor=None -> Some)
+        let string_class = thread.class("java/lang/String").await?;
+        let overloaded = StackTraceFrame {
+            class_mirror: Value::Object(None),
+            class_name: "java.lang.String".to_string(),
+            method_name: "indexOf".to_string(),
+            descriptor: None,
+            bytecode_index: None,
+        };
+        assert!(resolve_frame_method(&string_class, &overloaded).is_none());
+        let unique = StackTraceFrame {
+            class_mirror: Value::Object(None),
+            class_name: "java.lang.String".to_string(),
+            method_name: "isEmpty".to_string(),
+            descriptor: None,
+            bytecode_index: None,
+        };
+        let unique_m = resolve_frame_method(&string_class, &unique).expect("isEmpty");
+        assert_eq!(line_number(&unique_m, None), -1);
+        assert_eq!(line_number(&unique_m, Some(-5)), -1);
+        Ok(())
+    }
 }

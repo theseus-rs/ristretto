@@ -3423,4 +3423,241 @@ mod tests {
         assert!(count >= 1, "java.logging must require at least java.base");
         Ok(())
     }
+
+    #[test]
+    fn test_hash_and_helper_edge_cases() {
+        // push_unique_module with null targets
+        let mut targets = vec![(0, Value::Object(None))];
+        push_unique_module(&mut targets, 0, &Value::Object(None));
+        assert_eq!(targets.len(), 1);
+        push_unique_module(&mut targets, 0, &Value::Int(1));
+        assert_eq!(targets.len(), 2);
+
+        // is_illegal_argument_exception non-throwable & null-throwable cases
+        assert!(is_illegal_argument_exception(
+            &ristretto_types::Error::JavaError(
+                ristretto_types::JavaError::IllegalArgumentException("bad".to_string())
+            )
+        ));
+        assert!(!is_illegal_argument_exception(
+            &ristretto_types::Error::InternalError("other".to_string())
+        ));
+        assert!(!is_illegal_argument_exception(
+            &ristretto_types::Error::Throwable(Value::Object(None))
+        ));
+
+        // string_set_hash_code duplicate handling
+        let dup_strings = vec!["a".to_string(), "a".to_string(), "b".to_string()];
+        assert_eq!(
+            string_set_hash_code(&dup_strings),
+            string_hash_code("a").wrapping_add(string_hash_code("b"))
+        );
+
+        // requires_modifiers_hash_code with STATIC_PHASE and SYNTHETIC
+        let all_flags = RequiresFlags::TRANSITIVE
+            | RequiresFlags::STATIC_PHASE
+            | RequiresFlags::SYNTHETIC
+            | RequiresFlags::MANDATED;
+        let expected_mod_hash = string_hash_code("TRANSITIVE")
+            .wrapping_add(string_hash_code("STATIC"))
+            .wrapping_add(string_hash_code("SYNTHETIC"))
+            .wrapping_add(string_hash_code("MANDATED"));
+        assert_eq!(requires_modifiers_hash_code(all_flags), expected_mod_hash);
+
+        // java_descriptor_hash_code with None + identity_hash_code on null
+        let desc = ModuleDescriptor::new("demo.mod".to_string());
+        assert_eq!(
+            java_descriptor_hash_code(&desc, None),
+            module_descriptor_hash_code(&desc, true)
+        );
+        assert!(identity_hash_code(&Value::Object(None)).is_err());
+        assert!(is_default_native_access_system_module("java.base", 21));
+        assert!(is_default_native_access_system_module("jdk.jfr", 25));
+    }
+
+    #[tokio::test]
+    async fn test_empty_layer_field_errors_and_ctx_edges() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = Arc::clone(vm.garbage_collector());
+
+        // find_field_loc error & write_value_field error on null
+        let obj_cls = thread.class("java/lang/Object").await?;
+        assert!(find_field_loc(&gc, &obj_cls, "__no_such_field__").is_err());
+        let str_cls = thread.class("java/lang/String").await?;
+        let val_loc = find_field_loc(&gc, &str_cls, "value")?;
+        assert!(write_value_field(&Value::Object(None), &val_loc, Value::Object(None)).is_err());
+
+        // create_empty_layer
+        let empty_layer = create_empty_layer(&thread).await?;
+        assert!(empty_layer.is_some());
+
+        // is_illegal_argument_exception on Java Throwable (RuntimeException vs IAE)
+        let rt_ex = thread.object("java/lang/RuntimeException", "", &[]).await?;
+        assert!(!is_illegal_argument_exception(
+            &ristretto_types::Error::Throwable(rt_ex)
+        ));
+        let iae = thread
+            .object("java/lang/IllegalArgumentException", "", &[])
+            .await?;
+        assert!(is_illegal_argument_exception(
+            &ristretto_types::Error::Throwable(iae)
+        ));
+
+        // value_hash_code on Object (identity) and String (overridden)
+        let plain = thread.object("java/lang/Object", "", &[]).await?;
+        let _ = value_hash_code(&thread, &plain).await?;
+        let hello = thread.intern_string("hello").await?;
+        assert_eq!(
+            value_hash_code(&thread, &hello).await?,
+            string_hash_code("hello")
+        );
+
+        // find_path_module_reference on missing path returns Ok(None)
+        assert_eq!(
+            find_path_module_reference(&thread, "/nonexistent/path/to/mod", "no.mod").await?,
+            None
+        );
+
+        // BootstrapCtx: non-ASCII cached_string, empty CHM, fast-path guard, open/automatic/static/synthetic descriptor
+        let mut ctx = BootstrapCtx::new(&thread).await?;
+        assert!(
+            try_init_system_mref_fast_path(&thread, &mut ctx, &obj_cls)
+                .await
+                .is_none()
+        );
+        let non_ascii = ctx.cached_string(&thread, "héllo").await?;
+        assert_eq!(non_ascii.as_string()?, "héllo");
+        let empty_chm = build_concurrent_hash_map(&thread, &mut ctx, Vec::new()).await?;
+        assert!(!empty_chm.is_null());
+
+        let mut desc = ModuleDescriptor::new("demo.open".to_string());
+        desc.flags |= ristretto_classloader::module::ModuleFlags::OPEN;
+        desc.version = Some("!!!bad-ver!!!".to_string());
+        desc.main_class = Some("demo/Main".to_string());
+        desc.requires.push(Requires {
+            name: "java.base".to_string(),
+            flags: RequiresFlags::STATIC_PHASE
+                | RequiresFlags::SYNTHETIC
+                | RequiresFlags::TRANSITIVE,
+            version: Some("!!!bad-ver!!!".to_string()),
+        });
+        let md_val = create_module_descriptor_direct(&thread, &mut ctx, &desc, true).await?;
+        // Reset hash to 0 to exercise java_descriptor_hash_code fallback with Some(md_val).
+        let _ = md_val.as_object_mut()?.set_value("hash", Value::Int(0));
+        let _ = java_descriptor_hash_code(&desc, Some(&md_val));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_update_class_modules_without_slot_and_native_access_named() -> Result<()> {
+        let (_vm, thread) = crate::test::java21_thread().await?;
+        let jb_mod = thread
+            .invoke(
+                "java.lang.Class",
+                "getModule()Ljava/lang/Module;",
+                &[ristretto_types::JavaObject::to_object(
+                    &thread.class("java/lang/String").await?,
+                    &thread,
+                )
+                .await?],
+            )
+            .await?
+            .expect("java.base module");
+        let mut partial_map = AHashMap::new();
+        partial_map.insert("java.base".to_string(), (jb_mod, 1));
+
+        // Passing class_module_slot = None exercises fallback value("module") & set_value_unchecked.
+        update_loaded_class_modules(&thread, &partial_map, None).await;
+        update_primitive_class_modules(&thread, &partial_map, None).await;
+
+        // Boot a VM with named-module native access property to cover enable-native-access branch.
+        let cargo_manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let classes_path = cargo_manifest.join("..").join("classes");
+        let gc = GarbageCollector::with_config(
+            ristretto_gc::ConfigurationBuilder::new().threads(1).build(),
+        );
+        let config = ristretto_vm::ConfigurationBuilder::new()
+            .class_path(ristretto_classloader::ClassPath::from(&[classes_path]))
+            .java_version(ristretto_classloader::JAVA_25_VERSION)
+            .add_system_property("jdk.module.enable.native.access.0", "java.base,ALL-UNNAMED")
+            .verify_mode(ristretto_classfile::VerifyMode::None)
+            .garbage_collector(gc)
+            .batch_compilation(false)
+            .build()?;
+        let vm2 = ristretto_vm::VM::new(config).await?;
+        assert!(vm2.java_major_version() >= 25);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_populate_exports_opens_with_extras_and_java11_boot() -> Result<()> {
+        let (vm, thread) = crate::test::java21_thread().await?;
+        let gc = Arc::clone(vm.garbage_collector());
+        let mut ctx = BootstrapCtx::new(&thread).await?;
+        let mod_cls = thread.class("java/lang/Module").await?;
+        let exp_loc = find_field_loc(&gc, &mod_cls, "exportedPackages")?;
+        let open_loc = find_field_loc(&gc, &mod_cls, "openPackages")?;
+        let mod_obj = Value::Object(Some(
+            InstanceAlloc::for_class(&gc, &mod_cls)?.alloc(&gc).await?,
+        ));
+        let everyone = (mod_obj.clone(), 1);
+        let all_unnamed = (mod_obj.clone(), 2);
+        let mut module_map = AHashMap::new();
+        module_map.insert("java.base".to_string(), (mod_obj.clone(), 3));
+
+        let mut desc = ModuleDescriptor::new("demo.mod".to_string());
+        desc.exports.push(Exports {
+            package: "p/a".to_string(),
+            targets: None,
+        });
+        desc.exports.push(Exports {
+            package: "p/b".to_string(),
+            targets: Some(vec!["java.base".to_string(), "missing.mod".to_string()]),
+        });
+        desc.opens.push(Opens {
+            package: "p/c".to_string(),
+            targets: None,
+        });
+        desc.opens.push(Opens {
+            package: "p/d".to_string(),
+            targets: Some(vec!["java.base".to_string(), "missing.mod".to_string()]),
+        });
+        let mut extras = AHashMap::new();
+        let mut tset = AHashSet::new();
+        tset.insert("ALL-UNNAMED".to_string());
+        tset.insert("java.base".to_string());
+        tset.insert("missing.mod".to_string());
+        extras.insert("p/extra".to_string(), tset);
+
+        populate_exported_packages(
+            &thread,
+            &mut ctx,
+            &mod_obj,
+            &exp_loc,
+            &desc,
+            Some(&extras),
+            &module_map,
+            Some(&everyone),
+            Some(&all_unnamed),
+        )
+        .await?;
+        populate_open_packages(
+            &thread,
+            &mut ctx,
+            &mod_obj,
+            &open_loc,
+            &desc,
+            Some(&extras),
+            &module_map,
+            Some(&everyone),
+            Some(&all_unnamed),
+        )
+        .await?;
+
+        // Boot JDK 11 VM to exercise apply_jdk11_illegal_access path.
+        let (_vm11, thread11) = crate::test::java11_thread().await?;
+        let layer11 = boot(thread11, Parameters::default()).await?;
+        assert!(layer11.is_some());
+        Ok(())
+    }
 }

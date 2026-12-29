@@ -1353,4 +1353,130 @@ mod tests {
 
         Ok(())
     }
+
+    #[cfg(target_family = "unix")]
+    #[tokio::test]
+    async fn test_unix_permissions_connect_and_send_quit_errors() -> Result<()> {
+        use ristretto_types::JavaObject;
+
+        let (_vm, thread) = crate::test::thread().await?;
+        assert!(
+            check_permissions(
+                Arc::clone(&thread),
+                Parameters::new(vec![Value::Object(None)])
+            )
+            .is_err()
+        );
+        let missing = "/nonexistent/attach_sock_xyz".to_object(&thread).await?;
+        assert!(
+            check_permissions(Arc::clone(&thread), Parameters::new(vec![missing.clone()])).is_err()
+        );
+
+        assert!(
+            connect(
+                Arc::clone(&thread),
+                Parameters::new(vec![Value::Int(999), Value::Object(None)]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            connect(
+                Arc::clone(&thread),
+                Parameters::new(vec![Value::Int(999), missing.clone()]),
+            )
+            .await
+            .is_err()
+        );
+        let fd = socket(Arc::clone(&thread), Parameters::default())?
+            .expect("fd")
+            .as_i32()?;
+        assert!(
+            connect(
+                Arc::clone(&thread),
+                Parameters::new(vec![Value::Int(fd), missing]),
+            )
+            .await
+            .is_err()
+        );
+        let tmp_file = tempfile::NamedTempFile::new()?;
+        let reg_val = tmp_file
+            .path()
+            .to_string_lossy()
+            .as_ref()
+            .to_object(&thread)
+            .await?;
+        assert!(
+            connect(
+                Arc::clone(&thread),
+                Parameters::new(vec![Value::Int(fd), reg_val]),
+            )
+            .await
+            .is_err()
+        );
+        close(Arc::clone(&thread), Parameters::new(vec![Value::Int(fd)])).await?;
+
+        #[cfg(target_os = "linux")]
+        {
+            assert!(
+                send_quit_to(thread, Parameters::new(vec![Value::Int(i32::MAX)]))
+                    .await
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(target_family = "unix")]
+    #[tokio::test]
+    async fn test_unix_read_and_write_error_paths() -> Result<()> {
+        use ristretto_classloader::Reference;
+        use ristretto_types::VM;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let fd = socket(Arc::clone(&thread), Parameters::default())?
+            .expect("fd")
+            .as_i32()?;
+        let buf = Value::new_object(vm.garbage_collector(), Reference::from(vec![0i8; 4]));
+
+        for (b, off, len) in [
+            (Value::Object(None), 0, 1),
+            (buf.clone(), -1, 1),
+            (buf.clone(), 2, 5),
+            (buf.clone(), 0, 2),
+        ] {
+            assert!(
+                read(
+                    Arc::clone(&thread),
+                    Parameters::new(vec![
+                        Value::Int(fd),
+                        b.clone(),
+                        Value::Int(off),
+                        Value::Int(len)
+                    ]),
+                )
+                .await
+                .is_err()
+            );
+            assert!(
+                write(
+                    Arc::clone(&thread),
+                    Parameters::new(vec![Value::Int(fd), b, Value::Int(off), Value::Int(len)]),
+                )
+                .await
+                .is_err()
+            );
+        }
+
+        assert_eq!(
+            Some(Value::Int(0)),
+            read(
+                Arc::clone(&thread),
+                Parameters::new(vec![Value::Int(fd), buf, Value::Int(0), Value::Int(0)]),
+            )
+            .await?
+        );
+        close(thread, Parameters::new(vec![Value::Int(fd)])).await?;
+        Ok(())
+    }
 }

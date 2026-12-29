@@ -723,4 +723,305 @@ mod tests {
         );
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_modifiers_component_type_signers_and_simple_binary_name() -> Result<()> {
+        use ristretto_classfile::attributes::Attribute;
+        use ristretto_classfile::{ClassAccessFlags, ClassFile, ConstantPool, JAVA_17};
+
+        // Java 8 getComponentType for array, primitive array, and non-array
+        let (_vm8, thread8) = crate::test::java8_thread().await?;
+        for (name, expected_some) in [
+            ("[Ljava/lang/String;", true),
+            ("[I", true),
+            ("java/lang/String", false),
+        ] {
+            let mirror = thread8.class(name).await?.to_object(&thread8).await?;
+            let res = get_component_type(thread8.clone(), Parameters::new(vec![mirror]))
+                .await?
+                .expect("component type");
+            assert_eq!(!res.is_null(), expected_some);
+        }
+
+        // Java 17 modifiers (array, primitive array, primitive, synthetic), signers, simple binary names
+        let (vm, thread) = crate::test::java17_thread().await?;
+        let gc = vm.garbage_collector();
+        for name in ["[Ljava/lang/String;", "[I", "int"] {
+            let cls = thread.class(name).await?;
+            assert!(class_modifiers(&cls) != 0);
+            let mirror = cls.to_object(&thread).await?;
+            assert_eq!(
+                get_signers(thread.clone(), Parameters::new(vec![mirror])).await?,
+                Some(Value::Object(None))
+            );
+        }
+
+        // Synthetic attribute sets SYNTHETIC modifier bit
+        let mut cp = ConstantPool::default();
+        let this_idx = cp.add_class("com/test/SynMod")?;
+        let super_idx = cp.add_class("java/lang/Object")?;
+        let syn_name = cp.add_utf8("Synthetic")?;
+        let syn_cls = Class::from(
+            None,
+            ClassFile {
+                version: JAVA_17,
+                constant_pool: cp,
+                access_flags: ClassAccessFlags::PUBLIC,
+                this_class: this_idx,
+                super_class: super_idx,
+                attributes: vec![Attribute::Synthetic {
+                    name_index: syn_name,
+                }],
+                ..Default::default()
+            },
+        )?;
+        assert_ne!(
+            class_modifiers(&syn_cls) & i32::from(ClassAccessFlags::SYNTHETIC.bits()),
+            0
+        );
+
+        // setSigners / getSigners round-trip + clear
+        let obj_mirror = thread
+            .class("java/lang/Object")
+            .await?
+            .to_object(&thread)
+            .await?;
+        let obj_arr_cls = thread.class("[Ljava/lang/Object;").await?;
+        let signers = Value::try_new_object_async(
+            gc,
+            Reference::try_from((obj_arr_cls, vec!["sig".to_object(&thread).await?]))?,
+        )
+        .await?;
+        set_signers(
+            thread.clone(),
+            Parameters::new(vec![obj_mirror.clone(), signers]),
+        )
+        .await?;
+        assert!(
+            !get_signers(thread.clone(), Parameters::new(vec![obj_mirror.clone()]))
+                .await?
+                .expect("signers")
+                .is_null()
+        );
+        set_signers(
+            thread,
+            Parameters::new(vec![obj_mirror, Value::Object(None)]),
+        )
+        .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_simple_binary_name_0_variants() -> Result<()> {
+        use ristretto_classfile::{ClassFile, ConstantPool, JAVA_17};
+
+        let (_vm, thread) = crate::test::java17_thread().await?;
+        // get_simple_binary_name_0: hidden, empty trailing $, anon $1, local $1Local, inner $Inner
+        let mut hcp = ConstantPool::default();
+        let h_this = hcp.add_class("com/test/Hid$Inner")?;
+        let h_sup = hcp.add_class("java/lang/Object")?;
+        let hidden = Class::from_hidden_with_options(
+            None,
+            ClassFile {
+                version: JAVA_17,
+                constant_pool: hcp,
+                this_class: h_this,
+                super_class: h_sup,
+                ..Default::default()
+            },
+            1,
+            false,
+        )?;
+        let h_mirror = hidden.to_object(&thread).await?;
+        assert_eq!(
+            get_simple_binary_name_0(thread.clone(), Parameters::new(vec![h_mirror])).await?,
+            Some(Value::Object(None))
+        );
+        for (name, expected) in [
+            ("com/test/Outer$", None),
+            ("com/test/Outer$1", None),
+            ("com/test/Outer$1Local", Some("Local")),
+            ("com/test/Outer$Named", Some("Named")),
+        ] {
+            let mut ncp = ConstantPool::default();
+            let tc = ncp.add_class(name)?;
+            let sc = ncp.add_class("java/lang/Object")?;
+            let c = Class::from(
+                None,
+                ClassFile {
+                    version: JAVA_17,
+                    constant_pool: ncp,
+                    this_class: tc,
+                    super_class: sc,
+                    ..Default::default()
+                },
+            )?;
+            let m = c.to_object(&thread).await?;
+            let got = get_simple_binary_name_0(thread.clone(), Parameters::new(vec![m]))
+                .await?
+                .expect("result");
+            match expected {
+                Some(exp) => assert_eq!(got.as_string()?, exp),
+                None => assert!(got.is_null()),
+            }
+        }
+        Ok(())
+    }
+
+    fn as_bo(v: &Value) -> Result<BorrowedObject<'_>> {
+        if let Value::Object(Some(gc_obj)) = v {
+            Ok(BorrowedObject::from_gc_object(gc_obj))
+        } else {
+            Err(InternalError("expected object".to_string()))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_introspection_fast_paths() -> Result<()> {
+        let (_vm, thread) = crate::test::java21_thread().await?;
+        let obj_m = thread
+            .class("java/lang/Object")
+            .await?
+            .to_object(&thread)
+            .await?;
+        let str_m = thread
+            .class("java/lang/String")
+            .await?
+            .to_object(&thread)
+            .await?;
+        let int_m = thread.class("int").await?.to_object(&thread).await?;
+        let arr_m = thread.class("[I").await?.to_object(&thread).await?;
+        let iface_m = thread
+            .class("java/lang/Runnable")
+            .await?
+            .to_object(&thread)
+            .await?;
+
+        // Empty args return Ok(None) on all fast paths
+        assert!(get_modifiers_fast(&thread, &[])?.is_none());
+        assert!(get_superclass_fast(&thread, &[])?.is_none());
+        assert!(is_array_fast(&thread, &[])?.is_none());
+        assert!(is_assignable_from_fast(&thread, &[])?.is_none());
+        assert!(is_hidden_fast(&thread, &[])?.is_none());
+        assert!(is_instance_fast(&thread, &[])?.is_none());
+        assert!(is_interface_fast(&thread, &[])?.is_none());
+        assert!(is_primitive_fast(&thread, &[])?.is_none());
+
+        // Valid fast path invocations
+        assert!(
+            get_modifiers_fast(&thread, &[BorrowedValue::Object(Some(as_bo(&str_m)?))])?.is_some()
+        );
+        assert!(matches!(
+            get_superclass_fast(&thread, &[BorrowedValue::Object(Some(as_bo(&int_m)?))])?,
+            Some(BorrowedReturn::Null)
+        ));
+        assert!(matches!(
+            get_superclass_fast(&thread, &[BorrowedValue::Object(Some(as_bo(&obj_m)?))])?,
+            Some(BorrowedReturn::Null)
+        ));
+        assert!(matches!(
+            get_superclass_fast(&thread, &[BorrowedValue::Object(Some(as_bo(&str_m)?))])?,
+            Some(BorrowedReturn::PinnedHeader(_))
+        ));
+        assert!(matches!(
+            is_array_fast(&thread, &[BorrowedValue::Object(Some(as_bo(&arr_m)?))])?,
+            Some(BorrowedReturn::Int(1))
+        ));
+        assert!(matches!(
+            is_interface_fast(&thread, &[BorrowedValue::Object(Some(as_bo(&iface_m)?))])?,
+            Some(BorrowedReturn::Int(1))
+        ));
+        assert!(matches!(
+            is_primitive_fast(&thread, &[BorrowedValue::Object(Some(as_bo(&int_m)?))])?,
+            Some(BorrowedReturn::Int(1))
+        ));
+        assert!(matches!(
+            is_hidden_fast(&thread, &[BorrowedValue::Object(Some(as_bo(&str_m)?))])?,
+            Some(BorrowedReturn::Int(0))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_assignable_and_instance_fast_paths() -> Result<()> {
+        let (_vm, thread) = crate::test::java21_thread().await?;
+        let obj_m = thread
+            .class("java/lang/Object")
+            .await?
+            .to_object(&thread)
+            .await?;
+        let str_m = thread
+            .class("java/lang/String")
+            .await?
+            .to_object(&thread)
+            .await?;
+        let int_m = thread.class("int").await?.to_object(&thread).await?;
+        let str_inst = "abc".to_object(&thread).await?;
+        assert!(
+            is_assignable_from_fast(
+                &thread,
+                &[
+                    BorrowedValue::Object(Some(as_bo(&obj_m)?)),
+                    BorrowedValue::Object(None),
+                ],
+            )
+            .is_err()
+        );
+        assert!(matches!(
+            is_assignable_from_fast(
+                &thread,
+                &[
+                    BorrowedValue::Object(Some(as_bo(&int_m)?)),
+                    BorrowedValue::Object(Some(as_bo(&int_m)?)),
+                ],
+            )?,
+            Some(BorrowedReturn::Int(1))
+        ));
+        assert!(matches!(
+            is_assignable_from_fast(
+                &thread,
+                &[
+                    BorrowedValue::Object(Some(as_bo(&obj_m)?)),
+                    BorrowedValue::Object(Some(as_bo(&str_m)?)),
+                ],
+            )?,
+            Some(BorrowedReturn::Int(1))
+        ));
+        assert!(matches!(
+            is_instance_fast(
+                &thread,
+                &[
+                    BorrowedValue::Object(Some(as_bo(&obj_m)?)),
+                    BorrowedValue::Object(None),
+                ],
+            )?,
+            Some(BorrowedReturn::Int(0))
+        ));
+        assert!(matches!(
+            is_instance_fast(
+                &thread,
+                &[
+                    BorrowedValue::Object(Some(as_bo(&int_m)?)),
+                    BorrowedValue::Object(Some(as_bo(&str_inst)?)),
+                ],
+            )?,
+            Some(BorrowedReturn::Int(0))
+        ));
+        assert!(matches!(
+            is_instance_fast(
+                &thread,
+                &[
+                    BorrowedValue::Object(Some(as_bo(&obj_m)?)),
+                    BorrowedValue::Object(Some(as_bo(&str_inst)?)),
+                ],
+            )?,
+            Some(BorrowedReturn::Int(1))
+        ));
+        // Slow is_instance with non-object Value
+        assert_eq!(
+            is_instance(thread, Parameters::new(vec![obj_m, Value::Int(5)])).await?,
+            Some(Value::from(false))
+        );
+        Ok(())
+    }
 }

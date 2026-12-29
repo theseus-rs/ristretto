@@ -633,4 +633,71 @@ mod tests {
         }
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_termios_and_ttyname_r_extra_error_and_null_c_cc_paths() -> Result<()> {
+        let (vm, thread) = crate::test::java21_thread().await.expect("thread");
+
+        // tcsetattr null termios => NPE
+        let null_set = tcsetattr(
+            Arc::clone(&thread),
+            Parameters::new(vec![
+                Value::Int(0),
+                Value::Int(libc::TCSANOW),
+                Value::Object(None),
+            ]),
+        )
+        .await;
+        assert!(null_set.is_err());
+
+        // tcsetattr invalid fd with speeds set => Throwable
+        let termios = thread
+            .object(
+                "jdk.internal.org.jline.terminal.impl.jna.linux.CLibrary$termios",
+                "",
+                &[] as &[Value],
+            )
+            .await?;
+        {
+            let mut obj = termios.as_object_mut()?;
+            obj.set_value("c_cc", Value::Object(None))?;
+            obj.set_value("c_ispeed", Value::Int(9600))?;
+            obj.set_value("c_ospeed", Value::Int(9600))?;
+        }
+        let bad_fd_set = tcsetattr(
+            Arc::clone(&thread),
+            Parameters::new(vec![
+                Value::Int(-1),
+                Value::Int(libc::TCSANOW),
+                termios.clone(),
+            ]),
+        )
+        .await;
+        assert!(matches!(
+            bad_fd_set,
+            Err(ristretto_types::Error::Throwable(_))
+        ));
+
+        // tcgetattr when c_cc is null allocates new byte[32]
+        if let Some(pty) = PtyPair::open() {
+            tcgetattr(
+                Arc::clone(&thread),
+                Parameters::new(vec![Value::Int(pty.slave), termios.clone()]),
+            )
+            .await?;
+            assert!(!termios.as_object_ref()?.value("c_cc")?.is_null());
+        }
+
+        // ttyname_r with negative length => IllegalArgumentException
+        let buffer =
+            Value::try_new_object_async(vm.garbage_collector(), Reference::from(vec![0i8; 8]))
+                .await?;
+        let neg_len = ttyname_r(
+            thread,
+            Parameters::new(vec![Value::Int(0), buffer, Value::Int(-1)]),
+        )
+        .await;
+        assert!(neg_len.is_err());
+        Ok(())
+    }
 }

@@ -69,4 +69,26 @@ mod tests {
         assert_eq!(None, result);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_halt_0_aborts_other_threads_and_exits() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        #[cfg(target_family = "wasm")]
+        let _ = &vm;
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let other_id = vm.next_thread_id()?;
+            let other_thread = vm.create_thread(other_id)?;
+            let join_handle = tokio::spawn(async {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            });
+            let mut handle = ristretto_types::handles::ThreadHandle::from(other_thread);
+            handle.abort_handle = Some(join_handle.abort_handle());
+            handle.join_handle = Some(join_handle);
+            vm.thread_handles().insert(other_id, handle).await?;
+        }
+        let result = halt_0(thread, Parameters::new(vec![Value::Int(7)])).await;
+        assert!(matches!(result, Err(Error::Exit(7))));
+        Ok(())
+    }
 }

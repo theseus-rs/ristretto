@@ -309,4 +309,71 @@ mod tests {
         );
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_non_heap_pool_and_post_gc_collection_usage() -> Result<()> {
+        use ristretto_classloader::Object;
+
+        let (vm, thread) = crate::test::thread().await?;
+
+        // Trigger a full GC so last_gc_record() is populated for heap collection usage
+        let _ = vm.garbage_collector().collect_full();
+        let heap_col = get_collection_usage_0(thread.clone(), Parameters::default())
+            .await?
+            .expect("heap collection usage");
+        assert!(!heap_col.is_null());
+
+        // Construct a non-heap MemoryPoolImpl receiver (isHeap = false)
+        let pool_cls = thread.class("sun/management/MemoryPoolImpl").await?;
+        let mut non_heap = Object::new(pool_cls)?;
+        let _ = non_heap.set_value("isHeap", Value::from(false));
+        let non_heap_val = Value::from_object(vm.garbage_collector(), non_heap);
+
+        assert_eq!(
+            Some(Value::Object(None)),
+            get_collection_usage_0(thread.clone(), Parameters::new(vec![non_heap_val.clone()]))
+                .await?
+        );
+        let mgrs =
+            get_memory_managers_0(thread.clone(), Parameters::new(vec![non_heap_val.clone()]))
+                .await?
+                .expect("managers");
+        assert!(!mgrs.is_null());
+
+        let peak = get_peak_usage_0(thread.clone(), Parameters::new(vec![non_heap_val.clone()]))
+            .await?
+            .expect("peak");
+        assert!(!peak.is_null());
+        let usage = get_usage_0(thread.clone(), Parameters::new(vec![non_heap_val.clone()]))
+            .await?
+            .expect("usage");
+        assert!(!usage.is_null());
+
+        reset_peak_usage_0(thread.clone(), Parameters::new(vec![non_heap_val.clone()]))?;
+        set_collection_threshold_0(
+            thread.clone(),
+            Parameters::new(vec![
+                non_heap_val.clone(),
+                Value::Long(0),
+                Value::Long(2048),
+            ]),
+        )?;
+        set_usage_threshold_0(
+            thread.clone(),
+            Parameters::new(vec![
+                non_heap_val.clone(),
+                Value::Long(0),
+                Value::Long(8192),
+            ]),
+        )?;
+
+        let obj_cls = thread.class("java/lang/Object").await?;
+        let sensor = Value::from_object(vm.garbage_collector(), Object::new(obj_cls)?);
+        set_pool_collection_sensor(
+            thread.clone(),
+            Parameters::new(vec![non_heap_val.clone(), sensor.clone()]),
+        )?;
+        set_pool_usage_sensor(thread, Parameters::new(vec![non_heap_val, sensor]))?;
+        Ok(())
+    }
 }

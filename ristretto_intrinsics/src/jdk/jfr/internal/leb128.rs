@@ -295,7 +295,7 @@ mod tests {
 
     #[test]
     fn test_sized_record_boundary() -> Result<()> {
-        for body_len in [0usize, 1, 125, 126, 127, 128, 16_380, 16_384] {
+        for body_len in [0usize, 1, 125, 126, 127, 128, 16_380, 16_382, 16_384] {
             let body = vec![0xAAu8; body_len];
             let mut out = Vec::new();
             write_sized_record(&mut out, &body);
@@ -313,10 +313,56 @@ mod tests {
         write_string(&mut out, None);
         write_string(&mut out, Some(""));
         write_string(&mut out, Some("hello world 🌍"));
+        // Constant pool reference
+        out.push(STRING_ENCODING_CONSTANT_POOL);
+        write_u64(&mut out, 42);
+        // Char array ("Hi")
+        out.push(STRING_ENCODING_CHAR_ARRAY);
+        write_u32(&mut out, 2);
+        write_u32(&mut out, u32::from(b'H'));
+        write_u32(&mut out, u32::from(b'i'));
+        // Latin1 ("ab")
+        out.push(STRING_ENCODING_LATIN1);
+        write_u32(&mut out, 2);
+        out.extend_from_slice(b"ab");
+        // Unknown encoding tag
+        out.push(99);
+
         let mut reader = Reader::new(&out);
         assert_eq!(reader.read_string()?, None);
         assert_eq!(reader.read_string()?, Some(String::new()));
         assert_eq!(reader.read_string()?, Some("hello world 🌍".to_string()));
+        assert_eq!(reader.read_string()?, None);
+        assert_eq!(reader.read_string()?, Some("Hi".to_string()));
+        assert_eq!(reader.read_string()?, Some("ab".to_string()));
+        assert!(reader.read_string().is_err());
         Ok(())
+    }
+
+    #[test]
+    fn test_uncompressed_writes_and_reader_errors() {
+        let mut out = Vec::new();
+        write_compressed_i64(&mut out, 0x0102_0304_0506_0708, false);
+        write_compressed_i32(&mut out, 0x0A0B_0C0D, false);
+        assert_eq!(out.len(), 12);
+        assert_eq!(
+            out.get(0..8),
+            Some(0x0102_0304_0506_0708i64.to_be_bytes().as_slice())
+        );
+        assert_eq!(
+            out.get(8..12),
+            Some(0x0A0B_0C0Di32.to_be_bytes().as_slice())
+        );
+
+        let mut empty = Reader::new(&[]);
+        assert!(empty.read_u8().is_err());
+        assert!(empty.read_bytes(1).is_err());
+        assert!(empty.read_bytes(usize::MAX).is_err());
+
+        // Value exceeding u32::MAX fails read_u32.
+        let mut big = Vec::new();
+        write_u64(&mut big, u64::from(u32::MAX) + 1);
+        let mut big_reader = Reader::new(&big);
+        assert!(big_reader.read_u32().is_err());
     }
 }

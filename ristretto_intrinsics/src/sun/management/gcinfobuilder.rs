@@ -79,4 +79,78 @@ mod tests {
         assert!(filled.is_none());
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_get_last_gc_info_0_before_and_after_gc() -> Result<()> {
+        use ristretto_classloader::Reference;
+        use ristretto_types::{JavaObject, VM};
+
+        let (vm, thread) = crate::test::java8_thread().await?;
+        let null_info = get_last_gc_info_0(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Object(None),
+                Value::Object(None),
+                Value::Int(0),
+                Value::Object(None),
+                Value::Object(None),
+                Value::Object(None),
+                Value::Object(None),
+            ]),
+        )
+        .await?;
+        assert_eq!(Some(Value::Object(None)), null_info);
+
+        let _ = vm.garbage_collector().collect_full();
+        let gc_mgr = gc_info::make_gc_manager(&thread).await?;
+        let pool_name = "Heap".to_object(&thread).await?;
+        let str_arr_cls = thread.class("[Ljava/lang/String;").await?;
+        let pool_names = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::try_from((str_arr_cls, vec![pool_name]))?,
+        )
+        .await?;
+        let builder = thread
+            .object(
+                "sun/management/GcInfoBuilder",
+                "Ljava/lang/management/GarbageCollectorMXBean;[Ljava/lang/String;",
+                &[gc_mgr.clone(), pool_names],
+            )
+            .await?;
+        let mu_arr_cls = thread.class("[Ljava/lang/management/MemoryUsage;").await?;
+        let before = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::try_from((mu_arr_cls.clone(), vec![Value::Object(None)]))?,
+        )
+        .await?;
+        let after_arr = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::try_from((mu_arr_cls, vec![Value::Object(None)]))?,
+        )
+        .await?;
+        let obj_arr_cls = thread.class("[Ljava/lang/Object;").await?;
+        let ext_vals = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::try_from((obj_arr_cls, Vec::<Value>::new()))?,
+        )
+        .await?;
+        let ext_types =
+            Value::try_new_object_async(vm.garbage_collector(), Reference::CharArray(Vec::new()))
+                .await?;
+        let after = get_last_gc_info_0(
+            thread,
+            Parameters::new(vec![
+                builder,
+                gc_mgr,
+                Value::Int(0),
+                ext_vals,
+                ext_types,
+                before,
+                after_arr,
+            ]),
+        )
+        .await?;
+        assert!(after.is_some_and(|v| !v.is_null()));
+        Ok(())
+    }
 }

@@ -531,3 +531,590 @@ async fn test_configuration_does_not_leak_or_clobber_parent_event_class() -> Res
     assert_eq!(parent_cfg.as_string()?, "parent-config-sentinel");
     Ok(())
 }
+
+#[tokio::test]
+async fn test_jvm_helper_edge_cases() -> Result<()> {
+    let (vm, thread) = crate::test::thread().await?;
+    let gc = vm.garbage_collector();
+    let mut inner = JfrInner::default();
+
+    // read_java_thread_tid: null & non-object
+    assert_eq!(read_java_thread_tid(&Value::Object(None)), 0);
+    assert_eq!(read_java_thread_tid(&Value::Int(5)), 0);
+
+    // read_java_thread_name: non-object, object without name, object with null name, Java 8 char[] name
+    assert_eq!(read_java_thread_name(&Value::Int(5)), "");
+    let plain_obj = thread.object("java/lang/Object", "", &[]).await?;
+    assert_eq!(read_java_thread_name(&plain_obj), "");
+    let tg_null = thread
+        .object(
+            "java/lang/ThreadGroup",
+            "Ljava/lang/String;",
+            &[Value::Object(None)],
+        )
+        .await?;
+    assert_eq!(read_java_thread_name(&tg_null), "");
+
+    // is_virtual_java_thread: non-object & ordinary object
+    assert!(!is_virtual_java_thread(&Value::Int(5)));
+    assert!(!is_virtual_java_thread(&plain_obj));
+
+    // intern_thread_group_recursive: depth limit, null, non-object
+    assert_eq!(
+        intern_thread_group_recursive(&mut inner, &Value::Object(None), 0),
+        0
+    );
+    assert_eq!(intern_thread_group_recursive(&mut inner, &plain_obj, 16), 0);
+    assert_eq!(
+        intern_thread_group_recursive(&mut inner, &Value::Int(5), 0),
+        0
+    );
+
+    // register_java_thread: null, non-object, object without group/holder
+    assert_eq!(register_java_thread(&mut inner, &Value::Object(None), 1), 0);
+    assert_eq!(register_java_thread(&mut inner, &Value::Int(5), 9), 9);
+    assert_eq!(register_java_thread(&mut inner, &plain_obj, 11), 11);
+
+    // read_string_array with null element & read_int_array non-null
+    let str_arr_cls = thread.class("[Ljava/lang/String;").await?;
+    let s1 = "abc".to_object(&thread).await?;
+    let str_arr = Value::new_object(
+        gc,
+        ristretto_classloader::Reference::try_from((str_arr_cls, vec![Value::Object(None), s1]))?,
+    );
+    assert_eq!(
+        read_string_array(&str_arr)?,
+        vec![String::new(), "abc".to_string()]
+    );
+    let int_arr = Value::new_object(gc, ristretto_classloader::Reference::from(vec![1i32, 2, 3]));
+    assert_eq!(read_int_array(&int_arr)?, vec![1, 2, 3]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_java_8_thread_char_array_name_and_destroy_epoch() -> Result<()> {
+    let (_vm, thread) = crate::test::java8_thread().await?;
+    let java_thread = thread.java_object().await;
+    assert_ne!(read_java_thread_name(&java_thread), "");
+
+    // addStringConstant(Java 8) with null string returns false
+    assert_eq!(
+        add_string_constant_java_8(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::from(false),
+                Value::Long(9),
+                Value::Object(None)
+            ])
+        )?,
+        Some(Value::from(false))
+    );
+    // getEpochAddress + destroyJFR frees epoch_address
+    let addr = get_epoch_address(thread.clone(), Parameters::default())?
+        .expect("epoch")
+        .as_i64()?;
+    assert_ne!(addr, 0);
+    assert_eq!(
+        destroy_jfr(thread, Parameters::default())?,
+        Some(Value::from(true))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_settings_errors_and_filters_populated() -> Result<()> {
+    let (vm, thread) = crate::test::thread().await?;
+    let gc = vm.garbage_collector();
+
+    set_compressed_integers(thread.clone(), Parameters::new(vec![Value::from(false)]))?;
+    set_force_instrumentation(thread.clone(), Parameters::new(vec![Value::from(true)]))?;
+    set_file_notification(thread.clone(), Parameters::new(vec![Value::Long(1024)]))?;
+    assert!(
+        set_global_buffer_size(thread.clone(), Parameters::new(vec![Value::Long(100)])).is_err()
+    );
+    assert!(set_memory_size(thread.clone(), Parameters::new(vec![Value::Long(100)])).is_err());
+    assert!(
+        set_thread_buffer_size(thread.clone(), Parameters::new(vec![Value::Long(100)])).is_err()
+    );
+
+    let str_arr_cls = thread.class("[Ljava/lang/String;").await?;
+    let cls_arr = Value::new_object(
+        gc,
+        ristretto_classloader::Reference::try_from((
+            str_arr_cls.clone(),
+            vec!["java.lang.String".to_object(&thread).await?],
+        ))?,
+    );
+    let m_arr = Value::new_object(
+        gc,
+        ristretto_classloader::Reference::try_from((
+            str_arr_cls.clone(),
+            vec!["length".to_object(&thread).await?],
+        ))?,
+    );
+    let a_arr = Value::new_object(
+        gc,
+        ristretto_classloader::Reference::try_from((
+            str_arr_cls,
+            vec!["java.lang.Override".to_object(&thread).await?],
+        ))?,
+    );
+    let mod_arr = Value::new_object(gc, ristretto_classloader::Reference::from(vec![1i32]));
+    let ids = set_method_trace_filters(
+        thread.clone(),
+        Parameters::new(vec![cls_arr, m_arr, a_arr, mod_arr]),
+    )?;
+    assert!(ids.is_some());
+    assert_eq!(jfr_state(&thread)?.lock()?.method_trace_filters.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_lifecycle_output_rotation_data_loss_and_logging() -> Result<()> {
+    let (vm, thread) = crate::test::thread().await?;
+    let gc = vm.garbage_collector();
+    let dir = tempfile::tempdir_in(crate::properties::host_temp_dir())?;
+    let p1 = dir.path().join("c1.jfr").to_string_lossy().into_owned();
+    let p2 = dir.path().join("c2.jfr").to_string_lossy().into_owned();
+    let p3 = dir.path().join("c3.jfr").to_string_lossy().into_owned();
+
+    // abort(null)
+    assert!(abort(thread.clone(), Parameters::new(vec![Value::Object(None)])).is_err());
+
+    // registerNatives, setDumpPath(null), setRepositoryLocation(Some/None), storeMetadataDescriptor(None)
+    register_natives(thread.clone(), Parameters::default())?;
+    set_dump_path(thread.clone(), Parameters::new(vec![Value::Object(None)]))?;
+    let repo = dir.path().to_string_lossy().to_object(&thread).await?;
+    set_repository_location(thread.clone(), Parameters::new(vec![repo]))?;
+    set_repository_location(thread.clone(), Parameters::new(vec![Value::Object(None)]))?;
+    store_metadata_descriptor(thread.clone(), Parameters::new(vec![Value::Object(None)]))?;
+    let raw_meta = Value::new_object(gc, ristretto_classloader::Reference::from(vec![0i8; 4]));
+    store_metadata_descriptor(thread.clone(), Parameters::new(vec![raw_meta]))?;
+
+    // Output rotation: idle -> open p1 -> beginRecording -> rotate to p2 -> flush_0 -> endRecording
+    set_output(
+        thread.clone(),
+        Parameters::new(vec![p1.to_object(&thread).await?]),
+    )?;
+    begin_recording(thread.clone(), Parameters::default())?;
+    set_output(
+        thread.clone(),
+        Parameters::new(vec![p2.to_object(&thread).await?]),
+    )?;
+    flush_0(thread.clone(), Parameters::default())?;
+    let _ = get_chunk_start_nanos(thread.clone(), Parameters::default())?;
+
+    // emitDataLoss when jdk.DataLoss is enabled
+    {
+        let state = jfr_state(&thread)?;
+        let mut inner = state.lock()?;
+        inner.metadata_schema.types_by_name.insert(
+            "jdk.DataLoss".to_string(),
+            crate::jdk::jfr::internal::metadata::TypeSchema {
+                id: 88,
+                name: "jdk.DataLoss".to_string(),
+                super_type: None,
+                fields: vec![],
+            },
+        );
+        inner.event_settings.entry(88).or_default().enabled = true;
+    }
+    emit_data_loss(thread.clone(), Parameters::new(vec![Value::Long(512)]))?;
+    set_file_notification(thread.clone(), Parameters::new(vec![Value::Long(1)]))?;
+    assert_eq!(
+        should_rotate_disk(thread.clone(), Parameters::default())?,
+        Some(Value::from(true))
+    );
+    end_recording(thread.clone(), Parameters::default())?;
+
+    // In-memory recording dumped to disk (else if inner.recording branch in set_output)
+    begin_recording(thread.clone(), Parameters::default())?;
+    set_output(
+        thread.clone(),
+        Parameters::new(vec![p3.to_object(&thread).await?]),
+    )?;
+    set_output(thread.clone(), Parameters::new(vec![Value::Object(None)]))?;
+    end_recording(thread.clone(), Parameters::default())?;
+
+    // log, logEvent, subscribeLogLevel, uncaughtException
+    for lvl in 1..=5 {
+        let msg = "m".to_object(&thread).await?;
+        log(
+            thread.clone(),
+            Parameters::new(vec![Value::Int(0), Value::Int(lvl), msg]),
+        )?;
+        let str_arr_cls = thread.class("[Ljava/lang/String;").await?;
+        let lines = Value::new_object(
+            gc,
+            ristretto_classloader::Reference::try_from((
+                str_arr_cls,
+                vec!["l".to_object(&thread).await?],
+            ))?,
+        );
+        log_event(
+            thread.clone(),
+            Parameters::new(vec![Value::Int(lvl), lines, Value::from(false)]),
+        )?;
+    }
+    subscribe_log_level(
+        thread.clone(),
+        Parameters::new(vec![Value::Object(None), Value::Int(0)]),
+    )?;
+    let th = thread.java_object().await;
+    let ex = thread.object("java/lang/RuntimeException", "", &[]).await?;
+    uncaught_exception(thread, Parameters::new(vec![th, ex]))?;
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(clippy::too_many_lines)]
+async fn test_events_intrinsics_and_retransform_edges() -> Result<()> {
+    let (vm, thread) = crate::test::thread().await?;
+    let gc = vm.garbage_collector();
+
+    assert_eq!(
+        emit_event(
+            thread.clone(),
+            Parameters::new(vec![Value::Long(1), Value::Long(2), Value::Long(3)])
+        )?,
+        Some(Value::from(false))
+    );
+    assert_eq!(
+        emit_old_object_samples_0(
+            thread.clone(),
+            Parameters::new(vec![Value::Long(0), Value::from(true)])
+        )?,
+        None
+    );
+    assert_eq!(
+        emit_old_object_samples_1(
+            thread.clone(),
+            Parameters::new(vec![Value::Long(0), Value::from(true), Value::from(false)])
+        )?,
+        None
+    );
+    assert_eq!(
+        get_class_id(thread.clone(), Parameters::new(vec![Value::Object(None)])).await?,
+        Some(Value::Long(0))
+    );
+    assert_eq!(
+        get_class_id_non_intrinsic(thread.clone(), Parameters::new(vec![Value::Object(None)]))
+            .await?,
+        Some(Value::Long(0))
+    );
+    assert_eq!(
+        get_configuration(thread.clone(), Parameters::new(vec![Value::Object(None)])).await?,
+        Some(Value::Object(None))
+    );
+    assert_eq!(
+        set_configuration(
+            thread.clone(),
+            Parameters::new(vec![Value::Object(None), Value::Object(None)])
+        )
+        .await?,
+        Some(Value::from(false))
+    );
+    assert_eq!(
+        get_type_id_0(thread.clone(), Parameters::new(vec![Value::Object(None)]))?,
+        Some(Value::Long(0))
+    );
+    assert_eq!(
+        is_excluded_1(thread.clone(), Parameters::new(vec![Value::Object(None)])).await?,
+        Some(Value::from(false))
+    );
+    assert_eq!(
+        is_instrumented(thread.clone(), Parameters::new(vec![Value::Object(None)])).await?,
+        Some(Value::from(false))
+    );
+    let _ = get_unloaded_event_class_count(thread.clone(), Parameters::default())?;
+
+    let str_mirror = thread
+        .class("java/lang/String")
+        .await?
+        .to_object(&thread)
+        .await?;
+    assert_eq!(
+        is_excluded_1(thread.clone(), Parameters::new(vec![str_mirror.clone()])).await?,
+        Some(Value::from(false))
+    );
+    assert_eq!(
+        is_instrumented(thread.clone(), Parameters::new(vec![str_mirror.clone()])).await?,
+        Some(Value::from(false))
+    );
+
+    // retransformClasses: null, empty array, and non-event class (exercises JVMUpcalls path)
+    retransform_classes(thread.clone(), Parameters::new(vec![Value::Object(None)])).await?;
+    let cls_arr_cls = thread.class("[Ljava/lang/Class;").await?;
+    let empty_arr = Value::new_object(
+        gc,
+        ristretto_classloader::Reference::try_from((cls_arr_cls.clone(), vec![]))?,
+    );
+    retransform_classes(thread.clone(), Parameters::new(vec![empty_arr])).await?;
+    let one_arr = Value::new_object(
+        gc,
+        ristretto_classloader::Reference::try_from((cls_arr_cls, vec![str_mirror]))?,
+    );
+    retransform_classes(thread, Parameters::new(vec![one_arr])).await?;
+
+    // Java 17 getHandler / setHandler / getEventWriter / retransformClasses (!use_v21_sig)
+    let (vm17, thread17) = crate::test::java17_thread().await?;
+    let gc17 = vm17.garbage_collector();
+    let obj_m17 = thread17
+        .class("java/lang/Object")
+        .await?
+        .to_object(&thread17)
+        .await?;
+    assert_eq!(
+        get_handler(thread17.clone(), Parameters::new(vec![obj_m17.clone()])).await?,
+        Some(Value::Object(None))
+    );
+    assert_eq!(
+        set_handler(
+            thread17.clone(),
+            Parameters::new(vec![obj_m17.clone(), Value::Object(None)])
+        )
+        .await?,
+        Some(Value::from(false))
+    );
+    assert_eq!(
+        get_event_writer_0(thread17.clone(), Parameters::default())?,
+        Some(Value::Object(None))
+    );
+    let cls_arr17 = thread17.class("[Ljava/lang/Class;").await?;
+    let one_arr17 = Value::new_object(
+        gc17,
+        ristretto_classloader::Reference::try_from((cls_arr17, vec![obj_m17]))?,
+    );
+    retransform_classes(thread17, Parameters::new(vec![one_arr17])).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(clippy::too_many_lines)]
+async fn test_stack_and_threads_exclude_include_and_filters() -> Result<()> {
+    let (vm, thread) = crate::test::java21_thread().await?;
+    let gc = vm.garbage_collector();
+    let java_thread = thread.java_object().await;
+
+    // getThreadId with null and valid thread
+    assert_eq!(
+        get_thread_id(thread.clone(), Parameters::new(vec![Value::Object(None)]))?,
+        Some(Value::Long(0))
+    );
+    let tid = get_thread_id(thread.clone(), Parameters::new(vec![java_thread.clone()]))?
+        .expect("tid")
+        .as_i64()?;
+    assert!(tid > 0);
+
+    // Create EventWriter on Java 21 (covers 5-arg EventWriter.<init>(JJJZZ)V and reuse!)
+    let w1 = new_event_writer_1(thread.clone(), Parameters::default())
+        .await?
+        .expect("w1");
+    let w2 = new_event_writer_1(thread.clone(), Parameters::default())
+        .await?
+        .expect("w2");
+    assert_eq!(w1, w2);
+    assert_eq!(
+        get_event_writer_1(thread.clone(), Parameters::default())?,
+        Some(w1.clone())
+    );
+
+    // exclude / isExcluded / include with null, non-thread (tid<=0), and real thread with writer
+    let plain_obj = thread.object("java/lang/Object", "", &[]).await?;
+    exclude(thread.clone(), Parameters::new(vec![Value::Object(None)]))?;
+    exclude(thread.clone(), Parameters::new(vec![plain_obj.clone()]))?;
+    assert_eq!(
+        is_excluded_0(thread.clone(), Parameters::new(vec![Value::Object(None)]))?,
+        Some(Value::from(false))
+    );
+    exclude(thread.clone(), Parameters::new(vec![java_thread.clone()]))?;
+    assert_eq!(
+        is_excluded_0(thread.clone(), Parameters::new(vec![java_thread.clone()]))?,
+        Some(Value::from(true))
+    );
+
+    // commit while excluded returns 0; include restores; commit while not recording / OOB returns 0
+    begin_recording(thread.clone(), Parameters::default())?;
+    assert_eq!(
+        commit(thread.clone(), Parameters::new(vec![Value::Long(1)]))?,
+        Some(Value::Long(0))
+    );
+    include(thread.clone(), Parameters::new(vec![Value::Object(None)]))?;
+    include(thread.clone(), Parameters::new(vec![plain_obj]))?;
+    include(thread.clone(), Parameters::new(vec![java_thread.clone()]))?;
+    assert_eq!(
+        is_excluded_0(thread.clone(), Parameters::new(vec![java_thread]))?,
+        Some(Value::from(false))
+    );
+    assert_eq!(
+        commit(thread.clone(), Parameters::new(vec![Value::Long(0)]))?,
+        Some(Value::Long(0))
+    );
+    end_recording(thread.clone(), Parameters::default())?;
+    assert_eq!(
+        commit(thread.clone(), Parameters::new(vec![Value::Long(1)]))?,
+        Some(Value::Long(0))
+    );
+
+    // flush_2 with null writer and with uncommitted=0, small requested (reuses buffer)
+    flush_2(
+        thread.clone(),
+        Parameters::new(vec![Value::Object(None), Value::Int(0), Value::Int(16)]),
+    )?;
+    flush_2(
+        thread.clone(),
+        Parameters::new(vec![w1.clone(), Value::Int(0), Value::Int(16)]),
+    )?;
+
+    // Empty frames -> getStackTraceId returns 0; registerStackFilter with non-null arrays
+    let str_arr_cls = thread.class("[Ljava/lang/String;").await?;
+    let c_arr = Value::new_object(
+        gc,
+        ristretto_classloader::Reference::try_from((
+            str_arr_cls.clone(),
+            vec!["a.B".to_object(&thread).await?],
+        ))?,
+    );
+    let m_arr = Value::new_object(
+        gc,
+        ristretto_classloader::Reference::try_from((
+            str_arr_cls,
+            vec!["run".to_object(&thread).await?],
+        ))?,
+    );
+    let fid = register_stack_filter(thread.clone(), Parameters::new(vec![c_arr, m_arr]))?
+        .expect("fid")
+        .as_i64()?;
+    assert_eq!(
+        get_stack_trace_id_0(thread.clone(), Parameters::new(vec![Value::Int(0)])).await?,
+        Some(Value::Long(0))
+    );
+    assert_eq!(
+        get_stack_trace_id_1(
+            thread.clone(),
+            Parameters::new(vec![Value::Int(0), Value::Long(fid)])
+        )
+        .await?,
+        Some(Value::Long(0))
+    );
+
+    // After destroyJFR, commit & flush_2 with no thread buffer return cleanly
+    destroy_jfr(thread.clone(), Parameters::default())?;
+    begin_recording(thread.clone(), Parameters::default())?;
+    assert_eq!(
+        commit(thread.clone(), Parameters::new(vec![Value::Long(1)]))?,
+        Some(Value::Long(0))
+    );
+    flush_2(
+        thread,
+        Parameters::new(vec![w1, Value::Int(0), Value::Int(16)]),
+    )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_capture_stack_trace_with_frames_filter_and_truncation() -> Result<()> {
+    use ristretto_classfile::attributes::{Attribute, Instruction};
+    use ristretto_classfile::{ClassFile, ConstantPool, Method, MethodAccessFlags};
+
+    let (vm, thread) = crate::test::java25_thread().await?;
+    let gc = vm.garbage_collector();
+
+    // Build a synthetic class `test/JfrStackHelper` with `outer(IJ)J` -> `inner(IJ)J` -> `JVM.getStackTraceId(IJ)J`.
+    let mut cp = ConstantPool::new();
+    let this_cls = cp.add_class("test/JfrStackHelper")?;
+    let super_cls = cp.add_class("java/lang/Object")?;
+    let jvm_cls = cp.add_class("jdk/jfr/internal/JVM")?;
+    let get_st_ref = cp.add_method_ref(jvm_cls, "getStackTraceId", "(IJ)J")?;
+    let inner_ref = cp.add_method_ref(this_cls, "inner", "(IJ)J")?;
+    let outer_name = cp.add_utf8("outer")?;
+    let inner_name = cp.add_utf8("inner")?;
+    let desc = cp.add_utf8("(IJ)J")?;
+    let code_name = cp.add_utf8("Code")?;
+
+    let mk_method = |name_idx: u16, code: Vec<Instruction>| Method {
+        access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+        name_index: name_idx,
+        descriptor_index: desc,
+        attributes: vec![Attribute::Code {
+            name_index: code_name,
+            max_stack: 4,
+            max_locals: 3,
+            code,
+            exception_table: vec![],
+            attributes: vec![],
+        }],
+    };
+    let cf = ClassFile {
+        constant_pool: cp,
+        this_class: this_cls,
+        super_class: super_cls,
+        methods: vec![
+            mk_method(
+                outer_name,
+                vec![
+                    Instruction::Iload_0,
+                    Instruction::Lload_1,
+                    Instruction::Invokestatic(inner_ref),
+                    Instruction::Lreturn,
+                ],
+            ),
+            mk_method(
+                inner_name,
+                vec![
+                    Instruction::Iload_0,
+                    Instruction::Lload_1,
+                    Instruction::Invokestatic(get_st_ref),
+                    Instruction::Lreturn,
+                ],
+            ),
+        ],
+        ..Default::default()
+    };
+    let helper_cls = ristretto_classloader::Class::from(None, cf)?;
+    helper_cls.set_module_name(Some("jdk.jfr".to_string()))?;
+    helper_cls.begin_initialization(1)?;
+    helper_cls.complete_initialization()?;
+    vm.class_loader()
+        .read()
+        .await
+        .register(helper_cls.clone())
+        .await?;
+    let outer_m = helper_cls.try_get_method("outer", "(IJ)J")?;
+
+    // 1. Register stack filter matching `test.JfrStackHelper#inner` -> inner is filtered out.
+    let str_arr = thread.class("[Ljava/lang/String;").await?;
+    let c_arr = Value::new_object(
+        gc,
+        ristretto_classloader::Reference::try_from((
+            str_arr.clone(),
+            vec!["test.JfrStackHelper".to_object(&thread).await?],
+        ))?,
+    );
+    let m_arr = Value::new_object(
+        gc,
+        ristretto_classloader::Reference::try_from((
+            str_arr,
+            vec!["inner".to_object(&thread).await?],
+        ))?,
+    );
+    let fid = register_stack_filter(thread.clone(), Parameters::new(vec![c_arr, m_arr]))?
+        .expect("fid")
+        .as_i64()?;
+    let trace_id = thread
+        .execute(&helper_cls, &outer_m, &[Value::Int(0), Value::Long(fid)])
+        .await?
+        .expect("trace id")
+        .as_i64()?;
+    assert!(trace_id > 0);
+
+    // 2. Stack depth = 1 with no filter -> triggers `collected.len() >= max_depth` truncation.
+    set_stack_depth(thread.clone(), Parameters::new(vec![Value::Int(1)]))?;
+    let trunc_id = thread
+        .execute(&helper_cls, &outer_m, &[Value::Int(0), Value::Long(-1)])
+        .await?
+        .expect("trunc id")
+        .as_i64()?;
+    assert!(trunc_id > 0);
+    Ok(())
+}

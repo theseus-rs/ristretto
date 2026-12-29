@@ -437,3 +437,255 @@ pub fn register_natives<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     Ok(None)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ristretto_classfile::attributes::{Attribute, Instruction};
+    use ristretto_classfile::{
+        ClassAccessFlags, ClassFile, ConstantPool, JAVA_21, Method, MethodAccessFlags,
+    };
+    use ristretto_classloader::Object;
+
+    #[tokio::test]
+    async fn test_desired_assertion_status_0_variants() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        // Null class -> false
+        assert_eq!(
+            desired_assertion_status_0(thread.clone(), Parameters::new(vec![Value::Object(None)]))
+                .await?,
+            Some(Value::from(false))
+        );
+        // Primitive, primitive array, object array, normal class
+        for name in ["int", "[I", "[Ljava/lang/String;", "java/lang/String"] {
+            let mirror = thread.class(name).await?.to_object(&thread).await?;
+            let res =
+                desired_assertion_status_0(thread.clone(), Parameters::new(vec![mirror])).await?;
+            assert_eq!(res, Some(Value::from(false)));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_loader_and_exception_helpers() -> Result<()> {
+        let (_vm, thread) = crate::test::java25_thread().await?;
+        let plat = thread
+            .class("jdk/internal/loader/ClassLoaders$PlatformClassLoader")
+            .await?;
+        assert!(is_builtin_class_loader(&plat)?);
+        assert!(is_platform_or_ext_class_loader(&plat)?);
+
+        // Synthetic subclass of PlatformClassLoader walks parent chain
+        let mut cp = ConstantPool::default();
+        let this_c = cp.add_class("com/test/SubPlatform")?;
+        let sup_c = cp.add_class("jdk/internal/loader/ClassLoaders$PlatformClassLoader")?;
+        let sub_plat = Class::from(
+            None,
+            ClassFile {
+                version: JAVA_21,
+                constant_pool: cp,
+                this_class: this_c,
+                super_class: sup_c,
+                ..Default::default()
+            },
+        )?;
+        sub_plat.set_parent(Some(plat))?;
+        assert!(is_builtin_class_loader(&sub_plat)?);
+        assert!(is_platform_or_ext_class_loader(&sub_plat)?);
+
+        let obj_cls = thread.class("java/lang/Object").await?;
+        assert!(!is_builtin_class_loader(&obj_cls)?);
+        assert!(!is_platform_or_ext_class_loader(&obj_cls)?);
+
+        // is_class_not_found_exception
+        assert!(!is_class_not_found_exception(&Value::Int(0)));
+        assert!(!is_class_not_found_exception(&Value::Object(None)));
+        let cnf_obj = thread
+            .object("java/lang/ClassNotFoundException", "", &[] as &[Value])
+            .await?;
+        assert!(is_class_not_found_exception(&cnf_obj));
+        let re_obj = thread
+            .object("java/lang/RuntimeException", "", &[] as &[Value])
+            .await?;
+        assert!(!is_class_not_found_exception(&re_obj));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_for_name_0_bootstrap_and_arrays() -> Result<()> {
+        let (_vm, thread) = crate::test::java25_thread().await?;
+
+        // Null className -> NPE
+        let null_p = Parameters::new(vec![
+            Value::Object(None),
+            Value::from(false),
+            Value::Object(None),
+            Value::Object(None),
+        ]);
+        assert!(for_name_0(thread.clone(), null_p).await.is_err());
+
+        // Slash-separated name -> CNFE
+        let slash_p = Parameters::new(vec![
+            "java/lang/String".to_object(&thread).await?,
+            Value::from(false),
+            Value::Object(None),
+            Value::Object(None),
+        ]);
+        assert!(for_name_0(thread.clone(), slash_p).await.is_err());
+
+        // Bootstrap primitive -> CNFE; bootstrap valid class with init = true/false
+        let prim_p = Parameters::new(vec![
+            "int".to_object(&thread).await?,
+            Value::from(false),
+            Value::Object(None),
+            Value::Object(None),
+        ]);
+        assert!(for_name_0(thread.clone(), prim_p).await.is_err());
+
+        let boot_ok = Parameters::new(vec![
+            "java.lang.String".to_object(&thread).await?,
+            Value::from(true),
+            Value::Object(None),
+            Value::Object(None),
+        ]);
+        assert!(for_name_0(thread.clone(), boot_ok).await?.is_some());
+
+        // Array resolution via built-in AppClassLoader & custom loader
+        let loaders = thread.class("jdk/internal/loader/ClassLoaders").await?;
+        let app_loader = loaders.static_value("APP_LOADER")?;
+        for arr_name in ["[Ljava.lang.String;", "[I"] {
+            let p = Parameters::new(vec![
+                arr_name.to_object(&thread).await?,
+                Value::from(false),
+                app_loader.clone(),
+                Value::Object(None),
+            ]);
+            assert!(for_name_0(thread.clone(), p).await?.is_some());
+        }
+
+        // Custom loader array resolution hits for_name_0_boxed + array_class + invalid component
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_for_name_0_custom_loader_arrays() -> Result<()> {
+        let (_vm, thread) = crate::test::java25_thread().await?;
+        let cl_cls = thread.class("java/lang/ClassLoader").await?;
+        let custom_loader =
+            Value::from_object(thread.vm()?.garbage_collector(), Object::new(cl_cls)?);
+        for bad_arr in ["[L;", "[Lfoo[bar;"] {
+            let p = Parameters::new(vec![
+                bad_arr.to_object(&thread).await?,
+                Value::from(false),
+                custom_loader.clone(),
+                Value::Object(None),
+            ]);
+            assert!(for_name_0(thread.clone(), p).await.is_err());
+        }
+        let arr_custom = Parameters::new(vec![
+            "[Ljava.lang.String;".to_object(&thread).await?,
+            Value::from(false),
+            custom_loader.clone(),
+            Value::Object(None),
+        ]);
+        assert!(for_name_0(thread.clone(), arr_custom).await?.is_some());
+
+        let prim_custom = Parameters::new(vec![
+            "[I".to_object(&thread).await?,
+            Value::from(false),
+            custom_loader,
+            Value::Object(None),
+        ]);
+        assert!(for_name_0(thread, prim_custom).await?.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_for_name_0_loaders_and_fallbacks() -> Result<()> {
+        let (_vm, thread) = crate::test::java25_thread().await?;
+        let loaders = thread.class("jdk/internal/loader/ClassLoaders").await?;
+        let app_loader = loaders.static_value("APP_LOADER")?;
+        let plat_loader = loaders.static_value("PLATFORM_LOADER")?;
+
+        // AppClassLoader success + cache hit + initialize = true
+        for init in [false, true] {
+            let p = Parameters::new(vec![
+                "java.lang.String".to_object(&thread).await?,
+                Value::from(init),
+                app_loader.clone(),
+                Value::Object(None),
+            ]);
+            assert!(for_name_0(thread.clone(), p).await?.is_some());
+        }
+
+        // AppClassLoader missing class -> falls back to VM classloader and fails with CNFE
+        for init in [false, true] {
+            let p = Parameters::new(vec![
+                "com.nonexistent.MissingClass".to_object(&thread).await?,
+                Value::from(init),
+                app_loader.clone(),
+                Value::Object(None),
+            ]);
+            assert!(for_name_0(thread.clone(), p).await.is_err());
+        }
+
+        // PlatformClassLoader missing class -> falls back to for_name_bootstrap
+        let plat_miss = Parameters::new(vec![
+            "com.nonexistent.PlatMissing".to_object(&thread).await?,
+            Value::from(false),
+            plat_loader,
+            Value::Object(None),
+        ]);
+        assert!(for_name_0(thread.clone(), plat_miss).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_for_name_0_custom_null_loader() -> Result<()> {
+        let (vm, thread) = crate::test::java25_thread().await?;
+        // Custom ClassLoader subclass whose loadClass returns null -> CNFE
+        let boot = vm.class_loader().read().await.clone();
+        let cl_base = thread.class("java/lang/ClassLoader").await?;
+        let mut cp = ConstantPool::default();
+        let this_c = cp.add_class("com/test/NullLoader")?;
+        let sup_c = cp.add_class("java/lang/ClassLoader")?;
+        let code_name = cp.add_utf8("Code")?;
+        let load_name = cp.add_utf8("loadClass")?;
+        let load_desc = cp.add_utf8("(Ljava/lang/String;)Ljava/lang/Class;")?;
+        let null_loader_cls = Class::from(
+            Some(Arc::downgrade(&boot)),
+            ClassFile {
+                version: JAVA_21,
+                constant_pool: cp,
+                access_flags: ClassAccessFlags::PUBLIC,
+                this_class: this_c,
+                super_class: sup_c,
+                methods: vec![Method {
+                    access_flags: MethodAccessFlags::PUBLIC,
+                    name_index: load_name,
+                    descriptor_index: load_desc,
+                    attributes: vec![Attribute::Code {
+                        name_index: code_name,
+                        max_stack: 2,
+                        max_locals: 2,
+                        code: vec![Instruction::Aconst_null, Instruction::Areturn],
+                        exception_table: Vec::new(),
+                        attributes: Vec::new(),
+                    }],
+                }],
+                ..Default::default()
+            },
+        )?;
+        null_loader_cls.set_parent(Some(cl_base))?;
+        let null_loader_obj =
+            Value::from_object(vm.garbage_collector(), Object::new(null_loader_cls)?);
+        let p_null = Parameters::new(vec![
+            "com.test.SomeClass".to_object(&thread).await?,
+            Value::from(false),
+            null_loader_obj,
+            Value::Object(None),
+        ]);
+        assert!(for_name_0(thread, p_null).await.is_err());
+        Ok(())
+    }
+}

@@ -89,4 +89,22 @@ mod tests {
         assert_eq!(Some(Value::Double(42.0)), value);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_double_fast_paths() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        assert!(double_to_raw_long_bits_fast(&thread, &[])?.is_none());
+        assert!(matches!(
+            double_to_raw_long_bits_fast(&thread, &[BorrowedValue::Double(42.0)])?,
+            Some(BorrowedReturn::Long(4_631_107_791_820_423_168))
+        ));
+        assert!(long_bits_to_double_fast(&thread, &[])?.is_none());
+        let res =
+            long_bits_to_double_fast(&thread, &[BorrowedValue::Long(4_631_107_791_820_423_168)])?;
+        assert!(matches!(
+            res,
+            Some(BorrowedReturn::Double(v)) if v.to_bits() == 42.0f64.to_bits()
+        ));
+        Ok(())
+    }
 }

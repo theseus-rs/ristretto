@@ -712,3 +712,281 @@ pub(crate) fn spawn_windows_self_attach<V: VM + 'static>(
         .await;
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::management::state::VmFlagEntry;
+
+    #[test]
+    fn test_parse_v2_payload_and_property_escaping() {
+        assert_eq!(None, parse_v2_payload(b""));
+        assert_eq!(None, parse_v2_payload(b"\0"));
+        assert_eq!(
+            Some(AttachRequest {
+                command: "jcmd".to_string(),
+                args: vec!["VM.version".to_string()],
+            }),
+            parse_v2_payload(b"jcmd -v\0VM.version\0")
+        );
+        assert_eq!(
+            Some(AttachRequest {
+                command: "properties".to_string(),
+                args: Vec::new(),
+            }),
+            parse_v2_payload(b"properties")
+        );
+
+        assert_eq!(
+            r"a\\b\nc\rd\te\=f\:g\ h",
+            escape_properties_key("a\\b\nc\rd\te=f:g h")
+        );
+        assert_eq!(
+            r"\ lead\\a\nb\rc\td e",
+            escape_properties_val(" lead\\a\nb\rc\td e")
+        );
+        assert_eq!("plain", escape_properties_val("plain"));
+    }
+
+    #[cfg(target_family = "unix")]
+    #[tokio::test]
+    async fn test_read_unix_request_edge_cases() -> Result<()> {
+        use tokio::io::AsyncWriteExt;
+
+        // 1. Immediate EOF (connectivity probe)
+        let (mut server, client) = tokio::net::UnixStream::pair()?;
+        drop(client);
+        assert_eq!(Ok(None), read_unix_request(&mut server).await);
+
+        // 2. Non-NUL-terminated v1 version followed by EOF on command
+        let (mut server, mut client) = tokio::net::UnixStream::pair()?;
+        client.write_all(b"1").await?;
+        drop(client);
+        assert_eq!(Ok(None), read_unix_request(&mut server).await);
+
+        // 3. Unsupported protocol version
+        let (mut server, mut client) = tokio::net::UnixStream::pair()?;
+        client.write_all(b"99\0").await?;
+        drop(client);
+        assert_eq!(Err(101), read_unix_request(&mut server).await);
+
+        // 4. API v2 error cases: missing size, bad size, oversized, truncated, empty cmd
+        for (input, expected) in [
+            (b"2\0".as_slice(), Err(101)),
+            (b"2\0notanumber\0".as_slice(), Err(101)),
+            (b"2\x002000000\0".as_slice(), Err(101)),
+            (b"2\x0010\0short".as_slice(), Ok(None)),
+            (b"2\x001\0\0".as_slice(), Err(101)),
+        ] {
+            let (mut server, mut client) = tokio::net::UnixStream::pair()?;
+            client.write_all(input).await?;
+            drop(client);
+            assert_eq!(expected, read_unix_request(&mut server).await);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_family = "unix")]
+    #[tokio::test]
+    async fn test_ensure_unix_listener_idempotent_probe_and_drop() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        ensure_sigquit_handler();
+        let (vm, thread) = crate::test::thread().await?;
+        let dir = tempfile::tempdir()?;
+        let dir_str = dir.path().to_string_lossy().into_owned();
+
+        // Nonexistent parent directory fails bind
+        assert!(
+            ensure_unix_listener(&thread, "/nonexistent/attach_dir_xyz")
+                .await
+                .is_err()
+        );
+
+        // Start listener, verify idempotent second call
+        ensure_unix_listener(&thread, &dir_str).await?;
+        ensure_unix_listener(&thread, &dir_str).await?;
+        let state = AttachState::for_vm(vm.as_ref())?;
+        assert!(state.has_active_listener());
+
+        let sock_path = dir.path().join(format!(".java_pid{}", std::process::id()));
+        // Connectivity probe (immediate close)
+        let probe = tokio::net::UnixStream::connect(&sock_path).await?;
+        drop(probe);
+        // Unsupported version over socket returns "101\n"
+        let mut bad = tokio::net::UnixStream::connect(&sock_path).await?;
+        bad.write_all(b"99\0").await?;
+        let mut resp = String::new();
+        bad.read_to_string(&mut resp).await?;
+        assert_eq!("101\n", resp);
+
+        // Drop listener guard explicitly to exercise Drop impl
+        let _ = state.listener.lock().await.take();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dispatch_basic_and_unknown_commands() -> Result<()> {
+        let (vm, _thread) = crate::test::thread().await?;
+        let weak_vm = Arc::downgrade(&vm);
+
+        let dead: Weak<ristretto_vm::VM> = Weak::new();
+        let dead_resp = dispatch_request(
+            &dead,
+            AttachRequest {
+                command: "getversion".to_string(),
+                args: Vec::new(),
+            },
+        )
+        .await;
+        assert!(String::from_utf8_lossy(&dead_resp).contains("shut down"));
+
+        let ver = dispatch_request(
+            &weak_vm,
+            AttachRequest {
+                command: "getversion".to_string(),
+                args: Vec::new(),
+            },
+        )
+        .await;
+        assert_eq!(b"0\n2\n", ver.as_slice());
+
+        for cmd in ["dumpheap", "unknown_cmd"] {
+            let resp = dispatch_request(
+                &weak_vm,
+                AttachRequest {
+                    command: cmd.to_string(),
+                    args: Vec::new(),
+                },
+            )
+            .await;
+            assert!(resp.starts_with(b"1\n"), "{cmd}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dispatch_printflag_and_setflag_variants() -> Result<()> {
+        let (vm, _thread) = crate::test::thread().await?;
+        let weak_vm = Arc::downgrade(&vm);
+
+        {
+            let mgmt = ManagementState::for_vm(vm.as_ref())?;
+            let mut flags = mgmt.flags.write();
+            for (name, value, writeable) in [
+                ("TestLong", VmFlagValue::Long(42), true),
+                ("TestDouble", VmFlagValue::Double(1.5), true),
+                ("TestStr", VmFlagValue::String("init".to_string()), true),
+                ("TestReadOnly", VmFlagValue::Bool(true), false),
+            ] {
+                flags.insert(
+                    name.to_string(),
+                    VmFlagEntry {
+                        name: name.to_string(),
+                        value,
+                        writeable,
+                        external: true,
+                        origin: VmFlagOrigin::Default,
+                    },
+                );
+            }
+        }
+
+        for flag in [
+            "NoSuchFlag",
+            "TestReadOnly",
+            "TestLong",
+            "TestDouble",
+            "TestStr",
+        ] {
+            let out = dispatch_request(
+                &weak_vm,
+                AttachRequest {
+                    command: "printflag".to_string(),
+                    args: vec![flag.to_string()],
+                },
+            )
+            .await;
+            assert!(out.starts_with(b"0\n"));
+        }
+
+        for (name, val, expect_ok) in [
+            ("Missing", "1", false),
+            ("TestReadOnly", "0", false),
+            ("PrintGC", "maybe", false),
+            ("PrintGC", "1", true),
+            ("PrintGC", "false", true),
+            ("TestLong", "nan", false),
+            ("TestLong", "99", true),
+            ("TestDouble", "nan_x", false),
+            ("TestDouble", "2.5", true),
+            ("TestStr", "updated", true),
+        ] {
+            let out = dispatch_request(
+                &weak_vm,
+                AttachRequest {
+                    command: "setflag".to_string(),
+                    args: vec![name.to_string(), val.to_string()],
+                },
+            )
+            .await;
+            assert_eq!(expect_ok, out.starts_with(b"0\n"), "{name}={val}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dispatch_worker_commands_and_load() -> Result<()> {
+        let (vm, _thread) = crate::test::thread().await?;
+        let weak_vm = Arc::downgrade(&vm);
+
+        // agentProperties, threaddump, datadump, inspectheap (-live and plain), failing jcmd
+        for (cmd, args) in [
+            ("agentProperties", vec![]),
+            ("threaddump", vec![]),
+            ("datadump", vec![]),
+            ("inspectheap", vec!["-live".to_string()]),
+            ("inspectheap", vec![]),
+            ("jcmd", vec!["NoSuch.dcmd".to_string()]),
+        ] {
+            let out = dispatch_request(
+                &weak_vm,
+                AttachRequest {
+                    command: cmd.to_string(),
+                    args,
+                },
+            )
+            .await;
+            assert!(!out.is_empty(), "{cmd}");
+        }
+
+        // load: non-instrument lib, missing jar, missing jar with =opts, invalid existing jar
+        let tmp_jar = tempfile::Builder::new().suffix(".jar").tempfile()?;
+        let jar_path = tmp_jar.path().to_string_lossy().into_owned();
+        for (lib, opt) in [
+            ("jdwp", String::new()),
+            ("instrument", "/nonexistent/missing.jar".to_string()),
+            ("instrument", "/nonexistent/missing.jar=foo=bar".to_string()),
+            ("instrument", jar_path.clone()),
+            ("instrument", format!("{jar_path}=opt1")),
+        ] {
+            let out = dispatch_request(
+                &weak_vm,
+                AttachRequest {
+                    command: "load".to_string(),
+                    args: vec![lib.to_string(), "false".to_string(), opt],
+                },
+            )
+            .await;
+            assert!(out.starts_with(b"0\n"));
+        }
+
+        // Direct fallback test for dispatch_properties with a fresh attach thread
+        let attach_thread = create_attach_thread(&vm).await?;
+        let props = dispatch_properties(&vm, &attach_thread, false).await;
+        assert!(props.starts_with(b"0\n"));
+        let agent_props = dispatch_properties(&vm, &attach_thread, true).await;
+        assert!(agent_props.starts_with(b"0\n"));
+        Ok(())
+    }
+}

@@ -1382,4 +1382,75 @@ mod tests {
         assert_eq!(result, None);
         Ok(())
     }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn test_extract_arg_block_and_bytes_to_string_edge_cases() {
+        let gc = GarbageCollector::new();
+        assert_eq!(extract_arg_block(None, 0), [] as [String; 0]);
+        assert_eq!(extract_arg_block(None, 2), [] as [String; 0]);
+        assert_eq!(extract_arg_block(None, -1), [] as [String; 0]);
+
+        let Value::Object(Some(int_ref)) = Value::new_object(&gc, Reference::from(vec![1i32]))
+        else {
+            return;
+        };
+        assert_eq!(extract_arg_block(Some(&int_ref), 1), [] as [String; 0]);
+
+        let raw: Vec<i8> = b"a\0\0tail".iter().copied().map(u8::cast_signed).collect();
+        let Value::Object(Some(byte_ref)) = Value::new_object(&gc, Reference::from(raw.clone()))
+        else {
+            return;
+        };
+        assert_eq!(extract_arg_block(Some(&byte_ref), 3), vec!["a", "", "tail"]);
+        assert_eq!(extract_arg_block(Some(&byte_ref), -1), vec!["a", "tail"]);
+        assert_eq!(bytes_to_string(&raw), "a\0\0tail");
+    }
+
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    #[tokio::test]
+    async fn test_fork_and_exec_env_dir_neg_argc_and_missing_binary() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+        let to_bytes = |s: &[u8]| -> Value {
+            let v: Vec<i8> = s.iter().copied().map(u8::cast_signed).collect();
+            Value::new_object(gc, Reference::from(v))
+        };
+
+        let fds = Value::new_object(gc, Reference::from(vec![-1i32; 3]));
+        let params = Parameters::new(vec![
+            Value::Int(0),
+            Value::Object(None),
+            to_bytes(b"/bin/echo\0"),
+            to_bytes(b"/bin/echo\0hi\0"),
+            Value::Int(-1),
+            to_bytes(b"FOO=bar\0NOEQUALS\0"),
+            Value::Int(2),
+            to_bytes(b"/tmp\0"),
+            fds,
+            Value::from(true),
+        ]);
+        let pid = fork_and_exec(thread.clone(), params)
+            .await?
+            .expect("pid")
+            .as_i32()?;
+        assert!(pid > 0);
+        let _ = super::super::processhandleimpl::wait_for_child(i64::from(pid), true).await?;
+
+        // Nonexistent binary returns IoException
+        let bad_params = Parameters::new(vec![
+            Value::Int(0),
+            Value::Object(None),
+            to_bytes(b"/nonexistent/ristretto_missing_bin\0"),
+            Value::Object(None),
+            Value::Int(0),
+            Value::Object(None),
+            Value::Int(0),
+            Value::Object(None),
+            Value::Object(None),
+            Value::from(false),
+        ]);
+        assert!(fork_and_exec(thread, bad_params).await.is_err());
+        Ok(())
+    }
 }

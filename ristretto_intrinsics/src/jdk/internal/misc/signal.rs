@@ -307,4 +307,62 @@ mod tests {
         assert_eq!(result, None);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_find_signal_all_names_and_null_and_dispatch() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+
+        // Null name throws NPE
+        let null_res = find_signal_0(thread.clone(), Parameters::new(vec![Value::Object(None)]));
+        assert!(matches!(
+            null_res,
+            Err(ristretto_types::Error::JavaError(NullPointerException(_)))
+        ));
+
+        // Cover all Unix signal names
+        #[cfg(unix)]
+        for name in [
+            "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "IOT", "BUS", "FPE", "KILL", "USR1",
+            "SEGV", "USR2", "PIPE", "ALRM", "TERM", "CHLD", "CLD", "CONT", "STOP", "TSTP", "TTIN",
+            "TTOU", "URG", "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "IO", "SYS",
+        ] {
+            assert!(
+                find_signal_number(name) > 0,
+                "expected positive signal for {name}"
+            );
+        }
+        #[cfg(target_os = "linux")]
+        for name in ["STKFLT", "PWR", "POLL"] {
+            assert!(
+                find_signal_number(name) > 0,
+                "expected positive signal for {name}"
+            );
+        }
+        assert_eq!(find_signal_number("UNKNOWN_SIG"), -1);
+
+        // handle_0 with non-positive signal => -1
+        assert_eq!(
+            handle_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(0), Value::Long(1)])
+            )?,
+            Some(Value::Long(-1))
+        );
+
+        // raise_0 with unregistered positive signal is a no-op
+        let usr2 = find_signal_number("USR2");
+        if usr2 > 0 {
+            assert_eq!(
+                raise_0(thread.clone(), Parameters::new(vec![Value::Int(usr2)])).await?,
+                None
+            );
+            // Register JAVA_SIGNAL_HANDLER and raise to exercise dispatch path
+            handle_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(usr2), Value::Long(JAVA_SIGNAL_HANDLER)]),
+            )?;
+            let _ = raise_0(thread, Parameters::new(vec![Value::Int(usr2)])).await;
+        }
+        Ok(())
+    }
 }

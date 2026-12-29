@@ -1052,6 +1052,10 @@ pub(crate) mod tests {
             map_cp_error(ristretto_classfile::Error::IoError("io".to_string())),
             ristretto_types::Error::ClassFileError(_)
         ));
+        assert!(matches!(
+            map_cp_error(ristretto_classfile::Error::InvalidConstantPoolIndex(999)),
+            ristretto_types::Error::JavaError(IllegalArgumentException(_))
+        ));
 
         let (_vm, thread, object) = test_object().await?;
         // Index 15 is a Utf8 constant ("foo"), not a field/method/name-and-type ref.

@@ -581,5 +581,113 @@ mod tests {
         assert!(fuzz_ffi_type_decode(&[]));
         assert!(fuzz_ffi_type_decode(&[0x03, 12, 2, 13, 0, 14, 0, 0, 0xFF]));
         assert!(fuzz_ffi_type_decode(&[0x0F; 128]));
+        for seed in 0u8..32 {
+            let data: Vec<u8> = (0..64u8)
+                .map(|i| seed.wrapping_mul(17).wrapping_add(i))
+                .collect();
+            assert!(fuzz_ffi_type_decode(&data));
+        }
+    }
+
+    #[test]
+    fn test_ffi_type_helpers_and_edge_cases() {
+        let _ = primitive_ffi_type(1, 1, FFI_TYPE_UINT8_TAG);
+        assert!(!check_decoded_ffi_type(&FfiTypeDesc::Struct {
+            size: 4,
+            alignment: 0,
+            fields: vec![],
+        }));
+        assert!(!check_decoded_ffi_type(&FfiTypeDesc::Struct {
+            size: 5,
+            alignment: 4,
+            fields: vec![],
+        }));
+
+        #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
+        {
+            assert_eq!(FfiTypeDesc::S32.sysv_eightbytes(), None);
+            assert_eq!(
+                FfiTypeDesc::Struct {
+                    size: 0,
+                    alignment: 1,
+                    fields: vec![],
+                }
+                .sysv_eightbytes(),
+                None
+            );
+            assert_eq!(
+                FfiTypeDesc::Struct {
+                    size: 24,
+                    alignment: 8,
+                    fields: vec![],
+                }
+                .sysv_eightbytes(),
+                None
+            );
+            let nested = FfiTypeDesc::Struct {
+                size: 16,
+                alignment: 8,
+                fields: vec![
+                    (0, FfiTypeDesc::Void),
+                    (0, FfiTypeDesc::F64),
+                    (
+                        8,
+                        FfiTypeDesc::Struct {
+                            size: 4,
+                            alignment: 4,
+                            fields: vec![(0, FfiTypeDesc::S32)],
+                        },
+                    ),
+                ],
+            };
+            assert_eq!(nested.sysv_eightbytes(), Some(vec![true, false]));
+        }
+    }
+
+    #[test]
+    fn test_compute_and_decode_non_static_tags_and_limits() {
+        let mem = NativeMemory::new();
+        let ptr_size = i64::try_from(size_of::<usize>()).expect("ptr size");
+        let tag_off = ptr_size + 2;
+        let elems_off = i64::try_from(std::mem::offset_of!(RawFfiType, elements)).expect("offset");
+        let node = mem.allocate(64).expect("node");
+        for tag in [
+            FFI_TYPE_VOID_TAG,
+            FFI_TYPE_UINT8_TAG,
+            FFI_TYPE_SINT8_TAG,
+            FFI_TYPE_UINT16_TAG,
+            FFI_TYPE_SINT16_TAG,
+            FFI_TYPE_UINT32_TAG,
+            FFI_TYPE_SINT32_TAG,
+            FFI_TYPE_UINT64_TAG,
+            FFI_TYPE_SINT64_TAG,
+            FFI_TYPE_FLOAT_TAG,
+            FFI_TYPE_DOUBLE_TAG,
+            FFI_TYPE_POINTER_TAG,
+        ] {
+            mem.write_i16(node + tag_off, tag.cast_signed());
+            assert!(compute_and_decode_ffi_type(&mem, node, 0).is_some());
+        }
+        mem.write_i16(node + tag_off, 999);
+        assert!(compute_and_decode_ffi_type(&mem, node, 0).is_none());
+        mem.write_i16(node + tag_off, FFI_TYPE_STRUCT_TAG.cast_signed());
+        assert!(write_usize_to_mem(&mem, node + elems_off, 0).is_some());
+        assert!(compute_and_decode_ffi_type(&mem, node, 0).is_none());
+
+        // Struct exceeding MAX_FFI_STRUCT_FIELDS returns None.
+        let big_elems = mem
+            .allocate((MAX_FFI_STRUCT_FIELDS + 2) * size_of::<usize>())
+            .expect("big elems");
+        let u8_addr = usize::try_from(static_ffi_type_addr(&FFI_TYPE_UINT8_DESC)).expect("u8");
+        for i in 0..=MAX_FFI_STRUCT_FIELDS {
+            let off = i64::try_from(i).expect("i") * ptr_size;
+            let _ = write_usize_to_mem(&mem, big_elems + off, u8_addr);
+        }
+        let _ = write_usize_to_mem(
+            &mem,
+            node + elems_off,
+            usize::try_from(big_elems).expect("addr"),
+        );
+        assert!(compute_and_decode_ffi_type(&mem, node, 0).is_none());
     }
 }

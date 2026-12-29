@@ -115,4 +115,119 @@ mod tests {
         assert_eq!(result, None);
         Ok(())
     }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_make_upcall_stub_validation_and_allocation() -> Result<()> {
+        use ristretto_classloader::{Object, Reference};
+        use ristretto_types::{JavaObject, VM};
+
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+        let class_arr = thread.class("[Ljava/lang/Class;").await?;
+        let void_cls = thread.class("void").await?.to_object(&thread).await?;
+
+        let mut mt = Object::new(thread.class("java/lang/invoke/MethodType").await?)?;
+        mt.set_value(
+            "ptypes",
+            Value::new_object(gc, Reference::try_from((class_arr, vec![]))?),
+        )?;
+        mt.set_value("rtype", void_cls)?;
+        let mut valid_mh = Object::new(thread.class("java/lang/invoke/MethodHandle").await?)?;
+        valid_mh.set_value("type", Value::from_object(gc, mt))?;
+        let mh_val = Value::from_object(gc, valid_mh);
+
+        let mut null_mt_mh = Object::new(thread.class("java/lang/invoke/MethodHandle").await?)?;
+        null_mt_mh.set_value("type", Value::Object(None))?;
+        let null_mt_val = Value::from_object(gc, null_mt_mh);
+
+        let mut abi = Object::new(
+            thread
+                .class("jdk/internal/foreign/abi/ABIDescriptor")
+                .await?,
+        )?;
+        abi.set_value("shadowSpace", Value::Int(0))?;
+        let abi_val = Value::from_object(gc, abi);
+
+        let vms_arr_cls = thread
+            .class("[Ljdk/internal/foreign/abi/VMStorage;")
+            .await?;
+        let empty_vms = Value::new_object(gc, Reference::try_from((vms_arr_cls.clone(), vec![]))?);
+        let null_elem_vms = Value::new_object(
+            gc,
+            Reference::try_from((vms_arr_cls, vec![Value::Object(None)]))?,
+        );
+        let cr_cls = thread
+            .class("jdk/internal/foreign/abi/UpcallLinker$CallRegs")
+            .await?;
+        let mk_cr = |arg_regs: Value, ret_regs: Value| -> Result<Value> {
+            let mut cr = Object::new(cr_cls.clone())?;
+            cr.set_value("argRegs", arg_regs)?;
+            cr.set_value("retRegs", ret_regs)?;
+            Ok(Value::from_object(gc, cr))
+        };
+
+        let call = |mh: Value, abi_v: Value, cr_v: Value| {
+            make_upcall_stub(
+                thread.clone(),
+                Parameters::new(vec![mh, abi_v, cr_v, Value::from(false), Value::Long(0)]),
+            )
+        };
+        assert!(call(mh_val.clone(), Value::Object(None), Value::Object(None)).is_err());
+        assert!(call(mh_val.clone(), abi_val.clone(), Value::Object(None)).is_err());
+        assert!(
+            call(
+                null_mt_val,
+                abi_val.clone(),
+                mk_cr(empty_vms.clone(), empty_vms.clone())?
+            )
+            .is_err()
+        );
+        assert!(
+            call(
+                mh_val.clone(),
+                abi_val.clone(),
+                mk_cr(Value::Object(None), empty_vms.clone())?
+            )
+            .is_err()
+        );
+        assert!(
+            call(
+                mh_val.clone(),
+                abi_val.clone(),
+                mk_cr(empty_vms.clone(), Value::Object(None))?
+            )
+            .is_err()
+        );
+        assert!(
+            call(
+                mh_val.clone(),
+                abi_val.clone(),
+                mk_cr(null_elem_vms.clone(), empty_vms.clone())?
+            )
+            .is_err()
+        );
+        assert!(
+            call(
+                mh_val.clone(),
+                abi_val.clone(),
+                mk_cr(empty_vms.clone(), null_elem_vms)?
+            )
+            .is_err()
+        );
+
+        if crate::native_library::FFM_SUPPORTED {
+            let addr = call(mh_val, abi_val, mk_cr(empty_vms.clone(), empty_vms)?)?
+                .expect("upcall stub")
+                .as_i64()?;
+            assert_ne!(addr, 0);
+            crate::jdk::internal::foreign::abi::native_call::free_upcall_stub(vm.as_ref(), addr);
+        } else {
+            assert_eq!(
+                call(mh_val, abi_val, mk_cr(empty_vms.clone(), empty_vms)?)?,
+                Some(Value::Long(0))
+            );
+        }
+        Ok(())
+    }
 }

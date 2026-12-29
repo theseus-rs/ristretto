@@ -164,4 +164,57 @@ mod tests {
         }
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_expand_stack_frame_info_member_name_and_missing_cases() -> Result<()> {
+        let (vm, thread) = crate::test::java25_thread().await?;
+        let gc = vm.garbage_collector();
+        let sfi_cls = thread.class("java/lang/StackFrameInfo").await?;
+        let rmn_cls = thread.class("java/lang/invoke/ResolvedMethodName").await?;
+        let mn_cls = thread.class("java/lang/invoke/MemberName").await?;
+        let str_mirror = thread
+            .class("java/lang/String")
+            .await?
+            .to_object(&thread)
+            .await?;
+
+        // ResolvedMethodName without name on either member or StackFrameInfo -> returns Ok(None)
+        let mut rmn = Object::new(rmn_cls.clone())?;
+        rmn.set_value("vmholder", str_mirror.clone())?;
+        let rmn_val = Value::from_object(gc, rmn);
+        let mut sfi_no_name = Object::new(sfi_cls.clone())?;
+        sfi_no_name.set_value("classOrMemberName", rmn_val.clone())?;
+        let this_no_name = Value::from_object(gc, sfi_no_name);
+        assert_eq!(
+            expand_stack_frame_info(thread.clone(), Parameters::new(vec![this_no_name])).await?,
+            None
+        );
+
+        // ResolvedMethodName with unknown method name -> sets type = null
+        let mut sfi_missing = Object::new(sfi_cls.clone())?;
+        sfi_missing.set_value("classOrMemberName", rmn_val)?;
+        sfi_missing.set_value("name", "noSuchMethod".to_object(&thread).await?)?;
+        let this_missing = Value::from_object(gc, sfi_missing);
+        assert_eq!(
+            expand_stack_frame_info(thread.clone(), Parameters::new(vec![this_missing.clone()]))
+                .await?,
+            None
+        );
+        assert!(this_missing.as_object_ref()?.value("type")?.is_null());
+
+        // MemberName with `clazz` and `name` fields
+        let mut mn = Object::new(mn_cls)?;
+        mn.set_value("clazz", str_mirror)?;
+        mn.set_value("name", "length".to_object(&thread).await?)?;
+        let mn_val = Value::from_object(gc, mn);
+        let mut sfi_mn = Object::new(sfi_cls)?;
+        sfi_mn.set_value("classOrMemberName", mn_val)?;
+        let this_mn = Value::from_object(gc, sfi_mn);
+        assert_eq!(
+            expand_stack_frame_info(thread, Parameters::new(vec![this_mn.clone()])).await?,
+            None
+        );
+        assert_eq!(this_mn.as_object_ref()?.value("type")?.as_string()?, "()I");
+        Ok(())
+    }
 }

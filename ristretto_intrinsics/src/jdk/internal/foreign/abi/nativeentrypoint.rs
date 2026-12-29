@@ -769,4 +769,111 @@ mod tests {
         assert_eq!(result, None);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_decode_and_validation_error_paths() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+        let plain = Value::from_object(gc, Object::new(thread.class("java/lang/Object").await?)?);
+        let obj_arr_cls = thread.class("[Ljava/lang/Object;").await?;
+        let obj_arr = Value::new_object(gc, Reference::try_from((obj_arr_cls, vec![]))?);
+
+        // DowncallStubs::get(0) is None; class_name / decode_* reject wrong class types.
+        assert!(downcall_stubs(vm.as_ref())?.get(0).is_none());
+        assert!(class_name(&plain).is_err());
+        let Value::Object(Some(plain_gc)) = &plain else {
+            return Err(InternalError("expected object".to_string()));
+        };
+        assert!(decode_method_type(plain_gc).is_err());
+        assert!(decode_vm_storage(&plain).is_err());
+        assert!(decode_required_vm_storage(&Value::Object(None)).is_err());
+        assert!(decode_abi(plain_gc).is_err());
+
+        let Value::Object(Some(obj_arr_gc)) = &obj_arr else {
+            return Err(InternalError("expected array".to_string()));
+        };
+        assert!(decode_vm_storages(obj_arr_gc).is_err());
+        assert!(decode_vm_storage_matrix(&obj_arr).is_err());
+
+        // MethodType with wrong ptypes array type.
+        let mut bad_mt = Object::new(thread.class("java/lang/invoke/MethodType").await?)?;
+        bad_mt.set_value("ptypes", obj_arr.clone())?;
+        let bad_mt_val = Value::from_object(gc, bad_mt);
+        let Value::Object(Some(bad_mt_gc)) = &bad_mt_val else {
+            return Err(InternalError("expected mt".to_string()));
+        };
+        assert!(decode_method_type(bad_mt_gc).is_err());
+
+        // Matrix with wrong inner row class.
+        let matrix_cls = thread
+            .class("[[Ljdk/internal/foreign/abi/VMStorage;")
+            .await?;
+        let bad_matrix = Value::new_object(gc, Reference::try_from((matrix_cls, vec![obj_arr]))?);
+        assert!(decode_vm_storage_matrix(&bad_matrix).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_validate_stub_mismatch_heap_pair_and_null_args() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let s = VMStorageDescriptor {
+            storage_type: 0,
+            segment_mask_or_size: 8,
+            index_or_offset: 0,
+        };
+        let len_mismatch = DowncallStub {
+            method_type: MethodTypeDescriptor {
+                parameters: vec!["int".to_string()],
+                return_type: "void".to_string(),
+            },
+            abi: decoded_abi_descriptor(),
+            argument_moves: vec![],
+            return_moves: vec![],
+            needs_return_buffer: false,
+            captured_state_mask: 0,
+            needs_transition: false,
+        };
+        assert!(validate_stub(&len_mismatch, JAVA_25.java()).is_err());
+
+        let valid_pair = DowncallStub {
+            method_type: MethodTypeDescriptor {
+                parameters: vec!["java.lang.Object".to_string(), "long".to_string()],
+                return_type: "void".to_string(),
+            },
+            argument_moves: vec![Some(s), None],
+            ..len_mismatch
+        };
+        assert!(validate_stub(&valid_pair, JAVA_25.java()).is_ok());
+        assert!(validate_stub(&valid_pair, JAVA_21.java()).is_err());
+
+        let mt = method_type(&thread, &[], "void").await?;
+        let abi = abi_descriptor(&thread).await?;
+        let empty_moves = vm_storage_array(&thread, Vec::new()).await?;
+        for (a, b, c) in [
+            (
+                Value::Object(None),
+                Value::Object(None),
+                Value::Object(None),
+            ),
+            (abi.clone(), Value::Object(None), Value::Object(None)),
+            (abi, empty_moves, Value::Object(None)),
+        ] {
+            assert!(
+                make_downcall_stub(
+                    Arc::clone(&thread),
+                    Parameters::new(vec![
+                        mt.clone(),
+                        a,
+                        b,
+                        c,
+                        Value::from(false),
+                        Value::Int(0),
+                        Value::from(false),
+                    ]),
+                )
+                .is_err()
+            );
+        }
+        Ok(())
+    }
 }

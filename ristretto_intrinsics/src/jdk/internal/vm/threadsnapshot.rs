@@ -147,4 +147,88 @@ mod tests {
         assert!(obj.value("threadStatus")?.as_i32()? & JVMTI_STATE_ALIVE != 0);
         Ok(())
     }
+
+    #[test]
+    fn test_virtual_thread_status_all_states() {
+        assert_eq!(virtual_thread_status(0), 0);
+        assert_eq!(virtual_thread_status(99), JVMTI_STATE_TERMINATED);
+        for s in [3, 4, 5, 15, 16] {
+            assert_eq!(
+                virtual_thread_status(s),
+                JVMTI_STATE_ALIVE | JVMTI_STATE_WAITING_INDEFINITELY
+            );
+        }
+        for s in [6, 7, 8, 17, 18] {
+            assert_eq!(
+                virtual_thread_status(s),
+                JVMTI_STATE_ALIVE | JVMTI_STATE_WAITING_WITH_TIMEOUT
+            );
+        }
+        for s in [12, 13] {
+            assert_eq!(
+                virtual_thread_status(s),
+                JVMTI_STATE_ALIVE | JVMTI_STATE_BLOCKED_ON_MONITOR_ENTER
+            );
+        }
+        for s in [1, 2, 9, 10, 11, 14] {
+            assert_eq!(
+                virtual_thread_status(s),
+                JVMTI_STATE_ALIVE | JVMTI_STATE_RUNNABLE
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_create_edge_cases_and_virtual_thread_and_blocker() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+
+        // 1. Platform thread with eetop == 0 => null
+        let t_zero = vm.object("java/lang/Thread", "", &[] as &[Value]).await?;
+        t_zero.as_object_mut()?.set_value("eetop", Value::Long(0))?;
+        assert_eq!(
+            create(thread.clone(), Parameters::new(vec![t_zero])).await?,
+            Some(Value::Object(None))
+        );
+
+        // 2. Platform thread with unknown live eetop => null
+        let t_missing = vm.object("java/lang/Thread", "", &[] as &[Value]).await?;
+        t_missing
+            .as_object_mut()?
+            .set_value("eetop", Value::Long(999_999))?;
+        assert_eq!(
+            create(thread.clone(), Parameters::new(vec![t_missing])).await?,
+            Some(Value::Object(None))
+        );
+
+        // 3. Platform thread with non-zero holder.threadStatus and parkBlocker
+        let t_blocked = vm.object("java/lang/Thread", "", &[] as &[Value]).await?;
+        let blocker = vm.object("java/lang/Object", "", &[] as &[Value]).await?;
+        {
+            let mut obj = t_blocked.as_object_mut()?;
+            obj.set_value("eetop", Value::Long(i64::try_from(thread.id())?))?;
+            if let Ok(holder) = obj.value("holder")
+                && let Ok(mut holder_obj) = holder.as_object_mut()
+            {
+                let _ = holder_obj
+                    .set_value("threadStatus", Value::Int(JVMTI_STATE_WAITING_INDEFINITELY));
+            }
+            let _ = obj.set_value("parkBlocker", blocker);
+        }
+        let snap = create(thread.clone(), Parameters::new(vec![t_blocked]))
+            .await?
+            .expect("blocked snapshot");
+        assert!(!snap.is_null());
+
+        // 4. VirtualThread snapshot
+        let vt_cls = thread.class("java/lang/VirtualThread").await?;
+        let mut vt_obj = Object::new(vt_cls)?;
+        let _ = vt_obj.set_value("state", Value::Int(5));
+        let vt_val = Value::from_object(gc, vt_obj);
+        let vt_snap = create(thread, Parameters::new(vec![vt_val]))
+            .await?
+            .expect("vt snapshot");
+        assert!(!vt_snap.is_null());
+        Ok(())
+    }
 }

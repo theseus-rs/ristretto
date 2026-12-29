@@ -1095,6 +1095,11 @@ mod tests {
         assert!(handle.non_blocking);
         assert!(Arc::ptr_eq(&lifecycle, &handle.lifecycle));
         assert_eq!(0, socket_available(&handle.socket_type)?);
+        let borrowed = socket_from_type(&handle.socket_type);
+        #[cfg(unix)]
+        assert!(borrowed.nonblocking().is_ok());
+        #[cfg(not(unix))]
+        assert!(borrowed.set_nonblocking(true).is_ok());
         drop(handle);
 
         close_socket(vm.as_ref(), fd).await;
@@ -1111,5 +1116,102 @@ mod tests {
                 .is_err()
         );
         Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn inet_socket_address_edge_cases_and_invalid_ipv6_bytes() -> Result<()> {
+        let (vm, thread) = crate::test::java17_thread().await?;
+
+        // IPv4 UNSPECIFIED mapped to IPv6 UNSPECIFIED on dual-stack socket
+        let unspec_v4 =
+            java_inet_address(&thread, InetAddressValue::V4(Ipv4Addr::UNSPECIFIED), None).await?;
+        assert_eq!(
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 9000)),
+            inet_socket_address(&unspec_v4, true, 9000)?
+                .as_socket()
+                .expect("dual-stack unspecified")
+        );
+
+        // Construct an Inet6Address containing an IPv4-mapped address (::ffff:127.0.0.1)
+        let mapped_v6 =
+            java_inet_address(&thread, InetAddressValue::V6(Ipv6Addr::LOCALHOST, 0), None).await?;
+        set_inet_address_value(
+            &mapped_v6,
+            InetAddressValue::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped(), 0),
+        )?;
+        assert_eq!(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 8080)),
+            inet_socket_address(&mapped_v6, false, 8080)?
+                .as_socket()
+                .expect("ipv4-mapped socket addr")
+        );
+
+        // Corrupt holder6.ipaddress to wrong length (4 bytes) to hit validation errors
+        let bad_bytes = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::from(vec![1i8, 2i8, 3i8, 4i8]),
+        )
+        .await?;
+        {
+            let holder6_val = mapped_v6.as_object_ref()?.value("holder6")?;
+            let mut holder6 = holder6_val.as_object_mut()?;
+            holder6.set_value("ipaddress", bad_bytes)?;
+        }
+        assert!(inet_socket_address(&mapped_v6, true, 80).is_err());
+        assert!(inet_address_value(&mapped_v6).is_err());
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn reachability_icmp_v6_and_tcp_error_branches() {
+        let short = std::time::Duration::from_millis(20);
+
+        // Exercise ICMPv6 arm (usually EPERM when unprivileged, or Ok on privileged hosts).
+        let _ = icmp_reachable(
+            InetAddressValue::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1), 0),
+            None,
+            1,
+            short,
+        );
+
+        // Loopback TCP echo reaches ConnectionRefused (or Ok) -> Ok(true).
+        let loopback =
+            tcp_echo_reachable(InetAddressValue::V4(Ipv4Addr::LOCALHOST), None, 0, short);
+        assert!(matches!(loopback, Ok(true)));
+
+        // Unbindable TEST-NET-2 source address fails bind -> Err.
+        let bad_bind = tcp_echo_reachable(
+            InetAddressValue::V4(Ipv4Addr::LOCALHOST),
+            Some(InetAddressValue::V4(Ipv4Addr::new(198, 51, 100, 1))),
+            0,
+            short,
+        );
+        assert!(bad_bind.is_err());
+
+        // Out-of-range TTL (>255) exercises set_ttl_v4 and set_unicast_hops_v6 error paths.
+        assert!(
+            tcp_echo_reachable(InetAddressValue::V4(Ipv4Addr::LOCALHOST), None, 1000, short,)
+                .is_err()
+        );
+        assert!(
+            tcp_echo_reachable(
+                InetAddressValue::V6(Ipv6Addr::LOCALHOST, 0),
+                None,
+                1000,
+                short,
+            )
+            .is_err()
+        );
+
+        // Link-local IPv6 with scope_id=0 returns EINVAL from connect_timeout -> Ok(false).
+        let link_local = tcp_echo_reachable(
+            InetAddressValue::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1), 0),
+            None,
+            0,
+            short,
+        );
+        assert!(matches!(link_local, Ok(false)));
     }
 }

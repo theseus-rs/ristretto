@@ -695,3 +695,622 @@ pub async fn is_record_0<T: Thread + 'static>(
     let is_record = is_valid_record(&class)?;
     Ok(Some(Value::from(is_record)))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ristretto_classfile::attributes::{
+        Annotation, AnnotationElement, ParameterAnnotation, Record, TargetType, TypeAnnotation,
+    };
+    use ristretto_classfile::{
+        ClassFile, ConstantPool, JAVA_11, Method, MethodAccessFlags, Version,
+    };
+    use ristretto_classloader::ClassLoader;
+
+    #[expect(clippy::too_many_arguments)]
+    fn make_class(
+        loader: &Arc<ClassLoader>,
+        version: Version,
+        name: &str,
+        super_name: &str,
+        flags: ClassAccessFlags,
+        mut cp: ConstantPool<'static>,
+        methods: Vec<Method>,
+        attributes: Vec<Attribute>,
+    ) -> Result<Arc<Class>> {
+        let this_class = cp.add_class(name)?;
+        let super_class = cp.add_class(super_name)?;
+        let cf = ClassFile {
+            version,
+            constant_pool: cp,
+            access_flags: flags,
+            this_class,
+            super_class,
+            methods,
+            attributes,
+            ..Default::default()
+        };
+        Ok(Class::from(Some(Arc::downgrade(loader)), cf)?)
+    }
+
+    #[tokio::test]
+    async fn test_resolve_nest_host_and_get_nest_host_0() -> Result<()> {
+        let (vm, thread) = crate::test::java17_thread().await?;
+        let boot = vm.class_loader().read().await.clone();
+
+        // Primitive & array return self
+        let int_cls = thread.class("int").await?;
+        assert!(Arc::ptr_eq(
+            &resolve_nest_host(&thread, &int_cls).await?,
+            &int_cls
+        ));
+        let arr_cls = thread.class("[Ljava/lang/String;").await?;
+        assert!(Arc::ptr_eq(
+            &resolve_nest_host(&thread, &arr_cls).await?,
+            &arr_cls
+        ));
+
+        // Hidden class with and without dynamic nest host
+        let str_cls = thread.class("java/lang/String").await?;
+        let mut hcp = ConstantPool::default();
+        let h_this = hcp.add_class("com/nest/Hidden")?;
+        let h_sup = hcp.add_class("java/lang/Object")?;
+        let h_cf = ClassFile {
+            version: JAVA_17,
+            constant_pool: hcp,
+            this_class: h_this,
+            super_class: h_sup,
+            ..Default::default()
+        };
+        let hidden = Class::from_hidden_with_options(Some(Arc::downgrade(&boot)), h_cf, 1, false)?;
+        assert!(Arc::ptr_eq(
+            &resolve_nest_host(&thread, &hidden).await?,
+            &hidden
+        ));
+        hidden.set_dynamic_nest_host(str_cls.clone())?;
+        assert!(Arc::ptr_eq(
+            &resolve_nest_host(&thread, &hidden).await?,
+            &str_cls
+        ));
+
+        // Invalid NestHost attributes (bad cp index, array name, missing class, wrong pkg, unreciprocated)
+        let host_unlisted = make_class(
+            &boot,
+            JAVA_17,
+            "com/nest/UnlistedHost",
+            "java/lang/Object",
+            ClassAccessFlags::PUBLIC,
+            ConstantPool::default(),
+            Vec::new(),
+            Vec::new(),
+        )?;
+        boot.register(host_unlisted).await?;
+        for (cls_name, host_target, bad_idx) in [
+            ("com/nest/BadIdx", None, true),
+            ("com/nest/ArrHost", Some("[Ljava/lang/String;"), false),
+            ("com/nest/MissingHost", Some("com/nest/DoesNotExist"), false),
+            ("com/nest/WrongPkg", Some("java/lang/String"), false),
+            ("com/nest/NotListed", Some("com/nest/UnlistedHost"), false),
+        ] {
+            let mut cp = ConstantPool::default();
+            let attr_name = cp.add_utf8("NestHost")?;
+            let host_idx = if bad_idx {
+                cp.add_integer(1)?
+            } else {
+                cp.add_class(host_target.expect("host name"))?
+            };
+            let member = make_class(
+                &boot,
+                JAVA_17,
+                cls_name,
+                "java/lang/Object",
+                ClassAccessFlags::PUBLIC,
+                cp,
+                Vec::new(),
+                vec![Attribute::NestHost {
+                    name_index: attr_name,
+                    host_class_index: host_idx,
+                }],
+            )?;
+            let mirror = member.to_object(&thread).await?;
+            let got = get_nest_host_0(thread.clone(), Parameters::new(vec![mirror]))
+                .await?
+                .expect("host mirror");
+            assert_eq!(get_class_no_init(&thread, &got).await?.name(), cls_name);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_get_nest_host_0_valid_bidirectional() -> Result<()> {
+        let (vm, thread) = crate::test::java17_thread().await?;
+        let boot = vm.class_loader().read().await.clone();
+
+        // Valid bidirectional nest host + member
+        let mut h_cp = ConstantPool::default();
+        let nm_name = h_cp.add_utf8("NestMembers")?;
+        let m_idx = h_cp.add_class("com/nest/GoodMember")?;
+        let good_host = make_class(
+            &boot,
+            JAVA_17,
+            "com/nest/GoodHost",
+            "java/lang/Object",
+            ClassAccessFlags::PUBLIC,
+            h_cp,
+            Vec::new(),
+            vec![Attribute::NestMembers {
+                name_index: nm_name,
+                class_indexes: vec![m_idx],
+            }],
+        )?;
+        boot.register(good_host).await?;
+        let mut m_cp = ConstantPool::default();
+        let host_attr_name = m_cp.add_utf8("NestHost")?;
+        let h_idx = m_cp.add_class("com/nest/GoodHost")?;
+        let good_member = make_class(
+            &boot,
+            JAVA_17,
+            "com/nest/GoodMember",
+            "java/lang/Object",
+            ClassAccessFlags::PUBLIC,
+            m_cp,
+            Vec::new(),
+            vec![Attribute::NestHost {
+                name_index: host_attr_name,
+                host_class_index: h_idx,
+            }],
+        )?;
+        let member_mirror = good_member.to_object(&thread).await?;
+        let resolved = get_nest_host_0(thread.clone(), Parameters::new(vec![member_mirror]))
+            .await?
+            .expect("host");
+        assert_eq!(
+            get_class_no_init(&thread, &resolved).await?.name(),
+            "com/nest/GoodHost"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_get_nest_members_0_java11_and_java17() -> Result<()> {
+        // Java 11: strict errors on invalid NestMembers entries
+        let (vm11, thread11) = crate::test::java11_thread().await?;
+        let boot11 = vm11.class_loader().read().await.clone();
+        let unrecip11 = make_class(
+            &boot11,
+            JAVA_11,
+            "com/nest11/Unrecip",
+            "java/lang/Object",
+            ClassAccessFlags::PUBLIC,
+            ConstantPool::default(),
+            Vec::new(),
+            Vec::new(),
+        )?;
+        boot11.register(unrecip11).await?;
+
+        for (name, target, bad_cp) in [
+            ("com/nest11/H1", None, true),
+            ("com/nest11/H2", Some("[I"), false),
+            ("com/nest11/H3", Some("com/nest11/Missing"), false),
+            ("com/nest11/H4", Some("java/lang/String"), false),
+            ("com/nest11/H5", Some("com/nest11/Unrecip"), false),
+        ] {
+            let mut cp = ConstantPool::default();
+            let nm_name = cp.add_utf8("NestMembers")?;
+            let idx = if bad_cp {
+                cp.add_integer(9)?
+            } else {
+                cp.add_class(target.expect("target"))?
+            };
+            let host = make_class(
+                &boot11,
+                JAVA_11,
+                name,
+                "java/lang/Object",
+                ClassAccessFlags::PUBLIC,
+                cp,
+                Vec::new(),
+                vec![Attribute::NestMembers {
+                    name_index: nm_name,
+                    class_indexes: vec![idx],
+                }],
+            )?;
+            let mirror = host.to_object(&thread11).await?;
+            assert!(
+                get_nest_members_0(thread11.clone(), Parameters::new(vec![mirror]))
+                    .await
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_get_nest_members_0_java17_ignores_invalid() -> Result<()> {
+        // Java 17: ignores all invalid/duplicate entries, keeps host + valid bidirectional member
+        let (vm17, thread17) = crate::test::java17_thread().await?;
+        let boot17 = vm17.class_loader().read().await.clone();
+        let unrecip17 = make_class(
+            &boot17,
+            JAVA_17,
+            "com/nest17/Unrecip",
+            "java/lang/Object",
+            ClassAccessFlags::PUBLIC,
+            ConstantPool::default(),
+            Vec::new(),
+            Vec::new(),
+        )?;
+        boot17.register(unrecip17).await?;
+        let mut mcp = ConstantPool::default();
+        let nh_name = mcp.add_utf8("NestHost")?;
+        let h_idx = mcp.add_class("com/nest17/Host")?;
+        let valid_m = make_class(
+            &boot17,
+            JAVA_17,
+            "com/nest17/Valid",
+            "java/lang/Object",
+            ClassAccessFlags::PUBLIC,
+            mcp,
+            Vec::new(),
+            vec![Attribute::NestHost {
+                name_index: nh_name,
+                host_class_index: h_idx,
+            }],
+        )?;
+        boot17.register(valid_m).await?;
+
+        let mut hcp = ConstantPool::default();
+        let members_attr_name = hcp.add_utf8("NestMembers")?;
+        let bad_idx = hcp.add_integer(1)?;
+        let arr_idx = hcp.add_class("[I")?;
+        let miss_idx = hcp.add_class("com/nest17/Missing")?;
+        let pkg_idx = hcp.add_class("java/lang/String")?;
+        let unrec_idx = hcp.add_class("com/nest17/Unrecip")?;
+        let valid_idx = hcp.add_class("com/nest17/Valid")?;
+        let host17 = make_class(
+            &boot17,
+            JAVA_17,
+            "com/nest17/Host",
+            "java/lang/Object",
+            ClassAccessFlags::PUBLIC,
+            hcp,
+            Vec::new(),
+            vec![Attribute::NestMembers {
+                name_index: members_attr_name,
+                class_indexes: vec![
+                    bad_idx, arr_idx, miss_idx, pkg_idx, unrec_idx, valid_idx, valid_idx,
+                ],
+            }],
+        )?;
+        boot17.register(host17.clone()).await?;
+        let mirror = host17.to_object(&thread17).await?;
+        let arr = get_nest_members_0(thread17, Parameters::new(vec![mirror]))
+            .await?
+            .expect("members");
+        let guard = arr.as_reference()?;
+        let (_, elems) = guard.as_class_vec_ref()?;
+        assert_eq!(elems.len(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_get_permitted_subclasses_0_and_raw_type_annotations() -> Result<()> {
+        let (vm, thread) = crate::test::java17_thread().await?;
+        let boot = vm.class_loader().read().await.clone();
+
+        // Primitive, array, final, and non-sealed return null
+        for cls_name in ["int", "[I", "java/lang/String", "java/lang/Object"] {
+            let mirror = thread.class(cls_name).await?.to_object(&thread).await?;
+            assert_eq!(
+                get_permitted_subclasses_0(thread.clone(), Parameters::new(vec![mirror])).await?,
+                Some(Value::Object(None))
+            );
+        }
+
+        // Sealed class with mixed PermittedSubclasses entries
+        let mut scp = ConstantPool::default();
+        let ps_name = scp.add_utf8("PermittedSubclasses")?;
+        let bad_idx = scp.add_integer(5)?;
+        let miss_idx = scp.add_class("com/seal/Missing")?;
+        let arr_idx = scp.add_class("[I")?;
+        let non_dir_idx = scp.add_class("java/lang/String")?;
+        let sub_idx = scp.add_class("com/seal/Sub")?;
+        let sealed = make_class(
+            &boot,
+            JAVA_17,
+            "com/seal/Base",
+            "java/lang/Object",
+            ClassAccessFlags::PUBLIC,
+            scp,
+            Vec::new(),
+            vec![Attribute::PermittedSubclasses {
+                name_index: ps_name,
+                class_indexes: vec![bad_idx, miss_idx, arr_idx, non_dir_idx, sub_idx, sub_idx],
+            }],
+        )?;
+        let sub = make_class(
+            &boot,
+            JAVA_17,
+            "com/seal/Sub",
+            "com/seal/Base",
+            ClassAccessFlags::PUBLIC | ClassAccessFlags::FINAL,
+            ConstantPool::default(),
+            Vec::new(),
+            Vec::new(),
+        )?;
+        sub.set_parent(Some(sealed.clone()))?;
+        boot.register(sealed.clone()).await?;
+        boot.register(sub).await?;
+
+        let mirror = sealed.to_object(&thread).await?;
+        let res = get_permitted_subclasses_0(thread.clone(), Parameters::new(vec![mirror]))
+            .await?
+            .expect("permitted");
+        assert_eq!(res.as_reference()?.as_class_vec_ref()?.1.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_sealed_interface_and_raw_type_annotations() -> Result<()> {
+        let (vm, thread) = crate::test::java17_thread().await?;
+        let boot = vm.class_loader().read().await.clone();
+
+        // Sealed interface + RuntimeVisibleAnnotations + RuntimeVisibleTypeAnnotations
+        let mut icp = ConstantPool::default();
+        let ps_i = icp.add_utf8("PermittedSubclasses")?;
+        let impl_idx = icp.add_class("com/seal/Impl")?;
+        let rva_name = icp.add_utf8("RuntimeVisibleAnnotations")?;
+        let type_ann_name = icp.add_utf8("RuntimeVisibleTypeAnnotations")?;
+        let ann_ty = icp.add_utf8("Ljava/lang/Deprecated;")?;
+        let iface = make_class(
+            &boot,
+            JAVA_17,
+            "com/seal/Iface",
+            "java/lang/Object",
+            ClassAccessFlags::PUBLIC | ClassAccessFlags::INTERFACE | ClassAccessFlags::ABSTRACT,
+            icp,
+            Vec::new(),
+            vec![
+                Attribute::PermittedSubclasses {
+                    name_index: ps_i,
+                    class_indexes: vec![impl_idx],
+                },
+                Attribute::RuntimeVisibleAnnotations {
+                    name_index: rva_name,
+                    annotations: vec![Annotation {
+                        type_index: ann_ty,
+                        elements: Vec::new(),
+                    }],
+                },
+                Attribute::RuntimeVisibleTypeAnnotations {
+                    name_index: type_ann_name,
+                    type_annotations: vec![TypeAnnotation {
+                        target_type: TargetType::Empty { target_type: 19 },
+                        type_path: Vec::new(),
+                        type_index: ann_ty,
+                        elements: Vec::new(),
+                    }],
+                },
+            ],
+        )?;
+        let mut imp_cp = ConstantPool::default();
+        let imp_this = imp_cp.add_class("com/seal/Impl")?;
+        let imp_sup = imp_cp.add_class("java/lang/Object")?;
+        let imp_iface = imp_cp.add_class("com/seal/Iface")?;
+        let imp = Class::from(
+            Some(Arc::downgrade(&boot)),
+            ClassFile {
+                version: JAVA_17,
+                constant_pool: imp_cp,
+                access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::FINAL,
+                this_class: imp_this,
+                super_class: imp_sup,
+                interfaces: vec![imp_iface],
+                ..Default::default()
+            },
+        )?;
+        imp.set_interfaces(vec![iface.clone()])?;
+        boot.register(iface.clone()).await?;
+        boot.register(imp).await?;
+
+        let imirror = iface.to_object(&thread).await?;
+        let ires =
+            get_permitted_subclasses_0(thread.clone(), Parameters::new(vec![imirror.clone()]))
+                .await?
+                .expect("iface permitted");
+        assert_eq!(ires.as_reference()?.as_class_vec_ref()?.1.len(), 1);
+        let raw_ann = get_raw_annotations(thread.clone(), Parameters::new(vec![imirror.clone()]))
+            .await?
+            .expect("raw ann");
+        assert!(!raw_ann.as_byte_vec_ref()?.is_empty());
+        let raw_type_ann = get_raw_type_annotations(thread, Parameters::new(vec![imirror]))
+            .await?
+            .expect("raw type ann");
+        assert!(!raw_type_ann.as_byte_vec_ref()?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_is_record_0_and_get_record_components_0() -> Result<()> {
+        let (vm, thread) = crate::test::java17_thread().await?;
+        let boot = vm.class_loader().read().await.clone();
+
+        // Non-record classes return false / null
+        for cls_name in [
+            "int",
+            "[I",
+            "java/lang/Runnable",
+            "java/lang/Object",
+            "java/lang/String",
+        ] {
+            let mirror = thread.class(cls_name).await?.to_object(&thread).await?;
+            assert_eq!(
+                is_record_0(thread.clone(), Parameters::new(vec![mirror.clone()])).await?,
+                Some(Value::from(false))
+            );
+            assert_eq!(
+                get_record_components_0(thread.clone(), Parameters::new(vec![mirror])).await?,
+                Some(Value::Object(None))
+            );
+        }
+
+        // Valid final Record subclass with rich component & accessor attributes
+        let rec_cls = build_test_record_class(&thread, &boot).await?;
+        let mirror = rec_cls.to_object(&thread).await?;
+        assert_eq!(
+            is_record_0(thread.clone(), Parameters::new(vec![mirror.clone()])).await?,
+            Some(Value::from(true))
+        );
+        let comps = get_record_components_0(thread, Parameters::new(vec![mirror]))
+            .await?
+            .expect("components");
+        let guard = comps.as_reference()?;
+        let (_, elems) = guard.as_class_vec_ref()?;
+        assert_eq!(elems.len(), 2);
+        Ok(())
+    }
+
+    fn build_record_methods(
+        cp: &mut ConstantPool<'static>,
+        comp_name: u16,
+        comp_sig: u16,
+        sig_attr: u16,
+        rva_attr: u16,
+        dep_attr: u16,
+        ann_ty: u16,
+    ) -> Result<Vec<Method>> {
+        let param_ann_attr = cp.add_utf8("RuntimeVisibleParameterAnnotations")?;
+        let ad_attr = cp.add_utf8("AnnotationDefault")?;
+        let int_const = cp.add_integer(42)?;
+        let other_name = cp.add_utf8("other")?;
+        let acc_with_param = cp.add_utf8("(I)Ljava/lang/String;")?;
+        let acc_wrong_ret = cp.add_utf8("()I")?;
+        let acc_ok_desc = cp.add_utf8("()Ljava/lang/String;")?;
+        Ok(vec![
+            Method {
+                access_flags: MethodAccessFlags::PUBLIC,
+                name_index: other_name,
+                descriptor_index: acc_wrong_ret,
+                attributes: Vec::new(),
+            },
+            Method {
+                access_flags: MethodAccessFlags::PUBLIC,
+                name_index: comp_name,
+                descriptor_index: acc_with_param,
+                attributes: Vec::new(),
+            },
+            Method {
+                access_flags: MethodAccessFlags::PUBLIC,
+                name_index: comp_name,
+                descriptor_index: acc_wrong_ret,
+                attributes: Vec::new(),
+            },
+            Method {
+                access_flags: MethodAccessFlags::PUBLIC,
+                name_index: comp_name,
+                descriptor_index: acc_ok_desc,
+                attributes: vec![
+                    Attribute::Signature {
+                        name_index: sig_attr,
+                        signature_index: comp_sig,
+                    },
+                    Attribute::RuntimeVisibleAnnotations {
+                        name_index: rva_attr,
+                        annotations: vec![Annotation {
+                            type_index: ann_ty,
+                            elements: Vec::new(),
+                        }],
+                    },
+                    Attribute::RuntimeVisibleParameterAnnotations {
+                        name_index: param_ann_attr,
+                        parameter_annotations: vec![ParameterAnnotation {
+                            annotations: Vec::new(),
+                        }],
+                    },
+                    Attribute::AnnotationDefault {
+                        name_index: ad_attr,
+                        element: AnnotationElement::Int {
+                            const_value_index: int_const,
+                        },
+                    },
+                    Attribute::Deprecated {
+                        name_index: dep_attr,
+                    },
+                ],
+            },
+        ])
+    }
+
+    async fn build_test_record_class<T: Thread + 'static>(
+        thread: &Arc<T>,
+        boot: &Arc<ClassLoader>,
+    ) -> Result<Arc<Class>> {
+        let record_base = thread.class("java/lang/Record").await?;
+        let mut cp = ConstantPool::default();
+        let rec_attr = cp.add_utf8("Record")?;
+        let sig_attr = cp.add_utf8("Signature")?;
+        let rva_attr = cp.add_utf8("RuntimeVisibleAnnotations")?;
+        let type_ann_attr = cp.add_utf8("RuntimeVisibleTypeAnnotations")?;
+        let dep_attr = cp.add_utf8("Deprecated")?;
+        let ann_ty = cp.add_utf8("Ljava/lang/Deprecated;")?;
+        let comp_name = cp.add_utf8("value")?;
+        let comp_desc = cp.add_utf8("Ljava/lang/String;")?;
+        let comp_sig = cp.add_utf8("Ljava/lang/String;")?;
+        let miss_name = cp.add_utf8("missingAccessor")?;
+        let miss_desc = cp.add_utf8("I")?;
+        let methods = build_record_methods(
+            &mut cp, comp_name, comp_sig, sig_attr, rva_attr, dep_attr, ann_ty,
+        )?;
+        let rec_cls = make_class(
+            boot,
+            JAVA_17,
+            "com/rec/MyRecord",
+            "java/lang/Record",
+            ClassAccessFlags::PUBLIC | ClassAccessFlags::FINAL,
+            cp,
+            methods,
+            vec![Attribute::Record {
+                name_index: rec_attr,
+                records: vec![
+                    Record {
+                        name_index: comp_name,
+                        descriptor_index: comp_desc,
+                        attributes: vec![
+                            Attribute::Signature {
+                                name_index: sig_attr,
+                                signature_index: comp_sig,
+                            },
+                            Attribute::RuntimeVisibleAnnotations {
+                                name_index: rva_attr,
+                                annotations: vec![Annotation {
+                                    type_index: ann_ty,
+                                    elements: Vec::new(),
+                                }],
+                            },
+                            Attribute::RuntimeVisibleTypeAnnotations {
+                                name_index: type_ann_attr,
+                                type_annotations: vec![TypeAnnotation {
+                                    target_type: TargetType::Empty { target_type: 19 },
+                                    type_path: Vec::new(),
+                                    type_index: ann_ty,
+                                    elements: Vec::new(),
+                                }],
+                            },
+                            Attribute::Deprecated {
+                                name_index: dep_attr,
+                            },
+                        ],
+                    },
+                    Record {
+                        name_index: miss_name,
+                        descriptor_index: miss_desc,
+                        attributes: Vec::new(),
+                    },
+                ],
+            }],
+        )?;
+        rec_cls.set_parent(Some(record_base))?;
+        boot.register(rec_cls.clone()).await?;
+        Ok(rec_cls)
+    }
+}

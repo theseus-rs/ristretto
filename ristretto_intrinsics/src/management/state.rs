@@ -264,3 +264,51 @@ impl ManagementState {
         self.gc_notifications_enabled.load(Ordering::Relaxed)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_vm_flag_origin_and_management_state_variants() {
+        assert_eq!(VmFlagOrigin::Default.java_enum_name(), "DEFAULT");
+        assert_eq!(VmFlagOrigin::VmCreation.java_enum_name(), "VM_CREATION");
+        assert_eq!(VmFlagOrigin::Management.java_enum_name(), "MANAGEMENT");
+
+        let bounded =
+            ManagementState::new(64 * 1024 * 1024, 16 * 1024 * 1024, 32 * 1024 * 1024, true);
+        assert!(!bounded.gc_notifications_enabled());
+        bounded
+            .gc_notifications_enabled
+            .store(true, Ordering::Relaxed);
+        assert!(bounded.gc_notifications_enabled());
+
+        {
+            let flags = bounded.flags.read();
+            assert_eq!(
+                flags.get("MaxHeapSize").map(|f| f.origin),
+                Some(VmFlagOrigin::VmCreation)
+            );
+            assert_eq!(
+                flags.get("InitialHeapSize").map(|f| f.origin),
+                Some(VmFlagOrigin::VmCreation)
+            );
+            assert_eq!(
+                flags.get("MaxMetaspaceSize").map(|f| f.origin),
+                Some(VmFlagOrigin::VmCreation)
+            );
+        }
+
+        bounded.sync_verbose_gc(false);
+        assert_eq!(
+            bounded.flags.read().get("PrintGC").map(|f| f.origin),
+            Some(VmFlagOrigin::Management)
+        );
+
+        let unbounded = ManagementState::new(usize::MAX, 0, usize::MAX, false);
+        assert_eq!(
+            unbounded.flags.read().get("MaxHeapSize").map(|f| f.origin),
+            Some(VmFlagOrigin::Default)
+        );
+    }
+}

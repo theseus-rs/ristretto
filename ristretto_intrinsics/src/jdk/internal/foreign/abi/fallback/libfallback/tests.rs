@@ -189,3 +189,179 @@ async fn test_do_downcall_rejects_unprepared_cif() -> Result<()> {
     assert!(result25.is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn test_prep_cif_and_struct_offsets_errors() -> Result<()> {
+    let (vm, thread) = crate::test::thread().await?;
+    let mem = vm.native_memory();
+    let cif_addr = mem.allocate(64).expect("cif");
+    let atypes = mem.allocate(16).expect("atypes");
+    let void_ptr = static_ffi_type_addr(&FFI_TYPE_VOID_DESC);
+
+    let offsets_cases = [(99, 0, FFI_BAD_ABI), (FFI_DEFAULT_ABI, 0, FFI_BAD_TYPEDEF)];
+    for (abi, ty, expected) in offsets_cases {
+        assert_eq!(
+            ffi_get_struct_offsets(
+                Arc::clone(&thread),
+                Parameters::new(vec![Value::Int(abi), Value::Long(ty), Value::Long(0)]),
+            )?,
+            Some(Value::Int(expected))
+        );
+    }
+
+    write_usize_to_mem(mem, atypes, 0);
+    let cif_cases = [
+        (1, 99, 0, 0, 0, FFI_BAD_ABI),
+        (0, FFI_DEFAULT_ABI, 0, 0, 0, FFI_BAD_TYPEDEF),
+        (cif_addr, FFI_DEFAULT_ABI, 0, 0, 0, FFI_BAD_TYPEDEF),
+        (cif_addr, FFI_DEFAULT_ABI, 1, void_ptr, 0, FFI_BAD_TYPEDEF),
+        (
+            cif_addr,
+            FFI_DEFAULT_ABI,
+            1,
+            void_ptr,
+            atypes,
+            FFI_BAD_TYPEDEF,
+        ),
+    ];
+    for (cif, abi, nargs, rtype, aty, expected) in cif_cases {
+        assert_eq!(
+            ffi_prep_cif(
+                Arc::clone(&thread),
+                Parameters::new(vec![
+                    Value::Long(cif),
+                    Value::Int(abi),
+                    Value::Int(nargs),
+                    Value::Long(rtype),
+                    Value::Long(aty),
+                ]),
+            )?,
+            Some(Value::Int(expected))
+        );
+    }
+    mem.free(atypes);
+    mem.free(cif_addr);
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(clippy::too_many_lines)]
+async fn test_create_closure_and_do_downcall_1_heap_bases() -> Result<()> {
+    let (vm, thread) = crate::test::thread().await?;
+    let gc = vm.garbage_collector();
+    let mem = vm.native_memory();
+    let ptr_size = i64::try_from(size_of::<usize>())?;
+    let cif_addr = mem.allocate(64).expect("cif");
+    let atypes = mem.allocate(16).expect("atypes");
+    let void_ptr = static_ffi_type_addr(&FFI_TYPE_VOID_DESC);
+
+    // Prepare valid CIF with 1 arg, test createClosure error & success paths + freeClosure.
+    write_usize_to_mem(
+        mem,
+        atypes,
+        usize::try_from(static_ffi_type_addr(&FFI_TYPE_SINT64_DESC))?,
+    );
+    assert_eq!(
+        ffi_prep_cif(
+            Arc::clone(&thread),
+            Parameters::new(vec![
+                Value::Long(cif_addr),
+                Value::Int(FFI_DEFAULT_ABI),
+                Value::Int(1),
+                Value::Long(void_ptr),
+                Value::Long(atypes),
+            ]),
+        )?,
+        Some(Value::Int(FFI_OK))
+    );
+    let target = thread.object("java/lang/Object", "", &[]).await?;
+    let jptrs = Value::new_object(gc, ristretto_classloader::Reference::from(vec![0i64; 3]));
+    let bad_jptrs = Value::new_object(gc, ristretto_classloader::Reference::from(vec![0i32; 3]));
+    if FFM_SUPPORTED {
+        assert_eq!(
+            create_closure(
+                Arc::clone(&thread),
+                Parameters::new(vec![
+                    Value::Long(cif_addr),
+                    target.clone(),
+                    Value::Object(None)
+                ])
+            )?,
+            Some(Value::Int(FFI_BAD_TYPEDEF))
+        );
+        assert_eq!(
+            create_closure(
+                Arc::clone(&thread),
+                Parameters::new(vec![
+                    Value::Long(cif_addr),
+                    Value::Object(None),
+                    jptrs.clone()
+                ])
+            )?,
+            Some(Value::Int(FFI_BAD_TYPEDEF))
+        );
+        assert_eq!(
+            create_closure(
+                Arc::clone(&thread),
+                Parameters::new(vec![Value::Long(9999), target.clone(), jptrs.clone()])
+            )?,
+            Some(Value::Int(FFI_BAD_TYPEDEF))
+        );
+        assert!(
+            create_closure(
+                Arc::clone(&thread),
+                Parameters::new(vec![Value::Long(cif_addr), target.clone(), bad_jptrs])
+            )
+            .is_err()
+        );
+        assert_eq!(
+            create_closure(
+                Arc::clone(&thread),
+                Parameters::new(vec![Value::Long(cif_addr), target, jptrs.clone()])
+            )?,
+            Some(Value::Int(FFI_OK))
+        );
+        let code_addr = *jptrs.as_long_vec_ref()?.first().expect("code addr");
+        assert_ne!(code_addr, 0);
+        free_closure(
+            Arc::clone(&thread),
+            Parameters::new(vec![Value::Long(code_addr), Value::Long(0)]),
+        )?;
+    } else {
+        let _ = bad_jptrs;
+        assert_eq!(
+            create_closure(
+                Arc::clone(&thread),
+                Parameters::new(vec![Value::Long(cif_addr), target, jptrs])
+            )?,
+            Some(Value::Int(FFI_BAD_ABI))
+        );
+    }
+
+    // do_downcall_1 with non-zero captured_state_mask and heap_bases array.
+    let obj_arr_cls = thread.class("[Ljava/lang/Object;").await?;
+    let byte_arr = Value::new_object(gc, ristretto_classloader::Reference::from(vec![0i8; 8]));
+    let bases = Value::new_object(
+        gc,
+        ristretto_classloader::Reference::try_from((obj_arr_cls, vec![byte_arr]))?,
+    );
+    let cap_buf = mem.allocate(16).expect("cap");
+    let _ = do_downcall_1(
+        thread,
+        Parameters::new(vec![
+            Value::Long(cif_addr),
+            Value::Long(0), // null fn_addr fails after resolving heap bases + cap state
+            Value::Long(0),
+            Value::Long(atypes + ptr_size),
+            Value::Object(None),
+            Value::Long(cap_buf),
+            Value::Int(4),
+            bases,
+            Value::Int(1),
+        ]),
+    );
+    mem.free(cap_buf);
+    mem.free(atypes);
+    mem.free(cif_addr);
+    Ok(())
+}

@@ -371,4 +371,102 @@ mod tests {
         assert!(result.is_ok());
         assert!(result.unwrap().is_none());
     }
+
+    #[tokio::test]
+    async fn test_module_define_exports_and_reads_with_named_modules() -> Result<()> {
+        use ristretto_classloader::{Object, Reference};
+        use ristretto_types::JavaObject;
+
+        // Java 11: define_module_0_0 with String[] packages, version, location
+        let (vm11, thread11) = crate::test::java11_thread().await?;
+        let gc11 = vm11.garbage_collector();
+        let mod_cls11 = thread11.class("java/lang/Module").await?;
+        let mod_a11 = Value::from_object(gc11, Object::new(mod_cls11.clone())?);
+        mod_a11
+            .as_object_mut()?
+            .set_value("name", "mod.a".to_object(&thread11).await?)?;
+        let unnamed11 = Value::from_object(gc11, Object::new(mod_cls11)?);
+        assert_eq!(get_module_name(&unnamed11)?, None);
+        assert_eq!(get_module_name(&mod_a11)?.as_deref(), Some("mod.a"));
+
+        let str_arr11 = thread11.class("[Ljava/lang/String;").await?;
+        let pkgs11 = Value::new_object(
+            gc11,
+            Reference::try_from((
+                str_arr11,
+                vec![
+                    "com/example/a".to_object(&thread11).await?,
+                    Value::Object(None),
+                ],
+            ))?,
+        );
+        let p11 = Parameters::new(vec![
+            mod_a11,
+            Value::from(true),
+            "1.0".to_object(&thread11).await?,
+            "jrt:/mod.a".to_object(&thread11).await?,
+            pkgs11,
+        ]);
+        assert_eq!(define_module_0_0(thread11, p11)?, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_module_define_exports_and_reads_java25() -> Result<()> {
+        use ristretto_classloader::{Object, Reference};
+        use ristretto_types::JavaObject;
+        // Java 25: define_module_0_1 + exports + reads
+        let (vm25, thread25) = crate::test::java25_thread().await?;
+        let gc25 = vm25.garbage_collector();
+        let mod_cls25 = thread25.class("java/lang/Module").await?;
+        let mod_a = Value::from_object(gc25, Object::new(mod_cls25.clone())?);
+        mod_a
+            .as_object_mut()?
+            .set_value("name", "mod.one".to_object(&thread25).await?)?;
+        let mod_b = Value::from_object(gc25, Object::new(mod_cls25)?);
+        mod_b
+            .as_object_mut()?
+            .set_value("name", "mod.two".to_object(&thread25).await?)?;
+        let obj_arr = thread25.class("[Ljava/lang/Object;").await?;
+        let pkgs = Value::new_object(
+            gc25,
+            Reference::try_from((obj_arr, vec!["com/example/one".to_object(&thread25).await?]))?,
+        );
+        let p25 = Parameters::new(vec![
+            mod_a.clone(),
+            Value::from(false),
+            "2.0".to_object(&thread25).await?,
+            "jrt:/mod.one".to_object(&thread25).await?,
+            pkgs,
+        ]);
+        assert_eq!(define_module_0_1(thread25.clone(), p25)?, None);
+
+        let pkg = "com/example/one".to_object(&thread25).await?;
+        assert_eq!(
+            add_exports_0(
+                thread25.clone(),
+                Parameters::new(vec![mod_a.clone(), pkg.clone(), mod_b.clone()]),
+            )?,
+            None
+        );
+        assert_eq!(
+            add_exports_to_all_0(
+                thread25.clone(),
+                Parameters::new(vec![mod_a.clone(), pkg.clone()]),
+            )?,
+            None
+        );
+        assert_eq!(
+            add_exports_to_all_unnamed_0(
+                thread25.clone(),
+                Parameters::new(vec![mod_a.clone(), pkg]),
+            )?,
+            None
+        );
+        assert_eq!(
+            add_reads_0(thread25, Parameters::new(vec![mod_a, mod_b]))?,
+            None
+        );
+        Ok(())
+    }
 }

@@ -430,4 +430,139 @@ mod tests {
         let result = get_stack_trace_element(thread, parameters).await;
         assert!(result.is_err());
     }
+
+    fn build_thrower_class(
+        boot: &Arc<ristretto_classloader::ClassLoader>,
+    ) -> Result<Arc<ristretto_classloader::Class>> {
+        use ristretto_classfile::attributes::{Attribute, Instruction, LineNumber};
+        use ristretto_classfile::{
+            ClassAccessFlags, ClassFile, ConstantPool, Method, MethodAccessFlags,
+        };
+        let mut cp = ConstantPool::default();
+        let this_c = cp.add_class("com/t8/Thrower")?;
+        let sup_c = cp.add_class("java/lang/Object")?;
+        let thr_c = cp.add_class("java/lang/Throwable")?;
+        let m_thr_init = cp.add_method_ref(thr_c, CONSTRUCTOR_NAME, "()V")?;
+        let code_name = cp.add_utf8("Code")?;
+        let lnt_name = cp.add_utf8("LineNumberTable")?;
+        let sf_name = cp.add_utf8("SourceFile")?;
+        let sf_val = cp.add_utf8("Thrower.java")?;
+        let fn_name = cp.add_utf8("make")?;
+        let fn_desc = cp.add_utf8("()Ljava/lang/Throwable;")?;
+        let cf = ClassFile {
+            version: JAVA_8,
+            constant_pool: cp,
+            access_flags: ClassAccessFlags::PUBLIC,
+            this_class: this_c,
+            super_class: sup_c,
+            methods: vec![Method {
+                access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                name_index: fn_name,
+                descriptor_index: fn_desc,
+                attributes: vec![Attribute::Code {
+                    name_index: code_name,
+                    max_stack: 4,
+                    max_locals: 2,
+                    code: vec![
+                        Instruction::New(thr_c),
+                        Instruction::Dup,
+                        Instruction::Invokespecial(m_thr_init),
+                        Instruction::Areturn,
+                    ],
+                    exception_table: Vec::new(),
+                    attributes: vec![Attribute::LineNumberTable {
+                        name_index: lnt_name,
+                        line_numbers: vec![LineNumber {
+                            start_pc: 0,
+                            line_number: 77,
+                        }],
+                    }],
+                }],
+            }],
+            attributes: vec![Attribute::SourceFile {
+                name_index: sf_name,
+                source_file_index: sf_val,
+            }],
+            ..Default::default()
+        };
+        Ok(ristretto_classloader::Class::from(
+            Some(Arc::downgrade(boot)),
+            cf,
+        )?)
+    }
+
+    #[tokio::test]
+    async fn test_java8_fill_depth_and_element_from_backtrace() -> Result<()> {
+        let (vm, thread) = crate::test::java8_thread().await?;
+        let boot = vm.class_loader().read().await.clone();
+        let cls = build_thrower_class(&boot)?;
+        boot.register(cls.clone()).await?;
+        let m = cls.method("make", "()Ljava/lang/Throwable;").expect("make");
+        let thr = thread
+            .execute(&cls, &m, &[] as &[Value])
+            .await?
+            .expect("throwable");
+
+        let depth = get_stack_trace_depth(thread.clone(), Parameters::new(vec![thr.clone()]))?
+            .expect("depth")
+            .as_i32()?;
+        assert!(depth >= 1);
+
+        let elem = get_stack_trace_element(
+            thread.clone(),
+            Parameters::new(vec![thr.clone(), Value::Int(0)]),
+        )
+        .await?
+        .expect("element");
+        assert_eq!(
+            elem.as_object_ref()?.value("declaringClass")?.as_string()?,
+            "com.t8.Thrower"
+        );
+        assert!(
+            get_stack_trace_element(thread, Parameters::new(vec![thr, Value::Int(99)]))
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_java8_native_backtrace_and_null_depth() -> Result<()> {
+        let (vm, thread) = crate::test::java8_thread().await?;
+        let gc = vm.garbage_collector();
+        // Native method frame in backtrace + null pc + null both backtrace & stackTrace depth=0
+        let thr_cls = thread.class("java/lang/Throwable").await?;
+        let bare = Value::from_object(gc, Object::new(thr_cls.clone())?);
+        assert_eq!(
+            get_stack_trace_depth(thread.clone(), Parameters::new(vec![bare]))?,
+            Some(Value::Int(0))
+        );
+        let obj_arr = thread.class("[Ljava/lang/Object;").await?;
+        let obj_mirror = thread
+            .class("java/lang/Object")
+            .await?
+            .to_object(&thread)
+            .await?;
+        let native_frame = Value::new_object(
+            gc,
+            Reference::try_from((
+                obj_arr.clone(),
+                vec![
+                    obj_mirror,
+                    "hashCode".to_object(&thread).await?,
+                    "()I".to_object(&thread).await?,
+                    Value::Object(None),
+                ],
+            ))?,
+        );
+        let bt = Value::new_object(gc, Reference::try_from((obj_arr, vec![native_frame]))?);
+        let native_thr = Value::from_object(gc, Object::new(thr_cls)?);
+        native_thr.as_object_mut()?.set_value("backtrace", bt)?;
+        let nelem =
+            get_stack_trace_element(thread, Parameters::new(vec![native_thr, Value::Int(0)]))
+                .await?
+                .expect("native elem");
+        assert_eq!(nelem.as_object_ref()?.value("lineNumber")?.as_i32()?, -2);
+        Ok(())
+    }
 }

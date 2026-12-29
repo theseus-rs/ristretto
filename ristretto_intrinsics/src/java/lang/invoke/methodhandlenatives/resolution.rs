@@ -925,3 +925,172 @@ pub async fn resolve_2<T: Thread + 'static>(
     )
     .await
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ristretto_classfile::{ClassAccessFlags, ClassFile, ConstantPool};
+
+    #[test]
+    fn test_potential_and_common_interfaces_tables() {
+        assert_eq!(
+            get_potential_interfaces_from_method_name("noDollar"),
+            [] as [&str; 0]
+        );
+        for name in [
+            "lambda$andThen$0",
+            "lambda$compose$0",
+            "lambda$negate$0",
+            "lambda$and$0",
+            "lambda$or$0",
+            "lambda$identity$0",
+        ] {
+            assert_ne!(
+                get_potential_interfaces_from_method_name(name),
+                [] as [&str; 0]
+            );
+        }
+        assert_eq!(
+            get_potential_interfaces_from_method_name("lambda$other$0"),
+            [] as [&str; 0]
+        );
+
+        for name in [
+            "stream",
+            "parallelStream",
+            "iterator",
+            "forEach",
+            "spliterator",
+            "getTypeName",
+        ] {
+            assert_ne!(get_common_interfaces_for_method(name), [] as [&str; 0]);
+        }
+        assert_eq!(
+            get_common_interfaces_for_method("unknownMethod"),
+            [] as [&str; 0]
+        );
+    }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_resolve_holder_methods_and_interface_searches() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+
+        // 1. resolve_holder_methods: synthetic method on holder class vs error on Object
+        let holder = thread
+            .class("java/lang/invoke/DirectMethodHandle$Holder")
+            .await?;
+        let synth = resolve_holder_methods(holder, "syntheticTestOp", "(I)I")?;
+        assert_eq!(synth.name(), "syntheticTestOp");
+        let obj = thread.class("java/lang/Object").await?;
+        assert!(resolve_holder_methods(obj, "doesNotExist", "()V").is_err());
+
+        // 2. find_lambda_method_in_interfaces via param descriptor, interface of param, and name table
+        let func_cls = thread.class("java/util/function/Function").await?;
+        if let Some(m) = func_cls
+            .methods()
+            .into_iter()
+            .find(|m| m.name().starts_with("lambda$andThen"))
+        {
+            let found = find_lambda_method_in_interfaces(
+                &*thread,
+                &["Ljava/util/function/Function;".to_string()],
+                m.name(),
+                m.descriptor(),
+            )
+            .await?;
+            assert!(found.is_some());
+            // Without matching param -> falls through to get_potential_interfaces_from_method_name
+            let found_by_name =
+                find_lambda_method_in_interfaces(&*thread, &[], m.name(), m.descriptor()).await?;
+            assert!(found_by_name.is_some());
+        }
+        assert!(
+            find_lambda_method_in_interfaces(
+                &*thread,
+                &["Ljava/lang/String;".to_string()],
+                "lambda$missing$0",
+                "()V"
+            )
+            .await?
+            .is_none()
+        );
+
+        // 3. find_interface_method_from_params (direct, interface, super-interface, common name)
+        assert!(
+            find_interface_method_from_params(
+                &*thread,
+                &["Ljava/lang/String;".to_string()],
+                "length",
+                "()I"
+            )
+            .await?
+            .is_some()
+        );
+        assert!(
+            find_interface_method_from_params(
+                &*thread,
+                &["Ljava/io/ObjectInputStream;".to_string()],
+                "readInt",
+                "()I"
+            )
+            .await?
+            .is_some()
+        );
+        assert!(
+            find_interface_method_from_params(
+                &*thread,
+                &[],
+                "stream",
+                "()Ljava/util/stream/Stream;"
+            )
+            .await?
+            .is_some()
+        );
+        assert!(
+            find_interface_method_from_params(
+                &*thread,
+                &["Ljava/lang/String;".to_string()],
+                "noSuchIfaceMethod",
+                "()V"
+            )
+            .await?
+            .is_none()
+        );
+
+        // 4. search_all_loaded_interfaces finds default method on a loaded synthetic interface
+        let mut cp = ConstantPool::default();
+        let this_cls = cp.add_class("TestDefaultIfaceSearch")?;
+        let super_cls = cp.add_class("java/lang/Object")?;
+        let m_name = cp.add_utf8("uniqueDefaultSearchMethod")?;
+        let m_desc = cp.add_utf8("()V")?;
+        let cf = ClassFile {
+            access_flags: ClassAccessFlags::PUBLIC
+                | ClassAccessFlags::INTERFACE
+                | ClassAccessFlags::ABSTRACT,
+            constant_pool: cp,
+            this_class: this_cls,
+            super_class: super_cls,
+            methods: vec![ristretto_classfile::Method {
+                access_flags: MethodAccessFlags::PUBLIC,
+                name_index: m_name,
+                descriptor_index: m_desc,
+                attributes: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        let iface = Class::from(None, cf)?;
+        thread.register_class(iface).await?;
+        assert!(
+            search_all_loaded_interfaces(&*thread, "uniqueDefaultSearchMethod", "()V")
+                .await?
+                .is_some()
+        );
+        assert!(
+            search_all_loaded_interfaces(&*thread, "trulyAbsentDefaultMethod", "()V")
+                .await?
+                .is_none()
+        );
+        Ok(())
+    }
+}

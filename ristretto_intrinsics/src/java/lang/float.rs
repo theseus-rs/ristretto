@@ -88,4 +88,21 @@ mod tests {
         assert_eq!(result, Some(Value::Float(42.0)));
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_float_fast_paths() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        assert!(float_to_raw_int_bits_fast(&thread, &[])?.is_none());
+        assert!(matches!(
+            float_to_raw_int_bits_fast(&thread, &[BorrowedValue::Float(42.0)])?,
+            Some(BorrowedReturn::Int(1_109_917_696))
+        ));
+        assert!(int_bits_to_float_fast(&thread, &[])?.is_none());
+        let res = int_bits_to_float_fast(&thread, &[BorrowedValue::Int(1_109_917_696)])?;
+        assert!(matches!(
+            res,
+            Some(BorrowedReturn::Float(v)) if v.to_bits() == 42.0f32.to_bits()
+        ));
+        Ok(())
+    }
 }

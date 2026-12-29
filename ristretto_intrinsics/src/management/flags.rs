@@ -285,3 +285,251 @@ pub(crate) fn set_string_value<T: Thread + 'static>(
     entry.origin = VmFlagOrigin::Management;
     Ok(None)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FLAG_CLASS: &str = "com/sun/management/internal/Flag";
+
+    fn seed_extra_flags(state: &ManagementState) {
+        let mut table = state.flags.write();
+        table.insert(
+            "TestWritableLong".to_string(),
+            VmFlagEntry {
+                name: "TestWritableLong".to_string(),
+                value: VmFlagValue::Long(10),
+                writeable: true,
+                external: true,
+                origin: VmFlagOrigin::Default,
+            },
+        );
+        table.insert(
+            "TestWritableDouble".to_string(),
+            VmFlagEntry {
+                name: "TestWritableDouble".to_string(),
+                value: VmFlagValue::Double(2.5),
+                writeable: true,
+                external: true,
+                origin: VmFlagOrigin::VmCreation,
+            },
+        );
+        table.insert(
+            "TestReadOnlyDouble".to_string(),
+            VmFlagEntry {
+                name: "TestReadOnlyDouble".to_string(),
+                value: VmFlagValue::Double(1.0),
+                writeable: false,
+                external: true,
+                origin: VmFlagOrigin::Default,
+            },
+        );
+        table.insert(
+            "TestReadOnlyString".to_string(),
+            VmFlagEntry {
+                name: "TestReadOnlyString".to_string(),
+                value: VmFlagValue::String("ro".to_string()),
+                writeable: false,
+                external: true,
+                origin: VmFlagOrigin::Default,
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn test_get_flags_all_and_errors() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let state = ManagementState::for_vm(vm.as_ref())?;
+        seed_extra_flags(&state);
+
+        let count = get_internal_flag_count(&thread)?.expect("count").as_i32()?;
+        assert!(count > 0);
+        let all_names = get_all_flag_names(&thread).await?;
+        assert!(all_names.is_some());
+
+        assert!(
+            get_flags(
+                &thread,
+                Parameters::new(vec![
+                    Value::Object(None),
+                    Value::Object(None),
+                    Value::Int(4),
+                ]),
+                FLAG_CLASS,
+            )
+            .await
+            .is_err()
+        );
+
+        let flag_arr_cls = thread.class(&format!("[L{FLAG_CLASS};")).await?;
+        let flag_arr = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::try_from((flag_arr_cls, vec![Value::Object(None); 32]))?,
+        )
+        .await?;
+
+        let zero = get_flags(
+            &thread,
+            Parameters::new(vec![Value::Object(None), flag_arr.clone(), Value::Int(0)]),
+            FLAG_CLASS,
+        )
+        .await?
+        .expect("zero")
+        .as_i32()?;
+        assert_eq!(zero, 0);
+
+        let found_all = get_flags(
+            &thread,
+            Parameters::new(vec![Value::Object(None), flag_arr, Value::Int(32)]),
+            FLAG_CLASS,
+        )
+        .await?
+        .expect("found_all")
+        .as_i32()?;
+        assert_eq!(found_all, count);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_get_flags_named_lookup() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let flag_arr_cls = thread.class(&format!("[L{FLAG_CLASS};")).await?;
+        let flag_arr = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::try_from((flag_arr_cls, vec![Value::Object(None); 4]))?,
+        )
+        .await?;
+        let str_arr_cls = thread.class("[Ljava/lang/String;").await?;
+        let existing = "PrintGC".to_object(thread.as_ref()).await?;
+        let missing = "NoSuchFlag".to_object(thread.as_ref()).await?;
+        let names_arr = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::try_from((str_arr_cls, vec![Value::Object(None), existing, missing]))?,
+        )
+        .await?;
+        let found_named = get_flags(
+            &thread,
+            Parameters::new(vec![names_arr, flag_arr, Value::Int(3)]),
+            FLAG_CLASS,
+        )
+        .await?
+        .expect("found_named")
+        .as_i32()?;
+        assert_eq!(found_named, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_set_boolean_and_long_values() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let state = ManagementState::for_vm(vm.as_ref())?;
+        seed_extra_flags(&state);
+
+        // Null flag name -> NullPointerException
+        assert!(
+            set_boolean_value(
+                &thread,
+                Parameters::new(vec![Value::Object(None), Value::from(true)]),
+            )
+            .is_err()
+        );
+
+        let missing = "Missing".to_object(thread.as_ref()).await?;
+        let ro_bool = "UseCompressedOops".to_object(thread.as_ref()).await?;
+        let str_flag = "HeapDumpPath".to_object(thread.as_ref()).await?;
+        let print_gc = "PrintGC".to_object(thread.as_ref()).await?;
+        let print_details = "PrintGCDetails".to_object(thread.as_ref()).await?;
+
+        assert!(
+            set_boolean_value(
+                &thread,
+                Parameters::new(vec![missing.clone(), Value::from(true)])
+            )
+            .is_err()
+        );
+        assert!(
+            set_boolean_value(&thread, Parameters::new(vec![ro_bool, Value::from(true)])).is_err()
+        );
+        assert!(
+            set_boolean_value(&thread, Parameters::new(vec![str_flag, Value::from(true)])).is_err()
+        );
+        set_boolean_value(
+            &thread,
+            Parameters::new(vec![print_gc.clone(), Value::from(true)]),
+        )?;
+        set_boolean_value(
+            &thread,
+            Parameters::new(vec![print_gc.clone(), Value::from(false)]),
+        )?;
+        set_boolean_value(
+            &thread,
+            Parameters::new(vec![print_details, Value::from(true)]),
+        )?;
+
+        let ro_long = "MaxHeapSize".to_object(thread.as_ref()).await?;
+        let writable_long = "TestWritableLong".to_object(thread.as_ref()).await?;
+        assert!(set_long_value(&thread, Parameters::new(vec![missing, Value::Long(1)])).is_err());
+        assert!(set_long_value(&thread, Parameters::new(vec![ro_long, Value::Long(1)])).is_err());
+        assert!(set_long_value(&thread, Parameters::new(vec![print_gc, Value::Long(1)])).is_err());
+        set_long_value(
+            &thread,
+            Parameters::new(vec![writable_long, Value::Long(42)]),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_set_double_and_string_values() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let state = ManagementState::for_vm(vm.as_ref())?;
+        seed_extra_flags(&state);
+
+        let missing = "Missing".to_object(thread.as_ref()).await?;
+        let print_gc = "PrintGC".to_object(thread.as_ref()).await?;
+        let ro_dbl = "TestReadOnlyDouble".to_object(thread.as_ref()).await?;
+        let writable_dbl = "TestWritableDouble".to_object(thread.as_ref()).await?;
+
+        assert!(
+            set_double_value(
+                &thread,
+                Parameters::new(vec![missing.clone(), Value::Double(1.0)])
+            )
+            .is_err()
+        );
+        assert!(
+            set_double_value(&thread, Parameters::new(vec![ro_dbl, Value::Double(1.0)])).is_err()
+        );
+        assert!(
+            set_double_value(
+                &thread,
+                Parameters::new(vec![print_gc.clone(), Value::Double(1.0)])
+            )
+            .is_err()
+        );
+        set_double_value(
+            &thread,
+            Parameters::new(vec![writable_dbl, Value::Double(3.75)]),
+        )?;
+
+        let ro_str = "TestReadOnlyString".to_object(thread.as_ref()).await?;
+        let writable_str = "HeapDumpPath".to_object(thread.as_ref()).await?;
+        let val_str = "/tmp/dump.hprof".to_object(thread.as_ref()).await?;
+
+        assert!(
+            set_string_value(&thread, Parameters::new(vec![missing, val_str.clone()])).is_err()
+        );
+        assert!(set_string_value(&thread, Parameters::new(vec![ro_str, val_str.clone()])).is_err());
+        assert!(
+            set_string_value(&thread, Parameters::new(vec![print_gc, val_str.clone()])).is_err()
+        );
+        set_string_value(
+            &thread,
+            Parameters::new(vec![writable_str.clone(), val_str]),
+        )?;
+        set_string_value(
+            &thread,
+            Parameters::new(vec![writable_str, Value::Object(None)]),
+        )?;
+        Ok(())
+    }
+}

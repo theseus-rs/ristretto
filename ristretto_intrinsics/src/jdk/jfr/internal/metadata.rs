@@ -309,4 +309,106 @@ mod tests {
         assert!(trace_schema.fields.first().is_some_and(|f| f.is_array));
         Ok(())
     }
+
+    #[test]
+    fn test_parse_metadata_supertype_annotations_and_depth_limit() -> Result<()> {
+        let strings = [
+            "root",
+            "class",
+            "id",
+            "name",
+            "superType",
+            "extra",
+            "field",
+            "annotation",
+            "10",
+            "MyEvent",
+            "jdk.jfr.Event",
+            "ignored",
+            "f1",
+            "321",
+            "nested",
+        ];
+        let idx = |s: &str| -> u32 {
+            u32::try_from(strings.iter().position(|&x| x == s).expect("in pool")).expect("u32")
+        };
+        let mut blob = Vec::new();
+        write_u32(&mut blob, u32::try_from(strings.len())?);
+        for s in strings {
+            write_string(&mut blob, Some(s));
+        }
+        write_u32(&mut blob, idx("root"));
+        write_u32(&mut blob, 0);
+        write_u32(&mut blob, 2);
+
+        // <class id="10" name="MyEvent" superType="jdk.jfr.Event" extra="ignored">
+        write_u32(&mut blob, idx("class"));
+        write_u32(&mut blob, 4);
+        for pair in [
+            ("id", "10"),
+            ("name", "MyEvent"),
+            ("superType", "jdk.jfr.Event"),
+            ("extra", "ignored"),
+        ] {
+            write_u32(&mut blob, idx(pair.0));
+            write_u32(&mut blob, idx(pair.1));
+        }
+        write_u32(&mut blob, 2);
+        // <field name="f1" class="321" extra="ignored"> with nested <annotation>
+        write_u32(&mut blob, idx("field"));
+        write_u32(&mut blob, 3);
+        for pair in [("name", "f1"), ("class", "321"), ("extra", "ignored")] {
+            write_u32(&mut blob, idx(pair.0));
+            write_u32(&mut blob, idx(pair.1));
+        }
+        write_u32(&mut blob, 1);
+        write_u32(&mut blob, idx("annotation"));
+        write_u32(&mut blob, 1);
+        write_u32(&mut blob, idx("name"));
+        write_u32(&mut blob, idx("ignored"));
+        write_u32(&mut blob, 1);
+        write_u32(&mut blob, idx("nested"));
+        write_u32(&mut blob, 0);
+        write_u32(&mut blob, 0);
+        // Non-field child of class
+        write_u32(&mut blob, idx("annotation"));
+        write_u32(&mut blob, 0);
+        write_u32(&mut blob, 0);
+
+        // Deeply nested chain (>64 depth) for parse_element guard.
+        for _ in 0..66 {
+            write_u32(&mut blob, idx("nested"));
+            write_u32(&mut blob, 0);
+            write_u32(&mut blob, 1);
+        }
+        write_u32(&mut blob, idx("nested"));
+        write_u32(&mut blob, 0);
+        write_u32(&mut blob, 0);
+
+        let schema = MetadataSchema::parse(&blob)?;
+        assert_eq!(
+            schema.get("MyEvent").and_then(|c| c.super_type.as_deref()),
+            Some("jdk.jfr.Event")
+        );
+        assert_eq!(
+            schema.types_by_id.get(&10).map(String::as_str),
+            Some("MyEvent")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_skip_element_depth_limit() -> Result<()> {
+        let mut deep_skip = Vec::new();
+        for _ in 0..66 {
+            write_u32(&mut deep_skip, 0);
+            write_u32(&mut deep_skip, 0);
+            write_u32(&mut deep_skip, 1);
+        }
+        write_u32(&mut deep_skip, 0);
+        write_u32(&mut deep_skip, 0);
+        write_u32(&mut deep_skip, 0);
+        skip_element(&mut Reader::new(&deep_skip), 0)?;
+        Ok(())
+    }
 }

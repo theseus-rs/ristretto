@@ -487,4 +487,113 @@ pub(crate) mod tests {
         );
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_unbox_remaining_wrappers_validate_in_place_and_execute_constructor() -> Result<()>
+    {
+        let (_vm, thread) = crate::test::java21_thread().await?;
+        let boxed_bool = thread
+            .try_invoke(
+                "java.lang.Boolean",
+                "valueOf(Z)Ljava/lang/Boolean;",
+                &[Value::Int(1)],
+            )
+            .await?;
+        let boxed_char = thread
+            .try_invoke(
+                "java.lang.Character",
+                "valueOf(C)Ljava/lang/Character;",
+                &[Value::Int(65)],
+            )
+            .await?;
+        let boxed_short = thread
+            .try_invoke(
+                "java.lang.Short",
+                "valueOf(S)Ljava/lang/Short;",
+                &[Value::Int(12)],
+            )
+            .await?;
+        let boxed_float = thread
+            .try_invoke(
+                "java.lang.Float",
+                "valueOf(F)Ljava/lang/Float;",
+                &[Value::Float(2.5)],
+            )
+            .await?;
+        let boxed_double = thread
+            .try_invoke(
+                "java.lang.Double",
+                "valueOf(D)Ljava/lang/Double;",
+                &[Value::Double(3.5)],
+            )
+            .await?;
+        let mut vals = vec![
+            boxed_bool,
+            boxed_char,
+            boxed_short,
+            boxed_float,
+            boxed_double,
+        ];
+        unbox_and_widen_primitive(&mut vals, 0, "boolean")?;
+        unbox_and_widen_primitive(&mut vals, 1, "char")?;
+        unbox_and_widen_primitive(&mut vals, 2, "short")?;
+        unbox_and_widen_primitive(&mut vals, 3, "float")?;
+        unbox_and_widen_primitive(&mut vals, 4, "double")?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_validate_in_place_and_execute_constructor_errors() -> Result<()> {
+        let (_vm, thread) = crate::test::java21_thread().await?;
+
+        // validate_arguments_in_place error branches.
+        let str_cls_obj = thread
+            .class("java/lang/String")
+            .await?
+            .to_object(&thread)
+            .await?;
+        assert!(
+            validate_arguments_in_place(&thread, std::slice::from_ref(&str_cls_obj), &mut [])
+                .await
+                .is_err()
+        );
+        let obj = thread.object("java/lang/Object", "", &[]).await?;
+        let mut bad_ref = vec![obj.clone()];
+        assert!(
+            validate_arguments_in_place(&thread, &[str_cls_obj], &mut bad_ref)
+                .await
+                .is_err()
+        );
+
+        // execute_constructor handling JavaError (non-empty and empty message) and non-JavaError.
+        let sys_class = thread.class("java/lang/System").await?;
+        let arraycopy =
+            sys_class.try_get_method("arraycopy", "(Ljava/lang/Object;ILjava/lang/Object;II)V")?;
+        let err_msg = execute_constructor(
+            thread.as_ref(),
+            &sys_class,
+            &arraycopy,
+            &[
+                Value::Object(None),
+                Value::Int(0),
+                Value::Object(None),
+                Value::Int(0),
+                Value::Int(0),
+            ],
+        )
+        .await
+        .expect_err("JavaError with message");
+        assert!(matches!(err_msg, Error::Throwable(_)));
+
+        let obj_class = thread.class("java/lang/Object").await?;
+        let notify = obj_class.try_get_method("notify", "()V")?;
+        let err_empty = execute_constructor(thread.as_ref(), &obj_class, &notify, &[obj])
+            .await
+            .expect_err("JavaError with empty message");
+        assert!(matches!(err_empty, Error::Throwable(_)));
+
+        let err_other = execute_constructor(thread.as_ref(), &obj_class, &notify, &[]).await;
+        assert!(err_other.is_err());
+        Ok(())
+    }
 }

@@ -288,6 +288,17 @@ mod tests {
             assert!(vm_vals.len() >= 10);
             assert_eq!(vm_vals.len() % 2, 0);
         }
+
+        // Also cover interpreted-mode VM property collection
+        let config = ristretto_vm::ConfigurationBuilder::new()
+            .interpreted(true)
+            .build()?;
+        let vm = ristretto_vm::VM::new(config).await?;
+        let props = collect_vm_properties(&*vm);
+        assert_eq!(
+            props.get("java.vm.info").map(String::as_str),
+            Some("interpreted mode")
+        );
         Ok(())
     }
 }

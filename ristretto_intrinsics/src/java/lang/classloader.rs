@@ -1282,4 +1282,459 @@ mod tests {
         assert_eq!(packages, Vec::<Value>::new());
         Ok(())
     }
+
+    fn build_class_bytes(
+        version: ristretto_classfile::Version,
+        name: &str,
+        super_name: Option<&str>,
+        interfaces: &[&str],
+    ) -> Result<Vec<u8>> {
+        let mut cp = ristretto_classfile::ConstantPool::default();
+        let this_class = cp.add_class(name)?;
+        let super_class = match super_name {
+            Some(s) => cp.add_class(s)?,
+            None => 0,
+        };
+        let mut iface_indices = Vec::with_capacity(interfaces.len());
+        for iface in interfaces {
+            iface_indices.push(cp.add_class(iface)?);
+        }
+        let cf = ClassFile {
+            version,
+            constant_pool: cp,
+            access_flags: ristretto_classfile::ClassAccessFlags::PUBLIC,
+            this_class,
+            super_class,
+            interfaces: iface_indices,
+            ..Default::default()
+        };
+        let mut bytes = Vec::new();
+        cf.to_bytes(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    #[test]
+    fn test_map_class_file_parse_error() {
+        let ver_err = ristretto_classfile::Error::InvalidVersion {
+            major: 99,
+            minor: 0,
+        };
+        assert!(matches!(
+            map_class_file_parse_error(&ver_err),
+            ristretto_types::Error::JavaError(UnsupportedClassVersionError(_))
+        ));
+        let v_err = ristretto_classfile::Error::VerificationError(
+            ristretto_classfile::verifiers::VerifyError::UnsupportedClassVersionError(
+                "bad".to_string(),
+            ),
+        );
+        assert!(matches!(
+            map_class_file_parse_error(&v_err),
+            ristretto_types::Error::JavaError(UnsupportedClassVersionError(_))
+        ));
+        let arr_err = ristretto_classfile::Error::InvalidArrayTypeCode(99);
+        assert!(matches!(
+            map_class_file_parse_error(&arr_err),
+            ristretto_types::Error::JavaError(VerifyError(_))
+        ));
+        let ins_err = ristretto_classfile::Error::InvalidInstruction(170);
+        assert!(matches!(
+            map_class_file_parse_error(&ins_err),
+            ristretto_types::Error::JavaError(VerifyError(_))
+        ));
+        let fmt_err = ristretto_classfile::Error::InvalidMagicNumber(0);
+        assert!(matches!(
+            map_class_file_parse_error(&fmt_err),
+            ristretto_types::Error::JavaError(ClassFormatError(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_validate_version_preview_and_assertion_directives() -> Result<()> {
+        let (vm17, _t17) = crate::test::java17_thread().await?;
+        let future_cf = ClassFile {
+            version: ristretto_classfile::JAVA_21,
+            ..Default::default()
+        };
+        assert!(validate_class_file_version(vm17.as_ref(), &future_cf).is_err());
+        let preview_cf = ClassFile {
+            version: ristretto_classfile::Version::Java17 {
+                minor: JAVA_PREVIEW_MINOR_VERSION,
+            },
+            ..Default::default()
+        };
+        assert!(validate_class_file_version(vm17.as_ref(), &preview_cf).is_err());
+
+        // VM with preview features enabled and custom assertion directives
+        let mut assertions = ristretto_types::AssertionConfiguration::new();
+        assertions.set_class_assertion_status("com.example.Foo", true);
+        assertions.set_package_assertion_status(Some("com.example"), true);
+        assertions.set_package_assertion_status(None, false);
+        let gc = ristretto_gc::GarbageCollector::with_config(
+            ristretto_gc::ConfigurationBuilder::new().threads(1).build(),
+        );
+        let cfg = ristretto_vm::ConfigurationBuilder::new()
+            .java_version(ristretto_classloader::DEFAULT_JAVA_VERSION)
+            .verify_mode(ristretto_classfile::VerifyMode::None)
+            .preview_features()
+            .assertion_configuration(assertions)
+            .garbage_collector(gc)
+            .batch_compilation(false)
+            .build()?;
+        let vm = ristretto_vm::VM::new(cfg).await?;
+        let thread = VM::thread_handles(vm.as_ref())
+            .get(&1)
+            .await
+            .expect("main thread")
+            .thread
+            .clone();
+
+        // Preview enabled: matching major succeeds, mismatched major fails
+        let matching_preview = ClassFile {
+            version: ristretto_classfile::Version::Java25 {
+                minor: JAVA_PREVIEW_MINOR_VERSION,
+            },
+            ..Default::default()
+        };
+        validate_class_file_version(vm.as_ref(), &matching_preview)?;
+        let old_preview_cf = ClassFile {
+            version: ristretto_classfile::Version::Java11 {
+                minor: JAVA_PREVIEW_MINOR_VERSION,
+            },
+            ..Default::default()
+        };
+        assert!(validate_class_file_version(vm.as_ref(), &old_preview_cf).is_err());
+
+        let directives = retrieve_directives(thread, Parameters::default())
+            .await?
+            .expect("directives");
+        let dir_obj = directives.as_object_ref()?;
+        let classes: Vec<Value> = dir_obj.value("classes")?.try_into()?;
+        let packages: Vec<Value> = dir_obj.value("packages")?.try_into()?;
+        assert_eq!(classes.len(), 1);
+        assert_eq!(packages.len(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_define_class_from_bytes_and_derivation_errors() -> Result<()> {
+        let (_vm, thread) = crate::test::java17_thread().await?;
+
+        // Dotted expected name rejected
+        let bytes = build_class_bytes(
+            ristretto_classfile::JAVA_17,
+            "com/test/DefOk",
+            Some("java/lang/Object"),
+            &["java/io/Serializable"],
+        )?;
+        assert!(
+            define_class_from_bytes(
+                &thread,
+                Some("com.test.DefOk".to_string()),
+                &Value::Object(None),
+                &bytes,
+            )
+            .await
+            .is_err()
+        );
+
+        // Valid define_class_from_bytes + duplicate LinkageError
+        let mirror = define_class_from_bytes(
+            &thread,
+            Some("com/test/DefOk".to_string()),
+            &Value::Object(None),
+            &bytes,
+        )
+        .await?;
+        assert_eq!(
+            get_class_no_init(&*thread, &mirror).await?.name(),
+            "com/test/DefOk"
+        );
+        assert!(
+            define_class_from_bytes(
+                &thread,
+                Some("com/test/DefOk".to_string()),
+                &Value::Object(None),
+                &bytes,
+            )
+            .await
+            .is_err()
+        );
+
+        // Invalid bytes, wrong name, no superclass, circularity, missing superclass
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_define_class_derivation_error_cases() -> Result<()> {
+        let (_vm, thread) = crate::test::java17_thread().await?;
+        assert!(
+            define_class_from_bytes(&thread, None, &Value::Object(None), b"bad")
+                .await
+                .is_err()
+        );
+        let bytes2 = build_class_bytes(
+            ristretto_classfile::JAVA_17,
+            "com/test/DefWrong",
+            Some("java/lang/Object"),
+            &[],
+        )?;
+        assert!(
+            define_class_from_bytes(
+                &thread,
+                Some("com/test/Other".to_string()),
+                &Value::Object(None),
+                &bytes2,
+            )
+            .await
+            .is_err()
+        );
+        let no_super =
+            build_class_bytes(ristretto_classfile::JAVA_17, "com/test/NoSup", None, &[])?;
+        assert!(
+            define_class_from_bytes(&thread, None, &Value::Object(None), &no_super)
+                .await
+                .is_err()
+        );
+        let self_sup = build_class_bytes(
+            ristretto_classfile::JAVA_17,
+            "com/test/SelfSup",
+            Some("com/test/SelfSup"),
+            &[],
+        )?;
+        assert!(
+            define_class_from_bytes(&thread, None, &Value::Object(None), &self_sup)
+                .await
+                .is_err()
+        );
+        let miss_sup = build_class_bytes(
+            ristretto_classfile::JAVA_17,
+            "com/test/MissSup",
+            Some("com/test/DoesNotExist"),
+            &[],
+        )?;
+        assert!(
+            define_class_from_bytes(&thread, None, &Value::Object(None), &miss_sup)
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_define_class_java8_variants_and_set_loader() -> Result<()> {
+        let (vm, thread) = crate::test::java8_thread().await?;
+        let gc = vm.garbage_collector();
+        let cl_cls = thread.class("java/lang/ClassLoader").await?;
+        let cl_obj = Value::from_object(gc, Object::new(cl_cls)?);
+
+        // define_class_0_0
+        let b0 = build_class_bytes(JAVA_8, "com/j8/C0", Some("java/lang/Object"), &[])?;
+        let arr0 = Value::new_object(
+            gc,
+            Reference::ByteArray(b0.iter().copied().map(u8::cast_signed).collect()),
+        );
+        let pd = thread
+            .object("java/lang/Object", "", &[] as &[Value])
+            .await?;
+        let p0 = Parameters::new(vec![
+            cl_obj.clone(),
+            "com.j8.C0".to_object(&thread).await?,
+            arr0,
+            Value::Int(0),
+            Value::Int(i32::try_from(b0.len())?),
+            pd.clone(),
+        ]);
+        let m0 = define_class_0_0(thread.clone(), p0)
+            .await?
+            .expect("C0 mirror");
+        assert_eq!(get_class_no_init(&*thread, &m0).await?.name(), "com/j8/C0");
+
+        // define_class_1_0 with source file
+        let b1 = build_class_bytes(JAVA_8, "com/j8/C1", Some("java/lang/Object"), &[])?;
+        let arr1 = Value::new_object(
+            gc,
+            Reference::ByteArray(b1.iter().copied().map(u8::cast_signed).collect()),
+        );
+        let p1 = Parameters::new(vec![
+            cl_obj.clone(),
+            "com.j8.C1".to_object(&thread).await?,
+            arr1,
+            Value::Int(0),
+            Value::Int(i32::try_from(b1.len())?),
+            pd,
+            "C1.java".to_object(&thread).await?,
+        ]);
+        let m1 = define_class_1_0(thread.clone(), p1)
+            .await?
+            .expect("C1 mirror");
+        assert_eq!(get_class_no_init(&*thread, &m1).await?.name(), "com/j8/C1");
+
+        // define_class_2_0 with HeapByteBuffer
+        let b2 = build_class_bytes(JAVA_8, "com/j8/C2", Some("java/lang/Object"), &[])?;
+        let arr2 = Value::new_object(
+            gc,
+            Reference::ByteArray(b2.iter().copied().map(u8::cast_signed).collect()),
+        );
+        let buf = thread
+            .try_invoke(
+                "java/nio/ByteBuffer",
+                "wrap([B)Ljava/nio/ByteBuffer;",
+                &[arr2],
+            )
+            .await?;
+        let p2 = Parameters::new(vec![
+            cl_obj,
+            "com.j8.C2".to_object(&thread).await?,
+            buf,
+            Value::Int(0),
+            Value::Int(i32::try_from(b2.len())?),
+            Value::Object(None),
+            Value::Object(None),
+        ]);
+        let m2 = define_class_2_0(thread.clone(), p2)
+            .await?
+            .expect("C2 mirror");
+        assert_eq!(get_class_no_init(&*thread, &m2).await?.name(), "com/j8/C2");
+        assert_eq!(
+            init_system_class_loader(thread, Parameters::default()).await?,
+            Some(Value::Object(None))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_define_hidden_class_direct_buffer_and_lookups() -> Result<()> {
+        let (vm, thread) = crate::test::java25_thread().await?;
+        let gc = vm.garbage_collector();
+        let lookup_cls = thread.class("java/lang/String").await?;
+        let lookup_mirror = lookup_cls.to_object(&thread).await?;
+
+        // define_class_0_1 with HIDDEN_CLASS | NESTMATE_CLASS | STRONG_LOADER_LINK + classData + init
+        let hb = build_class_bytes(
+            ristretto_classfile::JAVA_21,
+            "java/lang/HiddenTest",
+            Some("java/lang/Object"),
+            &[],
+        )?;
+        let h_arr = Value::new_object(
+            gc,
+            Reference::ByteArray(hb.iter().copied().map(u8::cast_signed).collect()),
+        );
+        let class_data = "payload".to_object(&thread).await?;
+        let p01 = Parameters::new(vec![
+            Value::Object(None),
+            lookup_mirror.clone(),
+            "java.lang.HiddenTest".to_object(&thread).await?,
+            h_arr,
+            Value::Int(0),
+            Value::Int(i32::try_from(hb.len())?),
+            Value::Object(None),
+            Value::from(true),
+            Value::Int(HIDDEN_CLASS | NESTMATE_CLASS | STRONG_LOADER_LINK),
+            class_data,
+        ]);
+        let hm = define_class_0_1(thread.clone(), p01)
+            .await?
+            .expect("hidden mirror");
+        assert!(get_class_no_init(&*thread, &hm).await?.is_hidden());
+
+        // define_hidden_nestmate_class
+        let hm2 =
+            define_hidden_nestmate_class(&thread, &lookup_mirror, &lookup_cls, &hb, true, true)
+                .await?;
+        assert!(get_class_no_init(&*thread, &hm2).await?.is_hidden());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_define_class_direct_buffer_and_class_lookups() -> Result<()> {
+        let (vm, thread) = crate::test::java25_thread().await?;
+
+        // Direct ByteBuffer define_class_2_1
+        let db = build_class_bytes(
+            ristretto_classfile::JAVA_21,
+            "com/test/DirectBuf",
+            Some("java/lang/Object"),
+            &[],
+        )?;
+        let len_i32 = i32::try_from(db.len())?;
+        let direct_buf = thread
+            .try_invoke(
+                "java/nio/ByteBuffer",
+                "allocateDirect(I)Ljava/nio/ByteBuffer;",
+                &[Value::Int(len_i32)],
+            )
+            .await?;
+        let addr = direct_buf.as_object_ref()?.value("address")?.as_i64()?;
+        for (i, byte) in db.iter().enumerate() {
+            vm.native_memory()
+                .write_bytes(addr + i64::try_from(i)?, &[*byte]);
+        }
+        let pd = Parameters::new(vec![
+            Value::Object(None),
+            "com.test.DirectBuf".to_object(&thread).await?,
+            direct_buf,
+            Value::Int(0),
+            Value::Int(len_i32),
+            Value::Object(None),
+            Value::Object(None),
+        ]);
+        let dm = define_class_2_1(thread.clone(), pd)
+            .await?
+            .expect("direct mirror");
+        assert_eq!(
+            get_class_no_init(&*thread, &dm).await?.name(),
+            "com/test/DirectBuf"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_find_bootstrap_and_loaded_class_0() -> Result<()> {
+        let (vm, thread) = crate::test::java25_thread().await?;
+        let gc = vm.garbage_collector();
+        // find_bootstrap_class (loaded, newly loaded, missing)
+        let f1 = find_bootstrap_class(
+            thread.clone(),
+            Parameters::new(vec!["java.lang.String".to_object(&thread).await?]),
+        )
+        .await?;
+        assert!(f1.is_some_and(|v| !v.is_null()));
+        let f2 = find_bootstrap_class(
+            thread.clone(),
+            Parameters::new(vec!["java.util.BitSet".to_object(&thread).await?]),
+        )
+        .await?;
+        assert!(f2.is_some_and(|v| !v.is_null()));
+        let f3 = find_bootstrap_class(
+            thread.clone(),
+            Parameters::new(vec!["com.missing.NoSuchBoot".to_object(&thread).await?]),
+        )
+        .await?;
+        assert_eq!(f3, Some(Value::Object(None)));
+
+        // find_loaded_class_0 (bootstrap found + missing, custom loader local)
+        let fl1 = find_loaded_class_0(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Object(None),
+                "java/lang/String".to_object(&thread).await?,
+            ]),
+        )
+        .await?;
+        assert!(fl1.is_some_and(|v| !v.is_null()));
+        let cl_cls = thread.class("java/lang/ClassLoader").await?;
+        let custom_cl = Value::from_object(gc, Object::new(cl_cls)?);
+        let fl2 = find_loaded_class_0(
+            thread.clone(),
+            Parameters::new(vec![
+                custom_cl,
+                "com/missing/NotLoaded".to_object(&thread).await?,
+            ]),
+        )
+        .await?;
+        assert_eq!(fl2, Some(Value::Object(None)));
+        Ok(())
+    }
 }

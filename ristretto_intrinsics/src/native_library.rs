@@ -1446,4 +1446,194 @@ mod tests {
         assert_eq!(hook.unload_calls.load(Ordering::SeqCst), 1);
         assert!(!libs.libraries.read().contains_key(&handle));
     }
+
+    #[test]
+    fn test_jni_version_all_variants_and_static_onload_empty() {
+        for (raw, expected) in [
+            (0x0001_0002, JniVersion::V1_2),
+            (0x0001_0004, JniVersion::V1_4),
+            (0x0001_0006, JniVersion::V1_6),
+            (0x0001_0008, JniVersion::V1_8),
+            (0x000a_0000, JniVersion::V10),
+            (0x0013_0000, JniVersion::V19),
+            (0x0014_0000, JniVersion::V20),
+            (0x0015_0000, JniVersion::V21),
+        ] {
+            assert_eq!(JniVersion::from_i32(raw), Some(expected));
+        }
+        assert!(!JniVersion::is_supported(0x0099_0000, 25, true));
+        assert!(!has_static_jni_onload(""));
+        assert!(!has_static_jni_onload("ristretto_nonexistent_static_lib"));
+    }
+
+    #[tokio::test]
+    async fn test_extract_loader_id_with_class_and_custom_loader() -> Result<()> {
+        let (vm, thread) = crate::test::java17_thread().await?;
+        let nl_class = thread
+            .class("jdk.internal.loader.NativeLibraries$NativeLibraryImpl")
+            .await?;
+
+        // fromClass = java.lang.Object.class (bootstrap loader -> classLoader == null -> Some(0))
+        let object_mirror = thread
+            .class("java.lang.Object")
+            .await?
+            .to_object(&thread)
+            .await?;
+        let mut nl_boot = ristretto_classloader::Object::new(nl_class.clone())?;
+        nl_boot.set_value("fromClass", object_mirror)?;
+        let val_boot = Value::new_object(
+            vm.garbage_collector(),
+            ristretto_classloader::Reference::Object(nl_boot),
+        );
+        assert_eq!(extract_loader_id(&val_boot), Some(0));
+
+        // fromClass with a non-null classLoader returns its non-zero identity.
+        let sys_loader = thread
+            .try_invoke(
+                "java.lang.ClassLoader",
+                "getSystemClassLoader()Ljava/lang/ClassLoader;",
+                &[] as &[Value],
+            )
+            .await?;
+        let cls_class = thread.class("java.lang.Class").await?;
+        let mut fake_class_obj = ristretto_classloader::Object::new(cls_class)?;
+        fake_class_obj.set_value("classLoader", sys_loader)?;
+        let fake_class_val = Value::new_object(
+            vm.garbage_collector(),
+            ristretto_classloader::Reference::Object(fake_class_obj),
+        );
+        let mut nl_custom = ristretto_classloader::Object::new(nl_class)?;
+        nl_custom.set_value("fromClass", fake_class_val)?;
+        let val_custom = Value::new_object(
+            vm.garbage_collector(),
+            ristretto_classloader::Reference::Object(nl_custom),
+        );
+        assert!(matches!(extract_loader_id(&val_custom), Some(id) if id != 0));
+
+        // Non-object value returns None
+        assert_eq!(extract_loader_id(&Value::Int(0)), None);
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn test_onload_failure_rollback_and_no_hook() -> Result<()> {
+        #[derive(Debug)]
+        struct FailingHook;
+
+        impl JniLibraryHook for FailingHook {
+            fn on_load(
+                &self,
+                _handle: i64,
+                _library_name: &str,
+                _is_static: bool,
+                _caller_thread_id: Option<u64>,
+            ) -> Result<JniVersion> {
+                Err(UnsatisfiedLinkError("onload rejected".to_string()).into())
+            }
+
+            fn on_unload(
+                &self,
+                _handle: i64,
+                _library_name: &str,
+                _is_static: bool,
+                _caller_thread_id: Option<u64>,
+            ) {
+            }
+        }
+
+        // 1. Failing JNI_OnLoad rolls back libraries, load_order, and initialized.
+        let libs = NativeLibraries::default();
+        assert!(libs.is_empty());
+        let (ih, _) = libs.load("attach", true)?;
+        assert!(format!("{:?}", libs.libraries.read().get(&ih)).contains("intrinsic"));
+
+        libs.set_jni_hook(Arc::new(FailingHook));
+        let err = libs.load_for_loader("libfail_onload.a", false, true, true, Some(1), None);
+        assert!(matches!(err, Err(NativeLoadError::OnLoad(_))));
+
+        // 2. Loading with needs_onload=true and NO jni_hook transitions to Ready with V1_6.
+        let libs_no_hook = NativeLibraries::default();
+        let (h_nohook, v_nohook) = libs_no_hook
+            .load_for_loader("libnohook.a", false, true, true, Some(11), None)
+            .map_err(NativeLoadError::into_error)?;
+        assert_eq!(v_nohook, JniVersion::V1_6);
+        assert!(
+            libs_no_hook
+                .resolve_for_loader(Some(11), &["malloc".to_string()])
+                .is_some()
+        );
+        assert!(
+            libs_no_hook
+                .resolve_for_loader(Some(22), &["malloc".to_string()])
+                .is_none()
+        );
+        libs_no_hook.unload(h_nohook);
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn test_concurrent_non_reentrant_waiter() -> Result<()> {
+        use std::sync::Barrier;
+
+        #[derive(Debug)]
+        struct BarrierHook {
+            entered: Barrier,
+            release: Barrier,
+        }
+        impl JniLibraryHook for BarrierHook {
+            fn on_load(
+                &self,
+                _handle: i64,
+                _library_name: &str,
+                _is_static: bool,
+                _caller_thread_id: Option<u64>,
+            ) -> Result<JniVersion> {
+                self.entered.wait();
+                self.release.wait();
+                Ok(JniVersion::V1_8)
+            }
+
+            fn on_unload(
+                &self,
+                _handle: i64,
+                _library_name: &str,
+                _is_static: bool,
+                _caller_thread_id: Option<u64>,
+            ) {
+            }
+        }
+
+        let shared = Arc::new(NativeLibraries::default());
+        let bhook = Arc::new(BarrierHook {
+            entered: Barrier::new(2),
+            release: Barrier::new(2),
+        });
+        shared.set_jni_hook(bhook.clone());
+
+        let shared_t1 = Arc::clone(&shared);
+        let t1 = std::thread::spawn(move || {
+            shared_t1.load_for_loader("libconcurrent.a", false, true, true, Some(5), Some(100))
+        });
+        bhook.entered.wait();
+        let shared_t2 = Arc::clone(&shared);
+        let t2 = std::thread::spawn(move || {
+            shared_t2.load_for_loader("libconcurrent.a", false, true, true, Some(5), Some(200))
+        });
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        bhook.release.wait();
+
+        let (h1, v1) = t1
+            .join()
+            .map_err(|_| Error::InternalError("t1 join".to_string()))?
+            .map_err(NativeLoadError::into_error)?;
+        let (h2, v2) = t2
+            .join()
+            .map_err(|_| Error::InternalError("t2 join".to_string()))?
+            .map_err(NativeLoadError::into_error)?;
+        assert_eq!((h1, v1), (h2, v2));
+        shared.unload_all();
+        Ok(())
+    }
 }
