@@ -462,3 +462,76 @@ fn resolve_missing_online_inner(
 fn resolve_missing_online(_coords: &[(String, String, String)], _repo_dir: &Path) -> Vec<PathBuf> {
     Vec::new()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn covers_project_discovery_custom_dirs_duplicates_m2_and_online_invalid_coords() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+
+        // Multi-module/custom-source POM with dependencyManagement, missing dep, and self module duplicate
+        let pom = "<project>
+            <modelVersion>4.0.0</modelVersion>
+            <groupId>com.example</groupId>
+            <artifactId>app</artifactId>
+            <version>1.0.0</version>
+            <properties><java.version>21</java.version><lib.ver>2.0</lib.ver></properties>
+            <build>
+                <sourceDirectory>custom-src</sourceDirectory>
+                <testSourceDirectory>custom-test</testSourceDirectory>
+            </build>
+            <dependencyManagement>
+                <dependencies>
+                    <dependency>
+                        <groupId>org.managed</groupId>
+                        <artifactId>lib</artifactId>
+                        <version>${lib.ver}</version>
+                    </dependency>
+                </dependencies>
+            </dependencyManagement>
+            <dependencies>
+                <dependency>
+                    <groupId>org.managed</groupId>
+                    <artifactId>lib</artifactId>
+                </dependency>
+            </dependencies>
+            <modules><module>.</module></modules>
+        </project>";
+        std::fs::write(root.join("pom.xml"), pom).expect("pom");
+        std::fs::create_dir_all(root.join("custom-src")).expect("custom-src");
+        std::fs::create_dir_all(root.join("custom-test")).expect("custom-test");
+        std::fs::write(root.join("custom-src/App.java"), "class App {}").expect("java");
+
+        let cfg = LspConfig::default();
+        let discovered =
+            discover_workspace(&[root.to_path_buf(), root.join("nonexistent_root")], &cfg);
+        assert!(discovered.source_path.contains(&root.join("custom-src")));
+        assert!(discovered.source_path.contains(&root.join("custom-test")));
+        assert_eq!(discovered.source_files.len(), 1);
+
+        // m2_jar_path edge cases: bad classifier and empty group
+        assert!(m2_jar_path(root, "com.example", "a", "1", Some("../bad")).is_none());
+        assert!(m2_jar_path(root, "", "a", "1", None).is_none());
+
+        // resolve_missing_online with invalid coordinate ("..") exercises runtime creation &
+        // ArtifactCoordinate::new error continue without making any network requests.
+        let invalid_coords = vec![("..".to_string(), "a".to_string(), "1".to_string())];
+        assert_eq!(
+            resolve_missing_online(&invalid_coords, root),
+            Vec::<PathBuf>::new()
+        );
+
+        // Also test inside an active Tokio runtime (spawns helper thread branch)
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("rt");
+            let res = rt.block_on(async { resolve_missing_online(&invalid_coords, root) });
+            assert_eq!(res, Vec::<PathBuf>::new());
+        }
+    }
+}

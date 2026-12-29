@@ -2217,4 +2217,192 @@ mod tests {
         let multi_ty = Type::from_sig_type(&multi_cls, &tv_bounds);
         assert!(matches!(multi_ty, Type::Class(ct) if ct.owner.is_some()));
     }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises model descriptor, substitution, and parser edge cases in one unit test"
+    )]
+    fn test_model_edge_cases_descriptors_substitution_and_parsers() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        // is_boolean, erasure on primitives/void/null/error, descriptor on Intersection & [F/[D
+        assert!(Type::Primitive(PrimitiveKind::Boolean).is_boolean());
+        assert!(!Type::Primitive(PrimitiveKind::Int).is_boolean());
+        assert_eq!(Type::Void.erasure(), Type::Void);
+        assert_eq!(Type::Null.erasure(), Type::Null);
+        assert_eq!(Type::Error.erasure(), Type::Error);
+        assert_eq!(
+            Type::Primitive(PrimitiveKind::Short).erasure(),
+            Type::Primitive(PrimitiveKind::Short)
+        );
+        let inter = Type::Intersection(Arc::from([Type::string(), Type::object()]));
+        assert_eq!(inter.descriptor(), "Ljava/lang/String;");
+        assert_eq!(
+            Type::Intersection(Arc::from([])).descriptor(),
+            "Ljava/lang/Object;"
+        );
+        assert_eq!(
+            Type::Array(Arc::new(Type::Primitive(PrimitiveKind::Float))).internal_symbol(),
+            Symbol::intern("[F")
+        );
+        assert_eq!(
+            Type::Array(Arc::new(Type::Primitive(PrimitiveKind::Double))).internal_symbol(),
+            Symbol::intern("[D")
+        );
+
+        // TypeVar equality & hashing with capture_id != 0 and lower_bound
+        let t_sym = Symbol::intern("T");
+        let u_sym = Symbol::intern("U");
+        let owner = Symbol::intern("pkg/C");
+        let lb = Arc::new(Type::string());
+        let tv1 = TypeVar {
+            name: t_sym,
+            owner,
+            upper_bound: Arc::new(Type::object()),
+            lower_bound: Some(Arc::clone(&lb)),
+            capture_id: 0,
+        };
+        let tv2 = TypeVar {
+            name: t_sym,
+            owner,
+            upper_bound: Arc::new(Type::object()),
+            lower_bound: Some(Arc::clone(&lb)),
+            capture_id: 0,
+        };
+        let tv3 = TypeVar {
+            lower_bound: None,
+            ..tv1.clone()
+        };
+        assert_eq!(tv1, tv2);
+        assert_ne!(tv1, tv3);
+        let cap1 = TypeVar {
+            capture_id: 99,
+            ..tv1
+        };
+        let cap2 = TypeVar {
+            capture_id: 99,
+            ..tv2
+        };
+        assert_eq!(cap1, cap2);
+        let mut h1 = DefaultHasher::new();
+        cap1.hash(&mut h1);
+        let mut h2 = DefaultHasher::new();
+        cap2.hash(&mut h2);
+        assert_eq!(h1.finish(), h2.finish());
+
+        // substitute_filtered / substitute_scoped / tag_type_vars_scoped on lower_bound, owner, Intersection, simple class
+        let inner_tv = Type::TypeVar(TypeVar {
+            name: u_sym,
+            owner,
+            upper_bound: Arc::new(Type::object()),
+            lower_bound: None,
+            capture_id: 0,
+        });
+        let cap_with_lower = Type::TypeVar(TypeVar {
+            name: t_sym,
+            owner: Symbol::intern("pkg/Other"),
+            upper_bound: Arc::new(Type::object()),
+            lower_bound: Some(Arc::new(inner_tv.clone())),
+            capture_id: 0,
+        });
+        let map = AHashMap::from([(u_sym, Type::string())]);
+        let sub_f = cap_with_lower.substitute_for_owner(&map, owner);
+        assert!(
+            matches!(sub_f, Type::TypeVar(tv) if tv.lower_bound.as_deref() == Some(&Type::string()))
+        );
+        let sub_same = cap_with_lower
+            .substitute_for_owner(&AHashMap::from([(u_sym, inner_tv.clone())]), owner);
+        assert_eq!(sub_same, cap_with_lower);
+        let sub_inter = Type::Intersection(Arc::from([inner_tv.clone(), Type::object()]))
+            .substitute_for_owner(&map, owner);
+        assert!(matches!(sub_inter, Type::Intersection(_)));
+        assert_eq!(
+            Type::string().substitute_for_owner(&map, owner),
+            Type::string()
+        );
+        assert_eq!(Type::Void.substitute_for_owner(&map, owner), Type::Void);
+
+        let empty_scoped: AHashMap<(Symbol, Symbol), Type> = AHashMap::new();
+        assert_eq!(
+            inner_tv.substitute_scoped(&empty_scoped, &map, None),
+            Type::string()
+        );
+        assert_eq!(
+            Type::string().substitute_scoped(&empty_scoped, &map, None),
+            Type::string()
+        );
+        assert_eq!(
+            Type::Void.substitute_scoped(&empty_scoped, &map, None),
+            Type::Void
+        );
+        assert!(matches!(
+            cap_with_lower.substitute_scoped(&empty_scoped, &map, None),
+            Type::TypeVar(_)
+        ));
+        let unchanged_fb = AHashMap::from([(u_sym, inner_tv)]);
+        assert_eq!(
+            cap_with_lower.substitute_scoped(&empty_scoped, &unchanged_fb, None),
+            cap_with_lower
+        );
+
+        let owned_ct = Type::Class(
+            ClassType::simple("pkg/Outer$Inner").with_owner(ClassType::simple("pkg/Outer")),
+        );
+        assert_eq!(owned_ct.substitute_for_owner(&map, owner), owned_ct);
+        assert_eq!(
+            owned_ct.substitute_scoped(&empty_scoped, &map, None),
+            owned_ct
+        );
+        assert_eq!(
+            owned_ct.tag_type_vars_scoped(&[u_sym], Some(owner), Symbol::intern("#m")),
+            owned_ct
+        );
+        let tagged_lower =
+            cap_with_lower.tag_type_vars_scoped(&[u_sym], Some(owner), Symbol::intern("#m"));
+        assert!(matches!(tagged_lower, Type::TypeVar(_)));
+        assert_eq!(
+            Type::string().tag_type_vars_scoped(&[u_sym], Some(owner), Symbol::intern("#m")),
+            Type::string()
+        );
+
+        // Descriptor & signature parsing edge cases (short S, generic class sig, T, malformed)
+        assert_eq!(
+            Type::from_descriptor("S"),
+            Type::Primitive(PrimitiveKind::Short)
+        );
+        assert_eq!(
+            Type::from_descriptor("Lpkg/Foo<Ljava/lang/String;>;").internal_name(),
+            "pkg/Foo"
+        );
+        assert!(matches!(Type::from_descriptor("TT;"), Type::TypeVar(_)));
+        assert!(Type::parse_method_descriptor_direct("(I").is_none());
+        assert!(Type::parse_method_descriptor_direct("I)V").is_none());
+        assert!(Type::parse_method_descriptor_direct("(S)V").is_some());
+        let empty_tv = AHashMap::new();
+        assert!(Type::parse_method_sig_direct("()V", "()V", false, &empty_tv).is_some());
+        assert!(Type::parse_method_sig_direct("I)V", "()V", false, &empty_tv).is_none());
+        assert!(Type::parse_method_sig_direct("(I", "()V", false, &empty_tv).is_none());
+        assert!(Type::parse_method_sig_direct("<T>()V", "()V", false, &empty_tv).is_none());
+        assert!(
+            Type::parse_method_sig_direct("<T:Ljava/lang/Object;()V", "()V", false, &empty_tv)
+                .is_none()
+        );
+        assert!(
+            Type::parse_method_sig_direct("(LA<Ljava/lang/String;)V", "()V", false, &empty_tv)
+                .is_none()
+        );
+        assert!(Type::parse_method_sig_direct("(LA)V", "()V", false, &empty_tv).is_none());
+        assert!(Type::parse_method_sig_direct("(TT)V", "()V", false, &empty_tv).is_none());
+        assert!(Type::parse_method_sig_direct("(? )V", "()V", false, &empty_tv).is_none());
+        assert!(
+            Type::parse_class_sig_direct(
+                "LA<Ljava/lang/String;>.Inner<Ljava/lang/Integer;>;",
+                true
+            )
+            .is_some()
+        );
+        assert!(Type::parse_class_sig_direct("BAD", true).is_none());
+    }
 }

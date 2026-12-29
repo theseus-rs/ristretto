@@ -227,3 +227,65 @@ fn format_ref_count(count: usize) -> String {
         format!("{count} references")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ristretto_compiler::{ClassPathIndex, CompilerOptions, Workspace};
+    use std::str::FromStr;
+    use std::sync::Arc;
+
+    #[test]
+    fn code_lenses_handles_missing_file_and_all_type_kinds() {
+        let mut ws = Workspace::with_classpath(
+            CompilerOptions::default(),
+            Arc::new(ClassPathIndex::empty()),
+        );
+        ws.set_file(
+            "/Kinds.java",
+            "interface I { void a(); }\nenum E { A }\n@interface Ann { int v() default 1; }\nrecord R(int x) {}\n",
+        );
+        ws.set_file("/module-info.java", "module demo {}\n");
+        let analysis = ws.analysis();
+        let uri = Uri::from_str("file:///Kinds.java").expect("uri");
+        assert_eq!(
+            code_lenses(
+                &analysis,
+                FileId(999),
+                &uri,
+                SourceVersion::Java25,
+                PositionEncoding::Utf16
+            ),
+            Vec::new()
+        );
+
+        let fid = analysis
+            .file_id(std::path::Path::new("/Kinds.java"))
+            .expect("fid");
+        assert_ne!(
+            code_lenses(
+                &analysis,
+                fid,
+                &uri,
+                SourceVersion::Java25,
+                PositionEncoding::Utf16
+            ),
+            Vec::new()
+        );
+
+        let mfid = analysis
+            .file_id(std::path::Path::new("/module-info.java"))
+            .expect("mfid");
+        let muri = Uri::from_str("file:///module-info.java").expect("muri");
+        assert_eq!(
+            code_lenses(
+                &analysis,
+                mfid,
+                &muri,
+                SourceVersion::Java25,
+                PositionEncoding::Utf16
+            ),
+            Vec::new()
+        );
+    }
+}

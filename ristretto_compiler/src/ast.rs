@@ -1891,3 +1891,23 @@ pub enum ExprKind {
     /// Error placeholder.
     Error,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ast_list_lens_and_wrap_array_dims() {
+        assert_eq!(ExprList::EMPTY.len(), 0);
+        assert_eq!(StmtList::EMPTY.len(), 0);
+        let sp = Span::SYNTHETIC;
+        let prim = TypeRef::Primitive {
+            kind: PrimitiveKind::Int,
+            annotations: Vec::new(),
+            span: sp,
+        };
+        let arr2 = prim.wrap_array_dims(2, sp);
+        assert!(matches!(arr2, TypeRef::Array { .. }));
+        assert!(TypeDecl::Error(sp).name().is_none());
+    }
+}

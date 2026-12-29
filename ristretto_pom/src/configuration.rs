@@ -127,3 +127,26 @@ impl Serialize for Configuration {
         map.end()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deserializes_text_and_nested_configuration_values() {
+        let xml = "<configuration><source>21</source><nested><a>1</a><b>2</b></nested><empty/></configuration>";
+        let config: Configuration = quick_xml::de::from_str(xml).expect("configuration XML");
+        assert_eq!(
+            config.get("source"),
+            Some(&ConfigurationValue::Text("21".to_string()))
+        );
+        assert!(matches!(
+            config.get("nested"),
+            Some(ConfigurationValue::Nested(_))
+        ));
+        assert!(matches!(
+            config.get("empty"),
+            Some(ConfigurationValue::Nested(inner)) if inner.is_empty()
+        ));
+    }
+}

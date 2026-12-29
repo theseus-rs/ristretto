@@ -4723,4 +4723,156 @@ mod tests {
         );
         assert!(d3.help.is_some());
     }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises symbol table substitution and override helpers in one unit test"
+    )]
+    fn test_env_override_equiv_subst_and_verification_context() {
+        let mut table = SymbolTable::new(Arc::new(ClassPathIndex::empty()));
+        assert!(!table.package_prefix_exists(""));
+        assert!(
+            table
+                .lookup_dependency_ancestors_arc(Symbol::OBJECT)
+                .is_none()
+        );
+        table.refresh_source_ancestors(Symbol::OBJECT); // ancestors_ready == false early return
+
+        // VerificationContext::verify_member_access & common_superclass(a, a)
+        let cls_a = JavaString::from("A");
+        let cls_b = JavaString::from("B");
+        let m_name = JavaString::from("m");
+        let m_desc = JavaString::from("()V");
+        let instr = ristretto_classfile::attributes::Instruction::Return;
+        let access = MemberAccess {
+            current_class: &cls_a,
+            owner: &cls_b,
+            name: &m_name,
+            descriptor: &m_desc,
+            receiver: None,
+            instruction: &instr,
+        };
+        assert!(table.verify_member_access(&access).is_ok());
+        let j_str = JavaString::from("java/lang/String");
+        assert_eq!(
+            table.common_superclass(&j_str, &j_str).expect("same"),
+            j_str
+        );
+
+        // is_object_public_method_sig
+        assert!(is_object_public_method_sig(
+            "toString",
+            &[],
+            &Type::string()
+        ));
+        assert!(is_object_public_method_sig(
+            "hashCode",
+            &[],
+            &Type::Primitive(crate::ast::PrimitiveKind::Int)
+        ));
+        assert!(!is_object_public_method_sig("other", &[], &Type::Void));
+
+        // Scoped substitution & raw/wildcard class subst helpers
+        let t_sym = Symbol::intern("T");
+        let base_sym = Symbol::intern("pkg/Base");
+        let sub_sym = Symbol::intern("pkg/Sub");
+        let mut base_cls = ClassSymbol::from_binary(&bare_binary("pkg/Base", 0x0001));
+        base_cls.type_params.push(TypeParamSymbol {
+            name: t_sym,
+            bounds: vec![Type::object()],
+            span: Span::SYNTHETIC,
+        });
+        let m_base = MethodSymbol {
+            name: Symbol::intern("foo"),
+            owner: base_sym,
+            access_flags: 0x0001,
+            type_params: Vec::new(),
+            params: vec![Type::TypeVar(TypeVar {
+                name: t_sym,
+                owner: base_sym,
+                upper_bound: Arc::new(Type::object()),
+                lower_bound: None,
+                capture_id: 0,
+            })],
+            return_type: Type::Void,
+            throws: Vec::new(),
+            descriptor: Symbol::intern("(Ljava/lang/Object;)V"),
+            span: Span::SYNTHETIC,
+            override_span: None,
+            has_default_value: false,
+            deprecated: false,
+            safe_varargs: false,
+            is_polymorphic_signature: false,
+            param_names: Vec::new(),
+        };
+        base_cls.methods.push(m_base.clone());
+        let base_cls_clone = base_cls.clone();
+        let _ = table.insert_source_class(base_sym, Arc::new(base_cls));
+
+        let mut sub_cls = ClassSymbol::from_binary(&bare_binary("pkg/Sub", 0x0001));
+        sub_cls.super_class = Some(Type::Class(ClassType::parameterized(
+            base_sym,
+            vec![TypeArg::Exact(Type::string())],
+        )));
+        let m_sub = MethodSymbol {
+            name: Symbol::intern("foo"),
+            owner: sub_sym,
+            descriptor: Symbol::intern("(Ljava/lang/String;)V"),
+            params: vec![Type::string()],
+            ..m_base.clone()
+        };
+        let m_static = MethodSymbol {
+            owner: base_sym,
+            access_flags: 0x0009,
+            ..m_sub.clone()
+        };
+        sub_cls.methods.push(m_sub.clone());
+        let sub_cls_clone = sub_cls.clone();
+        let _ = table.insert_source_class(sub_sym, Arc::new(sub_cls));
+        table.finalize_phase2();
+
+        assert!(!methods_override_equivalent_in_decl(
+            &table,
+            &sub_cls_clone,
+            &m_sub,
+            &m_static
+        ));
+        assert!(methods_override_equivalent_in_decl(
+            &table,
+            &sub_cls_clone,
+            &m_sub,
+            &m_base
+        ));
+        assert!(methods_override_equivalent_in_decl(
+            &table,
+            &sub_cls_clone,
+            &m_base,
+            &m_sub
+        ));
+
+        // Raw & wildcard substitutions in collect_scoped_owner_subst & build_class_subst
+        let raw_base = ClassType::raw(base_sym);
+        let mut scoped_out = AHashMap::new();
+        collect_scoped_owner_subst(&table, &raw_base, &mut scoped_out);
+        assert_eq!(scoped_out.get(&(base_sym, t_sym)), Some(&Type::object()));
+        let wild_base = ClassType::parameterized(base_sym, vec![TypeArg::unbounded()]);
+        let mut scoped_wild = AHashMap::new();
+        collect_scoped_owner_subst(&table, &wild_base, &mut scoped_wild);
+        assert!(scoped_wild.contains_key(&(base_sym, t_sym)));
+        let _ = build_class_subst(&table, &base_cls_clone, &raw_base);
+        let _ = build_class_subst(&table, &base_cls_clone, &wild_base);
+
+        // ClassSubst::without_method_params on Scoped
+        let cs = ClassSubst::Scoped {
+            scoped: scoped_out,
+            fallback: AHashMap::from([(t_sym, Type::string())]),
+        };
+        let filtered = cs.without_method_params(&[TypeParamSymbol {
+            name: t_sym,
+            bounds: Vec::new(),
+            span: Span::SYNTHETIC,
+        }]);
+        assert!(filtered.is_some());
+    }
 }

@@ -1369,3 +1369,133 @@ pub fn eval_const_binary(op: BinaryOp, l: &ConstValue, r: &ConstValue) -> Option
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises constant evaluation edge cases in one unit test"
+    )]
+    fn const_eval_casting_binary_and_abrupt_helpers() {
+        // cast_to_primitive to Boolean returns None for numeric values
+        assert!(
+            ConstValue::Float(1.0)
+                .cast_to_primitive(PrimitiveKind::Boolean)
+                .is_none()
+        );
+        assert!(
+            ConstValue::Double(1.0)
+                .cast_to_primitive(PrimitiveKind::Boolean)
+                .is_none()
+        );
+        assert!(
+            ConstValue::Int(1)
+                .cast_to_primitive(PrimitiveKind::Boolean)
+                .is_none()
+        );
+
+        // int_fits_in fallback for non-sub-int
+        assert!(!int_fits_in(PrimitiveKind::Long, 1));
+
+        // eval_const_unary / eval_const_binary invalid op arms & string concat
+        assert!(eval_const_unary(UnaryOp::Neg, &ConstValue::Bool(true)).is_none());
+        assert!(
+            eval_const_binary(
+                BinaryOp::Add,
+                &ConstValue::Bool(true),
+                &ConstValue::Bool(false)
+            )
+            .is_none()
+        );
+        assert!(
+            eval_const_binary(
+                BinaryOp::BitXor,
+                &ConstValue::Float(1.0),
+                &ConstValue::Float(2.0)
+            )
+            .is_none()
+        );
+        assert!(
+            eval_const_binary(
+                BinaryOp::BitXor,
+                &ConstValue::Double(1.0),
+                &ConstValue::Double(2.0)
+            )
+            .is_none()
+        );
+        assert!(
+            eval_const_binary(BinaryOp::LogAnd, &ConstValue::Long(1), &ConstValue::Long(2))
+                .is_none()
+        );
+        assert!(
+            eval_const_binary(BinaryOp::LogAnd, &ConstValue::Int(1), &ConstValue::Int(2)).is_none()
+        );
+        assert_eq!(
+            eval_const_binary(
+                BinaryOp::Add,
+                &ConstValue::String("a".encode_utf16().collect()),
+                &ConstValue::Int(1)
+            ),
+            Some(ConstValue::String("a1".encode_utf16().collect()))
+        );
+
+        // eval_abrupt_unary & binary_result_type edge cases
+        assert!(matches!(
+            eval_abrupt_unary(UnaryOp::Plus, ConstType::Prim(PrimitiveKind::Byte)),
+            ConstEval::Abrupt(ConstType::Prim(PrimitiveKind::Int))
+        ));
+        assert!(matches!(
+            eval_abrupt_unary(UnaryOp::Neg, ConstType::Prim(PrimitiveKind::Boolean)),
+            ConstEval::NonConstant
+        ));
+        assert!(matches!(
+            eval_abrupt_unary(UnaryOp::BitNot, ConstType::String),
+            ConstEval::NonConstant
+        ));
+        assert!(matches!(
+            eval_abrupt_unary(UnaryOp::PreInc, ConstType::Prim(PrimitiveKind::Int)),
+            ConstEval::NonConstant
+        ));
+        assert!(
+            binary_result_type(
+                BinaryOp::Shl,
+                ConstType::Prim(PrimitiveKind::Float),
+                ConstType::Prim(PrimitiveKind::Int)
+            )
+            .is_none()
+        );
+        assert!(
+            binary_result_type(
+                BinaryOp::Sub,
+                ConstType::String,
+                ConstType::Prim(PrimitiveKind::Int)
+            )
+            .is_none()
+        );
+        assert!(
+            binary_result_type(
+                BinaryOp::Sub,
+                ConstType::Prim(PrimitiveKind::Boolean),
+                ConstType::Prim(PrimitiveKind::Int)
+            )
+            .is_none()
+        );
+        assert!(
+            binary_result_type(
+                BinaryOp::LogAnd,
+                ConstType::Prim(PrimitiveKind::Int),
+                ConstType::Prim(PrimitiveKind::Int)
+            )
+            .is_none()
+        );
+
+        // Malformed float literals
+        assert!(parse_float_or_double("0xNOTHEX", true).is_err());
+        assert!(parse_float_or_double("not_a_float", true).is_err());
+        assert!(parse_int_literal("99999999999999999999999999", false).is_err());
+        assert!(parse_long_literal("99999999999999999999999999", false).is_err());
+    }
+}

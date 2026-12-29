@@ -1222,3 +1222,123 @@ pub(crate) async fn file_response(
         from_cache,
     }))
 }
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod extra_tests {
+    use super::*;
+    use crate::{Proxy, SecretString};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use tempfile::TempDir;
+
+    #[test]
+    fn covers_client_builder_tls_and_file_url_path_boundaries() {
+        let bad_pem = TlsConfiguration {
+            default_roots: true,
+            trust_anchors: vec![TrustAnchor {
+                encoding: CertificateEncoding::Pem,
+                certificate: b"-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n"
+                    .to_vec(),
+            }],
+        };
+        assert!(
+            client_builder(&bad_pem)
+                .and_then(|builder| builder.build().map_err(Into::into))
+                .is_err()
+        );
+
+        let bad_der = TlsConfiguration {
+            default_roots: false,
+            trust_anchors: vec![TrustAnchor {
+                encoding: CertificateEncoding::Der,
+                certificate: b"not a der".to_vec(),
+            }],
+        };
+        assert!(
+            client_builder(&bad_der)
+                .and_then(|builder| builder.build().map_err(Into::into))
+                .is_err()
+        );
+
+        let custom_only = TlsConfiguration {
+            default_roots: false,
+            trust_anchors: Vec::new(),
+        };
+        assert!(client_builder(&custom_only).is_ok());
+
+        let http_url = url::Url::parse("https://example.com/a").expect("http url");
+        assert!(file_url_path(&http_url, "https://example.com/a", "bad").is_err());
+        let remote_file = url::Url::parse("file://otherhost/a").expect("remote file url");
+        assert!(file_url_path(&remote_file, "file://otherhost/a", "bad").is_err());
+    }
+
+    #[tokio::test]
+    async fn covers_http_proxy_auth_uncloneable_retry_and_virtual_file_root() {
+        // Virtual file root (file:///) in FileTransport::get
+        let temp = TempDir::new().expect("tempdir");
+        let file_path = temp.path().join("sample.jar");
+        std::fs::write(&file_path, b"jarbytes").expect("write jar");
+        let file_url = url::Url::from_file_path(&file_path).expect("file url");
+        let virtual_repo = RemoteRepository::new("sys", "file:///").expect("virtual repo");
+        let response = FileTransport
+            .get(&TransportRequest {
+                url: file_url.to_string(),
+                repository: virtual_repo,
+                kind: ResourceKind::Artifact,
+            })
+            .await
+            .expect("virtual root get");
+        assert!(response.is_some());
+
+        // Local loopback server that immediately replies 404 to HTTP requests
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+        });
+
+        // Exercise HttpTransport::get with proxy Basic authentication (line 218)
+        let mut repo =
+            RemoteRepository::new("proxied", "http://example.invalid/repo/").expect("proxied repo");
+        let mut proxy = Proxy::new(format!("http://{addr}")).expect("proxy");
+        proxy.authentication = Some(Authentication::Basic {
+            username: "alice".to_string(),
+            password: SecretString::new("secret"),
+        });
+        repo.proxy = Some(proxy);
+        let transport = HttpTransport::default();
+        let res = transport
+            .get(&TransportRequest {
+                url: "http://example.invalid/repo/a.jar".to_string(),
+                repository: repo,
+                kind: ResourceKind::Artifact,
+            })
+            .await
+            .expect("proxied 404");
+        assert!(res.is_none());
+
+        // Exercise send_with_transient_retries when RequestBuilder::try_clone() returns None
+        let client = reqwest::Client::new();
+        let stream_body = reqwest::Body::wrap_stream(futures_util::stream::empty::<
+            std::result::Result<Bytes, std::io::Error>,
+        >());
+        let req = client
+            .post(format!("http://{addr}/upload"))
+            .body(stream_body);
+        assert!(req.try_clone().is_none());
+        let resp = send_with_transient_retries(req)
+            .await
+            .expect("uncloneable retry send");
+        assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+
+        let _ = server.join();
+    }
+}

@@ -283,5 +283,9 @@ mod tests {
             uri_to_path(&uri),
             PathBuf::from("/workspace/my app/Main.java")
         );
+        assert_eq!(percent_decode("a%ZZ%ff%2f%2F"), "a%ZZ\u{fffd}//");
+        assert_eq!(hex_val(b'a'), Some(10));
+        assert_eq!(hex_val(b'F'), Some(15));
+        assert_eq!(hex_val(b'z'), None);
     }
 }

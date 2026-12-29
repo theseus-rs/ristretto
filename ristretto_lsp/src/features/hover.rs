@@ -463,3 +463,90 @@ fn make_hover(
         range: Some(text_range_to_lsp(sf, range, encoding)),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ristretto_compiler::{ClassPathIndex, CompilerOptions, Workspace};
+    use std::sync::Arc;
+
+    #[test]
+    fn covers_hover_declarations_records_constructors_arrays_and_signatures() {
+        let mut ws = Workspace::with_classpath(
+            CompilerOptions::default(),
+            Arc::new(ClassPathIndex::empty()),
+        );
+        ws.set_file(
+            "/pkg/Base.java",
+            "package pkg;\npublic abstract class Base {}\npublic interface I1 {}\npublic interface I2 {}\n",
+        );
+        ws.set_file(
+            "/pkg/Demo.java",
+            "package pkg;\nimport pkg.Base;\npublic final class Demo<T, U> extends Base implements I1, I2 {\n    Demo(int ctorParam) {}\n    void run(int[] arr) { int n = arr.length; }\n    record Pt(int rx, int ry) {}\n    interface Sub extends I1, I2 { void f(int ip); }\n    enum En { A; void e(int ep) {} }\n    @interface An {}\n}\n",
+        );
+        ws.set_file("/Compact.java", "void main(int cp) {}\n");
+        ws.set_file("/module-info.java", "module demo {}\n");
+
+        let analysis = ws.analysis();
+        let demo_id = analysis
+            .file_id(std::path::Path::new("/pkg/Demo.java"))
+            .expect("demo");
+        let compact_id = analysis
+            .file_id(std::path::Path::new("/Compact.java"))
+            .expect("compact");
+        let mod_id = analysis
+            .file_id(std::path::Path::new("/module-info.java"))
+            .expect("mod");
+
+        let demo_sf = analysis.file(demo_id).expect("sf");
+        let demo_text = demo_sf.text.as_str();
+        let pos_of = |sf: &ristretto_compiler::SourceFile, needle: &str| {
+            let off = u32::try_from(sf.text.as_str().find(needle).expect(needle)).expect("u32");
+            crate::position::offset_to_position(sf, off, PositionEncoding::Utf16)
+        };
+
+        // ArrayLength hover (`arr.length`)
+        let len_pos = pos_of(demo_sf, "length");
+        assert!(hover(&analysis, demo_id, len_pos, PositionEncoding::Utf16).is_some());
+
+        // Hover on record component, constructor param, interface/enum method params, import, and package
+        for needle in ["rx", "ctorParam", "ip", "ep", "pkg.Base"] {
+            let p = pos_of(demo_sf, needle);
+            let _ = hover(&analysis, demo_id, p, PositionEncoding::Utf16);
+        }
+
+        // Hover in compact source file and module-info
+        let compact_sf = analysis.file(compact_id).expect("csf");
+        let _ = hover(
+            &analysis,
+            compact_id,
+            pos_of(compact_sf, "cp"),
+            PositionEncoding::Utf16,
+        );
+        let _ = hover(
+            &analysis,
+            mod_id,
+            Position::new(0, 0),
+            PositionEncoding::Utf16,
+        );
+
+        // describe_symbol_at_span with synthetic span returns None
+        assert!(
+            describe_symbol_at_span(
+                &analysis,
+                Span::new(FileId::SYNTHETIC, TextRange::new(0, 0))
+            )
+            .is_none()
+        );
+
+        // format_class_signature for abstract class, final generic class with 2 type params & 2 interfaces, record with 2 components, interface with 2 superinterfaces
+        let symbols = analysis.symbols();
+        for internal in ["pkg/Base", "pkg/Demo", "pkg/Demo$Pt", "pkg/Demo$Sub"] {
+            if let Some(cls) = symbols.get_class(internal) {
+                let sig = format_class_signature(&cls);
+                assert_ne!(sig, "");
+            }
+        }
+        let _ = demo_text;
+    }
+}

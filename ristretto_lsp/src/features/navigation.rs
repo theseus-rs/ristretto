@@ -240,3 +240,52 @@ fn method_at_offset(
     }
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ristretto_compiler::{ClassPathIndex, CompilerOptions, Workspace};
+    use std::sync::Arc;
+
+    #[test]
+    fn covers_type_definition_primitive_array_and_diamond_subtype() {
+        let mut ws = Workspace::with_classpath(
+            CompilerOptions::default(),
+            Arc::new(ClassPathIndex::empty()),
+        );
+        ws.set_file(
+            "/N.java",
+            "interface Top {}\ninterface Left extends Top {}\ninterface Right extends Top {}\nclass Bottom implements Left, Right {\n    void f() {\n        int p = 1;\n        Bottom[] arr = null;\n        int x = p;\n        Bottom[] y = arr;\n    }\n}\n",
+        );
+        let analysis = ws.analysis();
+        let fid = analysis
+            .file_id(std::path::Path::new("/N.java"))
+            .expect("fid");
+        let sf = analysis.file(fid).expect("sf");
+        let mut docs = DocumentStore::new();
+        docs.register_path(
+            std::path::Path::new("/N.java"),
+            crate::position::path_to_uri(std::path::Path::new("/N.java")).expect("uri"),
+        );
+
+        let text = sf.text.as_str();
+        // Primitive type_definition returns None (line 52)
+        let p_off = u32::try_from(text.find("= p;").expect("p") + 2).expect("u32");
+        let p_pos = crate::position::offset_to_position(sf, p_off, PositionEncoding::Utf16);
+        assert!(type_definition(&analysis, &docs, fid, p_pos, PositionEncoding::Utf16).is_none());
+
+        // Array type_definition unwraps Type::Array (line 204)
+        let arr_off = u32::try_from(text.find("= arr;").expect("arr") + 2).expect("u32");
+        let arr_pos = crate::position::offset_to_position(sf, arr_off, PositionEncoding::Utf16);
+        assert!(type_definition(&analysis, &docs, fid, arr_pos, PositionEncoding::Utf16).is_some());
+
+        // Diamond inheritance hits visited-set deduplication in is_subtype_of (line 186)
+        let symbols = analysis.symbols();
+        let bottom = symbols.get_class("Bottom").expect("Bottom");
+        assert!(!is_subtype_of(
+            symbols,
+            &bottom,
+            ristretto_compiler::Symbol::intern("Other")
+        ));
+    }
+}

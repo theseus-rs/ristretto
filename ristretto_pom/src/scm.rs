@@ -440,4 +440,13 @@ mod tests {
         assert!(notifier.send_on_failure);
         assert!(notifier.send_on_error);
     }
+
+    #[test]
+    fn test_ci_management_multiple_notifiers() {
+        let ci = CiManagement::builder("github", "https://github.com/org/repo/actions")
+            .notifier(Notifier::builder("mail").build())
+            .notifier(Notifier::builder("slack").build())
+            .build();
+        assert_eq!(ci.notifiers.as_ref().map(|n| n.notifiers.len()), Some(2));
+    }
 }

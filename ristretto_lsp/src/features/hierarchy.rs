@@ -459,3 +459,96 @@ fn find_method_range_in_member(member: &MemberDecl, offset: u32) -> Option<TextR
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ristretto_compiler::{ClassPathIndex, CompilerOptions, Workspace};
+    use std::sync::Arc;
+
+    #[test]
+    fn covers_call_and_type_hierarchy_edge_cases() {
+        let mut ws = Workspace::with_classpath(
+            CompilerOptions::default(),
+            Arc::new(ClassPathIndex::empty()),
+        );
+        ws.set_file(
+            "/H.java",
+            "class H {\n    static void leaf() {}\n    H() { leaf(); }\n    Runnable fieldRef = H::leaf;\n    record Rec(int x) { Rec { leaf(); } }\n    interface I { default void m() { leaf(); } }\n    enum E { A; void e() { leaf(); } }\n    @interface Ann {}\n}\n",
+        );
+        ws.set_file(
+            "/Compact.java",
+            "void helper() {}\nvoid main() { helper(); }\n",
+        );
+        ws.set_file("/module-info.java", "module demo {}\n");
+
+        let analysis = ws.analysis();
+        let mut docs = DocumentStore::new();
+        for p in ["/H.java", "/Compact.java", "/module-info.java"] {
+            let path = std::path::Path::new(p);
+            docs.register_path(path, crate::position::path_to_uri(path).expect("uri"));
+        }
+
+        let hid = analysis
+            .file_id(std::path::Path::new("/H.java"))
+            .expect("hid");
+        let hsf = analysis.file(hid).expect("hsf");
+        let htext = hsf.text.as_str();
+        let leaf_off = u32::try_from(htext.find("leaf()").expect("leaf")).expect("u32");
+        let leaf_pos = crate::position::offset_to_position(hsf, leaf_off, PositionEncoding::Utf16);
+
+        let items =
+            prepare_call_hierarchy(&analysis, &docs, hid, leaf_pos, PositionEncoding::Utf16)
+                .expect("call item");
+        let leaf_item = items.first().expect("leaf item");
+        let incoming = incoming_calls(&analysis, &docs, leaf_item, PositionEncoding::Utf16);
+        assert_ne!(incoming, Vec::new());
+
+        // Outgoing calls from constructor
+        let ctor_off = u32::try_from(htext.find("H()").expect("ctor")).expect("u32");
+        let ctor_pos = crate::position::offset_to_position(hsf, ctor_off, PositionEncoding::Utf16);
+        if let Some(ctor_items) =
+            prepare_call_hierarchy(&analysis, &docs, hid, ctor_pos, PositionEncoding::Utf16)
+            && let Some(first) = ctor_items.first()
+        {
+            let _ = outgoing_calls(&analysis, &docs, first, PositionEncoding::Utf16);
+        }
+
+        // Invalid / missing data and unknown file_path in incoming_calls / outgoing_calls
+        let mut bad_item = leaf_item.clone();
+        bad_item.data = None;
+        assert_eq!(
+            incoming_calls(&analysis, &docs, &bad_item, PositionEncoding::Utf16),
+            Vec::new()
+        );
+        assert_eq!(
+            outgoing_calls(&analysis, &docs, &bad_item, PositionEncoding::Utf16),
+            Vec::new()
+        );
+
+        bad_item.data = Some(serde_json::json!({
+            "owner": "H", "method": "leaf", "descriptor": "()V",
+            "file_path": "/nonexistent.java", "decl_start": 0, "decl_end": 1
+        }));
+        assert_eq!(
+            incoming_calls(&analysis, &docs, &bad_item, PositionEncoding::Utf16),
+            Vec::new()
+        );
+        assert_eq!(
+            outgoing_calls(&analysis, &docs, &bad_item, PositionEncoding::Utf16),
+            Vec::new()
+        );
+
+        // Compact source file & module-info enclosing_method_name_span
+        let cid = analysis
+            .file_id(std::path::Path::new("/Compact.java"))
+            .expect("cid");
+        let mid = analysis
+            .file_id(std::path::Path::new("/module-info.java"))
+            .expect("mid");
+        let cunit = analysis.unit(cid).expect("cunit");
+        let munit = analysis.unit(mid).expect("munit");
+        assert!(enclosing_method_name_span(munit, 0).is_none());
+        let _ = enclosing_method_name_span(cunit, 20);
+    }
+}

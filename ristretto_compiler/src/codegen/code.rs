@@ -2460,4 +2460,105 @@ mod tests {
             "only the live non-removed instruction annotation should be emitted"
         );
     }
+
+    #[test]
+    fn test_code_builder_peephole_wide_goto_and_error_paths() {
+        let mut cp = ConstantPoolBuilder::new();
+        let method = Method {
+            descriptor_index: cp.utf8("()J").expect("desc"),
+            ..Method::default()
+        };
+
+        // 1. Peephole: Nop, Lconst_1+Lmul, pure push+Pop, pure double push+Pop2, store+load+return
+        let mut cb = CodeBuilder::new(4);
+        cb.mark_line(10);
+        cb.mark_line(10); // duplicate line at same PC
+        cb.emit(Instruction::Nop);
+        cb.emit(Instruction::Iconst_1);
+        cb.emit(Instruction::Pop);
+        cb.emit(Instruction::Lconst_0);
+        cb.emit(Instruction::Pop2);
+        cb.emit(Instruction::Lconst_1);
+        cb.emit(Instruction::Lconst_1);
+        cb.emit(Instruction::Lmul);
+        cb.emit(Instruction::Lstore_1);
+        cb.emit(Instruction::Lload_1);
+        cb.emit(Instruction::Lreturn);
+        let attr = cb
+            .finish(
+                &mut cp,
+                &method,
+                DebugInfo {
+                    lines: true,
+                    vars: false,
+                    source: false,
+                },
+            )
+            .expect("peephole finish");
+        assert!(matches!(attr, Attribute::Code { .. }));
+
+        // 2. Branch relaxation to Goto_w (>32767 bytes)
+        let mut cb_wide = CodeBuilder::new(1);
+        let target = cb_wide.new_label();
+        cb_wide.branch(BranchKind::Goto, target);
+        for _ in 0..33_000 {
+            cb_wide.emit(Instruction::Iconst_0);
+            cb_wide.emit(Instruction::Istore_0);
+        }
+        cb_wide.bind(target);
+        cb_wide.emit(Instruction::Return);
+        let void_method = Method {
+            descriptor_index: cp.utf8("()V").expect("desc"),
+            ..Method::default()
+        };
+        let wide_attr = cb_wide
+            .finish(&mut cp, &void_method, DebugInfo::none())
+            .expect("wide goto_w finish");
+        assert!(matches!(wide_attr, Attribute::Code { .. }));
+
+        // 3. Method exceeding JVM 65535-byte limit -> Error::Internal
+        let mut cb_over = CodeBuilder::new(1);
+        for _ in 0..33_000 {
+            cb_over.emit(Instruction::Iconst_0);
+            cb_over.emit(Instruction::Istore_0);
+        }
+        cb_over.emit(Instruction::Return);
+        assert!(
+            cb_over
+                .finish(&mut cp, &void_method, DebugInfo::none())
+                .is_err()
+        );
+
+        // 4. Empty builder & tableswitch/lookupswitch/exception reachability
+        let cb_empty = CodeBuilder::new(0);
+        assert!(
+            cb_empty
+                .finish(&mut cp, &void_method, DebugInfo::none())
+                .is_ok()
+        );
+
+        let mut cb_sw = CodeBuilder::new(2);
+        let d_lbl = cb_sw.new_label();
+        let t1 = cb_sw.new_label();
+        let h_start = cb_sw.new_label();
+        let h_end = cb_sw.new_label();
+        let h_lbl = cb_sw.new_label();
+        cb_sw.bind(h_start);
+        cb_sw.emit(Instruction::Iload_0);
+        cb_sw.table_switch(d_lbl, 0, 0, vec![t1]);
+        cb_sw.bind(t1);
+        cb_sw.emit(Instruction::Iload_0);
+        cb_sw.lookup_switch(d_lbl, vec![(1, d_lbl)]);
+        cb_sw.bind(d_lbl);
+        cb_sw.bind(h_end);
+        cb_sw.emit(Instruction::Return);
+        cb_sw.bind(h_lbl);
+        cb_sw.emit(Instruction::Athrow);
+        cb_sw.add_exception(h_start, h_end, h_lbl, 0);
+        assert!(
+            cb_sw
+                .finish(&mut cp, &void_method, DebugInfo::none())
+                .is_ok()
+        );
+    }
 }

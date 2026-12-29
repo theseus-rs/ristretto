@@ -16215,3 +16215,76 @@ fn sealed_diamond_selector() {
 fn sealed_diamond_record_component() {
     check_sealed_diamond("Box", "Box(Leaf l)");
 }
+
+#[test]
+fn check_type_predicate_and_lookup_helpers() {
+    let table = SymbolTable::new(Arc::new(crate::classpath::ClassPathIndex::empty()));
+    assert!(lookup_class_symbol(&table, "no/such/Class").is_none());
+
+    let mtv = Type::TypeVar(crate::types::TypeVar {
+        name: Symbol::intern("M"),
+        owner: METHOD_TYPE_VAR_TAG,
+        upper_bound: Arc::new(Type::object()),
+        lower_bound: None,
+        capture_id: 0,
+    });
+    let owner_ct =
+        ClassType::parameterized(Symbol::intern("Outer"), vec![TypeArg::Exact(mtv.clone())]);
+    let inner_ct = ClassType::parameterized(
+        Symbol::intern("Outer$Inner"),
+        vec![TypeArg::Wildcard {
+            upper: None,
+            lower: Some(Arc::new(mtv.clone())),
+        }],
+    )
+    .with_owner(owner_ct);
+    let inner_ty = Type::Class(inner_ct);
+    let intersection_ty = Type::Intersection(Arc::from([mtv.clone(), Type::object()]));
+
+    assert!(type_contains_method_tag(&Type::Array(Arc::new(
+        mtv.clone()
+    ))));
+    assert!(type_contains_method_tag(&inner_ty));
+    assert!(type_contains_method_tag(&intersection_ty));
+    assert!(type_has_owner_var(&inner_ty, METHOD_TYPE_VAR_TAG));
+    assert!(type_has_owner_var(&intersection_ty, METHOD_TYPE_VAR_TAG));
+    assert!(type_contains_tagged_var(
+        &intersection_ty,
+        Symbol::intern("M"),
+        METHOD_TYPE_VAR_TAG
+    ));
+    assert!(type_uses_generics(&Type::Array(Arc::new(mtv))));
+    assert!(type_uses_generics(&inner_ty));
+    assert!(type_uses_generics(&intersection_ty));
+
+    assert!(type_is_non_denotable(&Type::Null));
+    assert!(type_is_non_denotable(&intersection_ty));
+    assert!(type_is_non_denotable(&Type::Array(Arc::new(Type::Null))));
+    let nd_owned = Type::Class(ClassType::simple("Outer$Inner").with_owner(
+        ClassType::parameterized(
+            Symbol::intern("Outer"),
+            vec![TypeArg::Wildcard {
+                upper: Some(Arc::new(Type::Null)),
+                lower: None,
+            }],
+        ),
+    ));
+    assert!(type_is_non_denotable(&nd_owned));
+    let nd_lower = Type::Class(ClassType::parameterized(
+        Symbol::intern("Box"),
+        vec![TypeArg::Wildcard {
+            upper: None,
+            lower: Some(Arc::new(Type::Null)),
+        }],
+    ));
+    assert!(type_is_non_denotable(&nd_lower));
+    assert!(!type_is_non_denotable(&Type::Primitive(PrimitiveKind::Int)));
+
+    assert_ne!(
+        type_to_class_types(&Type::Array(Arc::new(Type::object()))).len(),
+        0
+    );
+    assert_eq!(type_to_class_types(&Type::Void).len(), 0);
+    assert!(primitive_arg_help(&Type::Void).contains("Void"));
+    assert!(incompatible_types_help(&Type::Void, &Type::string(), false).contains("void"));
+}

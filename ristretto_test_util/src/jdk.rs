@@ -358,5 +358,214 @@ mod tests {
             17,
             "openjdk version \"21.0.17\" 2026-01-21"
         ));
+        assert!(!is_major_version_output(25, "no version tokens at all"));
+    }
+
+    #[test]
+    fn test_cmp_version_dir_desc_tie_breaker_and_platform() {
+        assert_eq!(cmp_version_dir_desc("25-beta", "25-ea"), Ordering::Greater);
+        assert_eq!(cmp_version_dir_desc("25-ea", "25-ea"), Ordering::Equal);
+        assert!(
+            host_ristretto_platform().is_some()
+                || cfg!(not(any(
+                    target_os = "macos",
+                    target_os = "linux",
+                    target_os = "windows"
+                )))
+        );
+        assert_eq!(
+            tool_path(Path::new("/jdk"), "javac"),
+            PathBuf::from("/jdk")
+                .join("bin")
+                .join(format!("javac{}", env::consts::EXE_SUFFIX))
+        );
+    }
+
+    #[test]
+    fn test_verify_tool_and_find_nonexistent_tool() {
+        assert!(!verify_tool_is_openjdk(
+            25,
+            Path::new("/nonexistent/ristretto_fake_tool_xyz"),
+            false
+        ));
+        assert!(!verify_tool_is_openjdk(
+            8,
+            Path::new("/nonexistent/ristretto_fake_tool_xyz"),
+            false
+        ));
+        assert_eq!(
+            find_openjdk_25_tool("ristretto_nonexistent_tool_xyz_999"),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "subprocess fixture for jdk env discovery tests"]
+    fn jdk_env_child() {
+        match env::var("RISTRETTO_JDK_TEST_CASE").as_deref() {
+            Ok("strict_ci_true" | "strict_require_jdk") => assert!(strict_jdk_required()),
+            Ok("strict_ci_false") => assert!(!strict_jdk_required()),
+            Ok("userprofile_home") => {
+                assert_eq!(
+                    user_home_dir(),
+                    Some(PathBuf::from("/tmp/fake_userprofile"))
+                );
+            }
+            Ok("find_home_paths") => {
+                // With RISTRETTO_JDK_99_HOME, ~/.ristretto/<plat>/99.0.2, and JAVA_HOME set
+                let found = find_openjdk_home(99, &["java"], &["lib/modules"]);
+                assert!(found.is_some());
+                // Missing required_path causes continue and falls through to None
+                assert!(find_openjdk_home(99, &["java"], &["missing/file"]).is_none());
+                // Missing required_tool causes continue and falls through to None
+                assert!(find_openjdk_home(99, &["no_such_tool"], &[]).is_none());
+                // Empty required_tools with no java binary returns None
+                assert!(find_openjdk_home(98, &[], &[]).is_none());
+                // Non-java first_tool fallback works when java binary is absent
+                assert!(find_openjdk_home(98, &["javac"], &[]).is_some());
+                // Failing tool exit status is rejected
+                assert!(find_openjdk_home(97, &["java"], &[]).is_none());
+            }
+            Ok("require_25_missing_non_strict") => {
+                assert!(require_openjdk_25_home(&["java"], &["missing_marker"]).is_none());
+                assert!(find_openjdk_25_bin(&["missing_tool_xyz"]).is_none());
+            }
+            Ok("require_25_missing_strict") => {
+                let _ = require_openjdk_25_home(&["java"], &["missing_marker"]);
+            }
+            other => panic!("unexpected test case: {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    fn run_jdk_child(case: &str, envs: &[(&str, &str)], remove: &[&str]) -> std::process::Output {
+        let exe = env::current_exe().expect("current exe");
+        let module = module_path!()
+            .split_once("::")
+            .map_or("", |(_, module)| module);
+        let mut cmd = Command::new(exe);
+        cmd.args([
+            "--exact",
+            &format!("{module}::jdk_env_child"),
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("RISTRETTO_JDK_TEST_CASE", case);
+        for key in remove {
+            cmd.env_remove(key);
+        }
+        for (key, value) in envs {
+            cmd.env(key, value);
+        }
+        cmd.output().expect("spawn jdk child")
+    }
+
+    #[cfg(unix)]
+    fn write_script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create parent");
+        }
+        fs::write(path, body).expect("write script");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_strict_jdk_required_and_user_home_dir_via_subprocess() {
+        let out = run_jdk_child("strict_ci_true", &[("CI", "1")], &["RISTRETTO_REQUIRE_JDK"]);
+        assert!(out.status.success(), "{out:?}");
+
+        let out = run_jdk_child(
+            "strict_ci_false",
+            &[("CI", "false"), ("RISTRETTO_REQUIRE_JDK", "0")],
+            &[],
+        );
+        assert!(out.status.success(), "{out:?}");
+
+        let out = run_jdk_child(
+            "strict_require_jdk",
+            &[("CI", ""), ("RISTRETTO_REQUIRE_JDK", "true")],
+            &[],
+        );
+        assert!(out.status.success(), "{out:?}");
+
+        let out = run_jdk_child(
+            "userprofile_home",
+            &[("USERPROFILE", "/tmp/fake_userprofile")],
+            &["HOME"],
+        );
+        assert!(out.status.success(), "{out:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_find_and_require_openjdk_home_via_subprocess() {
+        let tmp = crate::tempdir::new_tempdir().expect("tempdir");
+        let root = tmp.path();
+        let fake_home = root.join("home");
+        let platform = host_ristretto_platform().unwrap_or("linux-x64");
+
+        // Fake JDK 99 in RISTRETTO_JDK_99_HOME (missing lib/modules),
+        // valid JDK 99 in ~/.ristretto/<platform>/99.0.2,
+        // and fallback in JAVA_HOME.
+        let jdk99_env = root.join("jdk99_env");
+        write_script(
+            &jdk99_env.join("bin/java"),
+            "#!/bin/sh\necho 'openjdk version \"99.0.1\"'\n",
+        );
+
+        let jdk99_ristretto = fake_home.join(".ristretto").join(platform).join("99.0.2");
+        write_script(
+            &jdk99_ristretto.join("bin/java"),
+            "#!/bin/sh\necho 'openjdk version \"99.0.2\"'\n",
+        );
+        fs::create_dir_all(jdk99_ristretto.join("lib")).expect("lib dir");
+        fs::write(jdk99_ristretto.join("lib/modules"), b"").expect("modules");
+
+        // Fake JDK 98 with only javac (no java binary) in JAVA_HOME
+        let jdk98_java_home = root.join("jdk98_java_home");
+        write_script(
+            &jdk98_java_home.join("bin/javac"),
+            "#!/bin/sh\necho 'javac 98.0.1'\n",
+        );
+
+        // Fake JDK 97 whose java binary exits non-zero
+        let jdk97_fail = root.join("jdk97_fail");
+        write_script(&jdk97_fail.join("bin/java"), "#!/bin/sh\nexit 1\n");
+
+        let out = run_jdk_child(
+            "find_home_paths",
+            &[
+                ("HOME", fake_home.to_str().expect("utf8")),
+                ("RISTRETTO_JDK_99_HOME", jdk99_env.to_str().expect("utf8")),
+                ("RISTRETTO_JDK_97_HOME", jdk97_fail.to_str().expect("utf8")),
+                ("JAVA_HOME", jdk98_java_home.to_str().expect("utf8")),
+            ],
+            &["RISTRETTO_JDK_98_HOME"],
+        );
+        assert!(out.status.success(), "{out:?}");
+
+        let out = run_jdk_child(
+            "require_25_missing_non_strict",
+            &[
+                ("HOME", root.to_str().expect("utf8")),
+                ("JAVA_HOME", root.to_str().expect("utf8")),
+            ],
+            &["CI", "RISTRETTO_REQUIRE_JDK", "RISTRETTO_JDK_25_HOME"],
+        );
+        assert!(out.status.success(), "{out:?}");
+
+        let out = run_jdk_child(
+            "require_25_missing_strict",
+            &[
+                ("HOME", root.to_str().expect("utf8")),
+                ("JAVA_HOME", root.to_str().expect("utf8")),
+                ("RISTRETTO_REQUIRE_JDK", "1"),
+            ],
+            &["RISTRETTO_JDK_25_HOME"],
+        );
+        assert!(!out.status.success());
     }
 }

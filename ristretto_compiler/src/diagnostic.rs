@@ -2378,5 +2378,26 @@ mod tests {
         assert!(multi_omitted.contains("help: change type to long"));
         assert!(multi_omitted.contains("help: missing file suggestion"));
         assert!(multi_omitted.contains("warning: 3 warnings emitted"));
+
+        // Exercise suggest_similar_name empty/error target & multi-edit same-line / different-line suggestion rendering
+        assert!(suggest_similar_name("", ["foo"]).is_none());
+        assert!(suggest_similar_name("<error>", ["foo"]).is_none());
+        let f2 = SourceFile::new(FileId(1), "Multi.java", "int a = 1;\nint b = 2;\n");
+        let sp_a = Span::new(FileId(1), TextRange::new(4, 5));
+        let sp_b = Span::new(FileId(1), TextRange::new(8, 9));
+        let sp_c = Span::new(FileId(1), TextRange::new(15, 16));
+        let multi_edit_diag = Diagnostic::error(DiagnosticCode::GENERAL, sp_a, "multi")
+            .with_suggestion(
+                Suggestion::new(sp_a, "x", "edit both", Applicability::MachineApplicable)
+                    .with_edit(sp_b, "9")
+                    .with_edit(sp_c, "y"),
+            );
+        let out = render_diagnostics(
+            &[multi_edit_diag],
+            &[f2],
+            ErrorFormat::Annotated,
+            ColorMode::Never,
+        );
+        assert!(out.contains("int x = 9;"), "{out}");
     }
 }

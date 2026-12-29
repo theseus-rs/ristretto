@@ -53,8 +53,28 @@ mod bytecode_shapes;
 mod cascade_budget;
 #[path = "compiler/coverage_api.rs"]
 mod coverage_api;
+#[path = "compiler/coverage_codegen_deep.rs"]
+mod coverage_codegen_deep;
+#[path = "compiler/coverage_final_96pct.rs"]
+mod coverage_final_96pct;
+#[path = "compiler/coverage_final_codegen.rs"]
+mod coverage_final_codegen;
+#[path = "compiler/coverage_final_deep_polish.rs"]
+mod coverage_final_deep_polish;
+#[path = "compiler/coverage_final_infra.rs"]
+mod coverage_final_infra;
+#[path = "compiler/coverage_final_sema_check.rs"]
+mod coverage_final_sema_check;
+#[path = "compiler/coverage_final_sema_env_flow.rs"]
+mod coverage_final_sema_env_flow;
+#[path = "compiler/coverage_final_types_classpath.rs"]
+mod coverage_final_types_classpath;
+#[path = "compiler/coverage_infra_deep.rs"]
+mod coverage_infra_deep;
 #[path = "compiler/coverage_sema_codegen.rs"]
 mod coverage_sema_codegen;
+#[path = "compiler/coverage_sema_deep.rs"]
+mod coverage_sema_deep;
 #[path = "compiler/coverage_stage2.rs"]
 mod coverage_stage2;
 #[path = "compiler/coverage_stage3.rs"]

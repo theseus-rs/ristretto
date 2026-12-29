@@ -89,3 +89,41 @@ pub(crate) fn convert_diagnostic(
         data: None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ristretto_compiler::diagnostic::{DiagnosticCode, Severity};
+    use ristretto_compiler::{ClassPathIndex, CompilerOptions, Span, TextRange, Workspace};
+    use std::sync::Arc;
+
+    #[test]
+    fn convert_diagnostic_handles_note_details_notes_and_help() {
+        let mut ws = Workspace::with_classpath(
+            CompilerOptions::default(),
+            Arc::new(ClassPathIndex::empty()),
+        );
+        ws.set_file("/D.java", "class D {}\n");
+        let analysis = ws.analysis();
+        let fid = analysis
+            .file_id(std::path::Path::new("/D.java"))
+            .expect("fid");
+        let sf = analysis.file(fid).expect("sf");
+        let docs = DocumentStore::new();
+        let mut diag = CompilerDiagnostic::error(
+            DiagnosticCode("NOTE01"),
+            Span::new(fid, TextRange::new(0, 5)),
+            "informational message",
+        );
+        diag.severity = Severity::Note;
+        diag.details.push("extra detail".to_string());
+        diag.notes.push("a note".to_string());
+        diag.help = Some("try this".to_string());
+
+        let converted = convert_diagnostic(&analysis, &docs, sf, &diag, PositionEncoding::Utf16);
+        assert_eq!(converted.severity, Some(DiagnosticSeverity::INFORMATION));
+        assert!(converted.message.contains("extra detail"));
+        assert!(converted.message.contains("note: a note"));
+        assert!(converted.message.contains("help: try this"));
+    }
+}

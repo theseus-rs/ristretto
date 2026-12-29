@@ -1058,3 +1058,79 @@ pub fn server_capabilities(encoding: PositionEncoding) -> ServerCapabilities {
 pub const fn source_version_from_major(major: u16) -> Option<SourceVersion> {
     SourceVersion::from_major(major)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ristretto_compiler::SourceVersion;
+
+    #[test]
+    fn covers_server_new_initialize_discovery_config_and_dispatch_error() {
+        let mut opts = CompilerOptions::default();
+        opts.lint.none = false;
+        let vfs: Arc<dyn VirtualFileSystem> = Arc::new(MemoryFileSystem::new());
+        let cfg = LspConfig {
+            inspections: Some(false),
+            ..LspConfig::default()
+        };
+        let _ = LspServer::new(opts.clone(), Arc::clone(&vfs), cfg);
+
+        let mut server = LspServer::with_classpath(
+            opts,
+            Arc::new(ClassPathIndex::empty()),
+            LspConfig::default(),
+        )
+        .with_project_discovery(Box::new(|roots: &[PathBuf], _cfg: &LspConfig| {
+            DiscoveredProject {
+                java_version: Some(SourceVersion::Java21),
+                class_path: Vec::new(),
+                source_path: roots.to_vec(),
+                source_files: vec![(
+                    PathBuf::from("/workspace/Discovered.java"),
+                    "class Discovered {}".to_string(),
+                )],
+            }
+        }));
+
+        let init_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "capabilities": {},
+                "workspaceFolders": [{"uri": "file:///workspace", "name": "ws"}],
+                "initializationOptions": {
+                    "resolveDependencies": true,
+                    "inMemoryOnly": true,
+                    "inspections": false
+                }
+            }
+        });
+        let responses = server.handle_raw(&init_req.to_string());
+        assert_eq!(responses.len(), 1);
+        assert!(server.config.resolve_dependencies);
+        assert!(server.config.in_memory_only);
+        assert_eq!(server.config.inspections, Some(false));
+
+        // Update java_home via merge_config_fields
+        let changed = server.merge_config_fields(LspConfig {
+            java_home: Some(PathBuf::from("/nonexistent/jdk")),
+            ..LspConfig::default()
+        });
+        assert!(changed);
+        // Trigger rebuild with changed java_home (hits Workspace::new branch)
+        let _ = server.rebuild_workspace_preserving_files();
+
+        // dispatch_typed error return branch (line 942)
+        let err_resp = server.dispatch_typed::<Value, _>(
+            RequestId::Number(99),
+            serde_json::json!({}),
+            |_srv, _params| {
+                Err(crate::Error::Protocol(
+                    "simulated internal error".to_string(),
+                ))
+            },
+        );
+        assert!(err_resp.error.is_some());
+    }
+}

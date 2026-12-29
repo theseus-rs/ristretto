@@ -331,3 +331,19 @@ fn jni_mangle(s: &str) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jni_header_wrapper_and_fallback_c_type() {
+        let table = SymbolTable::new(std::sync::Arc::new(
+            crate::classpath::ClassPathIndex::empty(),
+        ));
+        let tmp = tempfile::tempdir().expect("tempdir");
+        emit_jni_headers(tmp.path(), &table).expect("emit_jni_headers");
+        assert_eq!(jni_c_type(&Type::Null, &table), "jobject");
+        assert_eq!(nonfinite(-1.0f64, "f"), "(-1.0f/0.0f)");
+    }
+}

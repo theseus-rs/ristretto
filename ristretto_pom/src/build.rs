@@ -811,4 +811,39 @@ mod tests {
         assert!(resource.includes.is_some());
         assert!(resource.excludes.is_some());
     }
+
+    #[test]
+    fn test_builders_append_multiple_items() {
+        let build = Build::builder()
+            .plugin(Plugin::builder("p1").build())
+            .plugin(Plugin::builder("p2").build())
+            .resource(
+                Resource::builder()
+                    .directory("src/a")
+                    .include("**/*.xml")
+                    .include("**/*.properties")
+                    .exclude("**/*.bak")
+                    .exclude("**/*.tmp")
+                    .build(),
+            )
+            .resource(Resource::builder().directory("src/b").build())
+            .build();
+        assert_eq!(build.plugins.as_ref().map(|p| p.plugins.len()), Some(2));
+        assert_eq!(build.resources.as_ref().map(|r| r.resources.len()), Some(2));
+
+        let plugin = Plugin::builder("surefire")
+            .execution(
+                PluginExecution::builder()
+                    .id("e1")
+                    .goal("g1")
+                    .goal("g2")
+                    .build(),
+            )
+            .execution(PluginExecution::builder().id("e2").build())
+            .build();
+        assert_eq!(
+            plugin.executions.as_ref().map(|e| e.executions.len()),
+            Some(2)
+        );
+    }
 }

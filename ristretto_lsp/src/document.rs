@@ -178,5 +178,18 @@ mod tests {
             )
             .expect("updated");
         assert_eq!(text, "class Main {\n    int x = 42;\n}\n");
+        let (_, replaced) = store
+            .apply_changes(
+                &uri,
+                3,
+                &[TextDocumentContentChangeEvent {
+                    range: None,
+                    range_length: None,
+                    text: "class Replaced {}\n".to_string(),
+                }],
+                PositionEncoding::Utf16,
+            )
+            .expect("replaced");
+        assert_eq!(replaced, "class Replaced {}\n");
     }
 }

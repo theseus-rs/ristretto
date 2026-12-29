@@ -417,11 +417,13 @@ mod tests {
              <updated>20260101000000</updated></snapshotVersion>\
              <snapshotVersion><extension>jar</extension><value>1.0-20260102.000000-2</value>\
              <updated>20260102000000</updated></snapshotVersion>\
+             <snapshotVersion><extension>jar</extension><value>1.0-20260102.000000-3</value>\
+             <updated>20260102000000</updated></snapshotVersion>\
              </snapshotVersions></versioning></metadata>";
         let metadata: RepositoryMetadata = quick_xml::de::from_str(xml)?;
         assert_eq!(
             metadata.snapshot_version("1.0-SNAPSHOT", "jar", None),
-            Some("1.0-20260102.000000-2".to_string())
+            Some("1.0-20260102.000000-3".to_string())
         );
         Ok(())
     }

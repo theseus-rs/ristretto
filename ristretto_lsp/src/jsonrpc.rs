@@ -297,4 +297,53 @@ mod tests {
         );
         assert!(read_framed_message(&mut cursor).expect("eof").is_none());
     }
+
+    #[test]
+    fn covers_all_framed_message_error_paths_in_single_instantiation() {
+        // EOF mid-headers
+        let mut cursor = Cursor::new(b"Content-Length: 5\r\n".to_vec());
+        assert!(read_framed_message(&mut cursor).is_err());
+
+        // Header count exceeded (> MAX_HEADER_COUNT)
+        let mut many_headers = Vec::new();
+        for i in 0..=(MAX_HEADER_COUNT + 1) {
+            many_headers.extend_from_slice(format!("X-H{i}: v\r\n").as_bytes());
+        }
+        many_headers.extend_from_slice(b"\r\n");
+        let mut cursor = Cursor::new(many_headers);
+        assert!(read_framed_message(&mut cursor).is_err());
+
+        // Invalid Content-Length
+        let mut cursor = Cursor::new(b"Content-Length: nope\r\n\r\n".to_vec());
+        assert!(read_framed_message(&mut cursor).is_err());
+
+        // Content-Length exceeds MAX_CONTENT_LENGTH
+        let mut cursor =
+            Cursor::new(format!("Content-Length: {}\r\n\r\n", MAX_CONTENT_LENGTH + 1).into_bytes());
+        assert!(read_framed_message(&mut cursor).is_err());
+
+        // Missing Content-Length header
+        let mut cursor = Cursor::new(b"Content-Type: application/json\r\n\r\n".to_vec());
+        assert!(read_framed_message(&mut cursor).is_err());
+
+        // Non-UTF-8 body
+        let mut bad_body = b"Content-Length: 2\r\n\r\n".to_vec();
+        bad_body.extend_from_slice(&[0xFF, 0xFE]);
+        let mut cursor = Cursor::new(bad_body);
+        assert!(read_framed_message(&mut cursor).is_err());
+
+        // EOF mid header line (no newline)
+        let mut cursor = Cursor::new(b"Content-Length: 1".to_vec());
+        assert!(read_framed_message(&mut cursor).is_err());
+
+        // Header line exceeds MAX_HEADER_LINE_BYTES
+        let mut long_line = vec![b'a'; MAX_HEADER_LINE_BYTES + 2];
+        long_line.push(b'\n');
+        let mut cursor = Cursor::new(long_line);
+        assert!(read_framed_message(&mut cursor).is_err());
+
+        // Non-UTF-8 header line
+        let mut cursor = Cursor::new(vec![0xFF, 0xFE, b'\n']);
+        assert!(read_framed_message(&mut cursor).is_err());
+    }
 }

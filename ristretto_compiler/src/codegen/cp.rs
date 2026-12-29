@@ -656,5 +656,31 @@ mod tests {
         assert!(cp.integer(100_000).expect("int") <= 255);
         assert!(cp.float(3.5).expect("float") <= 255);
         assert_eq!(cp.pool().len(), len_after_preintern);
+
+        // Edge cases: empty list, existing UTF-8 reused via LdcConst::Str and LdcConst::Utf16
+        let mut cp2 = ConstantPoolBuilder::new();
+        cp2.preintern_ldc_constants(Vec::new(), false)
+            .expect("empty preintern");
+        let _ = cp2.utf8("already_utf8").expect("utf8");
+        let _ = cp2.utf8("already_u16").expect("utf8_2");
+        let u16_existing: Vec<u16> = "already_u16".encode_utf16().collect();
+        let u16_new: Vec<u16> = "fresh_u16".encode_utf16().collect();
+        let u16_surrogate: Vec<u16> = vec![0xD800];
+        cp2.preintern_ldc_constants(
+            vec![
+                (LdcConst::Str("already_utf8"), 10),
+                (LdcConst::Str("already_utf8"), 9),
+                (LdcConst::Utf16(&u16_existing), 8),
+                (LdcConst::Utf16(&u16_new), 7),
+                (LdcConst::Utf16(&u16_surrogate), 6),
+                (LdcConst::Int(999_999), 5),
+                (LdcConst::Float(2.5f32.to_bits()), 4),
+            ],
+            false,
+        )
+        .expect("mixed preintern");
+        assert!(cp2.string("already_utf8").expect("s1") <= 255);
+        assert!(cp2.literal_string(&u16_existing).expect("s2") <= 255);
+        assert!(cp2.literal_string(&u16_new).expect("s3") <= 255);
     }
 }
