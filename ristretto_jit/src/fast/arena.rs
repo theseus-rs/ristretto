@@ -1199,6 +1199,11 @@ impl Drop for SharedJitArena {
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]
+#[expect(
+    clippy::unwrap_in_result,
+    clippy::indexing_slicing,
+    reason = "unit tests index known fixture methods and expect valid Cranelift IR"
+)]
 mod tests {
     use super::*;
     use crate::fast::{FastCompiler, FastJitContext, FlatHeapAbi};
@@ -1309,10 +1314,7 @@ mod tests {
                 methods: vec![method],
                 ..Default::default()
             };
-            let Some(method) = cf.methods.first() else {
-                return Err(InternalError("missing test method".to_owned()));
-            };
-            let func = compiler.compile(&cf, method, 0, 0, TEST_HEAP, &syms)?;
+            let func = compiler.compile(&cf, &cf.methods[0], 0, 0, TEST_HEAP, &syms)?;
             functions.push((func, i32::from(offset)));
         }
 
@@ -1410,14 +1412,16 @@ mod tests {
             }
         }
 
-        extern "C" fn panic_invoke_slow() -> i64 {
-            panic!("direct self-call must not invoke CallIc slow path");
+        static SLOW_INVOKES: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn count_invoke_slow() -> i64 {
+            SLOW_INVOKES.fetch_add(1, Ordering::Relaxed);
+            0
         }
 
         let mut syms = stub_symbols();
         for (name, ptr) in &mut syms {
             if *name == symbols::INVOKE_SLOW {
-                *ptr = panic_invoke_slow as *const u8;
+                *ptr = count_invoke_slow as *const u8;
             }
         }
         let compiler = FastCompiler::new()?;
@@ -1469,12 +1473,9 @@ mod tests {
             methods: vec![method],
             ..Default::default()
         };
-        let Some(fib_method) = cf.methods.first() else {
-            return Err(InternalError("missing fib test method".to_owned()));
-        };
         let func = compiler.compile_with_inliner(
             &cf,
-            fib_method,
+            &cf.methods[0],
             1,
             1,
             TEST_HEAP,
@@ -1523,6 +1524,9 @@ mod tests {
         assert_eq!(i32::try_from(out).ok(), Some(55));
         assert_eq!(ctx.call_depth, 0);
         assert!(ctx.shadow_frame_top.is_null());
+        assert_eq!(SLOW_INVOKES.load(Ordering::Relaxed), 0);
+        assert_eq!(count_invoke_slow(), 0);
+        assert_eq!(SLOW_INVOKES.load(Ordering::Relaxed), 1);
         Ok(())
     }
 
@@ -1564,10 +1568,14 @@ mod tests {
                     methods: vec![method],
                     ..Default::default()
                 };
-                let Some(m) = cf.methods.first() else {
-                    return Err(InternalError("missing test method".to_owned()));
-                };
-                Ok(Arc::new(c.compile(&cf, m, 0, 0, TEST_HEAP, &syms)?))
+                Ok(Arc::new(c.compile(
+                    &cf,
+                    &cf.methods[0],
+                    0,
+                    0,
+                    TEST_HEAP,
+                    &syms,
+                )?))
             };
 
         let f1 = compile_stub(&compiler, "f1")?;
@@ -1614,6 +1622,243 @@ mod tests {
         assert_eq!(weak_f2.strong_count(), 0);
         assert_eq!(weak_ext.strong_count(), 0);
         assert_eq!(live_chunks.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises ChunkedArenaProvider and SharedJitArena fallback publish/free"
+    )]
+    fn chunked_arena_provider_and_jit_module_fallback_publish_and_free() -> Result<()> {
+        // 1. Direct ChunkedArenaProvider allocation across Executable/Writable/ReadOnly + growth + free.
+        stub_void();
+        assert_eq!(stub_i64(), 0);
+        assert_eq!(stub_i32(), 0);
+        let live = Arc::new(AtomicUsize::new(0));
+        let allocs = Arc::new(AtomicUsize::new(0));
+        let mut provider = ChunkedArenaProvider::new(Arc::clone(&live), Arc::clone(&allocs));
+        let _ = provider
+            .allocate(64, 16, JITMemoryKind::Executable)
+            .expect("exec alloc");
+        let _ = provider
+            .allocate(64, 16, JITMemoryKind::Writable)
+            .expect("write alloc");
+        let _ = provider
+            .allocate(64, 16, JITMemoryKind::ReadOnly)
+            .expect("ro alloc");
+        // Trigger a second chunk via a large allocation > INITIAL_CHUNK_BYTES.
+        let _ = provider
+            .allocate(INITIAL_CHUNK_BYTES + 4096, 16, JITMemoryKind::Executable)
+            .expect("large alloc");
+        provider.finalize(BranchProtection::None).expect("finalize");
+        assert!(live.load(Ordering::Relaxed) >= 2);
+        // SAFETY: test owns `provider` exclusively and never executes allocated bytes.
+        unsafe {
+            provider.free_memory();
+        }
+        assert_eq!(live.load(Ordering::Relaxed), 0);
+
+        // 2. SharedJitArena relocation handling (Abs8, X86PCRel4, X86CallPCRel4 helper, GOT/rejection)
+        //    plus fallback publish path when dual_map is disabled.
+        let isa_builder =
+            cranelift::native::builder().map_err(crate::Error::UnsupportedTargetISA)?;
+        let flags = settings::Flags::new(settings::builder());
+        let owned_isa = isa_builder.finish(flags)?;
+        let compiler = FastCompiler::new()?;
+        let syms = stub_symbols();
+        let arena = SharedJitArena::new(&owned_isa, &syms, Arc::new(ArenaStats::default()))?;
+        assert!(format!("{arena:?}").contains("SharedJitArena"));
+        assert!(!arena.matches_symbols(&[]));
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            use codegen::binemit::Reloc;
+            use codegen::ir::UserExternalName;
+
+            let mut reloc_func = Function::new();
+            let helper_ref = reloc_func.declare_imported_user_function(UserExternalName {
+                namespace: 0,
+                index: 0,
+            });
+            let self_ref = reloc_func.declare_imported_user_function(UserExternalName {
+                namespace: SELF_CALL_NAMESPACE,
+                index: 0,
+            });
+            let bad_ns_ref = reloc_func.declare_imported_user_function(UserExternalName {
+                namespace: 99,
+                index: 0,
+            });
+            let mut guard = arena
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let buf = [0x90u8; 32];
+            // Valid Abs8 + X86PCRel4(self) + X86CallPCRel4(helper) -> succeeds in dual_map.
+            let ok_relocs = [
+                MachReloc {
+                    offset: 0,
+                    kind: Reloc::Abs8,
+                    target: codegen::RelocTarget::ExternalName(ExternalName::User(helper_ref)),
+                    addend: 0,
+                },
+                MachReloc {
+                    offset: 8,
+                    kind: Reloc::X86PCRel4,
+                    target: codegen::RelocTarget::ExternalName(ExternalName::User(self_ref)),
+                    addend: -4,
+                },
+                MachReloc {
+                    offset: 16,
+                    kind: Reloc::X86CallPCRel4,
+                    target: codegen::RelocTarget::ExternalName(ExternalName::User(helper_ref)),
+                    addend: -4,
+                },
+            ];
+            assert!(
+                arena
+                    .try_publish_dual_map(&mut guard.dual_map, &reloc_func, 16, &buf, &ok_relocs)
+                    .is_some()
+            );
+            // Rejection cases: non-User target, bad Abs8, bad X86PCRel4, bad helper namespace,
+            // bad X86GOTPCRel4, unsupported Reloc kind.
+            let bad_cases = [
+                MachReloc {
+                    offset: 0,
+                    kind: Reloc::Abs8,
+                    target: codegen::RelocTarget::ExternalName(ExternalName::testcase("non_user")),
+                    addend: 0,
+                },
+                MachReloc {
+                    offset: 0,
+                    kind: Reloc::Abs8,
+                    target: codegen::RelocTarget::ExternalName(ExternalName::User(self_ref)),
+                    addend: 0,
+                },
+                MachReloc {
+                    offset: 0,
+                    kind: Reloc::X86PCRel4,
+                    target: codegen::RelocTarget::ExternalName(ExternalName::User(helper_ref)),
+                    addend: 0,
+                },
+                MachReloc {
+                    offset: 0,
+                    kind: Reloc::X86CallPCRel4,
+                    target: codegen::RelocTarget::ExternalName(ExternalName::User(bad_ns_ref)),
+                    addend: 0,
+                },
+                MachReloc {
+                    offset: 0,
+                    kind: Reloc::X86GOTPCRel4,
+                    target: codegen::RelocTarget::ExternalName(ExternalName::User(self_ref)),
+                    addend: 0,
+                },
+                MachReloc {
+                    offset: 0,
+                    kind: Reloc::Abs4,
+                    target: codegen::RelocTarget::ExternalName(ExternalName::User(helper_ref)),
+                    addend: 0,
+                },
+            ];
+            for bad in bad_cases {
+                assert!(
+                    arena
+                        .try_publish_dual_map(&mut guard.dual_map, &reloc_func, 16, &buf, &[bad])
+                        .is_none()
+                );
+            }
+            guard.dual_map.disabled = true;
+            // Exercise `alloc` returning None immediately when disabled.
+            assert!(guard.dual_map.alloc(64, 16, &[]).is_none());
+        }
+        // Compile a simple method via FastCompiler for `Debug for FastFunction` coverage,
+        // and publish a Cranelift-compiled function through `SharedJitArena::publish_compiled_function`
+        // while dual-map is disabled so the `JITModule` + `ChunkedArenaProvider` fallback path runs!
+        let mut pool = ConstantPool::default();
+        let this_class = pool.add_class("FallbackArenaTest")?;
+        let code_idx = pool.add_utf8("Code")?;
+        let name_idx = pool.add_utf8("id")?;
+        let desc_idx = pool.add_utf8("(I)I")?;
+        let instructions = vec![Instruction::Iload_0, Instruction::Ireturn];
+        let max_stack = instructions.max_stack(&pool)?;
+        let mut method = Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            name_index: name_idx,
+            descriptor_index: desc_idx,
+            attributes: Vec::new(),
+        };
+        let max_locals = instructions.max_locals(&pool, &method)?;
+        method.attributes.push(Attribute::Code {
+            name_index: code_idx,
+            max_stack,
+            max_locals,
+            code: instructions,
+            exception_table: Vec::new(),
+            attributes: Vec::new(),
+        });
+        let cf = ClassFile {
+            access_flags: ClassAccessFlags::PUBLIC,
+            constant_pool: pool,
+            this_class,
+            methods: vec![method],
+            ..Default::default()
+        };
+        let func = compiler.compile(&cf, &cf.methods[0], 0, 0, TEST_HEAP, &syms)?;
+        assert!(format!("{func:?}").contains("FastFunction"));
+
+        let mut sig = Signature::new(owned_isa.default_call_conv());
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::I64));
+        let mut ctx = codegen::Context::new();
+        ctx.func.signature = sig.clone();
+        ctx.func.name = codegen::ir::UserFuncName::default();
+        {
+            use cranelift::frontend::{FunctionBuilder, FunctionBuilderContext};
+            use cranelift::prelude::InstBuilder;
+            let mut fbc = FunctionBuilderContext::new();
+            let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
+            let entry = b.create_block();
+            b.append_block_params_for_function_params(entry);
+            b.switch_to_block(entry);
+            let p0 = b.block_params(entry)[0];
+            b.ins().return_(&[p0]);
+            b.seal_all_blocks();
+            b.finalize(owned_isa.frontend_config());
+        }
+        let mut ctrl = codegen::control::ControlPlane::default();
+        let artifact = ctx
+            .compile(owned_isa.as_ref(), &mut ctrl)
+            .expect("fallback compile");
+        let min_align = u64::from(artifact.buffer.min_alignment);
+        let code_buf = artifact.code_buffer().to_vec();
+        let relocs = artifact.buffer.relocs().to_vec();
+        let ptr =
+            arena.publish_compiled_function(&sig, &ctx.func, min_align, &code_buf, &relocs)?;
+        assert!(!ptr.is_null());
+
+        // Also publish a function containing a SELF_CALL_NAMESPACE relocation through the
+        // fallback JITModule path so `ModuleRelocTarget::User -> FunctionOffset` is covered!
+        #[cfg(target_arch = "x86_64")]
+        {
+            use codegen::binemit::Reloc;
+            use codegen::ir::UserExternalName;
+
+            let mut self_func = Function::new();
+            let self_ref = self_func.declare_imported_user_function(UserExternalName {
+                namespace: SELF_CALL_NAMESPACE,
+                index: 0,
+            });
+            let self_code = [0xE8u8, 0x00, 0x00, 0x00, 0x00, 0xC3];
+            let self_relocs = [MachReloc {
+                offset: 1,
+                kind: Reloc::X86CallPCRel4,
+                target: codegen::RelocTarget::ExternalName(ExternalName::User(self_ref)),
+                addend: -4,
+            }];
+            let ptr2 =
+                arena.publish_compiled_function(&sig, &self_func, 16, &self_code, &self_relocs)?;
+            assert!(!ptr2.is_null());
+        }
+        drop(arena);
         Ok(())
     }
 }

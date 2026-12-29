@@ -9,10 +9,24 @@
 
 #[path = "fast_compiler/barriers_and_inlining.rs"]
 mod barriers_and_inlining;
+#[path = "fast_compiler/calls_fields_cov.rs"]
+mod calls_fields_cov;
+#[path = "fast_compiler/ea_jni_cov.rs"]
+mod ea_jni_cov;
+#[path = "fast_compiler/ic_and_legacy_cov.rs"]
+mod ic_and_legacy_cov;
 #[path = "fast_compiler/ic_and_sync.rs"]
 mod ic_and_sync;
+#[path = "fast_compiler/loop_if_cov.rs"]
+mod loop_if_cov;
 #[path = "../data/narrow_return_cases.rs"]
 mod narrow_cases;
+#[path = "fast_compiler/polish_96pct.rs"]
+mod polish_96pct;
+#[path = "fast_compiler/polish_calls_fields.rs"]
+mod polish_calls_fields;
+#[path = "fast_compiler/polish_loops_if.rs"]
+mod polish_loops_if;
 
 use ristretto_classfile::attributes::{Attribute, Instruction, MaxLocals, MaxStack};
 use ristretto_classfile::{ClassAccessFlags, ClassFile, ConstantPool, Method, MethodAccessFlags};

@@ -737,7 +737,7 @@ pub trait InlineProvider {
 }
 
 /// Default no-op [`InlineProvider`] used by [`FastCompiler::compile`].
-struct NoInline;
+pub(super) struct NoInline;
 
 impl InlineProvider for NoInline {
     fn with_inline_callee(
@@ -1334,19 +1334,6 @@ fn method_inline_key(declaring_class_ptr: usize, method: &Method) -> (usize, usi
 mod compiler_tests {
     use super::*;
 
-    struct DummyProvider;
-    impl InlineProvider for DummyProvider {
-        fn with_inline_callee(
-            &self,
-            _caller_class_ptr: usize,
-            _invoke_kind: u32,
-            _cp_index: u16,
-            _f: &mut InlineCalleeCallback<'_>,
-        ) -> bool {
-            false
-        }
-    }
-
     #[test]
     fn resolved_indy_target_debug_and_inline_provider_defaults() {
         let alloc_info = ResolvedAllocInfo {
@@ -1379,16 +1366,140 @@ mod compiler_tests {
         assert!(format!("{t_const:?}").contains("ConstantObject"));
         assert!(format!("{t_direct:?}").contains("DirectCall"));
 
-        let provider = DummyProvider;
+        let provider = NoInline;
+        let mut called = 0usize;
         let mut cb = |_cf: &ClassFile<'_>,
                       _m: &Method,
                       _c: usize,
                       _mp: usize,
                       _k: InlineCalleeKind,
-                      _o: Option<Arc<dyn Any + Send + Sync>>| {};
+                      _o: Option<Arc<dyn Any + Send + Sync>>| {
+            called += 1;
+        };
+        assert!(!provider.with_inline_callee(0, 0, 0, &mut cb));
         assert!(!provider.with_indy_ctor(0, 0, &mut cb));
         assert!(!provider.with_indy_direct(0, 0, &mut cb));
         assert!(provider.resolve_const_object(0, 0).is_none());
         assert!(!provider.is_synthetic_thunk(0));
+        // Execute closure once with dummy arguments so test helper coverage stays at 100%.
+        let empty_cf = ClassFile::default();
+        let empty_m = Method::default();
+        cb(&empty_cf, &empty_m, 0, 0, InlineCalleeKind::Direct, None);
+        assert_eq!(called, 1);
+
+        // Cover all inline instruction budget depths across native, wide, and wasm32 modes.
+        for depth in 0..=6 {
+            assert!(inline_instruction_budget(depth, false, false) > 0);
+            assert!(inline_instruction_budget(depth, true, false) > 0);
+            assert!(inline_instruction_budget(depth, false, true) > 0);
+            assert!(inline_instruction_budget(depth, true, true) > 0);
+        }
+
+        // Cover malformed / non-matching ConstantPool paths in symbolic call matchers.
+        let mut cp = ConstantPool::new();
+        let utf8_idx = cp.add_utf8("notAClass").expect("utf8");
+        let sys_cls = cp.add_class("java/lang/System").expect("sys");
+        let str_cls = cp.add_class("java/lang/String").expect("str");
+        let ref_cls = cp.add_class("java/lang/ref/Reference").expect("ref");
+        let gc_nat = cp
+            .add_name_and_type("getClass", "()Ljava/lang/Class;")
+            .expect("gc nat");
+        // Malformed entries with invalid indices (999) or wrong constant kinds:
+        let bad_nat_mref = cp
+            .add(Constant::MethodRef {
+                class_index: sys_cls,
+                name_and_type_index: 999,
+            })
+            .expect("bad nat");
+        let bad_cls_mref = cp
+            .add(Constant::MethodRef {
+                class_index: 999,
+                name_and_type_index: gc_nat,
+            })
+            .expect("bad cls");
+        let bad_str_nat_mref = cp
+            .add(Constant::MethodRef {
+                class_index: str_cls,
+                name_and_type_index: 999,
+            })
+            .expect("bad str nat");
+        let bad_ref_cls_mref = cp
+            .add(Constant::MethodRef {
+                class_index: 999,
+                name_and_type_index: gc_nat,
+            })
+            .expect("bad ref cls");
+        let bad_ref_nat_mref = cp
+            .add(Constant::MethodRef {
+                class_index: ref_cls,
+                name_and_type_index: 999,
+            })
+            .expect("bad ref nat");
+        let bad_utf8_nat = cp
+            .add(Constant::NameAndType {
+                name_index: 999,
+                descriptor_index: 999,
+            })
+            .expect("bad utf8 nat");
+        let bad_ref_utf8_mref = cp
+            .add(Constant::MethodRef {
+                class_index: ref_cls,
+                name_and_type_index: bad_utf8_nat,
+            })
+            .expect("bad ref utf8");
+
+        assert!(!is_object_get_class_call(
+            &cp,
+            CallTarget::Virtual(utf8_idx),
+            &provider,
+            0
+        ));
+        assert!(!is_object_get_class_call(
+            &cp,
+            CallTarget::Virtual(bad_nat_mref),
+            &provider,
+            0
+        ));
+        assert!(!is_object_get_class_call(
+            &cp,
+            CallTarget::Virtual(bad_cls_mref),
+            &provider,
+            0
+        ));
+        assert!(!is_system_identity_hash_code_call(
+            &cp,
+            CallTarget::Static(bad_nat_mref)
+        ));
+        assert!(!is_system_arraycopy_call(
+            &cp,
+            CallTarget::Static(bad_nat_mref)
+        ));
+        assert!(!is_string_hash_code_call(
+            &cp,
+            CallTarget::Virtual(bad_cls_mref)
+        ));
+        assert!(!is_string_hash_code_call(
+            &cp,
+            CallTarget::Virtual(bad_str_nat_mref)
+        ));
+        assert!(!is_reference_refers_to_call(
+            &cp,
+            CallTarget::Virtual(bad_ref_cls_mref),
+            &provider,
+            0
+        ));
+        assert!(!is_reference_refers_to_call(
+            &cp,
+            CallTarget::Virtual(bad_ref_nat_mref),
+            &provider,
+            0
+        ));
+        assert!(!is_reference_refers_to_call(
+            &cp,
+            CallTarget::Virtual(bad_ref_utf8_mref),
+            &provider,
+            0
+        ));
+        assert!(classify_intrinsic(&cp, CallTarget::Virtual(utf8_idx), true, true, true).is_none());
     }
 }

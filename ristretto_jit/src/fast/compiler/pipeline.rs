@@ -1,7 +1,11 @@
 //! Compilation pipeline, [`FastCompiler`] entry points, trampolines, and exception dispatch.
 
 mod analysis;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod calls_fields_tests;
 mod ir_builder;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod loop_if_tests;
 mod precount;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests;

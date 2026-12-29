@@ -482,4 +482,28 @@ mod tests {
         assert!(result.is_err());
         Ok(())
     }
+
+    #[test]
+    fn test_continuation_variables_void_kind_and_undeclared_set() -> Result<()> {
+        let (mut module_context, mut function_context) = create_function_builder_contexts()?;
+        let mut fb = FunctionBuilder::new(&mut module_context.func, &mut function_context);
+        let block = fb.create_block();
+        fb.switch_to_block(block);
+        let mut locals = LocalVariables::new();
+        locals.declare(&mut fb, 0, StackType::Primitive(types::I32));
+        locals.declare(&mut fb, 1, StackType::Reference);
+        let cont_vars = locals.continuation_variables();
+        assert_eq!(cont_vars.len(), 2);
+        assert!(
+            locals
+                .get_by_kind(&mut fb, 0, crate::fast::abi::FastValueKind::Void)
+                .is_none()
+        );
+        let val = fb.ins().iconst(types::I32, 5);
+        assert!(matches!(
+            locals.set_int(&mut fb, 99, val),
+            Err(InvalidLocalVariableIndex(99))
+        ));
+        Ok(())
+    }
 }

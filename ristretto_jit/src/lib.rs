@@ -288,3 +288,77 @@ pub fn rejection_in(class_file: &ClassFile<'_>, method: &Method) -> Option<Compi
     }
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ristretto_classfile::ConstantPool;
+
+    #[test]
+    fn rejection_in_empty_code_and_invalid_descriptors() -> Result<()> {
+        let mut pool = ConstantPool::default();
+        let code_idx = pool.add_utf8("Code")?;
+        let name_idx = pool.add_utf8("m")?;
+        let valid_desc = pool.add_utf8("()V")?;
+        let bad_desc = pool.add_utf8("NOT_A_DESCRIPTOR")?;
+        let cf = ClassFile {
+            constant_pool: pool,
+            ..Default::default()
+        };
+
+        let empty_code_method = Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            name_index: name_idx,
+            descriptor_index: valid_desc,
+            attributes: vec![Attribute::Code {
+                name_index: code_idx,
+                max_stack: 0,
+                max_locals: 0,
+                code: Vec::new(),
+                exception_table: Vec::new(),
+                attributes: Vec::new(),
+            }],
+        };
+        assert_eq!(
+            rejection_in(&cf, &empty_code_method),
+            Some(CompilationRejection {
+                reason: "empty_code",
+                bytecode: None,
+            })
+        );
+
+        let missing_desc_method = Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            name_index: name_idx,
+            descriptor_index: 999,
+            attributes: vec![Attribute::Code {
+                name_index: code_idx,
+                max_stack: 0,
+                max_locals: 0,
+                code: vec![Instruction::Return],
+                exception_table: Vec::new(),
+                attributes: Vec::new(),
+            }],
+        };
+        assert_eq!(
+            rejection_in(&cf, &missing_desc_method),
+            Some(CompilationRejection {
+                reason: "invalid_descriptor",
+                bytecode: None,
+            })
+        );
+
+        let malformed_desc_method = Method {
+            descriptor_index: bad_desc,
+            ..missing_desc_method
+        };
+        assert_eq!(
+            rejection_in(&cf, &malformed_desc_method),
+            Some(CompilationRejection {
+                reason: "invalid_descriptor",
+                bytecode: None,
+            })
+        );
+        Ok(())
+    }
+}

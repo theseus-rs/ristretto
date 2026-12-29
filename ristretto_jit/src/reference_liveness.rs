@@ -445,4 +445,26 @@ mod tests {
             Err(UnsupportedMethod(message)) if message.contains("graph"),
         ));
     }
+
+    #[test]
+    fn invalid_addresses_return_error() {
+        let liveness = ReferenceLiveness::new(&[Return], &[], vec![0]);
+        assert!(liveness.is_ok());
+        if let Ok(liveness) = liveness {
+            assert!(matches!(liveness.at(99), Err(InvalidBlockAddress(99))));
+        }
+        assert!(matches!(
+            ReferenceLiveness::new(&[Goto(99)], &[], vec![0]),
+            Err(InvalidBlockAddress(99))
+        ));
+        let bad_exc = [ExceptionTableEntry {
+            range_pc: 0..1,
+            handler_pc: 77,
+            catch_type: 0,
+        }];
+        assert!(matches!(
+            ReferenceLiveness::new(&[Return], &bad_exc, vec![0]),
+            Err(InvalidBlockAddress(77))
+        ));
+    }
 }
