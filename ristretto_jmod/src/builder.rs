@@ -966,3 +966,105 @@ fn is_valid_java_identifier(segment: &str) -> bool {
             | "_"
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offset_writer_flush_and_seek_errors() {
+        let buf = Cursor::new(vec![0u8; 16]);
+        let mut writer = OffsetWriter::new(buf, 4).unwrap();
+        writer.write_all(b"abcd").unwrap();
+        writer.flush().unwrap();
+
+        // Seek overflow
+        let err = writer.seek(SeekFrom::Start(u64::MAX)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        // Seek before payload start via Current and End
+        let err = writer.seek(SeekFrom::Current(-10)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let err = writer.seek(SeekFrom::End(-15)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        // Valid relative seek
+        assert_eq!(writer.seek(SeekFrom::Start(2)).unwrap(), 2);
+        assert_eq!(writer.seek(SeekFrom::Current(1)).unwrap(), 3);
+        let inner = writer.into_inner().into_inner();
+        assert_eq!(inner.get(4..8), Some(b"abcd".as_slice()));
+    }
+
+    #[test]
+    fn entry_timestamp_zoned_and_invalid_zip_datetime() {
+        // Explicit ZonedDateTime format with IANA zone
+        let zoned =
+            EntryTimestamp::parse_iso8601("2022-02-12T12:30:00+02:00[Europe/Paris]").unwrap();
+        assert_eq!(zoned.utc_parts(), (2022, 2, 12, 10, 30, 0));
+
+        // Synthetic out-of-range EntryTimestamp fails to_zip_datetime
+        let bad = EntryTimestamp {
+            year: 1979,
+            month: 0,
+            day: 0,
+            hour: 99,
+            minute: 99,
+            second: 99,
+        };
+        assert!(bad.to_zip_datetime().is_err());
+    }
+
+    #[test]
+    fn path_to_slash_string_rejects_non_normal_and_non_utf8() {
+        assert!(matches!(
+            path_to_slash_string(Path::new("/abs/path")),
+            Err(Error::InvalidEntryPath(_))
+        ));
+        assert!(matches!(
+            path_to_slash_string(Path::new("../escape")),
+            Err(Error::InvalidEntryPath(_))
+        ));
+        assert_eq!(
+            path_to_slash_string(Path::new("a/b/c.class")).unwrap(),
+            "a/b/c.class"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let invalid = Path::new(OsStr::from_bytes(b"dir/\xff.class"));
+            assert!(matches!(
+                path_to_slash_string(invalid),
+                Err(Error::InvalidEntryPath(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn package_from_class_entry_and_java_identifier_edge_cases() {
+        assert_eq!(package_from_class_entry("Root.class"), None);
+        assert_eq!(package_from_class_entry("/Leading.class"), None);
+        assert_eq!(package_from_class_entry("META-INF/MANIFEST.MF"), None);
+        assert_eq!(
+            package_from_class_entry("META-INF/versions/17/A.class"),
+            None
+        );
+        assert_eq!(package_from_class_entry("a//b/A.class"), None);
+        assert_eq!(package_from_class_entry("1bad/A.class"), None);
+        assert_eq!(package_from_class_entry("a-b/A.class"), None);
+        assert_eq!(package_from_class_entry("class/A.class"), None);
+        assert_eq!(package_from_class_entry("_/A.class"), None);
+        assert_eq!(
+            package_from_class_entry("com/$pkg_1/Foo.class").as_deref(),
+            Some("com.$pkg_1")
+        );
+
+        assert!(!is_valid_java_identifier(""));
+        assert!(!is_valid_java_identifier("1abc"));
+        assert!(!is_valid_java_identifier("a-b"));
+        assert!(!is_valid_java_identifier("class"));
+        assert!(!is_valid_java_identifier("_"));
+        assert!(is_valid_java_identifier("$valid_1"));
+    }
+}

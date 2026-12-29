@@ -277,4 +277,146 @@ mod tests {
         assert!(index_text.contains("dep.jar\norg\norg/dep\n"));
         Ok(())
     }
+
+    #[test]
+    fn test_generate_index_options_no_manifest_duplicates_and_reindexing() -> Result<()> {
+        #[cfg(target_family = "wasm")]
+        let dir = tempfile::tempdir_in("/tmp")?;
+        #[cfg(not(target_family = "wasm"))]
+        let dir = tempfile::tempdir()?;
+
+        let ts = JarTimestamp::parse_iso8601("2023-05-01T10:00:00Z")?;
+
+        // 1. JAR without manifest (also without META-INF/) with timestamp and no_compress=true.
+        let nomf_path = dir.path().join("nomf.jar");
+        JarBuilder::new()
+            .no_manifest(true)
+            .add_bytes("pkg/One.class", b"one")
+            .write_to_file(&nomf_path)?;
+        generate_index(&nomf_path, Some(ts), true)?;
+        {
+            let mut archive = ZipArchive::new(fs::File::open(&nomf_path)?)?;
+            let index_entry = archive.by_name(INDEX_ENTRY_NAME)?;
+            assert_eq!(index_entry.compression(), CompressionMethod::Stored);
+            assert_eq!(index_entry.last_modified(), Some(ts.to_zip_datetime()));
+        }
+
+        // Re-indexing replaces the existing META-INF/INDEX.LIST cleanly (and now META-INF/ exists
+        // without MANIFEST.MF, exercising wrote_meta_inf=true && !wrote_index).
+        generate_index(&nomf_path, None, false)?;
+        let archive = ZipArchive::new(fs::File::open(&nomf_path)?)?;
+        let index_count = (0..archive.len())
+            .filter(|&i| {
+                archive
+                    .name_for_index(i)
+                    .and_then(std::result::Result::ok)
+                    .is_some_and(|n| n == INDEX_ENTRY_NAME)
+            })
+            .count();
+        assert_eq!(index_count, 1);
+
+        // 2. Class-Path with duplicate and missing sibling JARs.
+        let dep_path = dir.path().join("dep.jar");
+        let app_path = dir.path().join("app.jar");
+        JarBuilder::new()
+            .add_bytes("dep/A.class", b"a")
+            .write_to_file(&dep_path)?;
+        let mut mf = Manifest::default_jar();
+        mf.set_attribute(CLASS_PATH, "dep.jar dep.jar missing.jar");
+        JarBuilder::new()
+            .manifest(mf)
+            .add_bytes("app/B.class", b"b")
+            .write_to_file(&app_path)?;
+        generate_index(&app_path, Some(ts), true)?;
+        let mut archive = ZipArchive::new(fs::File::open(&app_path)?)?;
+        let mut text = String::new();
+        archive
+            .by_name(INDEX_ENTRY_NAME)?
+            .read_to_string(&mut text)?;
+        assert_eq!(text.matches("dep.jar\n").count(), 1);
+        assert!(!text.contains("missing.jar"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_index_handles_unusual_zip_entry_names_and_missing_timestamps() -> Result<()> {
+        // Craft a raw ZIP containing "/", "/root.class", "com//foo/Bar.class", and a non-UTF-8 name.
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = ZipWriter::new(&mut cursor);
+            let opts = SimpleFileOptions::default();
+            zip.add_directory("/", opts)?;
+            zip.start_file("/root.class", opts)?;
+            zip.write_all(b"r")?;
+            zip.start_file("com//foo/Bar.class", opts)?;
+            zip.write_all(b"b")?;
+            zip.start_file("x.txt", opts)?;
+            zip.write_all(b"x")?;
+            zip.finish()?;
+        }
+        let mut raw = cursor.into_inner();
+        // Zero out the central directory DOS timestamp of the first entry so last_modified() is None,
+        // and corrupt "x.txt" to invalid UTF-8 with flag bit 11 set in the central directory.
+        let cd_sig = [0x50u8, 0x4B, 0x01, 0x02];
+        let mut patched_ts = false;
+        let mut pos = 0usize;
+        while pos + 46 <= raw.len() {
+            if raw.get(pos..pos + 4) == Some(cd_sig.as_slice()) {
+                if !patched_ts && let Some(ts_slot) = raw.get_mut(pos + 12..pos + 16) {
+                    ts_slot.fill(0);
+                    patched_ts = true;
+                }
+                let name_len = usize::from(u16::from_le_bytes([
+                    raw.get(pos + 28).copied().unwrap_or(0),
+                    raw.get(pos + 29).copied().unwrap_or(0),
+                ]));
+                if raw.get(pos + 46..pos + 46 + name_len) == Some(b"x.txt".as_slice()) {
+                    if let Some(flags) = raw.get_mut(pos + 8..pos + 10) {
+                        let f = u16::from_le_bytes([
+                            flags.first().copied().unwrap_or(0),
+                            flags.get(1).copied().unwrap_or(0),
+                        ]) | 0x0800;
+                        flags.copy_from_slice(&f.to_le_bytes());
+                    }
+                    if let Some(byte) = raw.get_mut(pos + 46) {
+                        *byte = 0xFF;
+                    }
+                }
+                pos += 46;
+            } else {
+                pos += 1;
+            }
+        }
+
+        let index_bytes = generate_index_bytes("weird.jar", &raw, &[])?;
+        let index_text = String::from_utf8(index_bytes)
+            .map_err(|_| crate::error::Error::InvalidManifest("non-utf8 index".to_string()))?;
+        assert!(index_text.contains("com\ncom/foo\n"));
+
+        // Exercise insert_index_into_jar_bytes with timestamp=None on an entry whose
+        // last_modified() is None (use a clean zip with zeroed CD timestamp).
+        let mut clean = Cursor::new(Vec::new());
+        {
+            let mut zip = ZipWriter::new(&mut clean);
+            zip.start_file("a.txt", SimpleFileOptions::default())?;
+            zip.write_all(b"a")?;
+            zip.finish()?;
+        }
+        let mut clean_raw = clean.into_inner();
+        let mut p = 0usize;
+        while p + 46 <= clean_raw.len() {
+            if clean_raw.get(p..p + 4) == Some(cd_sig.as_slice())
+                && let Some(ts_slot) = clean_raw.get_mut(p + 12..p + 16)
+            {
+                ts_slot.fill(0);
+                break;
+            }
+            p += 1;
+        }
+        let updated =
+            insert_index_into_jar_bytes(&clean_raw, b"JarIndex-Version: 1.0\n\n", None, false)?;
+        let archive = ZipArchive::new(Cursor::new(updated))?;
+        assert!(archive.len() >= 2);
+        Ok(())
+    }
 }

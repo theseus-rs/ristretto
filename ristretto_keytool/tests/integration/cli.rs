@@ -121,6 +121,39 @@ fn test_cli_help_version_and_error_exit_codes() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn test_cli_launcher_error_paths_and_env_vars() -> Result<(), Box<dyn Error>> {
+    // JAVA_VERSION + CLASSPATH + invalid -J option exercises env handling, launcher_class_path,
+    // and apply_vm_options error.
+    let separator = if cfg!(windows) { ";" } else { ":" };
+    let bad_vm_opt = Command::new(KEYTOOL_BIN)
+        .env("JAVA_VERSION", "25")
+        .env("CLASSPATH", format!("a.jar{separator}{separator}b.jar"))
+        .args(["-J-Xmxbad", "-version"])
+        .output()?;
+    assert_eq!(Some(1), bad_vm_opt.status.code());
+    assert!(String::from_utf8_lossy(&bad_vm_opt.stderr).contains("Invalid maximum heap size"));
+
+    // -J-Xss1 passes parse_memory_size but fails ConfigurationBuilder::build().
+    let bad_stack = Command::new(KEYTOOL_BIN)
+        .args(["-J-Xss1", "-version"])
+        .output()?;
+    assert_eq!(Some(1), bad_stack.status.code());
+    assert!(String::from_utf8_lossy(&bad_stack.stderr).contains("Maximum Java stack size"));
+
+    // Invalid RISTRETTO_JDK_HOME fails KeyTool::new cleanly without network I/O.
+    let missing_jdk = tempfile::tempdir()?;
+    let vm_fail = Command::new(KEYTOOL_BIN)
+        .env_remove("RISTRETTO_JDK_25_HOME")
+        .env_remove("RISTRETTO_JDKS_DIR")
+        .env("RISTRETTO_JDK_HOME", missing_jdk.path())
+        .arg("-version")
+        .output()?;
+    assert_eq!(Some(1), vm_fail.status.code());
+    assert_ne!(String::from_utf8_lossy(&vm_fail.stderr).trim(), "");
+    Ok(())
+}
+
+#[test]
 fn test_cli_keystore_operations_and_openjdk_interop() -> Result<(), Box<dyn Error>> {
     let temp_dir = tempfile::tempdir()?;
     let ks_path = temp_dir.path().join("cli-test.p12");

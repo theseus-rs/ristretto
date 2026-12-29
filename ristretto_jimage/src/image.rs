@@ -1293,4 +1293,119 @@ mod tests {
         temp_file.flush()?;
         Ok(temp_file)
     }
+
+    #[test]
+    fn test_offset_hasher_string_table_errors_and_sparse_slots() -> Result<()> {
+        let mut hasher = OffsetHasher::default();
+        hasher.write(b"abcd");
+        assert_ne!(hasher.finish(), 0);
+
+        assert!(matches!(
+            string_from_table(b"abc\0", 10),
+            Err(Error::InvalidIndex(10))
+        ));
+        assert!(matches!(
+            string_from_table(b"abc", 0),
+            Err(Error::InvalidIndex(0))
+        ));
+
+        // Parity-colliding 2-entry image creates an empty slot in table_length=3
+        for endian in [Endian::Little, Endian::Big] {
+            let mut writer = crate::ImageWriter::new()
+                .endian(endian)
+                .include_tree_resources(false);
+            writer.add_resource("/a/b", b"one".to_vec())?;
+            writer.add_resource("/a/d", b"two".to_vec())?;
+            let image = Image::from_bytes(writer.to_bytes()?)?;
+            assert_ne!(format!("{image:?}"), "");
+            assert!(!image.slot_is_empty(999));
+
+            let ((mods, pkgs), roots) = image.package_and_root_modules()?;
+            assert_eq!(mods, Vec::<String>::new());
+            assert_eq!(pkgs, Vec::<(String, u16)>::new());
+            assert_eq!(roots, Vec::<String>::new());
+            assert!(image.module_names()?.is_empty());
+            assert_eq!(image.list_entries()?.len(), 2);
+
+            let iter = image.iter();
+            assert_ne!(format!("{iter:?}"), "");
+            assert_eq!(iter.len(), 2);
+            assert_eq!(iter.count(), 2);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_package_and_root_modules_edge_cases() -> Result<()> {
+        // Exercises /modules/*.class skip, /packages/*.class skip, multiple module-info.class,
+        // and multiple root-level (empty parent) .class files in both byte orders.
+        for endian in [Endian::Little, Endian::Big] {
+            let mut writer = crate::ImageWriter::new()
+                .endian(endian)
+                .include_tree_resources(false);
+            writer.add_resource("/modules/Skip.class", vec![1])?;
+            writer.add_resource("/packages/Skip.class", vec![2])?;
+            writer.add_resource("/mod.a/module-info.class", vec![3])?;
+            writer.add_resource("/mod.b/module-info.class", vec![4])?;
+            writer.add_resource("/mod.a/RootA.class", vec![5])?;
+            writer.add_resource("/mod.a/RootB.class", vec![6])?;
+            writer.add_resource("/mod.a/pkg/One.class", vec![7])?;
+            writer.add_resource("/mod.a/pkg/Two.class", vec![8])?;
+            let image = Image::from_bytes(writer.to_bytes()?)?;
+
+            let ((mods, pkgs), roots) = image.package_and_root_modules()?;
+            assert_eq!(roots, vec!["mod.a".to_string(), "mod.b".to_string()]);
+            assert_eq!(mods, vec!["mod.a".to_string()]);
+            assert!(pkgs.iter().any(|(p, _)| p.is_empty()));
+            assert!(pkgs.iter().any(|(p, _)| p == "pkg"));
+        }
+
+        // Crafted image with duplicate "dup.mod" and duplicate "module-info" at distinct string
+        // offsets + a module-info with empty module_offset=0, exercising fallback string comparisons.
+        // String table offsets:
+        // 0: ""
+        // 1: "class"
+        // 7: "dup.mod"
+        // 15: "dup.mod" (duplicate at different offset)
+        // 23: "module-info"
+        // 35: "module-info" (duplicate at different offset)
+        // 47: "p1"
+        // 50: "p2"
+        // 53: "A"
+        let strings = b"\0class\0dup.mod\0dup.mod\0module-info\0module-info\0p1\0p2\0A\0";
+        let mut attr_data = vec![0u8];
+        let mut offsets = Vec::new();
+        for (m, p, b, e) in [
+            (7, 0, 23, 1),   // /dup.mod/module-info.class
+            (15, 0, 35, 1),  // /dup.mod/module-info.class via duplicate offsets
+            (0, 0, 23, 1),   // empty module_offset module-info.class
+            (7, 47, 53, 1),  // /dup.mod/p1/A.class
+            (15, 50, 53, 1), // /dup.mod/p2/A.class (duplicate module string offset)
+        ] {
+            offsets.push(u32::try_from(attr_data.len())?);
+            attr_data.extend_from_slice(&Attributes::new(m, p, b, e, 0, 0, 0).to_bytes());
+        }
+        let table_len = offsets.len();
+        let header = Header::new(table_len, table_len, attr_data.len(), strings.len());
+        let mut raw = header.to_bytes::<LittleEndian>()?.to_vec();
+        for _ in 0..table_len {
+            raw.extend_from_slice(&0i32.to_le_bytes());
+        }
+        for off in &offsets {
+            raw.extend_from_slice(&off.to_le_bytes());
+        }
+        raw.extend_from_slice(&attr_data);
+        raw.extend_from_slice(strings);
+
+        let image = Image::from_bytes(raw)?;
+        let ((mods, pkgs), roots) = image.package_and_root_modules()?;
+        assert_eq!(mods, vec!["dup.mod".to_string()]);
+        assert_eq!(roots, vec!["dup.mod".to_string()]);
+        assert_eq!(pkgs.len(), 2);
+        assert_eq!(
+            image.module_names()?,
+            BTreeSet::from(["dup.mod".to_string()])
+        );
+        Ok(())
+    }
 }

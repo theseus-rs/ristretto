@@ -578,6 +578,74 @@ mod tests {
                 image.join("lib").join(file)
             );
         }
+
+        let top = ResourcePoolEntry::new("", "NOTICE", ResourceKind::Top, vec![]);
+        assert_eq!(
+            resolve_output_path(image, &top, false)?,
+            image.join("NOTICE")
+        );
+
+        let class_entry =
+            ResourcePoolEntry::new("java.base", "a//b", ResourceKind::ClassOrResource, vec![]);
+        assert_eq!(
+            resolve_output_path(image, &class_entry, false)?,
+            image.join("a/b")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn synthesize_saved_args_and_quote_argfile_token_cover_all_options() -> Result<()> {
+        use crate::options::{JlinkBuilder, LauncherSpec};
+        use crate::pattern::PatternList;
+
+        let minimal = JlinkBuilder::new()
+            .endian(Endian::Little)
+            .output("out-min")
+            .build()?;
+        let min_args = synthesize_saved_args(&minimal);
+        assert_eq!(min_args, vec!["--endian=little", "--output", "out-min"]);
+
+        let full = JlinkBuilder::new()
+            .module_path("m1")
+            .add_module("java.base")
+            .limit_module("java.base")
+            .bind_services(true)
+            .endian(Endian::Big)
+            .ignore_signing_information(true)
+            .exclude_files(PatternList::parse("**.bak")?)
+            .exclude_resources(PatternList::parse("**.jcov")?)
+            .include_locales(["en", "fr-CA"])
+            .dedup_legal_notices(true, true)
+            .disable_plugin("compress")
+            .strip_debug(true)
+            .no_header_files(true)
+            .no_man_pages(true)
+            .strip_native_commands(true)
+            .launcher(LauncherSpec::parse("app=demo.mod/demo.Main")?)
+            .add_options("-Dfoo=\"bar\"")
+            .vendor_version("V1")
+            .vendor_bug_url("https://bugs.example")
+            .vendor_vm_bug_url("https://vm-bugs.example")
+            .output("out-full")
+            .build()?;
+        let full_args = synthesize_saved_args(&full);
+        assert!(full_args.contains(&"--limit-modules".to_string()));
+        assert!(full_args.contains(&"--bind-services".to_string()));
+        assert!(full_args.contains(&"--include-locales=en,fr-CA".to_string()));
+        assert!(full_args.contains(&"--dedup-legal-notices=error-if-not-same-content".to_string()));
+        assert!(full_args.contains(&"--disable-plugin=compress".to_string()));
+        assert!(full_args.contains(&"app=demo.mod/demo.Main".to_string()));
+
+        let dedup_plain = JlinkBuilder::new()
+            .dedup_legal_notices(true, false)
+            .output("out-dedup")
+            .build()?;
+        assert!(synthesize_saved_args(&dedup_plain).contains(&"--dedup-legal-notices".to_string()));
+
+        assert_eq!(quote_argfile_token("plain"), "plain");
+        assert_eq!(quote_argfile_token(""), "\"\"");
+        assert_eq!(quote_argfile_token(r#"a "b"\c"#), r#""a \"b\"\\c""#);
         Ok(())
     }
 }

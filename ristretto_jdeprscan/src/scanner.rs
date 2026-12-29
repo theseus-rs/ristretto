@@ -695,3 +695,441 @@ fn collect_annotation_element(
         _ => {}
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{DeprecatedEntry, DeprecatedKind};
+    use ristretto_classfile::attributes::{
+        AnnotationValuePair, ParameterAnnotation, Record, TargetPath, TargetType,
+    };
+    use ristretto_classfile::{
+        BaseType, Field, FieldAccessFlags, FieldType, JAVA_21, Method, MethodAccessFlags,
+    };
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises module-info skipping, scan_bytes, and all malformed CP entry error paths"
+    )]
+    fn test_scanner_module_info_scan_bytes_and_malformed_cp_entries() {
+        let catalog = DeprecatedCatalog::for_release(25).unwrap();
+        let options = ScanOptions::default();
+        let mut scanner = Scanner::new(&catalog, &options);
+
+        // Module class scanned directly AND via scan_class_bytes_batch
+        let mut module_pool = ConstantPool::default();
+        let mod_cls = module_pool.add_class("module-info").unwrap();
+        let module_file = ClassFile {
+            version: JAVA_21,
+            constant_pool: module_pool,
+            access_flags: ClassAccessFlags::MODULE,
+            this_class: mod_cls,
+            super_class: 0,
+            interfaces: Vec::new(),
+            fields: Vec::new(),
+            methods: Vec::new(),
+            attributes: Vec::new(),
+            code_source_url: None,
+        };
+        assert_eq!(scanner.scan_class_file(&module_file).unwrap(), Vec::new());
+
+        let mut mod_bytes = Vec::new();
+        module_file.to_bytes(&mut mod_bytes).unwrap();
+        let batch = scanner
+            .scan_class_bytes_batch(TargetHeader::None, &[mod_bytes.as_slice()])
+            .unwrap();
+        assert_eq!(batch.classes_scanned, Vec::<String>::new());
+
+        // Scanner::scan_bytes directly
+        let mut simple_pool = ConstantPool::default();
+        let simple_cls = simple_pool.add_class("p/Simple").unwrap();
+        let obj_cls = simple_pool.add_class("java/lang/Object").unwrap();
+        let simple_file = ClassFile {
+            version: JAVA_21,
+            constant_pool: simple_pool,
+            access_flags: ClassAccessFlags::PUBLIC,
+            this_class: simple_cls,
+            super_class: obj_cls,
+            interfaces: Vec::new(),
+            fields: Vec::new(),
+            methods: Vec::new(),
+            attributes: Vec::new(),
+            code_source_url: None,
+        };
+        let mut simple_bytes = Vec::new();
+        simple_file.to_bytes(&mut simple_bytes).unwrap();
+        let report = scanner.scan_bytes(&simple_bytes).unwrap();
+        assert!(report.is_empty());
+
+        // In-memory ClassFile with super_class=0, invalid interface/field/method/MethodRef/FieldRef indexes
+        let mut cp = ConstantPool::default();
+        let this_cls = cp.add_class("p/BrokenRefs").unwrap();
+        let valid_name = cp.add_utf8("validName").unwrap();
+        let bad_nat_name = cp
+            .add(Constant::NameAndType {
+                name_index: 999,
+                descriptor_index: 999,
+            })
+            .unwrap();
+        let bad_nat_desc = cp
+            .add(Constant::NameAndType {
+                name_index: valid_name,
+                descriptor_index: 999,
+            })
+            .unwrap();
+
+        // Malformed MethodRefs covering all 4 early returns in check_method_ref
+        let _ = cp.add(Constant::MethodRef {
+            class_index: 999,
+            name_and_type_index: 999,
+        });
+        let _ = cp.add(Constant::MethodRef {
+            class_index: this_cls,
+            name_and_type_index: 999,
+        });
+        let _ = cp.add(Constant::MethodRef {
+            class_index: this_cls,
+            name_and_type_index: bad_nat_name,
+        });
+        let _ = cp.add(Constant::MethodRef {
+            class_index: this_cls,
+            name_and_type_index: bad_nat_desc,
+        });
+
+        // Malformed FieldRefs covering all 3 early returns in check_field_ref
+        let _ = cp.add(Constant::FieldRef {
+            class_index: 999,
+            name_and_type_index: 999,
+        });
+        let _ = cp.add(Constant::FieldRef {
+            class_index: this_cls,
+            name_and_type_index: 999,
+        });
+        let _ = cp.add(Constant::FieldRef {
+            class_index: this_cls,
+            name_and_type_index: bad_nat_name,
+        });
+
+        let broken_cf = ClassFile {
+            version: JAVA_21,
+            constant_pool: cp,
+            access_flags: ClassAccessFlags::PUBLIC,
+            this_class: this_cls,
+            super_class: 0,
+            interfaces: vec![999],
+            fields: vec![Field {
+                access_flags: FieldAccessFlags::PUBLIC,
+                name_index: 999,
+                descriptor_index: 999,
+                field_type: FieldType::Base(BaseType::Int),
+                attributes: Vec::new(),
+            }],
+            methods: vec![
+                Method {
+                    access_flags: MethodAccessFlags::PUBLIC,
+                    name_index: 999,
+                    descriptor_index: 999,
+                    attributes: Vec::new(),
+                },
+                Method {
+                    access_flags: MethodAccessFlags::PUBLIC,
+                    name_index: valid_name,
+                    descriptor_index: 999,
+                    attributes: Vec::new(),
+                },
+            ],
+            attributes: Vec::new(),
+            code_source_url: None,
+        };
+        assert_eq!(scanner.scan_class_file(&broken_cf).unwrap(), Vec::new());
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "constructs an in-memory ClassFile covering every extended annotation, dynamic, signature, record, and permitted subclass path"
+    )]
+    fn test_scanner_extended_references_all_attribute_and_element_kinds() {
+        let mut catalog = DeprecatedCatalog::for_release(25).unwrap();
+        catalog.add_entry(DeprecatedEntry::new_type(
+            DeprecatedKind::Annotation,
+            "p/DepParamAnno",
+            "1.0",
+            false,
+        ));
+        catalog.add_entry(DeprecatedEntry::new_type(
+            DeprecatedKind::Annotation,
+            "p/DepTypeAnno",
+            "1.0",
+            false,
+        ));
+        catalog.add_entry(DeprecatedEntry::new_type(
+            DeprecatedKind::Annotation,
+            "p/DepNestedAnno",
+            "1.0",
+            false,
+        ));
+        catalog.add_entry(DeprecatedEntry::new_type(
+            DeprecatedKind::Enum,
+            "p/DepEnum",
+            "1.0",
+            false,
+        ));
+        catalog.add_entry(DeprecatedEntry::new_type(
+            DeprecatedKind::Annotation,
+            "p/DepCodeAnno",
+            "1.0",
+            false,
+        ));
+        catalog.add_entry(DeprecatedEntry::new_type(
+            DeprecatedKind::Class,
+            "p/DepClassLiteral",
+            "1.0",
+            false,
+        ));
+
+        let mut cp = ConstantPool::default();
+        let this_cls = cp.add_class("p/ExtendedAll").unwrap();
+        let super_cls = cp.add_class("java/lang/Object").unwrap();
+
+        // MethodType: invalid index + void method with deprecated + non-deprecated param
+        let _ = cp.add(Constant::MethodType(999));
+        let mt_void = cp
+            .add_utf8("(Ljava/util/Observable;Ljava/lang/String;)V")
+            .unwrap();
+        let _ = cp.add(Constant::MethodType(mt_void));
+
+        // InvokeDynamic (method desc) + Dynamic (field desc) + Dynamic (primitive desc) + Dynamic (bad nat)
+        let indy_name = cp.add_utf8("dyn").unwrap();
+        let indy_mdesc = cp.add_utf8("(Ljava/util/Observer;)V").unwrap();
+        let indy_nat = cp
+            .add(Constant::NameAndType {
+                name_index: indy_name,
+                descriptor_index: indy_mdesc,
+            })
+            .unwrap();
+        let _ = cp.add(Constant::InvokeDynamic {
+            bootstrap_method_attr_index: 0,
+            name_and_type_index: indy_nat,
+        });
+        let dyn_field_desc = cp.add_utf8("Ljava/io/LineNumberInputStream;").unwrap();
+        let dyn_field_nat = cp
+            .add(Constant::NameAndType {
+                name_index: indy_name,
+                descriptor_index: dyn_field_desc,
+            })
+            .unwrap();
+        let _ = cp.add(Constant::Dynamic {
+            bootstrap_method_attr_index: 0,
+            name_and_type_index: dyn_field_nat,
+        });
+        let dyn_prim_desc = cp.add_utf8("I").unwrap();
+        let dyn_prim_nat = cp
+            .add(Constant::NameAndType {
+                name_index: indy_name,
+                descriptor_index: dyn_prim_desc,
+            })
+            .unwrap();
+        let _ = cp.add(Constant::Dynamic {
+            bootstrap_method_attr_index: 0,
+            name_and_type_index: dyn_prim_nat,
+        });
+        let _ = cp.add(Constant::Dynamic {
+            bootstrap_method_attr_index: 0,
+            name_and_type_index: 999,
+        });
+
+        // Annotation descriptors and element values
+        let elem_key = cp.add_utf8("v").unwrap();
+        let param_anno_desc = cp.add_utf8("Lp/DepParamAnno;").unwrap();
+        let type_anno_desc = cp.add_utf8("Lp/DepTypeAnno;").unwrap();
+        let nested_anno_desc = cp.add_utf8("Lp/DepNestedAnno;").unwrap();
+        let code_anno_desc = cp.add_utf8("Lp/DepCodeAnno;").unwrap();
+        let enum_desc = cp.add_utf8("Lp/DepEnum;").unwrap();
+        let enum_const = cp.add_utf8("VAL").unwrap();
+        let class_lit_desc = cp.add_utf8("Lp/DepClassLiteral;").unwrap();
+        let str_val = cp.add_utf8("plain").unwrap();
+
+        let method_name = cp.add_utf8("m").unwrap();
+        let method_desc = cp.add_utf8("()V").unwrap();
+        let rec_name = cp.add_utf8("rc").unwrap();
+        let rec_desc = cp.add_utf8("Ljava/util/List;").unwrap();
+        let rec_sig = cp
+            .add_utf8("Ljava/util/List<Ljava/lang/SecurityManager;>;")
+            .unwrap();
+        let ok_sub_cls = cp.add_class("java/lang/String").unwrap();
+        let dep_sub_cls = cp.add_class("java/applet/Applet").unwrap();
+
+        let rich_elements = vec![
+            AnnotationValuePair {
+                name_index: elem_key,
+                value: AnnotationElement::Enum {
+                    type_name_index: enum_desc,
+                    const_name_index: enum_const,
+                },
+            },
+            AnnotationValuePair {
+                name_index: elem_key,
+                value: AnnotationElement::Enum {
+                    type_name_index: 999,
+                    const_name_index: enum_const,
+                },
+            },
+            AnnotationValuePair {
+                name_index: elem_key,
+                value: AnnotationElement::Class {
+                    class_info_index: class_lit_desc,
+                },
+            },
+            AnnotationValuePair {
+                name_index: elem_key,
+                value: AnnotationElement::Class {
+                    class_info_index: 999,
+                },
+            },
+            AnnotationValuePair {
+                name_index: elem_key,
+                value: AnnotationElement::Annotation {
+                    annotation: Annotation {
+                        type_index: nested_anno_desc,
+                        elements: Vec::new(),
+                    },
+                },
+            },
+            AnnotationValuePair {
+                name_index: elem_key,
+                value: AnnotationElement::Array {
+                    values: vec![AnnotationElement::String {
+                        const_value_index: str_val,
+                    }],
+                },
+            },
+        ];
+
+        let cf = ClassFile {
+            version: JAVA_21,
+            constant_pool: cp,
+            access_flags: ClassAccessFlags::PUBLIC,
+            this_class: this_cls,
+            super_class: super_cls,
+            interfaces: Vec::new(),
+            fields: Vec::new(),
+            methods: vec![Method {
+                access_flags: MethodAccessFlags::PUBLIC,
+                name_index: method_name,
+                descriptor_index: method_desc,
+                attributes: vec![
+                    Attribute::RuntimeVisibleParameterAnnotations {
+                        name_index: 1,
+                        parameter_annotations: vec![ParameterAnnotation {
+                            annotations: vec![
+                                Annotation {
+                                    type_index: param_anno_desc,
+                                    elements: rich_elements,
+                                },
+                                Annotation {
+                                    type_index: 999, // invalid type_index
+                                    elements: Vec::new(),
+                                },
+                            ],
+                        }],
+                    },
+                    Attribute::RuntimeInvisibleTypeAnnotations {
+                        name_index: 1,
+                        type_annotations: vec![
+                            TypeAnnotation {
+                                target_type: TargetType::Empty { target_type: 19 },
+                                type_path: vec![TargetPath {
+                                    type_path_kind: 0,
+                                    type_argument_index: 0,
+                                }],
+                                type_index: type_anno_desc,
+                                elements: vec![AnnotationValuePair {
+                                    name_index: elem_key,
+                                    value: AnnotationElement::String {
+                                        const_value_index: str_val,
+                                    },
+                                }],
+                            },
+                            TypeAnnotation {
+                                target_type: TargetType::Empty { target_type: 19 },
+                                type_path: Vec::new(),
+                                type_index: 999,
+                                elements: Vec::new(),
+                            },
+                        ],
+                    },
+                    Attribute::AnnotationDefault {
+                        name_index: 1,
+                        element: AnnotationElement::Class {
+                            class_info_index: class_lit_desc,
+                        },
+                    },
+                    Attribute::Code {
+                        name_index: 1,
+                        max_stack: 0,
+                        max_locals: 1,
+                        code: Vec::new(),
+                        exception_table: Vec::new(),
+                        attributes: vec![Attribute::RuntimeVisibleAnnotations {
+                            name_index: 1,
+                            annotations: vec![Annotation {
+                                type_index: code_anno_desc,
+                                elements: Vec::new(),
+                            }],
+                        }],
+                    },
+                ],
+            }],
+            attributes: vec![
+                Attribute::Record {
+                    name_index: 1,
+                    records: vec![Record {
+                        name_index: rec_name,
+                        descriptor_index: rec_desc,
+                        attributes: vec![
+                            Attribute::Signature {
+                                name_index: 1,
+                                signature_index: rec_sig,
+                            },
+                            Attribute::RuntimeVisibleAnnotations {
+                                name_index: 1,
+                                annotations: Vec::new(),
+                            },
+                        ],
+                    }],
+                },
+                Attribute::PermittedSubclasses {
+                    name_index: 1,
+                    class_indexes: vec![ok_sub_cls, dep_sub_cls, 999],
+                },
+            ],
+            code_source_url: None,
+        };
+
+        let options = ScanOptions::default().with_extended_references(true);
+        let mut scanner = Scanner::new(&catalog, &options);
+        let usages = scanner.scan_class_file(&cf).unwrap();
+
+        let has = |kind: &UsageKind, owner: &str| {
+            usages
+                .iter()
+                .any(|u| &u.usage_kind == kind && u.target.owner == owner)
+        };
+        assert!(has(&UsageKind::Annotation, "p/DepParamAnno"));
+        assert!(has(&UsageKind::Annotation, "p/DepTypeAnno"));
+        assert!(has(&UsageKind::Annotation, "p/DepNestedAnno"));
+        assert!(has(&UsageKind::Annotation, "p/DepCodeAnno"));
+        assert!(has(&UsageKind::Annotation, "p/DepEnum"));
+        assert!(has(&UsageKind::Annotation, "p/DepClassLiteral"));
+        assert!(has(
+            &UsageKind::GenericSignature,
+            "java/lang/SecurityManager"
+        ));
+        assert!(has(&UsageKind::MethodType, "java/util/Observable"));
+        assert!(has(&UsageKind::MethodType, "java/util/Observer"));
+        assert!(has(&UsageKind::MethodType, "java/io/LineNumberInputStream"));
+        assert!(has(&UsageKind::PermittedSubclass, "java/applet/Applet"));
+    }
+}

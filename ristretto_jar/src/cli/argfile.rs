@@ -126,3 +126,71 @@ fn tokenize_argfile(content: &str) -> Vec<String> {
 
     tokens
 }
+
+#[cfg(test)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "unit tests assert expected argfile expansion and tokenization behavior"
+)]
+mod tests {
+    use super::*;
+
+    fn create_tempdir() -> std::io::Result<tempfile::TempDir> {
+        #[cfg(target_family = "wasm")]
+        {
+            tempfile::tempdir_in("/tmp")
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            tempfile::tempdir()
+        }
+    }
+
+    #[test]
+    fn test_expand_args_literal_separator_and_bare_at() -> Result<()> {
+        let args: Vec<String> = vec![
+            "-c".to_string(),
+            "@".to_string(),
+            "--".to_string(),
+            "@not-a-file".to_string(),
+            "file.txt".to_string(),
+        ];
+        let expanded = expand_args(&args)?;
+        assert_eq!(expanded, args);
+        Ok(())
+    }
+
+    #[test]
+    fn test_expand_args_nesting_limit_rejected() -> Result<()> {
+        let dir = create_tempdir()?;
+        let self_ref = dir.path().join("loop.args");
+        let at_self = format!("@{}", self_ref.display());
+        fs::write(&self_ref, format!("{at_self}\n"))?;
+
+        let err = expand_args(&[at_self]);
+        assert!(matches!(&err, Err(Error::InvalidOption(msg)) if msg.contains("nesting too deep")));
+        Ok(())
+    }
+
+    #[test]
+    fn test_tokenize_argfile_escapes_continuations_quotes_and_eof() {
+        // Escape sequences inside double and single quotes, plus literal escapes and trailing EOF token.
+        let content = "\"a\\nb\\rc\\td\\fe\\\\g\\\"h\" 'single\\nval' \"line1\\\n  \tline2\" \"cr1\\\r  cr2\" \"crlf1\\\r\n\tcrlf2\" # comment\nlast_token";
+        let tokens = tokenize_argfile(content);
+        assert_eq!(
+            tokens,
+            vec![
+                "a\nb\rc\td\u{000C}e\\g\"h",
+                "single\nval",
+                "line1line2",
+                "cr1cr2",
+                "crlf1crlf2",
+                "last_token",
+            ]
+        );
+
+        // Trailing backslash at EOF inside quotes and unterminated comment at EOF.
+        assert_eq!(tokenize_argfile("\"dangling\\"), vec!["dangling"]);
+        assert_eq!(tokenize_argfile("tok # trailing comment"), vec!["tok"]);
+    }
+}

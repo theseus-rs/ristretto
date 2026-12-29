@@ -124,3 +124,65 @@ fn tokenize_argfile(content: &str) -> Vec<String> {
 
     tokens
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_expand_args_double_dash_bare_at_and_max_depth() {
+        #[cfg(target_family = "wasm")]
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        #[cfg(not(target_family = "wasm"))]
+        let dir = tempfile::tempdir().unwrap();
+        let recursive = dir.path().join("loop.args");
+        let at_loop = format!("@{}", recursive.display());
+        fs::write(
+            &recursive,
+            format!("\"{}\"\n", at_loop.replace('\\', "\\\\")),
+        )
+        .unwrap();
+
+        let args = vec![
+            "@".to_string(),
+            "--version".to_string(),
+            "--".to_string(),
+            "@not_expanded".to_string(),
+        ];
+        let expanded = expand_args(&args).unwrap();
+        assert_eq!(expanded, args);
+
+        let err = expand_args(&[at_loop]).unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidOption(msg) if msg.contains("argument file nesting too deep"))
+        );
+    }
+
+    #[test]
+    fn test_tokenize_argfile_quotes_escapes_continuations_and_comments() {
+        let input = "\
+# comment line
+\"line\\nbreak\\r\\t\\f\\\"\\\\\\x\"
+'single quoted'
+\"cont1\\\n   \tpart2\"
+\"cont2\\\r\n  \tpart3\"
+\"cont3\\\r \tpart4\"
+foo#notcomment
+# trailing comment without newline";
+        let tokens = tokenize_argfile(input);
+        assert_eq!(
+            tokens,
+            vec![
+                "line\nbreak\r\t\u{000C}\"\\x",
+                "single quoted",
+                "cont1part2",
+                "cont2part3",
+                "cont3part4",
+                "foo#notcomment",
+            ]
+        );
+
+        assert_eq!(tokenize_argfile("--version"), vec!["--version"]);
+        assert_eq!(tokenize_argfile("\"dangling\\"), vec!["dangling"]);
+    }
+}

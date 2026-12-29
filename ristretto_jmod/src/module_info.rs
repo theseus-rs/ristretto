@@ -1065,3 +1065,121 @@ fn write_opens_modifiers(f: &mut fmt::Formatter<'_>, flags: OpensFlags) -> fmt::
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_module_target_and_resolution_edge_cases() {
+        let cp = ConstantPool::default();
+        assert!(matches!(
+            parse_module_target(&cp, &[]),
+            Err(Error::InvalidModuleInfo(_))
+        ));
+        assert!(matches!(
+            parse_module_target(&cp, &[0, 1, 2]),
+            Err(Error::InvalidModuleInfo(_))
+        ));
+        assert_eq!(parse_module_target(&cp, &[0, 0]).unwrap(), "");
+
+        assert!(matches!(
+            parse_module_resolution(&[0]),
+            Err(Error::InvalidModuleInfo(_))
+        ));
+        assert!(matches!(
+            parse_module_resolution(&[0, 1, 2]),
+            Err(Error::InvalidModuleInfo(_))
+        ));
+    }
+
+    #[test]
+    fn parse_and_encode_module_hashes_edge_cases() {
+        let mut cp = ConstantPool::default();
+        let algo_idx = cp.add_utf8("SHA-256").unwrap();
+        let utf8_mod_idx = cp.add_utf8("legacy.utf8.mod").unwrap();
+        let int_idx = cp.add_integer(42).unwrap();
+
+        // Truncated algorithm index and entry count
+        assert!(matches!(
+            parse_module_hashes(&cp, &[0]),
+            Err(Error::InvalidModuleInfo(_))
+        ));
+        assert!(matches!(
+            parse_module_hashes(&cp, &algo_idx.to_be_bytes()),
+            Err(Error::InvalidModuleInfo(_))
+        ));
+
+        // Truncated module index
+        let mut info = Vec::new();
+        info.extend_from_slice(&algo_idx.to_be_bytes());
+        info.extend_from_slice(&1u16.to_be_bytes());
+        assert!(matches!(
+            parse_module_hashes(&cp, &info),
+            Err(Error::InvalidModuleInfo(_))
+        ));
+
+        // Truncated hash length
+        info.extend_from_slice(&utf8_mod_idx.to_be_bytes());
+        assert!(matches!(
+            parse_module_hashes(&cp, &info),
+            Err(Error::InvalidModuleInfo(_))
+        ));
+
+        // Truncated digest bytes
+        info.extend_from_slice(&4u16.to_be_bytes());
+        info.extend_from_slice(&[1, 2]);
+        assert!(matches!(
+            parse_module_hashes(&cp, &info),
+            Err(Error::InvalidModuleInfo(_))
+        ));
+
+        // Valid entry using Constant::Utf8 fallback
+        info.extend_from_slice(&[3, 4]);
+        let parsed = parse_module_hashes(&cp, &info).unwrap();
+        assert_eq!(parsed.algorithm(), "SHA-256");
+        assert_eq!(
+            parsed.hash_for("legacy.utf8.mod"),
+            Some([1u8, 2, 3, 4].as_slice())
+        );
+
+        // Trailing bytes rejected
+        info.push(0xFF);
+        assert!(matches!(
+            parse_module_hashes(&cp, &info),
+            Err(Error::InvalidModuleInfo(_))
+        ));
+
+        // Invalid module CP entry type (Integer instead of Module/Utf8)
+        let mut bad_cp_info = Vec::new();
+        bad_cp_info.extend_from_slice(&algo_idx.to_be_bytes());
+        bad_cp_info.extend_from_slice(&1u16.to_be_bytes());
+        bad_cp_info.extend_from_slice(&int_idx.to_be_bytes());
+        bad_cp_info.extend_from_slice(&1u16.to_be_bytes());
+        bad_cp_info.push(0xAA);
+        assert!(matches!(
+            parse_module_hashes(&cp, &bad_cp_info),
+            Err(Error::InvalidModuleInfo(_))
+        ));
+
+        // encode_module_hashes rejects > u16::MAX entries
+        let mut too_many = BTreeMap::new();
+        for i in 0..=usize::from(u16::MAX) {
+            too_many.insert(format!("m{i}"), vec![0]);
+        }
+        let mut cp_enc = ConstantPool::default();
+        assert!(matches!(
+            encode_module_hashes(&mut cp_enc, &ModuleHashes::new("SHA-256", too_many)),
+            Err(Error::InvalidModuleInfo(_))
+        ));
+
+        // encode_module_hashes rejects digest > u16::MAX bytes
+        let mut huge_digest = BTreeMap::new();
+        huge_digest.insert("big.mod".to_string(), vec![0u8; usize::from(u16::MAX) + 1]);
+        let mut cp_enc2 = ConstantPool::default();
+        assert!(matches!(
+            encode_module_hashes(&mut cp_enc2, &ModuleHashes::new("SHA-256", huge_digest)),
+            Err(Error::InvalidModuleInfo(_))
+        ));
+    }
+}

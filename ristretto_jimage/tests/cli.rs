@@ -50,6 +50,173 @@ impl Write for FailingWriter {
     }
 }
 
+struct FailAfterNLines {
+    lines_left: usize,
+}
+
+impl Write for FailAfterNLines {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.lines_left == 0 {
+            return Err(std::io::Error::other("simulated delayed write failure"));
+        }
+        for &b in buf {
+            if b == b'\n' {
+                self.lines_left = self.lines_left.saturating_sub(1);
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn build_corrupt_attr_jimage() -> Vec<u8> {
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&[0xDA, 0xDA, 0xFE, 0xCA]); // LE magic
+    raw.extend_from_slice(&0x0001_0000u32.to_le_bytes()); // version 1.0
+    raw.extend_from_slice(&0u32.to_le_bytes()); // flags
+    raw.extend_from_slice(&1u32.to_le_bytes()); // resource_count
+    raw.extend_from_slice(&1u32.to_le_bytes()); // table_length
+    raw.extend_from_slice(&4u32.to_le_bytes()); // locations_size
+    raw.extend_from_slice(&4u32.to_le_bytes()); // strings_size
+    raw.extend_from_slice(&(-1i32).to_le_bytes()); // redirect[0]
+    raw.extend_from_slice(&1u32.to_le_bytes()); // offsets[0] = 1
+    raw.extend_from_slice(&[0, 9 << 3, 0, 0]); // invalid attribute type 9 at offset 1
+    raw.extend_from_slice(&[0, 0, 0, 0]); // strings
+    raw
+}
+
+fn build_traversal_jimage() -> Vec<u8> {
+    let strings = b"\0evil\0../escape\0pwn\0txt\0".to_vec();
+    let payload = b"escaped".to_vec();
+    let mut attr_data = vec![0u8];
+    for (kind, val) in [(1u8, 1u8), (2, 6), (3, 16), (4, 20), (7, 7)] {
+        attr_data.push(kind << 3);
+        attr_data.push(val);
+    }
+    attr_data.push(0);
+
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&[0xDA, 0xDA, 0xFE, 0xCA]);
+    raw.extend_from_slice(&0x0001_0000u32.to_le_bytes());
+    raw.extend_from_slice(&0u32.to_le_bytes());
+    raw.extend_from_slice(&1u32.to_le_bytes());
+    raw.extend_from_slice(&1u32.to_le_bytes());
+    let attr_len = u32::try_from(attr_data.len()).unwrap_or(0);
+    let strings_len = u32::try_from(strings.len()).unwrap_or(0);
+    raw.extend_from_slice(&attr_len.to_le_bytes());
+    raw.extend_from_slice(&strings_len.to_le_bytes());
+    raw.extend_from_slice(&(-1i32).to_le_bytes());
+    raw.extend_from_slice(&1u32.to_le_bytes());
+    raw.extend_from_slice(&attr_data);
+    raw.extend_from_slice(&strings);
+    raw.extend_from_slice(&payload);
+    raw
+}
+
+#[test]
+fn cli_write_failures_and_corrupt_image_error_paths() {
+    let dir = create_tempdir().unwrap();
+
+    // Valid image with a corrupt .class entry
+    let valid_path = dir.path().join("valid.modules");
+    let mut writer = ImageWriter::new();
+    writer
+        .add_resource("/demo.app/Bad.class", b"not bytecode".to_vec())
+        .unwrap();
+    writer.write_to_file(&valid_path).unwrap();
+    let valid_str = valid_path.to_str().unwrap();
+
+    // Unsupported version image (valid magic, non-InvalidMagicBytes error)
+    let bad_ver_path = dir.path().join("bad_ver.modules");
+    let mut bad_ver = vec![0xDA, 0xDA, 0xFE, 0xCA];
+    bad_ver.extend_from_slice(&0x0002_0000u32.to_le_bytes());
+    bad_ver.extend_from_slice(&[0u8; 20]);
+    fs::write(&bad_ver_path, &bad_ver).unwrap();
+    let (code, out, _) = run_cli(&["info", bad_ver_path.to_str().unwrap()]);
+    assert_eq!(EXIT_CMDERR, code);
+    assert!(out.contains("Unable to open"));
+    assert!(out.contains("Version not supported"));
+
+    // Corrupt attribute image triggers error arms in list, extract, verify
+    let corrupt_attr_path = dir.path().join("corrupt_attr.modules");
+    fs::write(&corrupt_attr_path, build_corrupt_attr_jimage()).unwrap();
+    let corrupt_str = corrupt_attr_path.to_str().unwrap();
+    let extract_dir = dir.path().join("out");
+    for args in [
+        &["list", corrupt_str][..],
+        &["verify", corrupt_str][..],
+        &[
+            "extract",
+            &format!("--dir={}", extract_dir.display()),
+            corrupt_str,
+        ][..],
+    ] {
+        let (code, out, _) = run_cli(args);
+        assert_eq!(EXIT_CMDERR, code, "args={args:?}");
+        assert!(out.contains("Unable to open"), "out={out}");
+    }
+
+    // Path traversal error path in CLI extract
+    let traversal_path = dir.path().join("traversal.modules");
+    fs::write(&traversal_path, build_traversal_jimage()).unwrap();
+    let (code, out, _) = run_cli(&[
+        "extract",
+        &format!("--dir={}", extract_dir.display()),
+        traversal_path.to_str().unwrap(),
+    ]);
+    assert_eq!(EXIT_CMDERR, code);
+    assert!(out.contains("Path traversal detected"));
+
+    // `--full-version --version` keeps full version, and `info --version <file>` runs both
+    let (code, out, _) = run_cli(&["--full-version", "--version"]);
+    assert_eq!(EXIT_OK, code);
+    assert!(out.contains("ristretto"));
+
+    let (code, out, _) = run_cli(&["info", "--version", valid_str]);
+    assert_eq!(EXIT_OK, code);
+    assert!(out.contains("25."));
+    assert!(out.contains("Major Version:"));
+
+    // FailingWriter across empty args, --help, info, list, verify, and report_bad_args
+    for args in [
+        &[][..],
+        &["--help"][..],
+        &["info", valid_str][..],
+        &["list", valid_str][..],
+        &["verify", valid_str][..],
+        &["bogus"][..],
+    ] {
+        let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        let mut stderr = Vec::new();
+        let code = run(&owned, &mut FailingWriter, &mut stderr);
+        assert_eq!(EXIT_ABNORMAL, code, "args={args:?}");
+        assert!(String::from_utf8_lossy(&stderr).contains("simulated write failure"));
+    }
+
+    // Delayed write failure: verify header succeeds, failure line fails
+    let mut stderr = Vec::new();
+    let code = run(
+        &["verify".to_string(), valid_str.to_string()],
+        &mut FailAfterNLines { lines_left: 1 },
+        &mut stderr,
+    );
+    assert_eq!(EXIT_ABNORMAL, code);
+    assert!(String::from_utf8_lossy(&stderr).contains("simulated delayed write failure"));
+
+    // Delayed write failure: report_bad_args message succeeds, SHORT_USAGE write fails
+    let mut stderr = Vec::new();
+    let code = run(
+        &["list".to_string(), "--bogus".to_string()],
+        &mut FailAfterNLines { lines_left: 1 },
+        &mut stderr,
+    );
+    assert_eq!(EXIT_ABNORMAL, code);
+    assert!(String::from_utf8_lossy(&stderr).contains("simulated delayed write failure"));
+}
+
 #[test]
 fn cli_help_and_version() {
     // No arguments -> short usage on stdout, exit 4
@@ -371,8 +538,10 @@ fn extract_rejects_path_traversal_in_crafted_jimage() {
     raw.extend_from_slice(&0u32.to_le_bytes()); // flags
     raw.extend_from_slice(&1u32.to_le_bytes()); // resource_count
     raw.extend_from_slice(&1u32.to_le_bytes()); // table_length
-    raw.extend_from_slice(&u32::try_from(attr_data.len()).unwrap().to_le_bytes());
-    raw.extend_from_slice(&u32::try_from(strings.len()).unwrap().to_le_bytes());
+    let attr_len = u32::try_from(attr_data.len()).unwrap_or(0);
+    let strings_len = u32::try_from(strings.len()).unwrap_or(0);
+    raw.extend_from_slice(&attr_len.to_le_bytes());
+    raw.extend_from_slice(&strings_len.to_le_bytes());
     raw.extend_from_slice(&(-1i32).to_le_bytes()); // redirect[0] = -1 -> slot 0
     raw.extend_from_slice(&1u32.to_le_bytes()); // offsets[0] = 1
     raw.extend_from_slice(&attr_data);

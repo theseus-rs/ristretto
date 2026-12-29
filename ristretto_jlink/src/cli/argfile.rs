@@ -126,3 +126,60 @@ fn tokenize_argfile(content: &str) -> Vec<String> {
 
     tokens
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_expand_args_literal_separator_bare_at_and_depth_limit() -> Result<()> {
+        let args = vec![
+            "@".to_string(),
+            "--".to_string(),
+            "@not_expanded".to_string(),
+        ];
+        assert_eq!(expand_args(&args)?, args);
+
+        #[cfg(target_family = "wasm")]
+        let dir = tempfile::tempdir_in("/tmp")?;
+        #[cfg(not(target_family = "wasm"))]
+        let dir = tempfile::tempdir()?;
+
+        let loop_file = dir.path().join("loop.args");
+        let self_ref = format!("@{}", loop_file.display());
+        fs::write(
+            &loop_file,
+            format!("\"{}\"\n", self_ref.replace('\\', "\\\\")),
+        )?;
+
+        let err = expand_args(&[self_ref]).expect_err("recursive argfile should fail");
+        assert!(matches!(err, Error::InvalidOption(msg) if msg.contains("nesting too deep")));
+        Ok(())
+    }
+
+    #[test]
+    fn test_tokenize_argfile_escapes_continuations_and_eof() {
+        let content = concat!(
+            "# comment line\n",
+            "\"a\\nb\\rc\\td\\f\\\"\\\\x\" ",
+            "\"lf\\\n  \tcont\" ",
+            "\"cr\\\r \tcont\" ",
+            "'single' ",
+            "--no-newline",
+        );
+        let tokens = tokenize_argfile(content);
+        assert_eq!(
+            tokens,
+            vec![
+                "a\nb\rc\td\u{000C}\"\\x",
+                "lfcont",
+                "crcont",
+                "single",
+                "--no-newline",
+            ]
+        );
+
+        // Trailing backslash at EOF inside an unclosed quote.
+        assert_eq!(tokenize_argfile("\"abc\\"), vec!["abc"]);
+    }
+}

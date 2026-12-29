@@ -493,4 +493,82 @@ mod tests {
 
         assert!(matches!(error, Error::Compression(_)));
     }
+
+    #[test]
+    fn test_matches_full_name_and_index_error_paths() -> Result<()> {
+        assert!(!matches_full_name(
+            "java.base/p/B.class",
+            "java.base",
+            "p",
+            "B",
+            "class"
+        ));
+        assert!(!matches_full_name(
+            "/java.base/pX/B.class",
+            "java.base",
+            "p",
+            "B",
+            "class"
+        ));
+        assert!(!matches_full_name(
+            "/java.base/p/Bclass",
+            "java.base",
+            "p",
+            "B",
+            "class"
+        ));
+        assert!(!matches_full_name(
+            "/java.base/p/B.txt",
+            "java.base",
+            "p",
+            "B",
+            "class"
+        ));
+
+        let temp_file = write_standard_big_endian_image()?;
+        let image = Image::from_file(temp_file.path())?;
+
+        // Out-of-bounds redirect index and checked_add overflows in get_attributes/get_string/get_data
+        assert!(matches!(
+            Index::get_redirect_offset::<BigEndian>(&image, 1_000),
+            Err(InvalidIndex(1_000))
+        ));
+        assert!(matches!(
+            Index::get_attributes(&image, usize::MAX),
+            Err(InvalidIndex(usize::MAX))
+        ));
+        assert!(matches!(
+            Index::get_string(&image, usize::MAX),
+            Err(InvalidIndex(usize::MAX))
+        ));
+        assert!(matches!(
+            Index::get_data(&image, &Attributes::new(0, 0, 0, 0, usize::MAX, 0, 1)),
+            Err(InvalidIndex(_))
+        ));
+        assert!(matches!(
+            Index::get_data(&image, &Attributes::new(0, 0, 0, 0, 0, 0, usize::MAX)),
+            Err(InvalidIndex(_))
+        ));
+        assert!(matches!(
+            Index::get_data(&image, &Attributes::new(0, 0, 0, 0, 0, usize::MAX, 10)),
+            Err(InvalidIndex(_))
+        ));
+
+        // ResourceLookup Debug formatting
+        let (_, lookup) = Index::lookup_resource::<BigEndian>(&image, STRING_NAME)?;
+        assert_ne!(format!("{lookup:?}"), "");
+
+        // Lookup hitting an empty hash slot (attribute_offset=0 pointing to 0x00 sentinel)
+        let header = crate::header::Header::new(0, 1, 1, 1);
+        let mut empty_slot_img = header.to_bytes::<BigEndian>()?.to_vec();
+        empty_slot_img.extend_from_slice(&0i32.to_be_bytes()); // redirect[0] = 0
+        empty_slot_img.extend_from_slice(&0u32.to_be_bytes()); // offsets[0] = 0
+        empty_slot_img.push(0); // attribute_data[0] = 0x00 sentinel
+        empty_slot_img.push(0); // strings[0] = ""
+        let empty_img = Image::from_bytes(empty_slot_img)?;
+        let (slot, found) = Index::lookup_resource::<BigEndian>(&empty_img, "/m/a")?;
+        assert_eq!(slot, 0);
+        assert!(found.is_none());
+        Ok(())
+    }
 }

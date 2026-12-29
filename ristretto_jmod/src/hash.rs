@@ -509,3 +509,52 @@ fn replace_file(temp: &Path, target: &Path) -> Result<()> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reachable_nodes_handles_duplicate_stack_entries() {
+        // Triangle graph: a -> b, a -> c, b -> c.
+        // Popping 'a' pushes 'b' and 'c' (BTreeSet order: b, then c; wait: stack pops last pushed).
+        // Make 'a' point to 'c' and 'b', and 'c' point to 'b' so 'b' is already on the stack when 'c' pushes 'b' again.
+        let mut graph: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        graph.insert("a", BTreeSet::from(["b", "c"]));
+        graph.insert("c", BTreeSet::from(["b"]));
+        graph.insert("b", BTreeSet::new());
+
+        let reached = reachable_nodes("a", &graph);
+        assert_eq!(reached, BTreeSet::from(["a", "b", "c"]));
+    }
+
+    #[test]
+    fn sibling_temp_path_and_replace_file_error_paths() {
+        let bare = sibling_temp_path(Path::new("demo.jmod"));
+        assert!(bare.to_string_lossy().starts_with(".demo.jmod."));
+        assert!(bare.parent().is_some_and(|p| p.as_os_str().is_empty()));
+
+        #[cfg(target_family = "wasm")]
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        #[cfg(not(target_family = "wasm"))]
+        let dir = tempfile::tempdir().unwrap();
+        let missing_tmp = dir.path().join("does-not-exist.tmp");
+        let target = dir.path().join("target.jmod");
+        assert!(matches!(
+            replace_file(&missing_tmp, &target),
+            Err(Error::Io(_))
+        ));
+
+        // update_packaged_module_hashes cleans up temp file on rewrite error
+        let bad_jmod = dir.path().join("bad.jmod");
+        fs::write(&bad_jmod, b"NOT_A_JMOD").unwrap();
+        let hashes = ModuleHashes::new(HASH_ALGORITHM, BTreeMap::new());
+        assert!(update_packaged_module_hashes(&bad_jmod, PackagedKind::Jmod, &hashes).is_err());
+
+        let bad_jar = dir.path().join("bad.jar");
+        fs::write(&bad_jar, b"NOT_A_JAR").unwrap();
+        assert!(
+            update_packaged_module_hashes(&bad_jar, PackagedKind::ModularJar, &hashes).is_err()
+        );
+    }
+}

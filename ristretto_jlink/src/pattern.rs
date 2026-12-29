@@ -528,9 +528,33 @@ mod tests {
     #[test]
     fn test_invalid_patterns_rejected() {
         assert!(PatternList::parse("").is_err());
+        assert!(PatternMatcher::parse("").is_err());
         assert!(PatternMatcher::parse("glob:").is_err());
+        assert!(PatternMatcher::parse("regex:").is_err());
         assert!(PatternMatcher::parse("regex:[unclosed").is_err());
         assert!(PatternMatcher::parse("{unclosed").is_err());
         assert!(PatternMatcher::parse("[unclosed").is_err());
+        assert!(PatternMatcher::parse(r"trailing\").is_err());
+        assert!(PatternMatcher::parse("{a,{b,c}}").is_err());
+        assert!(PatternMatcher::parse("[z-a]").is_err());
+        assert!(PatternMatcher::parse("[a-/]").is_err());
+        assert!(PatternMatcher::parse("[a-").is_err());
+    }
+
+    #[test]
+    fn test_pattern_list_new_single_star_and_literal_comma() -> Result<()> {
+        let empty = PatternList::new();
+        assert!(empty.is_empty());
+        assert_eq!(empty.len(), 0);
+        assert!(!empty.matches("anything"));
+
+        let single_star = PatternMatcher::parse("glob:dir/*.class")?;
+        assert!(single_star.matches("dir/Foo.class"));
+        assert!(!single_star.matches("dir/sub/Foo.class"));
+
+        let comma_glob = PatternMatcher::parse("glob:a,b.txt")?;
+        assert!(comma_glob.matches("a,b.txt"));
+        assert!(!comma_glob.matches("a"));
+        Ok(())
     }
 }

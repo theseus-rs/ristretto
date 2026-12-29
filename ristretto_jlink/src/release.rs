@@ -170,6 +170,30 @@ mod tests {
             map_target_platform("windows-amd64"),
             ("Windows".to_string(), "amd64".to_string())
         );
+        assert_eq!(
+            map_target_platform("aix-ppc64"),
+            ("AIX".to_string(), "ppc64".to_string())
+        );
+        assert_eq!(
+            map_target_platform("freebsd-amd64"),
+            ("FreeBSD".to_string(), "x86_64".to_string())
+        );
+        assert_eq!(
+            map_target_platform("bsd-arm64"),
+            ("FreeBSD".to_string(), "aarch64".to_string())
+        );
+        assert_eq!(
+            map_target_platform("solaris-sparcv9"),
+            ("Solaris".to_string(), "sparcv9".to_string())
+        );
+        assert_eq!(
+            map_target_platform("customos"),
+            ("customos".to_string(), std::env::consts::ARCH.to_string())
+        );
+        assert_eq!(
+            map_target_platform("-riscv64"),
+            (String::new(), "riscv64".to_string())
+        );
     }
 
     #[test]
@@ -178,5 +202,33 @@ mod tests {
             escape_release_value(r#"foo "bar"\baz"#),
             r#"foo \"bar\"\\baz"#
         );
+        assert_eq!(escape_release_value("line1\nline2\r"), r"line1\nline2\r");
+    }
+
+    #[test]
+    fn test_capitalize_first_and_release_blank_vm_options() {
+        assert_eq!(capitalize_first(""), "");
+        assert_eq!(capitalize_first("solaris"), "Solaris");
+
+        let graph = ModuleGraph {
+            modules: vec!["demo.mod".to_string()],
+            sources: IndexMap::new(),
+            requires_edges: BTreeMap::new(),
+            service_bindings: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let mut plugin_props = IndexMap::new();
+        plugin_props.insert("PLUGIN_KEY".to_string(), "val".to_string());
+        let extra_props = IndexMap::new();
+        let release = generate_release_file(
+            &graph,
+            &plugin_props,
+            &extra_props,
+            &["   ".to_string(), "\t".to_string()],
+        );
+        assert!(!release.contains("JLINK_VM_OPTIONS"));
+        assert!(release.contains("PLUGIN_KEY=\"val\"\n"));
+        assert!(release.contains("JAVA_VERSION=\"25.0.0\"\n"));
+        assert_eq!(is_windows_target(&graph), cfg!(windows));
     }
 }

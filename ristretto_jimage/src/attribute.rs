@@ -406,4 +406,19 @@ mod tests {
         ));
         Ok(())
     }
+
+    #[test]
+    fn test_truncated_slice_and_oversized_read_value() {
+        // Module tag claiming 4-byte value, but only 1 byte follows
+        assert!(matches!(
+            Attributes::from_slice(&[(1 << 3) | 3, 0x01], 0),
+            Err(InvalidAttributeData)
+        ));
+        // read_value with length > 8 bytes
+        let byte_source = ByteSource::Bytes(vec![0u8; 10]);
+        assert!(matches!(
+            Attributes::read_value(&byte_source, 0, 9),
+            Err(InvalidAttributeData)
+        ));
+    }
 }

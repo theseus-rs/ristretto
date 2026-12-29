@@ -325,6 +325,15 @@ mod tests {
 
     #[test]
     fn test_custom_registry_and_annotation_extraction() {
+        use ristretto_classfile::attributes::Annotation;
+        use ristretto_classfile::{
+            ClassAccessFlags, ConstantPool, JAVA_25, Method, MethodAccessFlags,
+        };
+
+        let default_reg = RestrictedMethods::default();
+        assert_eq!(default_reg, RestrictedMethods::jdk25());
+        assert_eq!(default_reg.iter().count(), 14);
+
         let custom = RestrictedMethods::empty().with_method(MethodRef::new(
             "com.example.Native",
             "unsafeCall",
@@ -333,5 +342,44 @@ mod tests {
         assert_eq!(custom.len(), 1);
         assert!(custom.contains("com/example/Native", "unsafeCall", "()V"));
         assert!(!custom.contains("java/lang/System", "loadLibrary", "(Ljava/lang/String;)V"));
+
+        // Exercise RuntimeInvisibleAnnotations, non-restricted annotation, and duplicate insert
+        let mut cp = ConstantPool::default();
+        let this_cls = cp.add_class("com/example/Gate").unwrap();
+        let super_cls = cp.add_class("java/lang/Object").unwrap();
+        let ria_name = cp.add_utf8("RuntimeInvisibleAnnotations").unwrap();
+        let dep_desc = cp.add_utf8("Ljava/lang/Deprecated;").unwrap();
+        let res_desc = cp.add_utf8(RESTRICTED_ANNOTATION_DESCRIPTOR).unwrap();
+        let m_name = cp.add_utf8("call").unwrap();
+        let m_desc = cp.add_utf8("()V").unwrap();
+        let cf = ClassFile {
+            version: JAVA_25,
+            constant_pool: cp,
+            access_flags: ClassAccessFlags::PUBLIC,
+            this_class: this_cls,
+            super_class: super_cls,
+            methods: vec![Method {
+                access_flags: MethodAccessFlags::PUBLIC,
+                name_index: m_name,
+                descriptor_index: m_desc,
+                attributes: vec![Attribute::RuntimeInvisibleAnnotations {
+                    name_index: ria_name,
+                    annotations: vec![
+                        Annotation {
+                            type_index: dep_desc,
+                            elements: Vec::new(),
+                        },
+                        Annotation {
+                            type_index: res_desc,
+                            elements: Vec::new(),
+                        },
+                    ],
+                }],
+            }],
+            ..ClassFile::default()
+        };
+        let mut reg = RestrictedMethods::empty();
+        assert_eq!(reg.add_from_class_file(&cf).unwrap(), 1);
+        assert_eq!(reg.add_from_class_file(&cf).unwrap(), 0);
     }
 }

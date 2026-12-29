@@ -126,3 +126,54 @@ fn tokenize_argfile(content: &str) -> Vec<String> {
 
     tokens
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expand_args_literal_separator_and_bare_at() {
+        let input: Vec<String> = vec![
+            "list".to_string(),
+            "@".to_string(),
+            "--".to_string(),
+            "@not-a-file".to_string(),
+            "trailing".to_string(),
+        ];
+        let expanded = expand_args(&input).unwrap();
+        assert_eq!(expanded, input);
+    }
+
+    #[test]
+    fn tokenize_argfile_escapes_continuations_and_comments() {
+        // Test \n, \r, \t, \f, unknown escape (\x, \\), LF continuation, bare CR continuation,
+        // CRLF continuation, single quotes, comments, and trailing backslash before EOF.
+        let content = concat!(
+            "# leading comment\n",
+            "\"a\\nb\\rc\\td\\fe\\\\g\\xh\" ",
+            "'single\\nquoted' ",
+            "\"lf\\\n   \tcont\" ",
+            "\"cr\\\r   \tcont\" ",
+            "\"crlf\\\r\n  cont\" ",
+            "foo#notcomment ",
+            "\"unclosed-line\n",
+            "after ",
+            "\"trailing\\",
+        );
+        let tokens = tokenize_argfile(content);
+        assert_eq!(
+            tokens,
+            vec![
+                "a\nb\rc\td\u{000C}e\\gxh",
+                "single\nquoted",
+                "lfcont",
+                "crcont",
+                "crlfcont",
+                "foo#notcomment",
+                "unclosed-line",
+                "after",
+                "trailing",
+            ]
+        );
+    }
+}

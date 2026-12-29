@@ -1041,4 +1041,76 @@ mod tests {
         assert!(image_with_tree.get_resource("/packages").is_ok());
         Ok(())
     }
+
+    #[test]
+    fn test_resource_entry_and_writer_accessors_and_errors() {
+        let entry = ResourceEntry::new("/demo.mod/pkg/A.class", b"abc".to_vec())
+            .with_compression(Compression::ZIP_DEFAULT);
+        assert_eq!(entry.path(), "/demo.mod/pkg/A.class");
+        assert_eq!(entry.data(), b"abc");
+        assert_eq!(entry.compression(), Some(Compression::ZIP_DEFAULT));
+        assert_eq!(entry.clone(), entry);
+        assert_ne!(format!("{entry:?}"), "");
+
+        let mut writer = ImageWriter::default();
+        assert_eq!(writer.current_endian(), Endian::native());
+        assert_eq!(writer.current_compression(), Compression::None);
+        writer
+            .set_endian(Endian::Big)
+            .set_compression(Compression::ZIP_DEFAULT);
+        assert_eq!(writer.current_endian(), Endian::Big);
+        assert_eq!(writer.current_compression(), Compression::ZIP_DEFAULT);
+        let cloned = writer.clone();
+        assert_eq!(cloned.current_endian(), Endian::Big);
+        assert_ne!(format!("{cloned:?}"), "");
+
+        let bad_entry = ResourceEntry::new("/demo.mod/Bad.class", vec![1])
+            .with_compression(Compression::Zip(99));
+        assert!(matches!(
+            writer.add_entry(bad_entry),
+            Err(Error::InvalidCompressionLevel(99))
+        ));
+
+        let bad_writer = ImageWriter::new().compression(Compression::Zip(99));
+        assert!(matches!(
+            bad_writer.to_bytes(),
+            Err(Error::InvalidCompressionLevel(99))
+        ));
+    }
+
+    #[test]
+    fn test_perfect_hash_grows_table_on_parity_collision_and_tree_edge_cases() -> Result<()> {
+        // Two paths with identical byte-XOR parity always share the same hash mod 2 for every
+        // seed, forcing place_collided_bucket to hit PERFECT_HASH_RETRY_LIMIT and grow table_len
+        // from 2 to 3 (creating a sparse table with an empty hash slot).
+        for endian in [Endian::Little, Endian::Big] {
+            let mut writer = ImageWriter::new()
+                .endian(endian)
+                .include_tree_resources(false);
+            writer.add_resource("/a/b", b"one".to_vec())?;
+            writer.add_resource("/a/d", b"two".to_vec())?;
+            let bytes = writer.to_bytes()?;
+            let image = Image::from_bytes(bytes)?;
+            assert!(image.info().table_length() > image.info().resource_count());
+            assert_eq!(image.get_resource("/a/b")?.data(), b"one");
+            assert_eq!(image.get_resource("/a/d")?.data(), b"two");
+            assert!(!image.has_resource("/a/c"));
+            assert_eq!(image.iter().len(), 2);
+            assert_eq!(image.iter().count(), 2);
+        }
+
+        // ResourceTree::build ignores malformed paths gracefully
+        let tree = ResourceTree::build(&[
+            "no_leading_slash".to_string(),
+            "/single".to_string(),
+            "/mod.a/p/sub/A.class".to_string(),
+            "/mod.b/p/B.class".to_string(),
+        ]);
+        let mut offset = 0usize;
+        let mut strings = StringsWriter::new();
+        let mut locations = Vec::new();
+        tree.add_locations(&mut offset, &mut strings, &mut locations)?;
+        assert!(locations.iter().any(|l| l.full_name == "/packages/p"));
+        Ok(())
+    }
 }

@@ -270,4 +270,96 @@ mod tests {
         assert!(rebuilt.limit_modules().contains("java.base"));
         Ok(())
     }
+
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "unit test asserts optional configuration fields across snapshot round-trip"
+    )]
+    fn test_config_snapshot_optional_fields() -> Result<(), Error> {
+        let original = ConfigurationBuilder::new()
+            .main_class("com.example.Main")
+            .jar(PathBuf::from("app.jar"))
+            .java_home(PathBuf::from("/fake/jdk"))
+            .jdwp(JdwpOptions::default())
+            .main_module(MainModule::new("my.mod"))
+            .stdin(Arc::new(Mutex::new(std::io::Cursor::new(Vec::<u8>::new()))))
+            .stdout(Arc::new(Mutex::new(Vec::<u8>::new())))
+            .stderr(Arc::new(Mutex::new(Vec::<u8>::new())))
+            .build()?;
+
+        let mut snapshot = ConfigSnapshot::capture(&original);
+        let rebuilt = snapshot.rebuild()?;
+
+        assert_eq!(original.main_class(), rebuilt.main_class());
+        assert_eq!(original.jar(), rebuilt.jar());
+        assert_eq!(original.java_home(), rebuilt.java_home());
+        assert!(rebuilt.jdwp().is_some());
+        assert_eq!(original.main_module(), rebuilt.main_module());
+        assert!(rebuilt.is_stdin_redirected());
+        assert!(rebuilt.is_stdout_redirected());
+        assert!(rebuilt.is_stderr_redirected());
+
+        snapshot.java_home = None;
+        snapshot.java_version = None;
+        let rebuilt_default = snapshot.rebuild()?;
+        assert!(rebuilt_default.java_home().is_none());
+        assert!(rebuilt_default.java_version().is_some());
+        Ok(())
+    }
+
+    fn create_tempdir() -> std::io::Result<tempfile::TempDir> {
+        #[cfg(target_family = "wasm")]
+        {
+            tempfile::tempdir_in("/tmp")
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            tempfile::tempdir()
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "unit test asserts java8_tools_jar resolution with synthetic JDK homes"
+    )]
+    async fn test_java8_tools_jar_with_java_home() -> Result<(), Box<dyn std::error::Error>> {
+        // Non-Java 8 java_home returns Ok(None).
+        let jdk25_dir = create_tempdir()?;
+        std::fs::write(jdk25_dir.path().join("version.txt"), "25.0.5\n")?;
+        std::fs::create_dir_all(jdk25_dir.path().join("lib"))?;
+        std::fs::write(jdk25_dir.path().join("lib").join("modules"), b"")?;
+        let jdk25_cfg = ConfigurationBuilder::new()
+            .java_home(jdk25_dir.path().to_path_buf())
+            .build()?;
+        assert_eq!(None, java8_tools_jar(&jdk25_cfg).await?);
+
+        // Java 8 java_home without lib/tools.jar returns Err(InternalError).
+        let jdk8_dir = create_tempdir()?;
+        std::fs::write(jdk8_dir.path().join("version.txt"), "1.8.0_402\n")?;
+        let jdk8_cfg = ConfigurationBuilder::new()
+            .java_home(jdk8_dir.path().to_path_buf())
+            .build()?;
+        let missing_err = java8_tools_jar(&jdk8_cfg)
+            .await
+            .expect_err("expected missing tools.jar error");
+        assert!(
+            missing_err
+                .to_string()
+                .contains("Java 8 jarsigner tools not found")
+        );
+
+        // Java 8 java_home with lib/tools.jar returns Ok(Some(tools_jar)).
+        let lib_dir = jdk8_dir.path().join("lib");
+        std::fs::create_dir_all(&lib_dir)?;
+        let tools_jar = lib_dir.join("tools.jar");
+        std::fs::write(&tools_jar, b"")?;
+        assert_eq!(Some(tools_jar), java8_tools_jar(&jdk8_cfg).await?);
+
+        // Non-Java 8 java_version returns Ok(None) without loading a runtime.
+        let version25_cfg = ConfigurationBuilder::new().java_version("25").build()?;
+        assert_eq!(None, java8_tools_jar(&version25_cfg).await?);
+        Ok(())
+    }
 }

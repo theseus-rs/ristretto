@@ -266,6 +266,12 @@ mod tests {
             "25+",
             "25-",
             "25-ea+-LTS",
+            "25-ea-",
+            "25+-",
+            "25+1-",
+            "25+1-bad$opt",
+            "25-ea!",
+            "25+abc",
         ] {
             let err = ReleaseVersion::parse(bad).unwrap_err();
             assert!(

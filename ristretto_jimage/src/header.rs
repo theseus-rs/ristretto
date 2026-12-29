@@ -328,4 +328,13 @@ mod tests {
         let result = Header::from_bytes::<BigEndian>(&bytes);
         assert!(matches!(result, Err(Error::VersionNotSupported(1, 1))));
     }
+
+    #[test]
+    fn test_read_u32_out_of_bounds_and_header_helpers() {
+        assert!(read_u32::<BigEndian>(&[0u8; 2], 0..4).is_err());
+        let header = Header::new(1, 2, 3, 4);
+        assert_eq!(header.clone(), header);
+        assert_ne!(format!("{header:?}"), "");
+        assert_eq!(Header::new(0, usize::MAX, 0, 0).checked_data_offset(), None);
+    }
 }

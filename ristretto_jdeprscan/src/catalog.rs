@@ -600,4 +600,300 @@ mod tests {
         assert_eq!(sm.since, "17");
         assert!(sm.for_removal);
     }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests catalog merge, visibility filtering, malformed annotations, and line parsing"
+    )]
+    fn test_catalog_merge_filtered_annotations_and_line_parsing() {
+        use ristretto_classfile::attributes::AnnotationValuePair;
+        use ristretto_classfile::{BaseType, Field, FieldType, JAVA_21, Method};
+
+        // Merge + Clone + Debug + find_type for_removal filter returning None
+        let mut c1 = DeprecatedCatalog::empty();
+        c1.add_entry(DeprecatedEntry::new_type(
+            DeprecatedKind::Class,
+            "p/OldClass",
+            "11",
+            false,
+        ));
+        let mut c2 = DeprecatedCatalog::empty();
+        c2.add_entry(DeprecatedEntry::new_field(
+            "p/OldClass",
+            "OLD_F",
+            "I",
+            "11",
+            false,
+        ));
+        c1.merge(&c2);
+        let cloned = c1.clone();
+        assert_eq!(cloned.len(), 2);
+        assert_ne!(format!("{cloned:?}"), "");
+        assert!(cloned.find_type("p/OldClass", true).is_none());
+        assert!(cloned.find_field("p/OldClass", "OLD_F", true).is_none());
+
+        // MODULE class is ignored by add_class_file_filtered
+        let mut module_pool = ConstantPool::default();
+        let mod_cls = module_pool.add_class("module-info").unwrap();
+        let module_file = ClassFile {
+            version: JAVA_21,
+            constant_pool: module_pool,
+            access_flags: ClassAccessFlags::MODULE,
+            this_class: mod_cls,
+            super_class: 0,
+            interfaces: Vec::new(),
+            fields: Vec::new(),
+            methods: Vec::new(),
+            attributes: Vec::new(),
+            code_source_url: None,
+        };
+        let mut filtered = DeprecatedCatalog::empty();
+        filtered
+            .add_class_file_filtered(&module_file, true)
+            .unwrap();
+        assert!(filtered.is_empty());
+
+        // Public deprecated @interface with protected/private/constructor members and malformed annotation elements
+        let mut cp = ConstantPool::default();
+        let this_cls = cp.add_class("p/OldAnno").unwrap();
+        let rva_name = cp.add_utf8("RuntimeVisibleAnnotations").unwrap();
+        let dep_desc = cp.add_utf8("Ljava/lang/Deprecated;").unwrap();
+        let since_name = cp.add_utf8("since").unwrap();
+        let rem_name = cp.add_utf8("forRemoval").unwrap();
+        let other_name = cp.add_utf8("extra").unwrap();
+        let extra_val = cp.add_utf8("ignored").unwrap();
+        let bad_int_idx = cp.add_utf8("not_an_int").unwrap();
+        let bad_str_idx = cp.add_integer(7).unwrap();
+
+        let priv_f = cp.add_utf8("privF").unwrap();
+        let prot_f = cp.add_utf8("protF").unwrap();
+        let int_desc = cp.add_utf8("I").unwrap();
+        let init_name = cp.add_utf8("<init>").unwrap();
+        let void_desc = cp.add_utf8("()V").unwrap();
+        let priv_m = cp.add_utf8("privM").unwrap();
+
+        let dep_anno = Annotation {
+            type_index: dep_desc,
+            elements: vec![
+                AnnotationValuePair {
+                    name_index: 999, // invalid elem name_index
+                    value: AnnotationElement::String {
+                        const_value_index: extra_val,
+                    },
+                },
+                AnnotationValuePair {
+                    name_index: since_name,
+                    value: AnnotationElement::String {
+                        const_value_index: bad_str_idx, // not utf8
+                    },
+                },
+                AnnotationValuePair {
+                    name_index: rem_name,
+                    value: AnnotationElement::Boolean {
+                        const_value_index: bad_int_idx, // not integer
+                    },
+                },
+                AnnotationValuePair {
+                    name_index: other_name,
+                    value: AnnotationElement::String {
+                        const_value_index: extra_val,
+                    },
+                },
+            ],
+        };
+
+        let anno_cf = ClassFile {
+            version: JAVA_21,
+            constant_pool: cp,
+            access_flags: ClassAccessFlags::PUBLIC
+                | ClassAccessFlags::INTERFACE
+                | ClassAccessFlags::ANNOTATION,
+            this_class: this_cls,
+            super_class: 0,
+            interfaces: Vec::new(),
+            fields: vec![
+                Field {
+                    access_flags: FieldAccessFlags::PRIVATE,
+                    name_index: priv_f,
+                    descriptor_index: int_desc,
+                    field_type: FieldType::Base(BaseType::Int),
+                    attributes: vec![Attribute::RuntimeVisibleAnnotations {
+                        name_index: rva_name,
+                        annotations: vec![dep_anno.clone()],
+                    }],
+                },
+                Field {
+                    access_flags: FieldAccessFlags::PROTECTED,
+                    name_index: prot_f,
+                    descriptor_index: int_desc,
+                    field_type: FieldType::Base(BaseType::Int),
+                    attributes: vec![Attribute::RuntimeVisibleAnnotations {
+                        name_index: rva_name,
+                        annotations: vec![dep_anno.clone()],
+                    }],
+                },
+            ],
+            methods: vec![
+                Method {
+                    access_flags: MethodAccessFlags::PRIVATE,
+                    name_index: priv_m,
+                    descriptor_index: void_desc,
+                    attributes: vec![Attribute::RuntimeVisibleAnnotations {
+                        name_index: rva_name,
+                        annotations: vec![dep_anno.clone()],
+                    }],
+                },
+                Method {
+                    access_flags: MethodAccessFlags::PROTECTED,
+                    name_index: init_name,
+                    descriptor_index: void_desc,
+                    attributes: vec![Attribute::RuntimeVisibleAnnotations {
+                        name_index: rva_name,
+                        annotations: vec![dep_anno.clone()],
+                    }],
+                },
+            ],
+            attributes: vec![Attribute::RuntimeVisibleAnnotations {
+                name_index: rva_name,
+                annotations: vec![dep_anno],
+            }],
+            code_source_url: None,
+        };
+        filtered.add_class_file_filtered(&anno_cf, true).unwrap();
+        let entry = filtered.find_type("p/OldAnno", false).unwrap();
+        assert_eq!(entry.kind, DeprecatedKind::Annotation);
+        assert!(filtered.find_field("p/OldAnno", "privF", false).is_none());
+        assert!(filtered.find_field("p/OldAnno", "protF", false).is_some());
+        assert!(
+            filtered
+                .find_method("p/OldAnno", "privM", "()V", false)
+                .is_none()
+        );
+        assert!(
+            filtered
+                .find_method("p/OldAnno", "<init>", "()V", false)
+                .is_some()
+        );
+
+        // parse_catalog_line enum ("E") and unknown tag ("Z")
+        let enum_entry = parse_catalog_line("E|p/OldEnum|9-25:9:0", 25).unwrap();
+        assert_eq!(enum_entry.kind, DeprecatedKind::Enum);
+        assert!(parse_catalog_line("Z|p/Unknown|9-25:9:0", 25).is_none());
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn test_catalog_from_jimage_jar_and_directory_edge_cases() {
+        use ristretto_classfile::JAVA_21;
+        use std::io::Write;
+        use zip::ZipWriter;
+        use zip::write::SimpleFileOptions;
+
+        #[cfg(target_family = "wasm")]
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        #[cfg(not(target_family = "wasm"))]
+        let dir = tempfile::tempdir().unwrap();
+
+        // Build a minimal deprecated public class
+        let dep_bytes = {
+            let mut cp = ConstantPool::default();
+            let this_cls = cp.add_class("p/DepPublic").unwrap();
+            let super_cls = cp.add_class("java/lang/Object").unwrap();
+            let rva = cp.add_utf8("RuntimeVisibleAnnotations").unwrap();
+            let dep = cp.add_utf8("Ljava/lang/Deprecated;").unwrap();
+            let cf = ClassFile {
+                version: JAVA_21,
+                constant_pool: cp,
+                access_flags: ClassAccessFlags::PUBLIC,
+                this_class: this_cls,
+                super_class: super_cls,
+                interfaces: Vec::new(),
+                fields: Vec::new(),
+                methods: Vec::new(),
+                attributes: vec![Attribute::RuntimeVisibleAnnotations {
+                    name_index: rva,
+                    annotations: vec![Annotation {
+                        type_index: dep,
+                        elements: Vec::new(),
+                    }],
+                }],
+                code_source_url: None,
+            };
+            let mut bytes = Vec::new();
+            cf.to_bytes(&mut bytes).unwrap();
+            bytes
+        };
+
+        // 1. from_jimage: nonexistent file -> Error::Archive
+        assert!(DeprecatedCatalog::from_jimage(&dir.path().join("missing.modules")).is_err());
+
+        // 2. from_jimage: synthetic JImage with valid class, corrupt class, module-info, txt
+        let jimage_path = dir.path().join("synthetic.modules");
+        let mut writer = ristretto_jimage::ImageWriter::new();
+        writer
+            .add_resource("/demo.mod/p/DepPublic.class", dep_bytes.clone())
+            .unwrap();
+        writer
+            .add_resource("/demo.mod/p/Corrupt.class", b"not bytecode".to_vec())
+            .unwrap();
+        writer
+            .add_resource("/demo.mod/module-info.class", b"ignored".to_vec())
+            .unwrap();
+        writer
+            .add_resource("/demo.mod/readme.txt", b"hello".to_vec())
+            .unwrap();
+        writer.write_to_file(&jimage_path).unwrap();
+
+        let jimg_cat = DeprecatedCatalog::from_jimage(&jimage_path).unwrap();
+        assert!(jimg_cat.find_type("p/DepPublic", false).is_some());
+
+        // Truncate payload so image.iter() yields Err on a resource (exercises Err continue)
+        let trunc_path = dir.path().join("truncated.modules");
+        let mut raw = fs::read(&jimage_path).unwrap();
+        raw.truncate(raw.len().saturating_sub(20));
+        fs::write(&trunc_path, &raw).unwrap();
+        let _ = DeprecatedCatalog::from_jimage(&trunc_path).unwrap();
+
+        // 3. from_jar: corrupt JAR -> Err(Archive)
+        let bad_jar = dir.path().join("bad.jar");
+        fs::write(&bad_jar, b"not a zip").unwrap();
+        assert!(DeprecatedCatalog::from_jar(&bad_jar).is_err());
+
+        // 4. from_jar: directory entry, readme, module-info, valid class
+        let good_jar = dir.path().join("good.jar");
+        {
+            let file = File::create(&good_jar).unwrap();
+            let mut zip = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default();
+            zip.add_directory("p/", opts).unwrap();
+            zip.start_file("README.txt", opts).unwrap();
+            zip.write_all(b"hi").unwrap();
+            zip.start_file("module-info.class", opts).unwrap();
+            zip.write_all(b"skip").unwrap();
+            zip.start_file("p/DepPublic.class", opts).unwrap();
+            zip.write_all(&dep_bytes).unwrap();
+            zip.finish().unwrap();
+        }
+        let jar_cat = DeprecatedCatalog::from_jar(&good_jar).unwrap();
+        assert!(jar_cat.find_type("p/DepPublic", false).is_some());
+
+        // 5. from_jar: corrupted local file header with intact central directory -> by_index Err
+        let corrupt_entry_jar = dir.path().join("corrupt_entry.jar");
+        let mut jar_bytes = fs::read(&good_jar).unwrap();
+        if let Some(first_four) = jar_bytes.get_mut(0..4) {
+            first_four.copy_from_slice(b"XXXX");
+        }
+        fs::write(&corrupt_entry_jar, &jar_bytes).unwrap();
+        assert!(DeprecatedCatalog::from_jar(&corrupt_entry_jar).is_err());
+
+        // 6. from_directory: nested subdir + module-info.class + non-class file
+        let nested_dir = dir.path().join("scan_dir");
+        fs::create_dir_all(nested_dir.join("sub")).unwrap();
+        fs::write(nested_dir.join("sub/DepPublic.class"), &dep_bytes).unwrap();
+        fs::write(nested_dir.join("module-info.class"), b"skip").unwrap();
+        fs::write(nested_dir.join("notes.txt"), b"skip").unwrap();
+        let dir_cat = DeprecatedCatalog::from_directory(&nested_dir).unwrap();
+        assert!(dir_cat.find_type("p/DepPublic", false).is_some());
+    }
 }

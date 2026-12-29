@@ -278,10 +278,72 @@ mod tests {
     async fn test_shutdown_releases_vm() -> Result<(), KeyToolError> {
         let configuration = ConfigurationBuilder::new().interpreted(true).build()?;
         let keytool = KeyTool::new(configuration).await?;
+        assert!(format!("{keytool:?}").contains("KeyTool"));
         keytool.execute(&["-version"]).await?;
         let vm = Arc::downgrade(&keytool.vm);
         keytool.shutdown().await?;
         assert!(vm.upgrade().is_none(), "keytool VM survived shutdown");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "test asserts KeyTool::default, debug, error handling, and stream flushing"
+    )]
+    async fn test_default_and_invocation_error_handling() -> Result<(), KeyToolError> {
+        let keytool = KeyTool::default().await?;
+        assert!(format!("{keytool:?}").contains("KeyTool"));
+        assert_ne!(keytool.java_version(), "");
+        assert!(keytool.java_major_version() >= 8);
+
+        assert!(
+            keytool
+                .handle_invocation_error(VmError::Exit(0))
+                .await
+                .is_ok()
+        );
+        assert!(matches!(
+            keytool.handle_invocation_error(VmError::Exit(2)).await,
+            Err(KeyToolError::UnknownExitCode(2))
+        ));
+        assert!(matches!(
+            keytool
+                .handle_invocation_error(VmError::InternalError("boom".to_string()))
+                .await,
+            Err(KeyToolError::Vm(VmError::InternalError(_)))
+        ));
+        // Dispatching a null Throwable triggers a NullPointerException inside Java, so
+        // dispatch_uncaught_exception returns false and the original Throwable error is preserved.
+        assert!(matches!(
+            keytool
+                .handle_invocation_error(VmError::Throwable(Value::Object(None)))
+                .await,
+            Err(KeyToolError::Vm(VmError::Throwable(_)))
+        ));
+
+        // Exercise the null-stream branch in flush_standard_streams and restore System.err.
+        let system_class = keytool.vm.class("java.lang.System").await?;
+        let original_err = system_class.static_value("err").map_err(VmError::from)?;
+        let _ = keytool
+            .vm
+            .invoke(
+                "java.lang.System",
+                "setErr(Ljava/io/PrintStream;)V",
+                &[Value::Object(None)],
+            )
+            .await?;
+        keytool.flush_standard_streams().await;
+        let _ = keytool
+            .vm
+            .invoke(
+                "java.lang.System",
+                "setErr(Ljava/io/PrintStream;)V",
+                &[original_err],
+            )
+            .await?;
+
+        keytool.shutdown().await?;
         Ok(())
     }
 }

@@ -199,4 +199,73 @@ mod tests {
             "Error(s) while processing classes:\n  Error while processing method: Demo::bad()void: System class can not be found: java.lang.ScopedValue\n"
         );
     }
+
+    #[test]
+    fn test_duplicate_diagnostics_and_write_error_propagation() {
+        struct FailAfter {
+            remaining: usize,
+        }
+        impl Write for FailAfter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if self.remaining == 0 {
+                    return Err(io::Error::other("write failed"));
+                }
+                self.remaining -= 1;
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dup_diag = ScanReport {
+            modules: Vec::new(),
+            diagnostics: vec![
+                ScanDiagnostic {
+                    method: MethodRef::new("Demo", "bad", "()V"),
+                    message: "dup error".to_string(),
+                },
+                ScanDiagnostic {
+                    method: MethodRef::new("Demo", "bad", "()V"),
+                    message: "dup error".to_string(),
+                },
+            ],
+        };
+        assert_eq!(
+            format_diagnostics(&dup_diag),
+            "Error(s) while processing classes:\n  Error while processing method: Demo::bad()void: dup error\n"
+        );
+
+        let report = ScanReport {
+            modules: vec![ModuleReport {
+                path: "/app/a.jar".to_string(),
+                module_name: ALL_UNNAMED.to_string(),
+                classes: vec![ClassReport {
+                    class_name: "Demo".to_string(),
+                    methods: vec![
+                        MethodReport {
+                            method: MethodRef::new("Demo", "run", "()V"),
+                            kind: NativeAccessKind::RestrictedMethodReferences(vec![
+                                MethodRef::new(
+                                    "java.lang.System",
+                                    "loadLibrary",
+                                    "(Ljava/lang/String;)V",
+                                ),
+                            ]),
+                        },
+                        MethodReport {
+                            method: MethodRef::new("Demo", "nativeOp", "(I)V"),
+                            kind: NativeAccessKind::NativeMethodDeclaration,
+                        },
+                    ],
+                }],
+            }],
+            diagnostics: Vec::new(),
+        };
+
+        for limit in 0..20 {
+            let mut w = FailAfter { remaining: limit };
+            let _ = write_report(&report, &mut w);
+        }
+    }
 }

@@ -175,6 +175,11 @@ mod tests {
     #[test]
     fn test_display_method_descriptor_malformed_passthrough() {
         assert_eq!(display_method_descriptor("invalid"), "invalid");
+        assert_eq!(
+            display_method_descriptor("(Ljava/lang/String;"),
+            "(Ljava/lang/String;"
+        );
+        assert_eq!(display_method_descriptor("(L;)V"), "(L;)V");
         assert_eq!(display_method_descriptor("(X)V"), "(X)V");
         assert_eq!(display_method_descriptor("()"), "()");
         assert_eq!(display_method_descriptor("([V)V"), "([V)V");

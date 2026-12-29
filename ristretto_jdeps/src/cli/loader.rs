@@ -882,3 +882,446 @@ fn find_ristretto_cached_jdk() -> Option<PathBuf> {
     candidates.sort();
     candidates.pop()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ristretto_classfile::attributes::{
+        Attribute, Exports, ExportsFlags, ModuleAccessFlags, ModuleAttribute, Requires,
+        RequiresFlags,
+    };
+    use ristretto_classfile::{ClassAccessFlags, ConstantPool, JAVA_25};
+    use std::io::Write;
+    use zip::ZipWriter;
+    use zip::write::SimpleFileOptions;
+
+    fn make_class_bytes(internal_name: &str) -> Vec<u8> {
+        let mut cp = ConstantPool::default();
+        let this_class = cp.add_class(internal_name).unwrap();
+        let super_class = cp.add_class("java/lang/Object").unwrap();
+        let cf = ClassFile {
+            version: JAVA_25,
+            constant_pool: cp,
+            access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+            this_class,
+            super_class,
+            ..ClassFile::default()
+        };
+        let mut bytes = Vec::new();
+        cf.to_bytes(&mut bytes).unwrap();
+        bytes
+    }
+
+    fn make_module_info_bytes(name: &str, qualified_export: Option<(&str, &str)>) -> Vec<u8> {
+        let mut cp = ConstantPool::default();
+        let this_class = cp.add_class("module-info").unwrap();
+        let mod_attr = cp.add_utf8("Module").unwrap();
+        let mod_name = cp.add_module(name).unwrap();
+        let req_base = cp.add_module("java.base").unwrap();
+        let exports = if let Some((pkg, target)) = qualified_export {
+            let pkg_idx = cp.add_package(pkg).unwrap();
+            let target_idx = cp.add_module(target).unwrap();
+            vec![Exports {
+                index: pkg_idx,
+                flags: ExportsFlags::empty(),
+                to_index: vec![target_idx],
+            }]
+        } else {
+            Vec::new()
+        };
+        let cf = ClassFile {
+            version: JAVA_25,
+            constant_pool: cp,
+            access_flags: ClassAccessFlags::MODULE,
+            this_class,
+            attributes: vec![Attribute::Module {
+                name_index: mod_attr,
+                module: Box::new(ModuleAttribute {
+                    module_name_index: mod_name,
+                    flags: ModuleAccessFlags::empty(),
+                    version_index: 0,
+                    requires: vec![Requires {
+                        index: req_base,
+                        flags: RequiresFlags::MANDATED,
+                        version_index: 0,
+                    }],
+                    exports,
+                    opens: Vec::new(),
+                    uses: Vec::new(),
+                    provides: Vec::new(),
+                }),
+            }],
+            ..ClassFile::default()
+        };
+        let mut bytes = Vec::new();
+        cf.to_bytes(&mut bytes).unwrap();
+        bytes
+    }
+
+    fn make_empty_module_info_bytes() -> Vec<u8> {
+        let mut cp = ConstantPool::default();
+        let this_class = cp.add_class("module-info").unwrap();
+        let cf = ClassFile {
+            version: JAVA_25,
+            constant_pool: cp,
+            access_flags: ClassAccessFlags::MODULE,
+            this_class,
+            ..ClassFile::default()
+        };
+        let mut bytes = Vec::new();
+        cf.to_bytes(&mut bytes).unwrap();
+        bytes
+    }
+
+    fn write_zip(path: &Path, entries: &[(&str, Option<&[u8]>)]) {
+        let file = File::create(path).unwrap();
+        let mut zip = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default();
+        for &(name, data) in entries {
+            if let Some(bytes) = data {
+                zip.start_file(name, opts).unwrap();
+                zip.write_all(bytes).unwrap();
+            } else {
+                zip.add_directory(name, opts).unwrap();
+            }
+        }
+        zip.finish().unwrap();
+    }
+
+    fn replace_bytes_all(buf: &mut [u8], needle: &[u8], replacement: &[u8]) {
+        let len = needle.len();
+        let mut i = 0;
+        while i + len <= buf.len() {
+            if buf.get(i..i + len) == Some(needle) {
+                if let Some(slot) = buf.get_mut(i..i + len) {
+                    slot.copy_from_slice(replacement);
+                }
+                i += len;
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn create_tempdir() -> std::io::Result<tempfile::TempDir> {
+        #[cfg(target_family = "wasm")]
+        {
+            tempfile::tempdir_in("/tmp")
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            tempfile::tempdir()
+        }
+    }
+
+    #[test]
+    fn test_system_modules_errors_and_none() {
+        let dir = create_tempdir().unwrap();
+
+        let cfg_none = LoaderConfig {
+            system: Some("none".to_string()),
+            ..LoaderConfig::default()
+        };
+        let env_none = load_environment(&cfg_none, &[]).unwrap();
+        assert_eq!(env_none.module_index.modules().count(), 0);
+
+        let cfg_bad_sys = LoaderConfig {
+            system: Some(dir.path().join("missing_jdk").display().to_string()),
+            ..LoaderConfig::default()
+        };
+        assert!(matches!(
+            load_environment(&cfg_bad_sys, &[]),
+            Err(Error::InvalidOption(_))
+        ));
+
+        let corrupt_jdk = dir.path().join("corrupt_jdk");
+        fs::create_dir_all(corrupt_jdk.join("lib")).unwrap();
+        fs::write(corrupt_jdk.join("lib/modules"), b"not-a-jimage").unwrap();
+        let cfg_corrupt = LoaderConfig {
+            system: Some(corrupt_jdk.display().to_string()),
+            ..LoaderConfig::default()
+        };
+        assert!(matches!(
+            load_environment(&cfg_corrupt, &[]),
+            Err(Error::Archive(_))
+        ));
+
+        let cfg_missing_mod = LoaderConfig {
+            system: Some("none".to_string()),
+            root_module: Some("no.such.mod".to_string()),
+            ..LoaderConfig::default()
+        };
+        assert!(matches!(
+            load_environment(&cfg_missing_mod, &[]),
+            Err(Error::ModuleNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn test_module_path_add_modules_and_check_without_jimage() {
+        let dir = create_tempdir().unwrap();
+        let fake_jdk = dir.path().join("fake_jdk");
+        fs::create_dir_all(&fake_jdk).unwrap();
+
+        let mp = dir.path().join("mp");
+        fs::create_dir_all(mp.join("not_a_mod")).unwrap();
+        fs::write(mp.join("notes.txt"), "ignore").unwrap();
+
+        write_zip(
+            &mp.join("mod_a.jar"),
+            &[
+                (
+                    "module-info.class",
+                    Some(&make_module_info_bytes(
+                        "demo.a",
+                        Some(("demo/a", "java.logging")),
+                    )),
+                ),
+                ("demo/a/A.class", Some(&make_class_bytes("demo/a/A"))),
+                ("RootA.class", Some(&make_class_bytes("RootA"))),
+            ],
+        );
+        write_zip(
+            &mp.join("mod_b.jmod"),
+            &[
+                (
+                    "classes/module-info.class",
+                    Some(&make_module_info_bytes(
+                        "demo.b",
+                        Some(("demo/b", "demo.missing")),
+                    )),
+                ),
+                (
+                    "classes/demo/b/B.class",
+                    Some(&make_class_bytes("demo/b/B")),
+                ),
+                ("lib/native.so", Some(b"bin")),
+            ],
+        );
+        write_zip(
+            &mp.join("auto-lib-1.0.jar"),
+            &[
+                ("p/One.class", Some(&make_class_bytes("p/One"))),
+                ("p/Two.class", Some(&make_class_bytes("p/Two"))),
+                ("Unnamed.class", Some(&make_class_bytes("Unnamed"))),
+            ],
+        );
+
+        let target_jar = dir.path().join("target_mod.jar");
+        write_zip(
+            &target_jar,
+            &[
+                (
+                    "module-info.class",
+                    Some(&make_module_info_bytes("demo.target", None)),
+                ),
+                ("TopLevel.class", Some(&make_class_bytes("TopLevel"))),
+            ],
+        );
+
+        // --check demo.a,demo.b without ALL-SYSTEM pulls qualified system target java.logging
+        let check_cfg = LoaderConfig {
+            system: Some(fake_jdk.display().to_string()),
+            module_path: vec![mp.clone()],
+            check_modules: vec!["demo.a".to_string(), "demo.b".to_string()],
+            ..LoaderConfig::default()
+        };
+        let checked = load_environment(&check_cfg, &[]).unwrap();
+        assert!(
+            checked
+                .archives
+                .iter()
+                .any(|a| a.name == "java.logging" && !a.is_root)
+        );
+
+        // ALL-MODULE-PATH + ALL-SYSTEM + ALL-DEFAULT + nonexistent mp/cp + modular target
+        let all_cfg = LoaderConfig {
+            system: Some(fake_jdk.display().to_string()),
+            module_path: vec![dir.path().join("nonexistent_mp"), mp],
+            class_path: vec![dir.path().join("nonexistent_cp")],
+            add_modules: vec![
+                "ALL-MODULE-PATH".to_string(),
+                "ALL-SYSTEM".to_string(),
+                "ALL-DEFAULT".to_string(),
+            ],
+            ..LoaderConfig::default()
+        };
+        let loaded = load_environment(&all_cfg, &[target_jar.display().to_string()]).unwrap();
+        assert!(loaded.archives.iter().any(|a| a.name == "demo.a"));
+        assert!(loaded.archives.iter().any(|a| a.name == "auto.lib"));
+        assert!(loaded.archives.iter().any(|a| a.name == "java.logging"));
+    }
+
+    #[test]
+    fn test_directory_class_jmod_and_jar_edge_cases() {
+        let dir = create_tempdir().unwrap();
+        let cls_bytes = make_class_bytes("pkg/Demo");
+        let empty_mi = make_empty_module_info_bytes();
+
+        // 1. Standalone module-info.class file as target
+        let mi_file = dir.path().join("module-info.class");
+        fs::write(&mi_file, make_module_info_bytes("demo.solo", None)).unwrap();
+        let mi_archive = load_class_file_archive(&mi_file, true).unwrap();
+        assert!(mi_archive.is_module);
+        assert_eq!(mi_archive.classes.len(), 0);
+
+        // 2. Non-modular directory with META-INF/services (valid, empty, subdir) & non-.class file
+        let plain_dir = dir.path().join("classes_dir");
+        fs::create_dir_all(plain_dir.join("pkg")).unwrap();
+        fs::create_dir_all(plain_dir.join("META-INF/services/nested_dir")).unwrap();
+        fs::write(plain_dir.join("pkg/Demo.class"), &cls_bytes).unwrap();
+        fs::write(plain_dir.join("README.txt"), "text").unwrap();
+        fs::write(
+            plain_dir.join("META-INF/services/com.example.Svc"),
+            "# comment\ncom.example.Impl\n",
+        )
+        .unwrap();
+        fs::write(
+            plain_dir.join("META-INF/services/com.example.Empty"),
+            "# only comment\n   \n",
+        )
+        .unwrap();
+        let dir_archive = load_directory_archive(&plain_dir, true).unwrap();
+        assert_eq!(dir_archive.name, "classes_dir");
+        assert_eq!(
+            dir_archive.service_providers.get("com.example.Svc"),
+            Some(&vec!["com.example.Impl".to_string()])
+        );
+        assert!(
+            !dir_archive
+                .service_providers
+                .contains_key("com.example.Empty")
+        );
+
+        // Directory with ACC_MODULE module-info.class lacking Module attribute
+        let empty_mi_dir = dir.path().join("empty_mi_dir");
+        fs::create_dir_all(&empty_mi_dir).unwrap();
+        fs::write(empty_mi_dir.join("module-info.class"), &empty_mi).unwrap();
+        let empty_mi_arch = load_directory_archive(&empty_mi_dir, true).unwrap();
+        assert!(empty_mi_arch.module_descriptor.is_none());
+
+        // 3. JMOD edge cases: empty module-info, corrupt file, corrupt local header, non-UTF-8 name
+        let jmod_ok = dir.path().join("ok.jmod");
+        write_zip(
+            &jmod_ok,
+            &[
+                ("classes/module-info.class", Some(&empty_mi)),
+                ("classes/pkg/Demo.class", Some(&cls_bytes)),
+                ("classes/info.txt", Some(b"hi")),
+                ("AAAA", Some(b"raw")),
+            ],
+        );
+        let mut jmod_utf8_bytes = fs::read(&jmod_ok).unwrap();
+        replace_bytes_all(&mut jmod_utf8_bytes, b"AAAA", &[0xFF, 0xFE, 0xFD, 0xFC]);
+        let jmod_non_utf8 = dir.path().join("non_utf8.jmod");
+        fs::write(&jmod_non_utf8, &jmod_utf8_bytes).unwrap();
+        let loaded_jmod = load_jmod_archive(&jmod_non_utf8, true).unwrap();
+        assert_eq!(loaded_jmod.classes.len(), 1);
+
+        let jmod_corrupt = dir.path().join("corrupt.jmod");
+        fs::write(&jmod_corrupt, b"not a zip").unwrap();
+        assert!(matches!(
+            load_jmod_archive(&jmod_corrupt, true),
+            Err(Error::Archive(_))
+        ));
+
+        let mut jmod_bad_hdr = fs::read(&jmod_ok).unwrap();
+        if let Some(magic) = jmod_bad_hdr.get_mut(..4) {
+            magic.copy_from_slice(b"XXXX");
+        }
+        let jmod_bad_entry = dir.path().join("bad_entry.jmod");
+        fs::write(&jmod_bad_entry, &jmod_bad_hdr).unwrap();
+        assert!(matches!(
+            load_jmod_archive(&jmod_bad_entry, true),
+            Err(Error::Archive(_))
+        ));
+    }
+
+    #[test]
+    fn test_jar_multi_release_services_and_uri_helpers() {
+        let dir = create_tempdir().unwrap();
+        let cls_bytes = make_class_bytes("pkg/Demo");
+        let empty_mi = make_empty_module_info_bytes();
+
+        // Corrupt JAR
+        let bad_jar = dir.path().join("bad.jar");
+        fs::write(&bad_jar, b"not a jar").unwrap();
+        assert!(matches!(
+            load_jar_archive(&bad_jar, MultiReleaseOption::Unset, true),
+            Err(Error::Archive(_))
+        ));
+
+        // Non-multi-release JAR with META-INF/versions entry, services edge cases, non-UTF-8 name
+        let non_mr = dir.path().join("non_mr.jar");
+        write_zip(
+            &non_mr,
+            &[
+                ("META-INF/services/", None),
+                ("META-INF/services/com.example.Empty", Some(b"# comment\n")),
+                ("META-INF/services/sub/nested", Some(b"Impl\n")),
+                ("META-INF/services/com.example.Bin", Some(&[0xFF, 0xFE])),
+                ("META-INF/versions/11/pkg/Demo.class", Some(&cls_bytes)),
+                ("META-INF/Other.class", Some(&cls_bytes)),
+                ("module-info.class", Some(&empty_mi)),
+                ("pkg/Demo.class", Some(&cls_bytes)),
+                ("BBBB", Some(b"raw")),
+            ],
+        );
+        let mut non_mr_bytes = fs::read(&non_mr).unwrap();
+        replace_bytes_all(&mut non_mr_bytes, b"BBBB", &[0xFF, 0xFE, 0xFD, 0xFC]);
+        let non_mr_utf8 = dir.path().join("non_mr_utf8.jar");
+        fs::write(&non_mr_utf8, &non_mr_bytes).unwrap();
+        let loaded_non_mr =
+            load_jar_archive(&non_mr_utf8, MultiReleaseOption::Unset, true).unwrap();
+        assert_eq!(loaded_non_mr.classes.len(), 1);
+        assert!(loaded_non_mr.service_providers.is_empty());
+
+        // Corrupted local file header in JAR
+        let mut bad_hdr = fs::read(&non_mr).unwrap();
+        if let Some(magic) = bad_hdr.get_mut(..4) {
+            magic.copy_from_slice(b"XXXX");
+        }
+        let jar_bad_entry = dir.path().join("bad_entry.jar");
+        fs::write(&jar_bad_entry, &bad_hdr).unwrap();
+        assert!(matches!(
+            load_jar_archive(&jar_bad_entry, MultiReleaseOption::Unset, true),
+            Err(Error::Archive(_))
+        ));
+
+        // Multi-release JAR with malformed/out-of-range version entries and reverse version order
+        let mr_edge = dir.path().join("mr_edge.jar");
+        write_zip(
+            &mr_edge,
+            &[
+                (
+                    "META-INF/MANIFEST.MF",
+                    Some(b"Manifest-Version: 1.0\nMulti-Release: true\n"),
+                ),
+                ("META-INF/versions/NoSlash.class", Some(&cls_bytes)),
+                ("META-INF/versions/notnum/pkg/Demo.class", Some(&cls_bytes)),
+                ("META-INF/versions/8/pkg/Demo.class", Some(&cls_bytes)),
+                ("META-INF/versions/25/pkg/Demo.class", Some(&cls_bytes)),
+                ("META-INF/versions/17/pkg/Demo.class", Some(&cls_bytes)),
+                ("META-INF/versions/11/pkg/Demo.class", Some(&cls_bytes)),
+                ("pkg/Demo.class", Some(&cls_bytes)),
+            ],
+        );
+        let loaded_mr = load_jar_archive(&mr_edge, MultiReleaseOption::Version(17), true).unwrap();
+        assert_eq!(loaded_mr.classes.len(), 1);
+
+        // path_to_file_uri fallback and is_jdk_home variants
+        assert_eq!(path_to_file_uri(Path::new(""), true), "file:///");
+        assert_eq!(path_to_file_uri(Path::new(""), false), "file:///");
+
+        let rt_jdk = dir.path().join("jdk8");
+        fs::create_dir_all(rt_jdk.join("jre/lib")).unwrap();
+        fs::write(rt_jdk.join("jre/lib/rt.jar"), b"").unwrap();
+        assert!(is_jdk_home(&rt_jdk));
+
+        let lib_rt_jdk = dir.path().join("jdk8_lib");
+        fs::create_dir_all(lib_rt_jdk.join("lib")).unwrap();
+        fs::write(lib_rt_jdk.join("lib/rt.jar"), b"").unwrap();
+        assert!(is_jdk_home(&lib_rt_jdk));
+        assert!(!is_jdk_home(dir.path()));
+    }
+}

@@ -280,4 +280,18 @@ mod tests {
         assert!(vm.upgrade().is_none(), "jarsigner VM survived shutdown");
         Ok(())
     }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "test asserts JarSigner::default initializes and runs"
+    )]
+    async fn test_default_creates_instance() -> Result<(), JarSignerError> {
+        let jarsigner = JarSigner::default().await?;
+        assert_ne!(jarsigner.java_version(), "");
+        assert!(jarsigner.java_major_version() >= 8);
+        jarsigner.execute(&["-version"]).await?;
+        jarsigner.shutdown().await?;
+        Ok(())
+    }
 }

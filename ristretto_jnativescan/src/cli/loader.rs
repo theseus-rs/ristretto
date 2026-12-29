@@ -399,3 +399,293 @@ fn load_exploded_module(dir: &Path) -> Result<DiscoveredModule> {
     );
     Ok(DiscoveredModule { descriptor, source })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ristretto_classfile::attributes::{
+        Attribute, ModuleAccessFlags, ModuleAttribute, Requires, RequiresFlags,
+    };
+    use ristretto_classfile::{ClassAccessFlags, ConstantPool, JAVA_25, Method, MethodAccessFlags};
+    use std::io::Write;
+    use zip::ZipWriter;
+    use zip::write::SimpleFileOptions;
+
+    fn make_native_bytes(internal_name: &str) -> Vec<u8> {
+        let mut cp = ConstantPool::default();
+        let this_cls = cp.add_class(internal_name).unwrap();
+        let super_cls = cp.add_class("java/lang/Object").unwrap();
+        let m_name = cp.add_utf8("op").unwrap();
+        let m_desc = cp.add_utf8("()V").unwrap();
+        let cf = ClassFile {
+            version: JAVA_25,
+            constant_pool: cp,
+            access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+            this_class: this_cls,
+            super_class: super_cls,
+            methods: vec![Method {
+                access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::NATIVE,
+                name_index: m_name,
+                descriptor_index: m_desc,
+                attributes: Vec::new(),
+            }],
+            ..ClassFile::default()
+        };
+        let mut bytes = Vec::new();
+        cf.to_bytes(&mut bytes).unwrap();
+        bytes
+    }
+
+    fn make_module_info_bytes(name: &str, uses: &[&str]) -> Vec<u8> {
+        let mut cp = ConstantPool::default();
+        let this_cls = cp.add_class("module-info").unwrap();
+        let mod_attr = cp.add_utf8("Module").unwrap();
+        let mod_name = cp.add_module(name).unwrap();
+        let req_base = cp.add_module("java.base").unwrap();
+        let uses_indices: Vec<u16> = uses.iter().map(|u| cp.add_class(*u).unwrap()).collect();
+        let cf = ClassFile {
+            version: JAVA_25,
+            constant_pool: cp,
+            access_flags: ClassAccessFlags::MODULE,
+            this_class: this_cls,
+            attributes: vec![Attribute::Module {
+                name_index: mod_attr,
+                module: Box::new(ModuleAttribute {
+                    module_name_index: mod_name,
+                    flags: ModuleAccessFlags::empty(),
+                    version_index: 0,
+                    requires: vec![Requires {
+                        index: req_base,
+                        flags: RequiresFlags::MANDATED,
+                        version_index: 0,
+                    }],
+                    exports: Vec::new(),
+                    opens: Vec::new(),
+                    uses: uses_indices,
+                    provides: Vec::new(),
+                }),
+            }],
+            ..ClassFile::default()
+        };
+        let mut bytes = Vec::new();
+        cf.to_bytes(&mut bytes).unwrap();
+        bytes
+    }
+
+    fn write_zip(path: &Path, entries: &[(&str, Option<&[u8]>)]) {
+        let file = File::create(path).unwrap();
+        let mut zip = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default();
+        for &(name, data) in entries {
+            if let Some(bytes) = data {
+                zip.start_file(name, opts).unwrap();
+                zip.write_all(bytes).unwrap();
+            } else {
+                zip.add_directory(name, opts).unwrap();
+            }
+        }
+        zip.finish().unwrap();
+    }
+
+    fn replace_bytes_all(buf: &mut [u8], needle: &[u8], replacement: &[u8]) {
+        let len = needle.len();
+        let mut i = 0;
+        while i + len <= buf.len() {
+            if buf.get(i..i + len) == Some(needle) {
+                if let Some(slot) = buf.get_mut(i..i + len) {
+                    slot.copy_from_slice(replacement);
+                }
+                i += len;
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn create_tempdir() -> std::io::Result<tempfile::TempDir> {
+        #[cfg(target_family = "wasm")]
+        {
+            tempfile::tempdir_in("/tmp")
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            tempfile::tempdir()
+        }
+    }
+
+    #[test]
+    fn test_manifest_classpath_dir_missing_non_jar_and_jar_errors() {
+        let dir = create_tempdir().unwrap();
+        let cls = make_native_bytes("pkg/Demo");
+
+        // Directory referenced by Class-Path manifest containing both .class and non-.class files
+        let cp_dir = dir.path().join("extra_classes");
+        fs::create_dir_all(cp_dir.join("pkg")).unwrap();
+        fs::write(cp_dir.join("pkg/Demo.class"), &cls).unwrap();
+        fs::write(cp_dir.join("notes.txt"), "ignore").unwrap();
+
+        // Existing non-jar file referenced by Class-Path
+        fs::write(dir.path().join("readme.txt"), "not a jar").unwrap();
+
+        let main_jar = dir.path().join("main.jar");
+        write_zip(
+            &main_jar,
+            &[
+                (
+                    "META-INF/MANIFEST.MF",
+                    Some(b"Manifest-Version: 1.0\nClass-Path: missing.jar extra_classes readme.txt\n"),
+                ),
+                ("pkg/Demo.class", Some(&cls)),
+            ],
+        );
+
+        let sources = load_sources(&[main_jar], &[], &[], 25).unwrap();
+        assert_eq!(sources.len(), 2);
+
+        // Corrupt JAR file -> Error::Archive
+        let corrupt = dir.path().join("corrupt.jar");
+        fs::write(&corrupt, b"not a zip").unwrap();
+        assert!(matches!(
+            read_jar_entries(&corrupt, 25),
+            Err(Error::Archive(_))
+        ));
+
+        // Corrupted local header -> zip.by_index fails with Error::Archive
+        let valid_jar = dir.path().join("valid.jar");
+        write_zip(
+            &valid_jar,
+            &[("pkg/Demo.class", Some(&cls)), ("CCCC", Some(b"raw"))],
+        );
+        let mut bad_hdr = fs::read(&valid_jar).unwrap();
+        if let Some(magic) = bad_hdr.get_mut(..4) {
+            magic.copy_from_slice(b"XXXX");
+        }
+        let bad_entry_jar = dir.path().join("bad_entry.jar");
+        fs::write(&bad_entry_jar, &bad_hdr).unwrap();
+        assert!(matches!(
+            read_jar_entries(&bad_entry_jar, 25),
+            Err(Error::Archive(_))
+        ));
+
+        // Non-UTF-8 entry name skipped gracefully
+        let mut utf8_bytes = fs::read(&valid_jar).unwrap();
+        replace_bytes_all(&mut utf8_bytes, b"CCCC", &[0xFF, 0xFE, 0xFD, 0xFC]);
+        let non_utf8_jar = dir.path().join("non_utf8.jar");
+        fs::write(&non_utf8_jar, &utf8_bytes).unwrap();
+        let parsed = read_jar_entries(&non_utf8_jar, 25).unwrap();
+        assert_eq!(parsed.classes.len(), 1);
+    }
+
+    #[test]
+    fn test_multi_release_edge_cases_and_jar_services() {
+        let dir = create_tempdir().unwrap();
+        let cls = make_native_bytes("pkg/Demo");
+
+        let mr_jar = dir.path().join("mr.jar");
+        write_zip(
+            &mr_jar,
+            &[
+                (
+                    "META-INF/MANIFEST.MF",
+                    Some(b"Manifest-Version: 1.0\nMulti-Release: true\n"),
+                ),
+                ("META-INF/services/", None),
+                ("META-INF/services/com.spi.Svc", Some(b"pkg.Impl\n")),
+                ("META-INF/services/nested/bad", Some(b"pkg.Bad\n")),
+                ("META-INF/versions/NoSlash.class", Some(&cls)),
+                ("META-INF/versions/abc/pkg/Demo.class", Some(&cls)),
+                ("META-INF/versions/8/pkg/Demo.class", Some(&cls)),
+                ("META-INF/versions/25/pkg/Demo.class", Some(&cls)),
+                ("META-INF/versions/21/pkg/Demo.class", Some(&cls)),
+                ("META-INF/versions/11/pkg/Demo.class", Some(&cls)),
+                ("META-INF/Other.class", Some(&cls)),
+                ("pkg/Demo.class", Some(&cls)),
+                ("DDDD", Some(b"raw")),
+            ],
+        );
+
+        let contents = read_jar_entries(&mr_jar, 21).unwrap();
+        assert_eq!(contents.classes.len(), 1);
+
+        // read_jar_services edge cases: nonexistent, corrupt, corrupt local header, non-UTF-8, valid
+        assert!(read_jar_services(&dir.path().join("missing.jar")).is_empty());
+        let corrupt = dir.path().join("corrupt_svc.jar");
+        fs::write(&corrupt, b"nope").unwrap();
+        assert!(read_jar_services(&corrupt).is_empty());
+
+        let mut bad_hdr = fs::read(&mr_jar).unwrap();
+        if let Some(magic) = bad_hdr.get_mut(..4) {
+            magic.copy_from_slice(b"XXXX");
+        }
+        let bad_svc_jar = dir.path().join("bad_svc.jar");
+        fs::write(&bad_svc_jar, &bad_hdr).unwrap();
+        assert_eq!(
+            read_jar_services(&bad_svc_jar),
+            BTreeSet::from(["com.spi.Svc".to_string()])
+        );
+
+        let mut non_utf8_bytes = fs::read(&mr_jar).unwrap();
+        replace_bytes_all(&mut non_utf8_bytes, b"DDDD", &[0xFF, 0xFE, 0xFD, 0xFC]);
+        let non_utf8_svc = dir.path().join("non_utf8_svc.jar");
+        fs::write(&non_utf8_svc, &non_utf8_bytes).unwrap();
+        let services = read_jar_services(&non_utf8_svc);
+        assert_eq!(services, BTreeSet::from(["com.spi.Svc".to_string()]));
+    }
+
+    #[test]
+    fn test_module_path_exploded_subdir_and_invalid_module_info_errors() {
+        let dir = create_tempdir().unwrap();
+        let cls = make_native_bytes("pkg/Demo");
+
+        // Module path dir containing: exploded module subdir, plain subdir, plain file, automatic jar with service
+        let mp = dir.path().join("mp");
+        let exploded = mp.join("mod_exploded");
+        fs::create_dir_all(exploded.join("pkg")).unwrap();
+        fs::create_dir_all(mp.join("not_a_mod")).unwrap();
+        fs::write(mp.join("ignore.txt"), "hi").unwrap();
+        fs::write(
+            exploded.join("module-info.class"),
+            make_module_info_bytes("demo.exploded", &["com/spi/Svc"]),
+        )
+        .unwrap();
+        fs::write(exploded.join("pkg/Demo.class"), &cls).unwrap();
+
+        let provider_jar = mp.join("auto-prov-1.0.jar");
+        write_zip(
+            &provider_jar,
+            &[
+                ("META-INF/services/com.spi.Svc", Some(b"prov.Impl\n")),
+                ("prov/Impl.class", Some(&make_native_bytes("prov/Impl"))),
+            ],
+        );
+
+        let plain_file = dir.path().join("plain.txt");
+        fs::write(&plain_file, "plain").unwrap();
+
+        let sources = load_sources(
+            &[],
+            &[dir.path().join("nonexistent_mp"), plain_file, mp],
+            &["demo.exploded".to_string()],
+            25,
+        )
+        .unwrap();
+        assert_eq!(sources.len(), 2);
+
+        // Modular JAR with module-info.class lacking Module attribute -> InvalidModule
+        let bad_mod_jar = dir.path().join("bad_mod.jar");
+        write_zip(&bad_mod_jar, &[("module-info.class", Some(&cls))]);
+        assert!(matches!(
+            load_module_jar(&bad_mod_jar, 25),
+            Err(Error::InvalidModule(_))
+        ));
+
+        // Exploded module dir with module-info.class lacking Module attribute -> InvalidModule
+        let bad_exploded = dir.path().join("bad_exploded");
+        fs::create_dir_all(&bad_exploded).unwrap();
+        fs::write(bad_exploded.join("module-info.class"), &cls).unwrap();
+        assert!(matches!(
+            load_exploded_module(&bad_exploded),
+            Err(Error::InvalidModule(_))
+        ));
+    }
+}

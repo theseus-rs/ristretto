@@ -387,4 +387,82 @@ mod tests {
             ])
         );
     }
+
+    #[test]
+    fn test_malformed_and_edge_case_descriptors_and_signatures() {
+        // Empty array class element name
+        assert_eq!(class_from_constant_name("[L;"), None);
+        assert_eq!(class_from_constant_name("[L"), None);
+
+        // Field descriptors: empty class name, unterminated class name, primitives
+        let mut out = BTreeSet::new();
+        extract_field_descriptor_classes("L;I", &mut out);
+        assert!(out.is_empty());
+        extract_field_descriptor_classes("Ljava/lang/String", &mut out);
+        assert!(out.is_empty());
+
+        // Method descriptors: empty class name, unterminated class name
+        extract_method_descriptor_classes("(L;I)V", &mut out);
+        assert!(out.is_empty());
+        extract_method_descriptor_classes("(Ljava/lang/String)V", &mut out);
+        assert!(out.is_empty());
+
+        // Method signatures: invalid param char, non-void return, throws invalid & type var, arrays
+        extract_signature_classes("(?I[Ljava/lang/String;)Ljava/lang/Object;^TE;^!", &mut out);
+        assert_eq!(
+            out,
+            BTreeSet::from([
+                "java.lang.Object".to_string(),
+                "java.lang.String".to_string(),
+            ])
+        );
+
+        // Class/field signature with invalid char, primitives, and array
+        out.clear();
+        extract_signature_classes("?B[Ljava/lang/Double;", &mut out);
+        assert_eq!(out, BTreeSet::from(["java.lang.Double".to_string()]));
+
+        // Type parameters: missing colon, empty class bound, invalid bound
+        out.clear();
+        extract_signature_classes("<T>Ljava/lang/Object;", &mut out);
+        assert!(out.is_empty());
+
+        extract_signature_classes("<T::Ljava/io/Serializable;U:!>Ljava/lang/Object;", &mut out);
+        assert!(out.contains("java.io.Serializable"));
+
+        // Unclosed type variable
+        out.clear();
+        extract_signature_classes("TUnclosed", &mut out);
+        assert!(out.is_empty());
+
+        // Empty class segment, unclosed class signature, wildcard `-`, invalid wildcard & type arg
+        out.clear();
+        extract_signature_classes("L;", &mut out);
+        assert!(out.is_empty());
+
+        extract_signature_classes("L<Ljava/lang/String;>;", &mut out);
+        assert_eq!(out, BTreeSet::from(["java.lang.String".to_string()]));
+
+        out.clear();
+        extract_signature_classes("Ljava/lang/String", &mut out);
+        assert_eq!(out, BTreeSet::from(["java.lang.String".to_string()]));
+
+        out.clear();
+        extract_signature_classes(
+            "Ljava/util/List<-Ljava/lang/Number;>;Ljava/util/List<+!>;Ljava/util/List<!>;",
+            &mut out,
+        );
+        assert_eq!(
+            out,
+            BTreeSet::from(["java.lang.Number".to_string(), "java.util.List".to_string(),])
+        );
+
+        // Direct defensive guard checks on SigParser
+        out.clear();
+        let mut parser = SigParser::new("X", &mut out);
+        parser.parse_type_parameters();
+        assert!(!parser.parse_class_type_signature());
+        parser.parse_type_arguments();
+        assert_eq!(parser.pos, 0);
+    }
 }

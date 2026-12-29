@@ -436,3 +436,97 @@ pub fn validate_release_and_removal(release: u16, for_removal: bool) -> Result<(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_type_kind_and_deprecated_kind_methods() {
+        let cases = [
+            (ClassAccessFlags::PUBLIC, TypeKind::Class, "class"),
+            (
+                ClassAccessFlags::INTERFACE,
+                TypeKind::Interface,
+                "interface",
+            ),
+            (ClassAccessFlags::ENUM, TypeKind::Enum, "enum"),
+            (
+                ClassAccessFlags::INTERFACE | ClassAccessFlags::ANNOTATION,
+                TypeKind::Annotation,
+                "@interface",
+            ),
+        ];
+        for (flags, expected_kind, keyword) in cases {
+            let kind = TypeKind::from_access_flags(flags);
+            assert_eq!(kind, expected_kind);
+            assert_eq!(kind.keyword(), keyword);
+            assert_eq!(kind.to_string(), keyword);
+            assert_ne!(format!("{kind:?}"), "");
+        }
+
+        assert!(DeprecatedKind::Class.is_type());
+        assert!(DeprecatedKind::Interface.is_type());
+        assert!(DeprecatedKind::Enum.is_type());
+        assert!(DeprecatedKind::Annotation.is_type());
+        assert!(!DeprecatedKind::Constructor.is_type());
+        assert!(!DeprecatedKind::Method.is_type());
+        assert!(!DeprecatedKind::Field.is_type());
+
+        assert_eq!(DeprecatedKind::Class.type_keyword(), Some("class"));
+        assert_eq!(DeprecatedKind::Interface.type_keyword(), Some("interface"));
+        assert_eq!(DeprecatedKind::Enum.type_keyword(), Some("enum"));
+        assert_eq!(
+            DeprecatedKind::Annotation.type_keyword(),
+            Some("@interface")
+        );
+        assert_eq!(DeprecatedKind::Constructor.type_keyword(), None);
+        assert_eq!(DeprecatedKind::Method.type_keyword(), None);
+        assert_eq!(DeprecatedKind::Field.type_keyword(), None);
+    }
+
+    #[test]
+    fn test_scan_options_builders_and_report_helpers() {
+        let opts = ScanOptions::default()
+            .with_release(21)
+            .with_for_removal(true)
+            .with_verbose(true)
+            .with_extended_references(true)
+            .with_multi_release(MultiReleaseMode::ReleaseOverlay(21));
+        assert_eq!(opts.release, 21);
+        assert!(opts.for_removal);
+        assert!(opts.verbose);
+        assert!(opts.include_extended_references);
+        assert_eq!(opts.multi_release, MultiReleaseMode::ReleaseOverlay(21));
+        assert!(opts.validate().is_ok());
+        assert_eq!(opts.clone(), opts);
+        assert_ne!(format!("{opts:?}"), "");
+
+        let report = ScanReport {
+            targets: vec![
+                TargetScanResult {
+                    header: TargetHeader::Directory("dir".to_string()),
+                    classes_scanned: vec!["p/A".to_string()],
+                    class_usage_counts: vec![0],
+                    usages: Vec::new(),
+                    missing_classes: vec!["p/Miss1".to_string()],
+                },
+                TargetScanResult {
+                    header: TargetHeader::JarFile("a.jar".to_string()),
+                    classes_scanned: Vec::new(),
+                    class_usage_counts: Vec::new(),
+                    usages: Vec::new(),
+                    missing_classes: vec!["p/Miss2".to_string()],
+                },
+            ],
+        };
+        assert!(report.is_empty());
+        assert_eq!(report.total_usages(), 0);
+        assert_eq!(
+            report.missing_classes().collect::<Vec<_>>(),
+            vec!["p/Miss1", "p/Miss2"]
+        );
+        assert_eq!(report.clone(), report);
+        assert_ne!(format!("{report:?}"), "");
+    }
+}
