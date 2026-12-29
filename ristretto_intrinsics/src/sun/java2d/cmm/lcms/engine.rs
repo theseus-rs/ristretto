@@ -1666,4 +1666,387 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    #[expect(clippy::too_many_lines)]
+    fn test_engine_edge_cases_luts_and_chains() {
+        use super::super::icc::{
+            CLASS_COLORSPACE, CLASS_DISPLAY, CS_RGB, TAG_B_TRC, TAG_B_XYZ, TAG_B2A0, TAG_B2A1,
+            TAG_B2A2, TAG_G_TRC, TAG_G_XYZ, TAG_K_TRC, TAG_R_TRC, TAG_R_XYZ,
+        };
+
+        // ToneCurve parse/parse_with_length/eval/invert edge cases
+        let mut short_curv = b"curv\0\0\0\0\0\0\0\x05".to_vec();
+        short_curv.extend([0u8; 4]);
+        assert!(ToneCurve::parse(&short_curv).is_none());
+        let mut bad_para = b"para\0\0\0\0\0\x09\0\0".to_vec();
+        bad_para.extend([0u8; 28]);
+        assert!(ToneCurve::parse(&bad_para).is_none());
+        assert!(ToneCurve::parse_with_length(&bad_para).is_none());
+        assert!(ToneCurve::parse(b"xxxx\0\0\0\0\0\0\0\0").is_none());
+        assert!(ToneCurve::parse_with_length(b"xxxx\0\0\0\0\0\0\0\0").is_none());
+        let unknown_para = ToneCurve::Parametric {
+            func_type: 99,
+            params: [0.0; 7],
+        };
+        assert_near(unknown_para.eval(0.4), 0.4, 1e-12);
+        assert!(matches!(ToneCurve::Identity.invert(), ToneCurve::Identity));
+
+        // eval_1d_table and invert_monotonic_table edge cases
+        assert_near(eval_1d_table(&[], 0.3), 0.3, 1e-12);
+        assert_near(eval_1d_table(&[0.7], 0.3), 0.7, 1e-12);
+        assert_near(invert_sampled(&[0.5], 0.25, true), 0.25, 1e-12);
+        assert_near(invert_sampled(&[0.5, 0.5, 0.5], 0.5, true), 0.0, 1e-12);
+        assert_near(
+            invert_sampled(&[0.8, 0.5, 0.5, 0.2], 0.5, false),
+            2.0 / 3.0,
+            1e-9,
+        );
+
+        // Clut validation + 1D/2D evaluation
+        assert!(Clut::new(0, 1, vec![], vec![]).is_none());
+        assert!(Clut::new(1, 0, vec![2], vec![]).is_none());
+        assert!(Clut::new(2, 1, vec![2], vec![0.0; 2]).is_none());
+        let clut_2d = Clut::new(2, 1, vec![2, 2], vec![0.0, 0.5, 0.5, 1.0]).expect("2d");
+        let mut out = [0.0; MAX_CHANNELS];
+        clut_2d.eval(&[0.5, 0.5], &mut out);
+        assert_near(out[0], 0.5, 1e-12);
+
+        // Singular 3x3 matrix inversion
+        assert!(invert_3x3([[0.0; 3]; 3]).is_none());
+
+        // parse_mft1_or_mft2 edge cases: bad sig, 0 channels, in_entries < 2, XYZ matrix, grid == 1, grid == 0 with in_ch != out_ch
+        assert!(
+            parse_mft1_or_mft2(b"xxxx\0\0\0\0\x01\x01\x02\0", false, &mut Vec::new()).is_none()
+        );
+        assert!(
+            parse_mft1_or_mft2(b"mft1\0\0\0\0\x00\x01\x02\0", false, &mut Vec::new()).is_none()
+        );
+        let mut mft2_bad_ent = Vec::from(TYPE_MFT2.to_be_bytes());
+        mft2_bad_ent.extend([0, 0, 0, 0, 1, 1, 2, 0]);
+        mft2_bad_ent.extend([0; 36]);
+        mft2_bad_ent.extend([0, 1, 0, 2]); // in_entries = 1 < 2
+        assert!(parse_mft1_or_mft2(&mft2_bad_ent, false, &mut Vec::new()).is_none());
+
+        // mft1 & mft2 with grid == 1, and XYZ non-identity matrix
+        for sig in [TYPE_MFT1, TYPE_MFT2] {
+            let mut tag = Vec::from(sig.to_be_bytes());
+            tag.extend([0, 0, 0, 0, 3, 3, 1, 0]); // 3 in, 3 out, grid=1
+            // Non-identity diagonal 0.5 matrix
+            for v in [0x8000i32, 0, 0, 0, 0x8000, 0, 0, 0, 0x8000] {
+                tag.extend(v.to_be_bytes());
+            }
+            if sig == TYPE_MFT1 {
+                tag.extend(std::iter::repeat_n(0u8..=255, 3).flatten());
+                tag.extend([128u8, 64, 32]); // grid=1 -> 1^3 * 3 bytes
+                tag.extend(std::iter::repeat_n(0u8..=255, 3).flatten());
+            } else {
+                tag.extend([0, 2, 0, 2]);
+                for _ in 0..3 {
+                    tag.extend(0u16.to_be_bytes());
+                    tag.extend(u16::MAX.to_be_bytes());
+                }
+                for sample in [1000u16, 2000, 3000] {
+                    tag.extend(sample.to_be_bytes());
+                }
+                for _ in 0..3 {
+                    tag.extend(0u16.to_be_bytes());
+                    tag.extend(u16::MAX.to_be_bytes());
+                }
+            }
+            let mut stages = Vec::new();
+            assert!(parse_mft1_or_mft2(&tag, true, &mut stages).is_some());
+            assert!(stages.iter().any(|s| matches!(s, Stage::Matrix3x3 { .. })));
+        }
+
+        // grid == 0 with in_ch != out_ch
+        let mut mft1_grid0 = Vec::from(TYPE_MFT1.to_be_bytes());
+        mft1_grid0.extend([0, 0, 0, 0, 1, 3, 0, 0]);
+        mft1_grid0.extend([0; 36]);
+        mft1_grid0.extend(0u8..=255);
+        mft1_grid0.extend(std::iter::repeat_n(0u8..=255, 3).flatten());
+        assert!(parse_mft1_or_mft2(&mft1_grid0, false, &mut Vec::new()).is_none());
+
+        // parse_mab_or_mba errors: bad sig, 0 channels, grid < 2, bad precision
+        assert!(parse_mab_or_mba(b"xxxx\0\0\0\0\x01\x01\0\0", &mut Vec::new()).is_none());
+        assert!(parse_mab_or_mba(b"mAB \0\0\0\0\x00\x01\0\0", &mut Vec::new()).is_none());
+        for (grid_pt, prec) in [(1u8, 1u8), (2, 3)] {
+            let mut bad_mab = Vec::from(TYPE_MAB.to_be_bytes());
+            bad_mab.extend([0, 0, 0, 0, 1, 1, 0, 0]);
+            for off in [0u32, 0, 0, 32, 0] {
+                bad_mab.extend(off.to_be_bytes());
+            }
+            bad_mab.push(grid_pt);
+            bad_mab.extend([0; 15]);
+            bad_mab.extend([prec, 0, 0, 0]);
+            bad_mab.extend([0; 16]);
+            assert!(parse_mab_or_mba(&bad_mab, &mut Vec::new()).is_none());
+        }
+
+        // Helpers to build tags
+        let make_xyz = |x: i32, y: i32, z: i32| {
+            let mut t = b"XYZ \0\0\0\0".to_vec();
+            for v in [x, y, z] {
+                t.extend(v.to_be_bytes());
+            }
+            t
+        };
+        let id_curv = b"curv\0\0\0\0\0\0\0\0".to_vec();
+        let make_mab_or_mba = |sig: u32| {
+            let mut t = Vec::from(sig.to_be_bytes());
+            t.extend([0, 0, 0, 0, 3, 3, 0, 0]);
+            for off in [32u32, 0, 0, 0, 0] {
+                t.extend(off.to_be_bytes());
+            }
+            t.extend(b"curv\0\0\0\0\0\0\0\0".repeat(3));
+            t
+        };
+        let make_3ch_mft = |sig: u32| {
+            let mut t = Vec::from(sig.to_be_bytes());
+            t.extend([0, 0, 0, 0, 3, 3, 2, 0]);
+            t.extend([0; 36]);
+            if sig == TYPE_MFT1 {
+                t.extend(std::iter::repeat_n(0u8..=255, 3).flatten());
+                t.extend([128u8; 8 * 3]);
+                t.extend(std::iter::repeat_n(0u8..=255, 3).flatten());
+            } else {
+                t.extend([0, 2, 0, 2]);
+                for _ in 0..3 {
+                    t.extend(0u16.to_be_bytes());
+                    t.extend(u16::MAX.to_be_bytes());
+                }
+                for _ in 0..(8 * 3) {
+                    t.extend(32768u16.to_be_bytes());
+                }
+                for _ in 0..3 {
+                    t.extend(0u16.to_be_bytes());
+                    t.extend(u16::MAX.to_be_bytes());
+                }
+            }
+            t
+        };
+
+        let rgb_fmt = PixelFormat::from_raw((4 << 16) | (3 << 3) | 1);
+        let gray_fmt = PixelFormat::from_raw((3 << 16) | (1 << 3) | 1);
+        let xyz_fmt = PixelFormat::from_raw((9 << 16) | (3 << 3) | 1);
+        let lab_fmt = PixelFormat::from_raw((10 << 16) | (3 << 3) | 1);
+
+        let rgb_matrix_lab = profile(
+            CLASS_DISPLAY,
+            CS_RGB,
+            CS_LAB,
+            vec![
+                (TAG_R_XYZ, make_xyz(28580, 14581, 910)),
+                (TAG_G_XYZ, make_xyz(25238, 46982, 6363)),
+                (TAG_B_XYZ, make_xyz(9375, 3972, 46783)),
+                (TAG_R_TRC, id_curv.clone()),
+                (TAG_G_TRC, id_curv.clone()),
+                (TAG_B_TRC, id_curv.clone()),
+            ],
+        );
+        let gray_lab = profile(CLASS_DISPLAY, CS_GRAY, CS_LAB, vec![(TAG_K_TRC, id_curv)]);
+        let rgb_empty = profile(CLASS_DISPLAY, CS_RGB, CS_XYZ, Vec::new());
+
+        // Format validation error paths in ColorTransform::compile
+        assert!(
+            ColorTransform::compile(std::slice::from_ref(&rgb_matrix_lab), 0, gray_fmt, rgb_fmt)
+                .is_err()
+        );
+        assert!(
+            ColorTransform::compile(std::slice::from_ref(&rgb_matrix_lab), 0, rgb_fmt, gray_fmt)
+                .is_err()
+        );
+        assert!(
+            ColorTransform::compile(std::slice::from_ref(&rgb_matrix_lab), 0, xyz_fmt, rgb_fmt)
+                .is_err()
+        );
+        assert!(
+            ColorTransform::compile(std::slice::from_ref(&rgb_matrix_lab), 0, rgb_fmt, xyz_fmt)
+                .is_err()
+        );
+
+        // Single profile: CLASS_DISPLAY (identity), CLASS_ABSTRACT (XYZ and Lab)
+        assert!(
+            ColorTransform::compile(std::slice::from_ref(&rgb_matrix_lab), 0, rgb_fmt, rgb_fmt)
+                .is_ok()
+        );
+        let abs_xyz = profile(CLASS_ABSTRACT, CS_XYZ, CS_XYZ, Vec::new());
+        let abs_lab = profile(CLASS_ABSTRACT, CS_LAB, CS_LAB, Vec::new());
+        assert!(
+            ColorTransform::compile(std::slice::from_ref(&abs_xyz), 0, xyz_fmt, xyz_fmt).is_ok()
+        );
+        assert!(
+            ColorTransform::compile(std::slice::from_ref(&abs_lab), 0, lab_fmt, lab_fmt).is_ok()
+        );
+
+        // Matrix-shaper & Gray with Lab PCS (both A2B and B2A), and empty profile error
+        assert!(
+            ColorTransform::compile(
+                &[rgb_matrix_lab.clone(), gray_lab.clone()],
+                0,
+                rgb_fmt,
+                gray_fmt
+            )
+            .is_ok()
+        );
+        assert!(
+            ColorTransform::compile(&[gray_lab, rgb_matrix_lab.clone()], 0, gray_fmt, rgb_fmt)
+                .is_ok()
+        );
+        assert!(
+            ColorTransform::compile(
+                &[rgb_empty.clone(), rgb_matrix_lab.clone()],
+                0,
+                rgb_fmt,
+                rgb_fmt
+            )
+            .is_err()
+        );
+        assert!(
+            ColorTransform::compile(&[rgb_matrix_lab.clone(), rgb_empty], 0, rgb_fmt, rgb_fmt)
+                .is_err()
+        );
+
+        // B2A LUT profiles: mft1, mft2, mBA, intent=2 (B2A2), Lab PCS, XYZ PCS, unsupported tag
+        for (pcs, b2a_tag, sig_tag) in [
+            (CS_XYZ, TAG_B2A0, make_3ch_mft(TYPE_MFT1)),
+            (CS_LAB, TAG_B2A1, make_3ch_mft(TYPE_MFT2)),
+            (CS_LAB, TAG_B2A2, make_mab_or_mba(TYPE_MBA)),
+            (CS_XYZ, TAG_B2A0, make_mab_or_mba(TYPE_MBA)),
+        ] {
+            let src_p = profile(
+                CLASS_DISPLAY,
+                CS_RGB,
+                pcs,
+                vec![(TAG_A2B0, make_mab_or_mba(TYPE_MAB))],
+            );
+            let dst_p = profile(CLASS_DISPLAY, CS_RGB, pcs, vec![(b2a_tag, sig_tag)]);
+            assert!(ColorTransform::compile(&[src_p, dst_p], 2, rgb_fmt, rgb_fmt).is_ok());
+        }
+        let bad_a2b = profile(
+            CLASS_DISPLAY,
+            CS_RGB,
+            CS_XYZ,
+            vec![(TAG_A2B0, b"xxxx\0\0\0\0".to_vec())],
+        );
+        let bad_b2a = profile(
+            CLASS_DISPLAY,
+            CS_RGB,
+            CS_XYZ,
+            vec![(TAG_B2A0, b"xxxx\0\0\0\0".to_vec())],
+        );
+        assert!(
+            ColorTransform::compile(&[bad_a2b, rgb_matrix_lab.clone()], 0, rgb_fmt, rgb_fmt)
+                .is_err()
+        );
+        assert!(
+            ColorTransform::compile(&[rgb_matrix_lab.clone(), bad_b2a], 0, rgb_fmt, rgb_fmt)
+                .is_err()
+        );
+
+        // A2B with Lab input + mft2 / mAB, and Lab PCS with mft2 / mAB
+        let lab_mft2_in = profile(
+            CLASS_ABSTRACT,
+            CS_LAB,
+            CS_LAB,
+            vec![(TAG_A2B0, make_3ch_mft(TYPE_MFT2))],
+        );
+        let lab_mab_in = profile(
+            CLASS_ABSTRACT,
+            CS_LAB,
+            CS_LAB,
+            vec![(TAG_A2B0, make_mab_or_mba(TYPE_MAB))],
+        );
+        assert!(ColorTransform::compile(&[lab_mft2_in, lab_mab_in], 0, lab_fmt, lab_fmt).is_ok());
+
+        // 3-profile chains: intermediate CLASS_DISPLAY, intermediate CLASS_LINK (with PCS input),
+        // CLASS_ABSTRACT after CLASS_LINK (error), and last CLASS_LINK / CLASS_ABSTRACT
+        let link_xyz_to_rgb = profile(
+            CLASS_LINK,
+            CS_XYZ,
+            CS_RGB,
+            vec![(TAG_A2B0, make_3ch_mft(TYPE_MFT1))],
+        );
+        let link_rgb_to_xyz = profile(
+            CLASS_LINK,
+            CS_RGB,
+            CS_XYZ,
+            vec![(TAG_A2B0, make_3ch_mft(TYPE_MFT1))],
+        );
+        let link_xyz_to_xyz = profile(
+            CLASS_LINK,
+            CS_XYZ,
+            CS_XYZ,
+            vec![(TAG_A2B0, make_3ch_mft(TYPE_MFT1))],
+        );
+        // Intermediate device profile
+        assert!(
+            ColorTransform::compile(
+                &[
+                    rgb_matrix_lab.clone(),
+                    rgb_matrix_lab.clone(),
+                    rgb_matrix_lab.clone(),
+                ],
+                0,
+                rgb_fmt,
+                rgb_fmt
+            )
+            .is_ok()
+        );
+        // Intermediate link with PCS input + last link with PCS input
+        assert!(
+            ColorTransform::compile(
+                &[rgb_matrix_lab.clone(), link_xyz_to_xyz, link_xyz_to_rgb],
+                0,
+                rgb_fmt,
+                rgb_fmt
+            )
+            .is_ok()
+        );
+        // Abstract after non-PCS link -> Err("Abstract profile must follow a PCS space")
+        assert!(
+            ColorTransform::compile(
+                &[link_rgb_to_xyz, abs_lab.clone(), abs_xyz.clone()],
+                0,
+                rgb_fmt,
+                xyz_fmt
+            )
+            .is_err()
+        );
+        // Last abstract profile with Lab PCS and XYZ PCS
+        assert!(
+            ColorTransform::compile(&[rgb_matrix_lab.clone(), abs_lab], 0, rgb_fmt, lab_fmt)
+                .is_ok()
+        );
+        assert!(ColorTransform::compile(&[rgb_matrix_lab, abs_xyz], 0, rgb_fmt, xyz_fmt).is_ok());
+
+        // Absolute colorimetric with zero dst white point, identical white points, and Lab PCS
+        let zero_wp = profile(
+            CLASS_COLORSPACE,
+            CS_XYZ,
+            CS_XYZ,
+            vec![(TAG_WTPT, make_xyz(0, 0, 0))],
+        );
+        let same_wp = profile(
+            CLASS_COLORSPACE,
+            CS_XYZ,
+            CS_XYZ,
+            vec![(TAG_WTPT, make_xyz(65536, 65536, 65536))],
+        );
+        let diff_lab = profile(
+            CLASS_COLORSPACE,
+            CS_LAB,
+            CS_LAB,
+            vec![(TAG_WTPT, make_xyz(32768, 65536, 65536))],
+        );
+        let std_lab = profile(
+            CLASS_COLORSPACE,
+            CS_LAB,
+            CS_LAB,
+            vec![(TAG_WTPT, make_xyz(65536, 65536, 65536))],
+        );
+        assert!(ColorTransform::compile(&[same_wp.clone(), zero_wp], 3, xyz_fmt, xyz_fmt).is_ok());
+        assert!(ColorTransform::compile(&[same_wp.clone(), same_wp], 3, xyz_fmt, xyz_fmt).is_ok());
+        assert!(ColorTransform::compile(&[diff_lab, std_lab], 3, lab_fmt, lab_fmt).is_ok());
+    }
 }

@@ -379,4 +379,255 @@ mod tests {
         assert_eq!(result, Some(Value::from(false)));
         Ok(())
     }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_parse_image_lzw_paths() -> Result<()> {
+        use ristretto_classloader::Reference;
+        use ristretto_types::VM;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+
+        // Build an IndexColorModel (2 entries: black & white)
+        let cmap =
+            Value::try_new_object_async(gc, Reference::from(vec![0i8, 0, 0, -1, -1, -1])).await?;
+        let cm = thread
+            .object(
+                "java/awt/image/IndexColorModel",
+                "II[BIZ",
+                &[
+                    Value::Int(1),
+                    Value::Int(2),
+                    cmap,
+                    Value::Int(0),
+                    Value::from(false),
+                ],
+            )
+            .await?;
+
+        // Helper to create a GifImageDecoder with an attached consumer (PixelGrabber) or without
+        let make_decoder = |lzw_bytes: Vec<u8>, with_consumer: bool, w: i32, h: i32| {
+            let thread = thread.clone();
+            async move {
+                let signed: Vec<i8> = lzw_bytes.into_iter().map(u8::cast_signed).collect();
+                let data_arr = Value::try_new_object_async(gc, Reference::from(signed)).await?;
+                let src = thread
+                    .object(
+                        "sun/awt/image/ByteArrayImageSource",
+                        "[B",
+                        std::slice::from_ref(&data_arr),
+                    )
+                    .await?;
+                let bais = thread
+                    .object("java/io/ByteArrayInputStream", "[B", &[data_arr])
+                    .await?;
+                let dec = thread
+                    .object(
+                        "sun/awt/image/GifImageDecoder",
+                        "Lsun/awt/image/InputStreamImageSource;Ljava/io/InputStream;",
+                        &[src.clone(), bais],
+                    )
+                    .await?;
+                if with_consumer {
+                    let pixels = Value::try_new_object_async(
+                        gc,
+                        Reference::from(vec![0i32; usize::try_from((w * h).max(1)).unwrap_or(1)]),
+                    )
+                    .await?;
+                    let pg = thread
+                        .object(
+                            "java/awt/image/PixelGrabber",
+                            "Ljava/awt/image/ImageProducer;IIII[III",
+                            &[
+                                src.clone(),
+                                Value::Int(0),
+                                Value::Int(0),
+                                Value::Int(w),
+                                Value::Int(h),
+                                pixels,
+                                Value::Int(0),
+                                Value::Int(w),
+                            ],
+                        )
+                        .await?;
+                    let queue = thread
+                        .object(
+                            "sun/awt/image/ImageConsumerQueue",
+                            "Lsun/awt/image/InputStreamImageSource;Ljava/awt/image/ImageConsumer;",
+                            &[src, pg],
+                        )
+                        .await?;
+                    dec.as_object_mut()?.set_value("queue", queue)?;
+                }
+                Ok::<Value, ristretto_types::Error>(dec)
+            }
+        };
+
+        let blockh = Value::try_new_object_async(gc, Reference::from(vec![0i8; 256])).await?;
+        let raslineh = Value::try_new_object_async(gc, Reference::from(vec![0i8; 8])).await?;
+
+        // 1. Invalid init_code_size (1) -> returns false (line 108)
+        let dec0 = make_decoder(vec![0], false, 1, 1).await?;
+        let res = parse_image(
+            thread.clone(),
+            Parameters::new(vec![
+                dec0,
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(1),
+                Value::Int(1),
+                Value::from(false),
+                Value::Int(1),
+                blockh.clone(),
+                raslineh.clone(),
+                cm.clone(),
+            ]),
+        )
+        .await?;
+        assert_eq!(res, Some(Value::from(false)));
+
+        // Helper to pack LZW codes (LSB-first) into GIF sub-blocks with optional terminator
+        let pack_subblock = |codes: &[(u32, u32)], trailing_subblock: bool| -> Vec<u8> {
+            let mut bits: u64 = 0;
+            let mut nbits: u32 = 0;
+            let mut payload = Vec::new();
+            for &(code, width) in codes {
+                bits |= u64::from(code) << nbits;
+                nbits += width;
+                while nbits >= 8 {
+                    payload.push(u8::try_from(bits & 0xFF).unwrap_or(0));
+                    bits >>= 8;
+                    nbits -= 8;
+                }
+            }
+            if nbits > 0 {
+                payload.push(u8::try_from(bits & 0xFF).unwrap_or(0));
+            }
+            let mut out = Vec::new();
+            out.push(u8::try_from(payload.len()).unwrap_or(0));
+            out.extend_from_slice(&payload);
+            if trailing_subblock {
+                out.push(1);
+                out.push(0);
+            }
+            out.push(0);
+            out
+        };
+
+        // 2. Non-interlaced 1x2 image (width == 1 triggers lines 291-332 after first code!),
+        //    plus trailing sub-block to cover draining loop (lines 340-344).
+        //    init_code_size=2 -> clear=4, eoi=5, code_size=3. Codes: 4, 0, 1, 5.
+        let lzw_1x2 = pack_subblock(&[(4, 3), (0, 3), (1, 3), (5, 3)], true);
+        let dec1 = make_decoder(lzw_1x2, true, 1, 2).await?;
+        let res1 = parse_image(
+            thread.clone(),
+            Parameters::new(vec![
+                dec1,
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(1),
+                Value::Int(2),
+                Value::from(false),
+                Value::Int(2),
+                blockh.clone(),
+                raslineh.clone(),
+                cm.clone(),
+            ]),
+        )
+        .await?;
+        assert_eq!(res1, Some(Value::from(true)));
+
+        // 3. Interlaced 1x9 image (width == 1, height == 9 -> exercises all 4 interlace passes
+        //    at lines 317-325, plus KwKwK cur_code==free_code and code_size bump!)
+        let lzw_1x9 = pack_subblock(
+            &[
+                (4, 3),
+                (0, 3),
+                (6, 3), // KwKwK (cur_code == free_code == 6 -> 2 pixels)
+                (7, 3), // KwKwK (cur_code == free_code == 7 -> 3 pixels, bumps code_size to 4)
+                (0, 4),
+                (1, 4),
+                (0, 4),
+                (1, 4),
+                (5, 4),
+            ],
+            false,
+        );
+        let dec2 = make_decoder(lzw_1x9, true, 1, 9).await?;
+        let res2 = parse_image(
+            thread.clone(),
+            Parameters::new(vec![
+                dec2,
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(1),
+                Value::Int(9),
+                Value::from(true),
+                Value::Int(2),
+                blockh.clone(),
+                raslineh.clone(),
+                cm.clone(),
+            ]),
+        )
+        .await?;
+        assert_eq!(res2, Some(Value::from(true)));
+
+        // 4. EOI immediately after clear (line 177), invalid first code >= clear (line 181),
+        //    cur_code > free_code (line 195), empty 0-length terminator (lines 152-153),
+        //    and truncated EOF in read_gif_subblock (lines 38, 64, 148-149).
+        for data in [
+            pack_subblock(&[(4, 3), (5, 3)], false),         // EOI
+            pack_subblock(&[(4, 3), (6, 3)], false),         // first code >= clear
+            pack_subblock(&[(4, 3), (0, 3), (7, 3)], false), // cur_code > free_code
+            vec![0u8],                                       // 0-length terminator
+            vec![],                                          // EOF reading block length
+            vec![5u8, 1, 2],                                 // EOF reading block payload
+        ] {
+            let dec = make_decoder(data, true, 2, 2).await?;
+            let _ = parse_image(
+                thread.clone(),
+                Parameters::new(vec![
+                    dec,
+                    Value::Int(0),
+                    Value::Int(0),
+                    Value::Int(2),
+                    Value::Int(2),
+                    Value::from(false),
+                    Value::Int(2),
+                    blockh.clone(),
+                    raslineh.clone(),
+                    cm.clone(),
+                ]),
+            )
+            .await?;
+        }
+
+        // 5. Aborted decoder without consumer -> covers sendPixels early return (lines 269 & 314)
+        for (w, codes) in [
+            (1, vec![(4, 3), (0, 3), (5, 3)]),
+            (2, vec![(4, 3), (0, 3), (1, 3), (5, 3)]),
+        ] {
+            let dec = make_decoder(pack_subblock(&codes, false), false, w, 2).await?;
+            let _ = dec.as_object_mut()?.set_value("aborted", Value::from(true));
+            let r = parse_image(
+                thread.clone(),
+                Parameters::new(vec![
+                    dec,
+                    Value::Int(0),
+                    Value::Int(0),
+                    Value::Int(w),
+                    Value::Int(2),
+                    Value::from(false),
+                    Value::Int(2),
+                    blockh.clone(),
+                    raslineh.clone(),
+                    cm.clone(),
+                ]),
+            )
+            .await?;
+            assert!(r.is_some());
+        }
+        Ok(())
+    }
 }

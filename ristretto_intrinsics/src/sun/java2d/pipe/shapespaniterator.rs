@@ -463,6 +463,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    #[expect(clippy::too_many_lines)]
     async fn test_shape_span_iterator_smoke() -> Result<()> {
         let (_vm, thread) = crate::test::thread().await?;
         assert_eq!(init_ids(thread.clone(), Parameters::default())?, None);
@@ -538,9 +539,160 @@ mod tests {
             None
         );
         assert_eq!(
-            skip_down_to(thread, Parameters::new(vec![Value::Int(0)]))?,
+            skip_down_to(thread.clone(), Parameters::new(vec![Value::Int(0)]))?,
             None
         );
+
+        // Exercise all ShapeSpanIterator methods on a real instance.
+        let vm = thread.vm()?;
+        let ssi = vm
+            .object(
+                "sun/java2d/pipe/ShapeSpanIterator",
+                "Z",
+                &[Value::from(false)],
+            )
+            .await?;
+        let gc = vm.garbage_collector();
+        set_rule(
+            thread.clone(),
+            Parameters::new(vec![ssi.clone(), Value::Int(1)]),
+        )?;
+        set_normalize(
+            thread.clone(),
+            Parameters::new(vec![ssi.clone(), Value::from(true)]),
+        )?;
+        set_output_area_xyxy(
+            thread.clone(),
+            Parameters::new(vec![
+                ssi.clone(),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(20),
+                Value::Int(20),
+            ]),
+        )?;
+        intersect_clip_box(
+            thread.clone(),
+            Parameters::new(vec![
+                ssi.clone(),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(16),
+                Value::Int(16),
+            ]),
+        )?;
+        let f_arr = |v: Vec<f32>| Value::new_object(gc, ristretto_classloader::Reference::from(v));
+        add_segment(
+            thread.clone(),
+            Parameters::new(vec![
+                ssi.clone(),
+                Value::Int(SEG_MOVETO),
+                f_arr(vec![1.0, 1.0]),
+            ]),
+        )?;
+        add_segment(
+            thread.clone(),
+            Parameters::new(vec![
+                ssi.clone(),
+                Value::Int(SEG_LINETO),
+                f_arr(vec![10.0, 1.0]),
+            ]),
+        )?;
+        add_segment(
+            thread.clone(),
+            Parameters::new(vec![
+                ssi.clone(),
+                Value::Int(SEG_QUADTO),
+                f_arr(vec![12.0, 5.0, 10.0, 10.0]),
+            ]),
+        )?;
+        add_segment(
+            thread.clone(),
+            Parameters::new(vec![
+                ssi.clone(),
+                Value::Int(SEG_CUBICTO),
+                f_arr(vec![8.0, 12.0, 4.0, 12.0, 1.0, 10.0]),
+            ]),
+        )?;
+        add_segment(
+            thread.clone(),
+            Parameters::new(vec![
+                ssi.clone(),
+                Value::Int(SEG_CLOSE),
+                Value::Object(None),
+            ]),
+        )?;
+        move_to(
+            thread.clone(),
+            Parameters::new(vec![ssi.clone(), Value::Float(2.0), Value::Float(2.0)]),
+        )?;
+        line_to(
+            thread.clone(),
+            Parameters::new(vec![ssi.clone(), Value::Float(8.0), Value::Float(2.0)]),
+        )?;
+        quad_to(
+            thread.clone(),
+            Parameters::new(vec![
+                ssi.clone(),
+                Value::Float(9.0),
+                Value::Float(5.0),
+                Value::Float(8.0),
+                Value::Float(8.0),
+            ]),
+        )?;
+        curve_to(
+            thread.clone(),
+            Parameters::new(vec![
+                ssi.clone(),
+                Value::Float(6.0),
+                Value::Float(9.0),
+                Value::Float(4.0),
+                Value::Float(9.0),
+                Value::Float(2.0),
+                Value::Float(8.0),
+            ]),
+        )?;
+        close_path(thread.clone(), Parameters::new(vec![ssi.clone()]))?;
+        let xs = Value::new_object(gc, ristretto_classloader::Reference::from(vec![1i32, 9, 5]));
+        let ys = Value::new_object(gc, ristretto_classloader::Reference::from(vec![1i32, 1, 9]));
+        append_poly(
+            thread.clone(),
+            Parameters::new(vec![
+                ssi.clone(),
+                xs,
+                ys,
+                Value::Int(3),
+                Value::Int(0),
+                Value::Int(0),
+            ]),
+        )?;
+        path_done(thread.clone(), Parameters::new(vec![ssi.clone()]))?;
+        let c_handle = get_native_consumer(thread.clone(), Parameters::new(vec![ssi.clone()]))?
+            .expect("consumer")
+            .as_i64()?;
+        let i_handle = get_native_iterator(thread.clone(), Parameters::new(vec![ssi.clone()]))?
+            .expect("iter")
+            .as_i64()?;
+        assert_eq!(c_handle, i_handle);
+        assert_ne!(c_handle, 0);
+
+        let pbox = Value::new_object(gc, ristretto_classloader::Reference::from(vec![0i32; 4]));
+        get_path_box(thread.clone(), Parameters::new(vec![ssi.clone(), pbox]))?;
+        skip_down_to(
+            thread.clone(),
+            Parameters::new(vec![ssi.clone(), Value::Int(2)]),
+        )?;
+        let span = Value::new_object(gc, ristretto_classloader::Reference::from(vec![0i32; 4]));
+        let mut count = 0usize;
+        while next_span(
+            thread.clone(),
+            Parameters::new(vec![ssi.clone(), span.clone()]),
+        )? == Some(Value::from(true))
+        {
+            count += 1;
+        }
+        assert!(count > 0);
+        dispose(thread, Parameters::new(vec![ssi]))?;
         Ok(())
     }
 }

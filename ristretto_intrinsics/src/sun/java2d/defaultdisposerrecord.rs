@@ -45,12 +45,43 @@ mod tests {
 
     #[tokio::test]
     async fn test_invoke_native_dispose() -> Result<()> {
-        let (_vm, thread) = crate::test::thread().await?;
-        let result = invoke_native_dispose(
-            thread,
-            Parameters::new(vec![Value::Long(0), Value::Long(0)]),
+        let (vm, thread) = crate::test::thread().await?;
+        assert_eq!(
+            invoke_native_dispose(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(0), Value::Long(0)]),
+            )?,
+            None
+        );
+        let state = Java2DState::for_vm(vm.as_ref())?;
+        let h1 = state.next_handle();
+        state.register_surface_object(h1, Value::Object(None));
+        invoke_native_dispose(
+            thread.clone(),
+            Parameters::new(vec![Value::Long(DISPOSE_BUFIMG_SD), Value::Long(h1)]),
         )?;
-        assert_eq!(result, None);
+        assert!(state.lookup_surface_object(h1).is_none());
+
+        let h2 = state.next_handle();
+        state.span_iterators.write().insert(
+            h2,
+            crate::sun::java2d::software::rasterizer::ShapeSpanIteratorState::default(),
+        );
+        invoke_native_dispose(
+            thread.clone(),
+            Parameters::new(vec![Value::Long(DISPOSE_SHAPE_SPAN_ITER), Value::Long(h2)]),
+        )?;
+        assert!(!state.span_iterators.read().contains_key(&h2));
+
+        let mem = vm.native_memory().allocate(16).expect("alloc");
+        invoke_native_dispose(
+            thread.clone(),
+            Parameters::new(vec![Value::Long(DISPOSE_NATIVE_MEM), Value::Long(mem)]),
+        )?;
+        invoke_native_dispose(
+            thread,
+            Parameters::new(vec![Value::Long(999), Value::Long(1)]),
+        )?;
         Ok(())
     }
 }

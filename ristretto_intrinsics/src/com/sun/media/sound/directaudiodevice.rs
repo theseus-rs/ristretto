@@ -1470,4 +1470,629 @@ mod tests {
         assert_eq!(result, Some(Value::Int(0)));
         Ok(())
     }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn test_decode_pcm_and_resampler_variants() {
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+        use std::sync::atomic::AtomicBool;
+
+        // decode_pcm_to_f32 for 8-bit, 16-bit, 24-bit
+        let f8 = decode_pcm_to_f32(&[0, 128, 255], 8);
+        assert_eq!(f8.len(), 3);
+        assert!((f8.first().copied().unwrap_or_default() - (-1.0)).abs() < 1e-4);
+        assert!((f8.get(1).copied().unwrap_or_default() - 0.0).abs() < 1e-4);
+
+        let f16 = decode_pcm_to_f32(&[0, 128, 0, 64], 16);
+        assert_eq!(f16, vec![-1.0, 0.5]);
+
+        let f24 = decode_pcm_to_f32(&[0, 0, 64, 0, 0, 128], 24);
+        assert_eq!(f24.len(), 2);
+        assert!((f24.first().copied().unwrap_or_default() - 0.5).abs() < 1e-4);
+        assert!((f24.get(1).copied().unwrap_or_default() - (-1.0)).abs() < 1e-4);
+
+        // LinearResampler stereo, 8-bit, actual_rate == 0, paused, extra channels, underrun
+        let mut r0 = LinearResampler::new(2, 48_000, 0);
+        let paused = AtomicBool::new(false);
+        let running = AtomicBool::new(true);
+        let pos = portable_atomic::AtomicI64::new(0);
+        let buf = Mutex::new(VecDeque::from(vec![128u8, 255, 64, 192, 128, 128]));
+        let mut out = vec![1.0f32; 9];
+        r0.write_resampled_output_samples(&mut out, &buf, &pos, &paused, 8, 3);
+        assert_eq!(out, vec![0.0; 9]);
+
+        // Stereo source into 3-channel output (actual_channels > source_channels) and underrun
+        let mut r_stereo = LinearResampler::new(2, 48_000, 24_000);
+        r_stereo.write_resampled_output_samples(&mut out, &buf, &pos, &running, 8, 3);
+        assert_eq!(out.get(2).copied(), Some(0.0));
+        assert!(pos.load(Ordering::Relaxed) >= 4);
+
+        // Single-frame prime branch (buffer has only 1 frame)
+        let buf_one = Mutex::new(VecDeque::from(vec![192u8]));
+        let mut r_one = LinearResampler::new(1, 24_000, 48_000);
+        let mut out_one = vec![0.0f32; 4];
+        r_one.write_resampled_output_samples(&mut out_one, &buf_one, &pos, &running, 8, 1);
+        assert!((out_one.first().copied().unwrap_or_default() - 0.5).abs() < 1e-4);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_direct_audio_bridge_open_write_read_position_close() -> Result<()> {
+        use crate::com::sun::media::sound::audio_state::AudioState;
+        use ristretto_classfile::VerifyMode;
+        use ristretto_classloader::{ClassPath, DEFAULT_JAVA_VERSION, Reference};
+        use ristretto_gc::GarbageCollector;
+        use ristretto_types::{
+            AudioBridge, ClipboardData, CursorKind, DesktopAction, DisplayBackend, DisplayEvent,
+            FileDialogRequest, HeadlessDisplayBackend, Modifiers, Rect, ScreenInfo, SelectedFile,
+            WindowConfig, WindowGeometry, WindowId, WindowState,
+        };
+        use ristretto_vm::{ConfigurationBuilder, VM as ConcreteVm};
+        use std::any::Any;
+        use std::path::PathBuf;
+        use std::sync::atomic::AtomicUsize;
+
+        #[derive(Debug, Default)]
+        struct MockAudioBridge {
+            samples_written: AtomicUsize,
+            closed: AtomicUsize,
+        }
+        #[expect(clippy::renamed_function_params)]
+        impl AudioBridge for MockAudioBridge {
+            fn write_pcm(&self, _id: i64, _rate: u32, _ch: u16, samples: &[f32]) {
+                self.samples_written
+                    .fetch_add(samples.len(), Ordering::Relaxed);
+            }
+            fn close_stream(&self, _id: i64) {
+                self.closed.fetch_add(1, Ordering::Relaxed);
+            }
+            fn send_midi(&self, _msg: &[u8]) {}
+        }
+
+        #[derive(Debug)]
+        struct AudioBackend(Arc<MockAudioBridge>);
+        #[expect(clippy::renamed_function_params)]
+        impl DisplayBackend for AudioBackend {
+            fn is_headful(&self) -> bool {
+                false
+            }
+            fn screens(&self) -> Vec<ScreenInfo> {
+                Vec::new()
+            }
+            fn create_window(&self, c: WindowConfig) -> Result<WindowId> {
+                HeadlessDisplayBackend.create_window(c)
+            }
+            fn destroy_window(&self, w: WindowId) -> Result<()> {
+                HeadlessDisplayBackend.destroy_window(w)
+            }
+            fn set_visible(&self, w: WindowId, v: bool) -> Result<()> {
+                HeadlessDisplayBackend.set_visible(w, v)
+            }
+            fn set_bounds(&self, w: WindowId, x: i32, y: i32, wi: u32, h: u32) -> Result<()> {
+                HeadlessDisplayBackend.set_bounds(w, x, y, wi, h)
+            }
+            fn geometry(&self, w: WindowId) -> Option<WindowGeometry> {
+                HeadlessDisplayBackend.geometry(w)
+            }
+            fn set_title(&self, w: WindowId, t: &str) -> Result<()> {
+                HeadlessDisplayBackend.set_title(w, t)
+            }
+            fn set_resizable(&self, w: WindowId, r: bool) -> Result<()> {
+                HeadlessDisplayBackend.set_resizable(w, r)
+            }
+            fn set_decorated(&self, w: WindowId, d: bool) -> Result<()> {
+                HeadlessDisplayBackend.set_decorated(w, d)
+            }
+            fn set_always_on_top(&self, w: WindowId, a: bool) -> Result<()> {
+                HeadlessDisplayBackend.set_always_on_top(w, a)
+            }
+            fn set_state(&self, w: WindowId, s: WindowState) -> Result<()> {
+                HeadlessDisplayBackend.set_state(w, s)
+            }
+            fn state(&self, w: WindowId) -> WindowState {
+                HeadlessDisplayBackend.state(w)
+            }
+            fn set_min_max_size(
+                &self,
+                w: WindowId,
+                min: Option<(u32, u32)>,
+                max: Option<(u32, u32)>,
+            ) -> Result<()> {
+                HeadlessDisplayBackend.set_min_max_size(w, min, max)
+            }
+            fn set_icon(&self, w: WindowId, wi: u32, h: u32, r: &[u8]) -> Result<()> {
+                HeadlessDisplayBackend.set_icon(w, wi, h, r)
+            }
+            fn set_cursor(&self, w: WindowId, c: CursorKind) -> Result<()> {
+                HeadlessDisplayBackend.set_cursor(w, c)
+            }
+            fn set_opacity(&self, w: WindowId, o: f32) -> Result<()> {
+                HeadlessDisplayBackend.set_opacity(w, o)
+            }
+            fn focus_window(&self, w: WindowId) -> Result<()> {
+                HeadlessDisplayBackend.focus_window(w)
+            }
+            fn to_front(&self, w: WindowId) -> Result<()> {
+                HeadlessDisplayBackend.to_front(w)
+            }
+            fn to_back(&self, w: WindowId) -> Result<()> {
+                HeadlessDisplayBackend.to_back(w)
+            }
+            fn focused_window(&self) -> Option<WindowId> {
+                None
+            }
+            fn window_list(&self) -> Vec<WindowId> {
+                Vec::new()
+            }
+            fn with_surface_mut(
+                &self,
+                _w: WindowId,
+                _f: &mut dyn FnMut(&mut [u32], u32, u32),
+            ) -> bool {
+                false
+            }
+            fn with_surface(&self, _w: WindowId, _f: &mut dyn FnMut(&[u32], u32, u32)) -> bool {
+                false
+            }
+            fn mark_dirty(&self, _w: WindowId, _r: Option<Rect>) {}
+            fn flush(&self, _w: Option<WindowId>) {}
+            fn poll_event(&self) -> Option<DisplayEvent> {
+                None
+            }
+            fn wait_event(&self, _t: u64) -> Option<DisplayEvent> {
+                None
+            }
+            fn push_event(&self, _e: DisplayEvent) {}
+            fn wakeup(&self) {}
+            fn pointer_position(&self) -> (i32, i32) {
+                (0, 0)
+            }
+            fn modifier_state(&self) -> Modifiers {
+                Modifiers::empty()
+            }
+            fn set_pointer_position(&self, x: i32, y: i32) -> Result<()> {
+                HeadlessDisplayBackend.set_pointer_position(x, y)
+            }
+            fn capture_screen(&self, r: Rect) -> Result<Vec<u32>> {
+                HeadlessDisplayBackend.capture_screen(r)
+            }
+            fn beep(&self) {}
+            fn clipboard_get(&self) -> Option<ClipboardData> {
+                None
+            }
+            fn clipboard_set(&self, d: ClipboardData) -> Result<()> {
+                HeadlessDisplayBackend.clipboard_set(d)
+            }
+            fn show_file_dialog(&self, r: FileDialogRequest) -> Result<Option<Vec<SelectedFile>>> {
+                HeadlessDisplayBackend.show_file_dialog(r)
+            }
+            fn desktop_action(&self, a: DesktopAction) -> Result<bool> {
+                HeadlessDisplayBackend.desktop_action(a)
+            }
+            fn audio_bridge(&self) -> Option<Arc<dyn AudioBridge>> {
+                Some(self.0.clone())
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+
+        let bridge = Arc::new(MockAudioBridge::default());
+        let classes_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("classes");
+        let gc = GarbageCollector::with_config(
+            ristretto_gc::ConfigurationBuilder::new().threads(1).build(),
+        );
+        let config = ConfigurationBuilder::new()
+            .class_path(ClassPath::from(&[classes_path]))
+            .java_version(DEFAULT_JAVA_VERSION)
+            .add_system_property("java.awt.headless", "true")
+            .verify_mode(VerifyMode::None)
+            .garbage_collector(gc)
+            .batch_compilation(false)
+            .display_backend(Arc::new(AudioBackend(bridge.clone())))
+            .build()?;
+        let vm = ConcreteVm::new(config).await?;
+        let thread = VM::thread_handles(vm.as_ref())
+            .get(&1)
+            .await
+            .expect("primordial thread")
+            .thread
+            .clone();
+
+        // n_open source stream with default buffer_size (0)
+        let src_id = n_open(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(1),
+                Value::Int(0),
+                Value::Float(16_000.0),
+                Value::Int(16),
+                Value::Int(2),
+                Value::Int(1),
+                Value::Int(1),
+                Value::Int(0),
+                Value::Int(0),
+            ]),
+        )?
+        .expect("src_id")
+        .as_i64()?;
+        assert!(src_id > 0);
+
+        // n_open target (input) stream with explicit buffer_size
+        let tgt_id = n_open(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Float(8_000.0),
+                Value::Int(8),
+                Value::Int(1),
+                Value::Int(1),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(64),
+            ]),
+        )?
+        .expect("tgt_id")
+        .as_i64()?;
+
+        let pcm = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::from(vec![0i8, 64, 0, -64]),
+        )
+        .await?;
+        assert_eq!(
+            n_write(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Long(src_id),
+                    pcm.clone(),
+                    Value::Int(0),
+                    Value::Int(4),
+                    Value::Int(0),
+                    Value::Float(1.0),
+                    Value::Float(1.0),
+                ]),
+            )?,
+            Some(Value::Int(4))
+        );
+        assert_eq!(bridge.samples_written.load(Ordering::Relaxed), 2);
+
+        // Negative offset / out-of-bounds returns 0
+        assert_eq!(
+            n_write(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Long(src_id),
+                    pcm.clone(),
+                    Value::Int(-1),
+                    Value::Int(2),
+                    Value::Int(0),
+                    Value::Float(1.0),
+                    Value::Float(1.0),
+                ]),
+            )?,
+            Some(Value::Int(0))
+        );
+
+        // nSetBytePosition & nGetBytePosition
+        n_set_byte_position(
+            thread.clone(),
+            Parameters::new(vec![Value::Long(src_id), Value::Int(1), Value::Long(123)]),
+        )?;
+        assert_eq!(
+            n_get_byte_position(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(src_id), Value::Int(1), Value::Long(0)]),
+            )?,
+            Some(Value::Long(123))
+        );
+
+        // Push bytes into target buffer, test nAvailable (is_source=false) & nRead
+        let audio = vm.resource_manager().get_or_init(AudioState::new)?;
+        {
+            let guard = audio.audio_handles().read();
+            let mut b = guard
+                .get(&tgt_id)
+                .expect("tgt")
+                .buffer
+                .lock()
+                .expect("lock");
+            b.extend([1u8, 2, 3, 4]);
+        }
+        assert_eq!(
+            n_available(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(tgt_id), Value::Int(0)]),
+            )?,
+            Some(Value::Int(4))
+        );
+        assert_eq!(
+            n_read(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Long(tgt_id),
+                    pcm,
+                    Value::Int(0),
+                    Value::Int(3),
+                    Value::Int(0),
+                ]),
+            )?,
+            Some(Value::Int(3))
+        );
+
+        n_close(
+            thread.clone(),
+            Parameters::new(vec![Value::Long(src_id), Value::Int(1)]),
+        )?;
+        n_close(
+            thread,
+            Parameters::new(vec![Value::Long(tgt_id), Value::Int(0)]),
+        )?;
+        assert_eq!(bridge.closed.load(Ordering::Relaxed), 2);
+
+        // Exercise MockAudioBridge::send_midi & all forwarding DisplayBackend methods on AudioBackend
+        bridge.send_midi(&[0x90, 60, 100]);
+        let backend = AudioBackend(bridge);
+        let wid = WindowId::new(1);
+        assert!(!backend.is_headful());
+        assert_eq!(backend.screens(), Vec::new());
+        let _ = backend.create_window(WindowConfig::default());
+        let _ = backend.destroy_window(wid);
+        let _ = backend.set_visible(wid, true);
+        let _ = backend.set_bounds(wid, 0, 0, 10, 10);
+        let _ = backend.geometry(wid);
+        let _ = backend.set_title(wid, "t");
+        let _ = backend.set_resizable(wid, true);
+        let _ = backend.set_decorated(wid, true);
+        let _ = backend.set_always_on_top(wid, false);
+        let _ = backend.set_state(wid, WindowState::Normal);
+        let _ = backend.state(wid);
+        let _ = backend.set_min_max_size(wid, None, None);
+        let _ = backend.set_icon(wid, 1, 1, &[0, 0, 0, 0]);
+        let _ = backend.set_cursor(wid, CursorKind::Default);
+        let _ = backend.set_opacity(wid, 1.0);
+        let _ = backend.focus_window(wid);
+        let _ = backend.to_front(wid);
+        let _ = backend.to_back(wid);
+        assert!(backend.focused_window().is_none());
+        assert_eq!(backend.window_list(), Vec::new());
+        assert!(!backend.with_surface_mut(wid, &mut |_, _, _| {}));
+        assert!(!backend.with_surface(wid, &mut |_, _, _| {}));
+        backend.mark_dirty(wid, None);
+        backend.flush(None);
+        assert!(backend.poll_event().is_none());
+        assert!(backend.wait_event(0).is_none());
+        backend.push_event(DisplayEvent::Wakeup);
+        backend.wakeup();
+        assert_eq!(backend.pointer_position(), (0, 0));
+        assert_eq!(backend.modifier_state(), Modifiers::empty());
+        let _ = backend.set_pointer_position(0, 0);
+        let _ = backend.capture_screen(Rect::default());
+        backend.beep();
+        assert!(backend.clipboard_get().is_none());
+        let _ = backend.clipboard_set(ClipboardData::Text("x".to_string()));
+        let _ = backend.show_file_dialog(FileDialogRequest::default());
+        let _ = backend.desktop_action(DesktopAction::Browse("https://example.com".to_string()));
+        assert!(backend.as_any().is::<AudioBackend>());
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_native_audio_open_write_and_poisoned_buffer() -> Result<()> {
+        use crate::com::sun::media::sound::audio_state::{AudioState, AudioStreamHandle};
+        use ristretto_classloader::Reference;
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+        use std::sync::atomic::AtomicBool;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let pcm = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::from(vec![0i8, 64, 0, -64]),
+        )
+        .await?;
+
+        // Open both source (output) and target (input) without an AudioBridge so
+        // start_native_audio_stream is exercised, then close immediately.
+        for is_source in [1i32, 0] {
+            let id = n_open(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Int(0),
+                    Value::Int(0),
+                    Value::Int(is_source),
+                    Value::Int(0),
+                    Value::Float(44_100.0),
+                    Value::Int(16),
+                    Value::Int(2),
+                    Value::Int(4),
+                    Value::Int(1),
+                    Value::Int(0),
+                    Value::Int(128),
+                ]),
+            )?
+            .expect("handle_id")
+            .as_i64()?;
+            let _ = n_start(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(id), Value::Int(is_source)]),
+            )?;
+            let _ = n_write(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Long(id),
+                    pcm.clone(),
+                    Value::Int(0),
+                    Value::Int(4),
+                    Value::Int(0),
+                    Value::Float(1.0),
+                    Value::Float(1.0),
+                ]),
+            )?;
+            let _ = n_stop(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(id), Value::Int(is_source)]),
+            )?;
+            let _ = n_close(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(id), Value::Int(is_source)]),
+            )?;
+        }
+
+        // Insert a native handle with device_available = true to cover buffered n_write backpressure
+        let audio = vm.resource_manager().get_or_init(AudioState::new)?;
+        let dev_id = audio.next_audio_id();
+        audio.audio_handles().write().insert(
+            dev_id,
+            AudioStreamHandle {
+                buffer: Arc::new(Mutex::new(VecDeque::new())),
+                sample_rate: 44_100,
+                channels: 2,
+                sample_size_bits: 16,
+                frame_size: 4,
+                byte_position: Arc::new(portable_atomic::AtomicI64::new(0)),
+                is_source: true,
+                is_running: Arc::new(AtomicBool::new(true)),
+                buffer_size_bytes: 8,
+                close_signal: Arc::new(AtomicBool::new(false)),
+                device_available: true,
+            },
+        );
+        assert_eq!(
+            n_write(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Long(dev_id),
+                    pcm.clone(),
+                    Value::Int(0),
+                    Value::Int(4),
+                    Value::Int(0),
+                    Value::Float(1.0),
+                    Value::Float(1.0),
+                ]),
+            )?,
+            Some(Value::Int(4))
+        );
+        // Out-of-bounds offset+len returns 0
+        assert_eq!(
+            n_write(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Long(dev_id),
+                    pcm.clone(),
+                    Value::Int(2),
+                    Value::Int(10),
+                    Value::Int(0),
+                    Value::Float(1.0),
+                    Value::Float(1.0),
+                ]),
+            )?,
+            Some(Value::Int(0))
+        );
+        assert_eq!(
+            n_is_still_draining(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(dev_id), Value::Int(1)]),
+            )?,
+            Some(Value::from(true))
+        );
+
+        // Poisoned mutex covers all buffer lock poison error branches
+        let poisoned_buf: Arc<Mutex<VecDeque<u8>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let poison_clone = Arc::clone(&poisoned_buf);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_clone.lock();
+            panic!("intentional poison");
+        })
+        .join();
+        let pos = portable_atomic::AtomicI64::new(0);
+        let running = AtomicBool::new(true);
+        let mut out = vec![1.0f32; 4];
+        let mut resampler = LinearResampler::new(1, 44_100, 48_000);
+        resampler.write_resampled_output_samples(&mut out, &poisoned_buf, &pos, &running, 16, 1);
+        assert_eq!(out, vec![0.0; 4]);
+        out.fill(1.0);
+        write_output_samples(&mut out, &poisoned_buf, &pos, &running, 16, 1, 1);
+        assert_eq!(out, vec![0.0; 4]);
+        read_input_samples(&[0.5, -0.5], &poisoned_buf, &pos, &running);
+
+        let poison_id = audio.next_audio_id();
+        audio.audio_handles().write().insert(
+            poison_id,
+            AudioStreamHandle {
+                buffer: poisoned_buf,
+                sample_rate: 44_100,
+                channels: 1,
+                sample_size_bits: 16,
+                frame_size: 2,
+                byte_position: Arc::new(portable_atomic::AtomicI64::new(0)),
+                is_source: true,
+                is_running: Arc::new(AtomicBool::new(true)),
+                buffer_size_bytes: 16,
+                close_signal: Arc::new(AtomicBool::new(false)),
+                device_available: true,
+            },
+        );
+        assert!(
+            n_available(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(poison_id), Value::Int(1)]),
+            )
+            .is_err()
+        );
+        assert!(
+            n_flush(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(poison_id), Value::Int(1)]),
+            )
+            .is_err()
+        );
+        assert!(
+            n_is_still_draining(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(poison_id), Value::Int(1)]),
+            )
+            .is_err()
+        );
+        assert!(
+            n_read(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Long(poison_id),
+                    pcm.clone(),
+                    Value::Int(0),
+                    Value::Int(2),
+                    Value::Int(0),
+                ]),
+            )
+            .is_err()
+        );
+        assert!(
+            n_write(
+                thread,
+                Parameters::new(vec![
+                    Value::Long(poison_id),
+                    pcm,
+                    Value::Int(0),
+                    Value::Int(2),
+                    Value::Int(0),
+                    Value::Float(1.0),
+                    Value::Float(1.0),
+                ]),
+            )
+            .is_err()
+        );
+        Ok(())
+    }
 }

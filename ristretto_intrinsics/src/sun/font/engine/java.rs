@@ -349,4 +349,99 @@ mod tests {
         assert_ne!(face.map_char(u32::from('A')), 0);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_read_font_bytes_null_plain_and_disk() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let engine = FontEngine::for_vm(vm.as_ref())?;
+
+        assert!(
+            read_font_bytes_from_font2d(&thread, &engine, &Value::null(), 0)
+                .await?
+                .is_none()
+        );
+        let obj_cls = thread.class("java/lang/Object").await?;
+        let plain = Value::from_object(vm.garbage_collector(), Object::new(obj_cls)?);
+        assert!(
+            read_font_bytes_from_font2d(&thread, &engine, &plain, 16)
+                .await?
+                .is_none()
+        );
+        assert!(
+            read_font_bytes_from_font2d(&thread, &engine, &plain, 0)
+                .await?
+                .is_none()
+        );
+
+        let tmp = tempfile::tempdir_in(crate::properties::host_temp_dir())?;
+        let ttf_path = tmp.path().join("disk.ttf");
+        std::fs::write(&ttf_path, super::super::TEST_FONT)?;
+        let ttf_cls = thread.class("sun/font/TrueTypeFont").await?;
+        let mut disk_font = Object::new(ttf_cls)?;
+        let _ = disk_font.set_value(
+            "platName",
+            ttf_path
+                .to_string_lossy()
+                .as_ref()
+                .to_object(&thread)
+                .await?,
+        );
+        let disk_val = Value::from_object(vm.garbage_collector(), disk_font);
+        assert!(
+            read_font_bytes_from_font2d(&thread, &engine, &disk_val, 0)
+                .await?
+                .is_some()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_resolve_font_face_fallbacks() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let engine = FontEngine::for_vm(vm.as_ref())?;
+
+        assert!(
+            resolve_font_face(&thread, &engine, &Value::null(), 0)
+                .await?
+                .is_none()
+        );
+        let face = Arc::new(
+            FontFace::from_bytes(Arc::from(super::super::TEST_FONT), 0).expect("test face"),
+        );
+        let handle = engine.insert_face(face);
+        assert!(
+            resolve_font_face(&thread, &engine, &Value::null(), handle)
+                .await?
+                .is_some()
+        );
+
+        let ttf_cls = thread.class("sun/font/TrueTypeFont").await?;
+        let scaler_cls = thread.class("sun/font/FreetypeFontScaler").await?;
+        let mut scaler_obj = Object::new(scaler_cls)?;
+        let _ = scaler_obj.set_value("nativeScaler", Value::Long(handle));
+        let mut scaled_font = Object::new(ttf_cls.clone())?;
+        let _ = scaled_font.set_value(
+            "scaler",
+            Value::from_object(vm.garbage_collector(), scaler_obj),
+        );
+        let scaled_val = Value::from_object(vm.garbage_collector(), scaled_font);
+        assert!(
+            resolve_font_face(&thread, &engine, &scaled_val, 0)
+                .await?
+                .is_some()
+        );
+
+        let mut named_font = Object::new(ttf_cls.clone())?;
+        let _ = named_font.set_value("familyName", "SansSerif".to_object(&thread).await?);
+        let named_val = Value::from_object(vm.garbage_collector(), named_font);
+        let _ = resolve_font_face(&thread, &engine, &named_val, 0).await?;
+
+        let empty_font = Value::from_object(vm.garbage_collector(), Object::new(ttf_cls)?);
+        assert!(
+            resolve_font_face(&thread, &engine, &empty_font, 0)
+                .await?
+                .is_none()
+        );
+        Ok(())
+    }
 }

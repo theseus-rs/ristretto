@@ -329,3 +329,181 @@ impl FontFace {
         font_ref.table_by_tag(raw_tag).map(<[u8]>::to_vec)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::TEST_FONT;
+    use super::*;
+
+    struct MinimalSfntSpec<'a> {
+        family: &'a str,
+        subfamily: &'a str,
+        panose: [u8; 10],
+        weight: u16,
+        fs_selection: u16,
+        mac_style: u16,
+        fixed_pitch: u32,
+    }
+
+    fn build_name_table(family: &str, subfamily: &str) -> Vec<u8> {
+        let utf16be =
+            |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(u16::to_be_bytes).collect() };
+        let records: [(u16, u16, u16, u16, Vec<u8>); 5] = [
+            (1, 0, 0, 1, b"   ".to_vec()),
+            (1, 0, 1, 1, family.as_bytes().to_vec()),
+            (3, 1, 0x0809, 1, utf16be(family)),
+            (3, 1, 0x0409, 1, utf16be(family)),
+            (3, 1, 0x0409, 2, utf16be(subfamily)),
+        ];
+        let count = u16::try_from(records.len()).expect("count");
+        let str_off = u16::try_from(6 + records.len() * 12).expect("str_off");
+        let mut name = Vec::new();
+        name.extend_from_slice(&0u16.to_be_bytes());
+        name.extend_from_slice(&count.to_be_bytes());
+        name.extend_from_slice(&str_off.to_be_bytes());
+        let mut str_blob = Vec::new();
+        for (plat, enc, lang, nid, bytes) in &records {
+            name.extend_from_slice(&plat.to_be_bytes());
+            name.extend_from_slice(&enc.to_be_bytes());
+            name.extend_from_slice(&lang.to_be_bytes());
+            name.extend_from_slice(&nid.to_be_bytes());
+            name.extend_from_slice(&u16::try_from(bytes.len()).expect("len").to_be_bytes());
+            name.extend_from_slice(&u16::try_from(str_blob.len()).expect("off").to_be_bytes());
+            str_blob.extend_from_slice(bytes);
+        }
+        name.extend_from_slice(&str_blob);
+        name
+    }
+
+    fn build_minimal_sfnt(spec: &MinimalSfntSpec<'_>) -> Vec<u8> {
+        let mut head = vec![0u8; 54];
+        head.get_mut(18..20)
+            .expect("upem")
+            .copy_from_slice(&1000u16.to_be_bytes());
+        head.get_mut(44..46)
+            .expect("macStyle")
+            .copy_from_slice(&spec.mac_style.to_be_bytes());
+
+        let mut hhea = vec![0u8; 36];
+        hhea.get_mut(4..6)
+            .expect("asc")
+            .copy_from_slice(&800i16.to_be_bytes());
+        hhea.get_mut(6..8)
+            .expect("desc")
+            .copy_from_slice(&(-200i16).to_be_bytes());
+        hhea.get_mut(8..10)
+            .expect("lead")
+            .copy_from_slice(&50i16.to_be_bytes());
+        hhea.get_mut(10..12)
+            .expect("maxAdv")
+            .copy_from_slice(&600u16.to_be_bytes());
+
+        let mut maxp = vec![0u8; 6];
+        maxp.get_mut(4..6)
+            .expect("numGlyphs")
+            .copy_from_slice(&4u16.to_be_bytes());
+
+        let mut os2 = vec![0u8; 78];
+        os2.get_mut(4..6)
+            .expect("weight")
+            .copy_from_slice(&spec.weight.to_be_bytes());
+        os2.get_mut(6..8)
+            .expect("width")
+            .copy_from_slice(&5u16.to_be_bytes());
+        os2.get_mut(32..42)
+            .expect("panose")
+            .copy_from_slice(&spec.panose);
+        os2.get_mut(62..64)
+            .expect("fsSel")
+            .copy_from_slice(&spec.fs_selection.to_be_bytes());
+        os2.get_mut(68..70)
+            .expect("typoAsc")
+            .copy_from_slice(&750i16.to_be_bytes());
+        os2.get_mut(70..72)
+            .expect("typoDesc")
+            .copy_from_slice(&(-250i16).to_be_bytes());
+        os2.get_mut(72..74)
+            .expect("typoLead")
+            .copy_from_slice(&40i16.to_be_bytes());
+
+        let mut post = vec![0u8; 32];
+        post.get_mut(12..16)
+            .expect("fixed")
+            .copy_from_slice(&spec.fixed_pitch.to_be_bytes());
+
+        let mut tables: Vec<([u8; 4], Vec<u8>)> = vec![
+            (*b"OS/2", os2),
+            (*b"head", head),
+            (*b"hhea", hhea),
+            (*b"maxp", maxp),
+            (*b"name", build_name_table(spec.family, spec.subfamily)),
+            (*b"post", post),
+        ];
+        tables.sort_by_key(|(tag, _)| *tag);
+        let mut sfnt = Vec::new();
+        sfnt.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        sfnt.extend_from_slice(&u16::try_from(tables.len()).expect("t").to_be_bytes());
+        sfnt.extend_from_slice(&[0u8; 6]);
+        let mut cur = 12 + tables.len() * 16;
+        for (tag, data) in &tables {
+            sfnt.extend_from_slice(tag);
+            sfnt.extend_from_slice(&0u32.to_be_bytes());
+            sfnt.extend_from_slice(&u32::try_from(cur).expect("off").to_be_bytes());
+            sfnt.extend_from_slice(&u32::try_from(data.len()).expect("len").to_be_bytes());
+            cur += (data.len() + 3) & !3;
+        }
+        for (_, data) in &tables {
+            sfnt.extend_from_slice(data);
+            let pad = (4 - (data.len() & 3)) & 3;
+            sfnt.resize(sfnt.len() + pad, 0);
+        }
+        sfnt
+    }
+
+    #[test]
+    fn test_face_debug_table_bytes_and_invalid_index() {
+        let mut face = FontFace::from_bytes(Arc::from(TEST_FONT), 0).expect("valid face");
+        let dbg_str = format!("{face:?}");
+        assert!(dbg_str.contains("FontFace"));
+        assert!(face.table_bytes(i32::from_be_bytes(*b"head")).is_some());
+        assert!(face.table_bytes(i32::from_be_bytes(*b"ZZZZ")).is_none());
+
+        face.face_index = 99;
+        assert!(face.as_font_ref().is_none());
+        assert_eq!(0, face.map_char(u32::from('A')));
+    }
+
+    #[test]
+    fn test_extract_metadata_panose_typo_metrics_and_styles() {
+        let serif_bytes = build_minimal_sfnt(&MinimalSfntSpec {
+            family: "Georgia Serif Mono",
+            subfamily: "Bold Italic",
+            panose: [2, 5, 0, 9, 0, 0, 0, 0, 0, 0],
+            weight: 700,
+            fs_selection: 0x0020 | 0x0001 | 0x0080,
+            mac_style: 0x0001 | 0x0002,
+            fixed_pitch: 1,
+        });
+        let serif_face = FontFace::from_bytes(Arc::from(serif_bytes), 0).expect("serif face");
+        assert!(serif_face.is_bold);
+        assert!(serif_face.is_italic);
+        assert!(serif_face.is_fixed_pitch);
+        assert_eq!("Georgia Serif Mono Bold Italic", serif_face.full_name);
+        assert!((serif_face.ascent_units - 750.0).abs() < 1e-4);
+
+        let sans_bytes = build_minimal_sfnt(&MinimalSfntSpec {
+            family: "Helvetica Sans",
+            subfamily: "Regular",
+            panose: [2, 12, 0, 0, 0, 0, 0, 0, 0, 0],
+            weight: 400,
+            fs_selection: 0,
+            mac_style: 0,
+            fixed_pitch: 0,
+        });
+        let sans_face = FontFace::from_bytes(Arc::from(sans_bytes), 0).expect("sans face");
+        assert!(!sans_face.is_bold);
+        assert!(!sans_face.is_italic);
+        assert_eq!("Helvetica Sans", sans_face.full_name);
+        assert!((sans_face.ascent_units - 800.0).abs() < 1e-4);
+    }
+}

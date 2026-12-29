@@ -787,4 +787,48 @@ mod tests {
         assert!(matches!(result, Some(Value::Int(0 | 1))));
         Ok(())
     }
+
+    #[test]
+    fn test_lpoptions_and_ppd_edge_cases() {
+        assert_eq!(
+            None,
+            parse_lpoptions_default("\n# only comments\nDest foo\n")
+        );
+        let dests = parse_lpoptions_destinations(
+            "\n# comment\nIgnored line\nDest\nDefault p1/inst\nDest p2\n",
+        );
+        assert_eq!(
+            vec![
+                ("p1".to_string(), Some("inst".to_string())),
+                ("p2".to_string(), None),
+            ],
+            dests
+        );
+        assert_eq!(
+            parse_ppd_option_choices("*PageSize NoColon\n*PageSize : empty\n", "PageSize"),
+            [] as [(String, String); 0]
+        );
+        assert_eq!(
+            None,
+            parse_ppd_default("*DefaultPageSize:   \n", "PageSize")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_can_connect_loopback_and_invalid_port() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let port = i32::from(listener.local_addr()?.port());
+        let server = "127.0.0.1".to_object(&*thread).await?;
+
+        let ok = can_connect(
+            thread.clone(),
+            Parameters::new(vec![server.clone(), Value::Int(port)]),
+        )?;
+        assert_eq!(Some(Value::from(true)), ok);
+
+        let bad_port = can_connect(thread, Parameters::new(vec![server, Value::Int(-1)]))?;
+        assert_eq!(Some(Value::from(false)), bad_port);
+        Ok(())
+    }
 }

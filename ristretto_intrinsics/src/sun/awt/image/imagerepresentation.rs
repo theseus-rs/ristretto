@@ -304,4 +304,168 @@ mod tests {
         assert_eq!(result, Some(Value::from(false)));
         Ok(())
     }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_set_diff_icm_and_set_icm_pixels_paths() -> Result<()> {
+        use ristretto_classloader::{Object, Reference};
+        use ristretto_types::VM;
+
+        let (vm, thread) = crate::test::thread().await?;
+
+        // Build ByteComponentRaster from a TYPE_BYTE_INDEXED BufferedImage and IntegerComponentRaster from TYPE_INT_ARGB.
+        let byte_bi = vm
+            .object(
+                "java/awt/image/BufferedImage",
+                "III",
+                &[4, 2, 13].map(Value::Int),
+            )
+            .await?;
+        let bct = byte_bi.as_object_ref()?.value("raster")?;
+        let int_bi = vm
+            .object(
+                "java/awt/image/BufferedImage",
+                "III",
+                &[4, 2, 2].map(Value::Int),
+            )
+            .await?;
+        let ict = int_bi.as_object_ref()?.value("raster")?;
+
+        // Build a real ImageRepresentation object (bypassing constructor via Object::new).
+        let ir_cls = vm.class("sun/awt/image/ImageRepresentation").await?;
+        let ir_val = Value::new_object(
+            vm.garbage_collector(),
+            Reference::Object(Object::new(ir_cls)?),
+        );
+
+        // Build IndexColorModel with palette: [opaque red, opaque green, transparent, translucent, opaque blue].
+        let icm_cls = vm.class("java/awt/image/IndexColorModel").await?;
+        let mut icm_obj = Object::new(icm_cls)?;
+        let icm_rgb = Value::new_object(
+            vm.garbage_collector(),
+            Reference::from(vec![
+                0xFF_FF_00_00u32.cast_signed(),
+                0xFF_00_FF_00u32.cast_signed(),
+                0x00_00_00_00i32,
+                0x80_11_22_33u32.cast_signed(),
+                0xFF_00_00_FFu32.cast_signed(),
+            ]),
+        );
+        icm_obj.set_value("rgb", icm_rgb)?;
+        let icm_val = Value::new_object(vm.garbage_collector(), Reference::Object(icm_obj));
+
+        // 1. Success path: existing color, new opaque color, new transparent, repeat cached pixels.
+        let lut_val = Value::new_object(
+            vm.garbage_collector(),
+            Reference::from(vec![0xFF_FF_00_00u32.cast_signed(), 0, 0, 0]),
+        );
+        let pix_ok = Value::new_object(
+            vm.garbage_collector(),
+            Reference::from(vec![0i8, 1, 2, 0, 1, 2, 4, 4]),
+        );
+        assert_eq!(
+            set_diff_icm(
+                thread.clone(),
+                Parameters::new(vec![
+                    ir_val.clone(),
+                    Value::Int(0),
+                    Value::Int(0),
+                    Value::Int(4),
+                    Value::Int(2),
+                    lut_val.clone(),
+                    Value::Int(-1),
+                    Value::Int(1),
+                    icm_val.clone(),
+                    pix_ok,
+                    Value::Int(0),
+                    Value::Int(4),
+                    bct.clone(),
+                    Value::Int(0),
+                ]),
+            )?,
+            Some(Value::from(true))
+        );
+        assert_eq!(ir_val.as_object_ref()?.value("numSrcLUT")?.as_i32()?, 4);
+
+        // 2. Translucent pixel in source ICM -> returns false.
+        let pix_semi = Value::new_object(vm.garbage_collector(), Reference::from(vec![3i8]));
+        assert_eq!(
+            set_diff_icm(
+                thread.clone(),
+                Parameters::new(vec![
+                    ir_val.clone(),
+                    Value::Int(0),
+                    Value::Int(0),
+                    Value::Int(1),
+                    Value::Int(1),
+                    lut_val.clone(),
+                    Value::Int(2),
+                    Value::Int(4),
+                    icm_val.clone(),
+                    pix_semi,
+                    Value::Int(0),
+                    Value::Int(1),
+                    bct.clone(),
+                    Value::Int(0),
+                ]),
+            )?,
+            Some(Value::from(false))
+        );
+
+        // 3. Full LUT overflow (opaque and transparent) -> returns false.
+        let full_lut = Value::new_object(
+            vm.garbage_collector(),
+            Reference::from(vec![0xFF_11_11_11u32.cast_signed()]),
+        );
+        for p in [0i8, 2] {
+            let pix_one = Value::new_object(vm.garbage_collector(), Reference::from(vec![p]));
+            assert_eq!(
+                set_diff_icm(
+                    thread.clone(),
+                    Parameters::new(vec![
+                        ir_val.clone(),
+                        Value::Int(0),
+                        Value::Int(0),
+                        Value::Int(1),
+                        Value::Int(1),
+                        full_lut.clone(),
+                        Value::Int(-1),
+                        Value::Int(1),
+                        icm_val.clone(),
+                        pix_one,
+                        Value::Int(0),
+                        Value::Int(1),
+                        bct.clone(),
+                        Value::Int(0),
+                    ]),
+                )?,
+                Some(Value::from(false))
+            );
+        }
+
+        // 4. setICMpixels into IntegerComponentRaster.
+        let icm_pix = Value::new_object(
+            vm.garbage_collector(),
+            Reference::from(vec![0i8, 1, 0, 1, 1, 0, 1, 0]),
+        );
+        assert_eq!(
+            set_icm_pixels(
+                thread,
+                Parameters::new(vec![
+                    ir_val,
+                    Value::Int(0),
+                    Value::Int(0),
+                    Value::Int(4),
+                    Value::Int(2),
+                    lut_val,
+                    icm_pix,
+                    Value::Int(0),
+                    Value::Int(4),
+                    ict,
+                ]),
+            )?,
+            Some(Value::from(true))
+        );
+        Ok(())
+    }
 }

@@ -188,4 +188,46 @@ mod tests {
         assert_eq!(result, Some(Value::Int(0)));
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_fill_spans_native_iterator_and_wrap() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let state = Java2DState::for_vm(vm.as_ref())?;
+        let handle = state.next_handle();
+        let mut iter_state =
+            crate::sun::java2d::software::rasterizer::ShapeSpanIteratorState::default();
+        iter_state.move_to(0.0, 0.0);
+        iter_state.line_to(4.0, 0.0);
+        iter_state.line_to(4.0, 2.0);
+        iter_state.line_to(0.0, 2.0);
+        iter_state.close_path();
+        iter_state.move_to(6.0, 0.0);
+        iter_state.line_to(10.0, 0.0);
+        iter_state.line_to(10.0, 2.0);
+        iter_state.line_to(6.0, 2.0);
+        iter_state.close_path();
+        iter_state.path_done();
+        state.span_iterators.write().insert(handle, iter_state);
+
+        let memory = vm.native_memory();
+        let addr = memory.allocate(40).expect("alloc");
+        let res = fill_spans(
+            thread,
+            Parameters::new(vec![
+                Value::Object(None),
+                Value::Object(None),
+                Value::Long(addr),
+                Value::Int(20),
+                Value::Int(32),
+                Value::Object(None),
+                Value::Long(handle),
+                Value::Int(1),
+                Value::Int(2),
+            ]),
+        )
+        .await?;
+        assert!(res.is_some());
+        memory.free(addr);
+        Ok(())
+    }
 }

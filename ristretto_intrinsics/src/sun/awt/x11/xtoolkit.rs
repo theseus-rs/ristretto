@@ -255,6 +255,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_xtoolkit_basics() -> Result<()> {
+        use crate::sun::awt::display_state::test_support::headful_thread;
+        use ristretto_types::{DisplayBackend, DisplayEvent, WindowId};
+
         let (_vm, thread) = crate::test::thread().await?;
         assert_eq!(init_ids(thread.clone(), Parameters::default())?, None);
         assert_eq!(
@@ -266,9 +269,82 @@ mod tests {
             Some(Value::Int(5))
         );
         assert_eq!(
-            get_default_xcolormap(thread, Parameters::default())?,
+            get_default_xcolormap(thread.clone(), Parameters::default())?,
             Some(Value::Long(VIRTUAL_COLORMAP_ID))
         );
+
+        // awt_output_flush, wakeup_poll, get_env (DISPLAY + PATH + missing), wait_for_events
+        let (hvm, hthread, backend) = headful_thread().await?;
+        assert_eq!(
+            awt_output_flush(hthread.clone(), Parameters::default())?,
+            None
+        );
+        let disp_key = "DISPLAY".to_object(&hthread).await?;
+        let disp_val = get_env(hthread.clone(), Parameters::new(vec![disp_key])).await?;
+        assert!(disp_val.is_some());
+        let path_key = "PATH".to_object(&hthread).await?;
+        let _ = get_env(hthread.clone(), Parameters::new(vec![path_key])).await?;
+        let miss_key = "RISTRETTO_DEFINITELY_MISSING_ENV_XYZ"
+            .to_object(&hthread)
+            .await?;
+        assert_eq!(
+            get_env(hthread.clone(), Parameters::new(vec![miss_key])).await?,
+            Some(Value::Object(None))
+        );
+
+        // awt_unlock_for_wait & awt_relock_after_wait (when lock is held vs not held)
+        let held0 = awt_unlock_for_wait(&hthread).await;
+        awt_relock_after_wait(&hthread, held0).await;
+        let _ = hthread
+            .invoke("sun/awt/SunToolkit", "awtLock()V", &[])
+            .await;
+        let held1 = awt_unlock_for_wait(&hthread).await;
+        awt_relock_after_wait(&hthread, held1).await;
+        if held1 {
+            let _ = hthread
+                .invoke("sun/awt/SunToolkit", "awtUnlock()V", &[])
+                .await;
+        }
+
+        let state = AwtDisplayState::for_vm(hvm.as_ref())?;
+        // Non-empty x11_events fast return (lines 160, 213)
+        backend.push_event(DisplayEvent::WindowFocused {
+            window: WindowId(1),
+            focused: true,
+        });
+        assert_eq!(
+            wait_for_events(hthread.clone(), Parameters::new(vec![Value::Long(5)])).await?,
+            None
+        );
+        // Empty queue + backend event drained inside wait_for_x11_or_backend_event (lines 165-169)
+        state.x11_events.write().clear();
+        backend.push_event(DisplayEvent::WindowFocused {
+            window: WindowId(1),
+            focused: false,
+        });
+        wait_for_x11_or_backend_event(hvm.as_ref(), &state, Duration::from_millis(5)).await;
+        // Already non-empty x11_events in wait_for_x11_or_backend_event (line 160)
+        wait_for_x11_or_backend_event(hvm.as_ref(), &state, Duration::from_millis(5)).await;
+        // Headless wait_for_x11_or_backend_event (no event_notify -> else branch lines 177-191)
+        let hstate = AwtDisplayState::for_vm(thread.vm()?.as_ref())?;
+        wait_for_x11_or_backend_event(thread.vm()?.as_ref(), &hstate, Duration::from_millis(2))
+            .await;
+        hstate.push_x11_event(
+            crate::sun::awt::display_state::QueuedX11Event::UnmapNotify { window: 1 },
+        );
+        wait_for_x11_or_backend_event(thread.vm()?.as_ref(), &hstate, Duration::from_millis(2))
+            .await;
+        hstate.x11_events.write().clear();
+        assert_eq!(
+            wait_for_events(thread.clone(), Parameters::new(vec![Value::Long(5)])).await?,
+            None
+        );
+        assert_eq!(
+            wait_for_events(thread, Parameters::new(vec![Value::Long(0)])).await?,
+            None
+        );
+        // wakeup_poll
+        assert_eq!(wakeup_poll(hthread, Parameters::default())?, None);
         Ok(())
     }
 }

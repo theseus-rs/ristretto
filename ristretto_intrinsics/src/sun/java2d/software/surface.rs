@@ -1405,4 +1405,665 @@ mod tests {
         }
         assert_eq!(fb.first().copied(), Some(0));
     }
+
+    #[test]
+    #[expect(clippy::too_many_lines)]
+    fn pixel_formats_and_writer_fast_paths() {
+        use super::super::composite::{ClipRegion, CompositeOp, RULE_SRC, RULE_SRC_OVER};
+        use super::super::pixel::{
+            decode_byte_pixel, decode_int_pixel, decode_short_pixel, encode_byte_pixel,
+            encode_int_pixel, encode_short_pixel, premultiply_argb, unpremultiply_argb,
+        };
+        use super::LcdGammaLut;
+
+        // Premultiply / unpremultiply edge cases.
+        assert_eq!(premultiply_argb(0x00_12_34_56), 0);
+        assert_eq!(premultiply_argb(0xFF_12_34_56), 0xFF_12_34_56);
+        let pre = premultiply_argb(0x80_80_40_20);
+        assert_eq!(pre >> 24, 0x80);
+        assert_eq!(unpremultiply_argb(0x00_00_00_00), 0);
+        assert_eq!(unpremultiply_argb(0xFF_11_22_33), 0xFF_11_22_33);
+        let unpre = unpremultiply_argb(pre);
+        assert_eq!(unpre >> 24, 0x80);
+
+        // Int formats: IntArgb, IntArgbPre, IntRgb, IntBgr, Direct (straight & premul & alpha=0).
+        let direct_straight =
+            PixelFormat::direct((0x00FF_0000, 0x0000_FF00, 0x0000_00FF, 0xFF00_0000), false);
+        let direct_premul =
+            PixelFormat::direct((0x00FF_0000, 0x0000_FF00, 0x0000_00FF, 0xFF00_0000), true);
+        let direct_no_alpha =
+            PixelFormat::direct((0x0000_00FF, 0x0000_FF00, 0x00FF_0000, 0), false);
+        for fmt in [
+            PixelFormat::IntArgb,
+            PixelFormat::IntArgbPre,
+            PixelFormat::IntRgb,
+            PixelFormat::IntBgr,
+            direct_straight,
+            direct_premul,
+            direct_no_alpha,
+        ] {
+            let encoded = encode_int_pixel(&fmt, 0x80_CC_66_33);
+            let _ = decode_int_pixel(&fmt, encoded);
+        }
+        // Zero-mask channel branch in Direct.
+        let direct_zero = PixelFormat::direct((0, 0, 0, 0), false);
+        assert_eq!(decode_int_pixel(&direct_zero, 0), 0xFF_00_00_00);
+        assert_eq!(encode_int_pixel(&direct_zero, 0xFF_11_22_33), 0);
+
+        // Short formats: 565, 555, 4444, Gray, Indexed (with transparent), Direct.
+        let pal = vec![0xFF_00_00_00, 0xFF_FF_00_00, 0x00_00_00_00, 0xFF_00_FF_00];
+        for fmt in [
+            PixelFormat::Ushort565Rgb,
+            PixelFormat::Ushort555Rgb,
+            PixelFormat::Ushort4444Argb,
+            PixelFormat::UshortGray,
+            PixelFormat::UshortIndexed {
+                rgb: pal.clone(),
+                transparent_index: 2,
+            },
+            PixelFormat::direct((0xF800, 0x07E0, 0x001F, 0), false),
+            PixelFormat::IntArgb, // fallback arm
+        ] {
+            let enc_opaque = encode_short_pixel(&fmt, 0xFF_FF_00_00);
+            let _ = decode_short_pixel(&fmt, enc_opaque);
+            let enc_trans = encode_short_pixel(&fmt, 0x10_11_22_33);
+            let _ = decode_short_pixel(&fmt, enc_trans);
+        }
+
+        // Byte formats: ThreeByteBgr, FourByteAbgr (straight & premul), ByteGray, ByteIndexed, BytePacked.
+        for (fmt, pstride, sstride) in [
+            (PixelFormat::ThreeByteBgr { offsets: [2, 1, 0] }, 3, 12),
+            (
+                PixelFormat::FourByteAbgr {
+                    offsets: [3, 2, 1, 0],
+                    premultiplied: false,
+                },
+                4,
+                16,
+            ),
+            (
+                PixelFormat::FourByteAbgr {
+                    offsets: [3, 2, 1, 0],
+                    premultiplied: true,
+                },
+                4,
+                16,
+            ),
+            (PixelFormat::ByteGray, 1, 4),
+            (
+                PixelFormat::ByteIndexed {
+                    rgb: pal.clone(),
+                    pixel_mask: 0xFF,
+                    transparent_index: 2,
+                },
+                1,
+                4,
+            ),
+            (
+                PixelFormat::BytePacked {
+                    rgb: pal,
+                    bit_offset: 0,
+                    pixel_bit_stride: 2,
+                    bit_mask: 0x3,
+                    transparent_index: 2,
+                },
+                1,
+                1,
+            ),
+            (PixelFormat::IntArgb, 1, 4), // fallback arm
+        ] {
+            let desc = SurfaceDesc {
+                width: 4,
+                height: 2,
+                pixel_stride: pstride,
+                scanline_stride: sstride,
+                base_offset: 0,
+                format: fmt,
+                backing_kind: BackingKind::Byte,
+                data_array: Value::Object(None),
+                off_heap_argb_pre: None,
+                display_surface: None,
+            };
+            let mut buf = vec![0i8; sstride * 2];
+            encode_byte_pixel(&desc, &mut buf, 1, 0, 0x80_FF_00_00);
+            let _ = decode_byte_pixel(&desc, &buf, 1, 0);
+            encode_byte_pixel(&desc, &mut buf, 2, 1, 0xFF_00_FF_00);
+            let _ = decode_byte_pixel(&desc, &buf, 2, 1);
+        }
+
+        // LcdGammaLut custom & default.
+        let lut = LcdGammaLut::new(180);
+        assert_eq!(lut.blend_channel(100, 200, 0), 100);
+        assert_eq!(lut.blend_channel(100, 200, 255), 200);
+        let mid = lut.blend_channel(50, 220, 128);
+        assert!((50..=220).contains(&mid));
+        let _ = LcdGammaLut::default_lut();
+
+        // Exercise all SurfaceWriter operations across IntArgb, IntRgb, IntBgr, Short, Byte, Argb, and None.
+        let clip = ClipRegion::unbounded();
+        let src_over = CompositeOp::default();
+        let src_copy = CompositeOp::Alpha {
+            rule: RULE_SRC,
+            extra_alpha: 1.0,
+        };
+        let half_over = CompositeOp::Alpha {
+            rule: RULE_SRC_OVER,
+            extra_alpha: 0.5,
+        };
+        let xor_comp = CompositeOp::Xor {
+            xor_pixel: 0x00FF_00FF,
+            alpha_mask: 0xFF00_0000u32.cast_signed(),
+        };
+        let src_u32 = [
+            0xFF_11_22_33u32,
+            0x80_44_55_66,
+            0x00_00_00_00,
+            0xFF_AA_BB_CC,
+        ];
+        let src_i32_mixed: Vec<i32> = src_u32.iter().map(|&p| p.cast_signed()).collect();
+        let src_i32_solid = [0x80_22_44_66u32.cast_signed(); 4];
+        let src_i32_opaque = [0xFF_22_44_66u32.cast_signed(); 4];
+        let mask_i8: [i8; 4] = [0, 64, 127, -1];
+        let cov_u8: [u8; 4] = [0, 64, 128, 255];
+        let lcd_rgb: [u8; 12] = [0, 0, 0, 255, 128, 64, 10, 20, 30, 255, 255, 255];
+
+        let run_writer_ops = |writer: &mut SurfaceWriter<'_>| {
+            assert_eq!(writer.read_argb(-1, 0), 0);
+            assert_eq!(writer.read_argb(99, 0), 0);
+            writer.write_argb(-1, 0, 0xFF_FF_00_00);
+            writer.write_argb(99, 0, 0xFF_FF_00_00);
+            writer.write_argb(0, 0, 0xFF_10_20_30);
+            writer.write_argb(1, 0, 0x80_10_20_30);
+            let _ = writer.read_argb(0, 0);
+
+            writer.blend_pixel(0, 0, 0x80_AA_BB_CC, src_over, 0);
+            writer.blend_pixel(0, 0, 0x80_AA_BB_CC, src_over, 128);
+            writer.blend_pixel(0, 0, 0xFF_AA_BB_CC, xor_comp, 64);
+            writer.blend_pixel(0, 0, 0xFF_AA_BB_CC, xor_comp, 200);
+            writer.blend_pixel(-1, 0, 0xFF_AA_BB_CC, xor_comp, 200);
+            writer.blend_pixel(99, 0, 0xFF_AA_BB_CC, xor_comp, 200);
+
+            writer.blend_pixel_lcd(0, 0, 0xFF_EE_33_11, [0, 0, 0], &lut);
+            writer.blend_pixel_lcd(0, 0, 0xFF_EE_33_11, [200, 128, 64], &lut);
+            writer.blend_glyph_opaque_src_over(0, 0, 0xFF_EE_33_11, 0);
+            writer.blend_glyph_opaque_src_over(0, 0, 0xFF_EE_33_11, 255);
+            writer.blend_glyph_opaque_src_over(0, 0, 0xFF_EE_33_11, 128);
+
+            writer.write_argb_scanline(-1, 0, &src_u32);
+            writer.write_argb_scanline(0, 0, &src_u32);
+            writer.blend_argb_scanline(0, 0, &src_u32, src_copy);
+            writer.blend_argb_scanline(0, 0, &src_u32, src_over);
+            writer.blend_argb_scanline(0, 0, &src_u32, half_over);
+            writer.blend_mask_fill_row(0, 0, &mask_i8, 0xFF_11_22_33, src_over);
+            writer.blend_mask_fill_row(0, 0, &mask_i8, 0x80_11_22_33, src_over);
+            writer.blend_mask_fill_row(0, 0, &mask_i8, 0xFF_11_22_33, half_over);
+            writer.blend_mask_blit_row(0, 0, &src_u32, None, src_over);
+            writer.blend_mask_blit_row(0, 0, &src_u32, Some(&mask_i8), src_over);
+            writer.blend_mask_blit_row(0, 0, &src_u32, Some(&mask_i8), half_over);
+            writer.blend_glyph_aa_row_opaque_src_over(0, 0, &cov_u8, 0xFF_CC_33_11);
+            writer.blend_glyph_lcd_row(0, 0, &lcd_rgb, true, 0xFF_CC_33_11, &lut);
+            writer.blend_glyph_lcd_row(0, 0, &lcd_rgb, false, 0xFF_CC_33_11, &lut);
+
+            writer.blit_int_row(0, 0, true, &src_i32_mixed, src_copy);
+            writer.blit_int_row(0, 0, false, &src_i32_mixed, src_over);
+            writer.blit_int_row(0, 0, true, &src_i32_opaque, src_over);
+            writer.blit_int_row(0, 0, true, &src_i32_solid, src_over);
+            writer.blit_int_row(0, 0, true, &src_i32_mixed, src_over);
+            writer.blit_int_row(0, 0, true, &src_i32_mixed, half_over);
+            writer.mask_blit_int_row(0, 0, true, &src_i32_mixed, None, src_over);
+            writer.mask_blit_int_row(0, 0, true, &src_i32_mixed, Some(&mask_i8), src_over);
+            writer.mask_blit_int_row(0, 0, false, &src_i32_mixed, Some(&mask_i8), src_over);
+            writer.mask_blit_int_row(0, 0, true, &src_i32_mixed, Some(&mask_i8), half_over);
+
+            // Fill rect: opaque overwrite, translucent over opaque, translucent over mixed, zero alpha, fallback.
+            writer.fill_rect_clipped(&clip, 0, 0, 4, 2, 0xFF_11_22_33, src_over);
+            writer.fill_rect_clipped(&clip, 0, 0, 4, 2, 0x80_44_55_66, src_over);
+            writer.write_argb(0, 0, 0x40_10_20_30);
+            writer.fill_rect_clipped(&clip, 0, 0, 4, 2, 0x80_44_55_66, src_over);
+            writer.fill_rect_clipped(&clip, 0, 0, 4, 2, 0x00_44_55_66, src_over);
+            writer.fill_rect_clipped(&clip, 0, 0, 4, 2, 0xFF_44_55_66, xor_comp);
+            writer.fill_rect_clipped(&clip, 0, 0, 0, 2, 0xFF_44_55_66, src_over);
+        };
+
+        for fmt in [
+            PixelFormat::IntArgb,
+            PixelFormat::IntRgb,
+            PixelFormat::IntBgr,
+        ] {
+            let desc = dummy_desc(4, 2, fmt);
+            let mut data = vec![0xFF_00_00_00u32.cast_signed(); 8];
+            let mut writer = SurfaceWriter {
+                desc: &desc,
+                storage: WriterStorage::Int(&mut data),
+            };
+            run_writer_ops(&mut writer);
+            writer.blit_int_rect(&src_i32_mixed, 0, 4, 1, true, 0, 0, 4, 0, 1, 0, src_copy);
+            writer.blit_int_rect(&src_i32_mixed, 0, 4, 1, true, 0, 0, 4, 0, 1, 0, src_over);
+        }
+
+        // Short storage.
+        let short_desc = SurfaceDesc {
+            width: 4,
+            height: 2,
+            pixel_stride: 1,
+            scanline_stride: 4,
+            base_offset: 0,
+            format: PixelFormat::Ushort565Rgb,
+            backing_kind: BackingKind::Short,
+            data_array: Value::Object(None),
+            off_heap_argb_pre: None,
+            display_surface: None,
+        };
+        let mut sdata = vec![0i16; 8];
+        let mut swriter = SurfaceWriter {
+            desc: &short_desc,
+            storage: WriterStorage::Short(&mut sdata),
+        };
+        run_writer_ops(&mut swriter);
+
+        // Byte storage.
+        let byte_desc = SurfaceDesc {
+            width: 4,
+            height: 2,
+            pixel_stride: 1,
+            scanline_stride: 4,
+            base_offset: 0,
+            format: PixelFormat::ByteGray,
+            backing_kind: BackingKind::Byte,
+            data_array: Value::Object(None),
+            off_heap_argb_pre: None,
+            display_surface: None,
+        };
+        let mut bdata = vec![0i8; 8];
+        let mut bwriter = SurfaceWriter {
+            desc: &byte_desc,
+            storage: WriterStorage::Byte(&mut bdata),
+        };
+        run_writer_ops(&mut bwriter);
+
+        // Argb storage (normal offset and negative offset for partial clip fallback).
+        let argb_desc = dummy_desc(4, 2, PixelFormat::IntArgb);
+        let mut fb = vec![0xFF_00_00_00u32; 32];
+        let mut awriter = SurfaceWriter {
+            desc: &argb_desc,
+            storage: WriterStorage::Argb {
+                pixels: &mut fb,
+                fb_stride: 8,
+                fb_height: 4,
+                offset_x: 1,
+                offset_y: 1,
+            },
+        };
+        run_writer_ops(&mut awriter);
+        awriter.blit_int_rect(&src_i32_mixed, 0, 4, 1, true, 0, 0, 4, 0, 1, 0, src_copy);
+
+        // Negative offset Argb + None storage.
+        let mut neg_writer = SurfaceWriter {
+            desc: &argb_desc,
+            storage: WriterStorage::Argb {
+                pixels: &mut fb,
+                fb_stride: 8,
+                fb_height: 4,
+                offset_x: -1,
+                offset_y: -1,
+            },
+        };
+        assert_eq!(neg_writer.read_argb(0, 0), 0);
+        neg_writer.write_argb(0, 0, 0xFF_11_22_33);
+        neg_writer.write_argb_scanline(0, 0, &src_u32);
+        neg_writer.blit_int_rect(&src_i32_mixed, 0, 4, 1, true, 0, 0, 4, 0, 1, 0, src_copy);
+
+        let mut none_writer = SurfaceWriter {
+            desc: &argb_desc,
+            storage: WriterStorage::None,
+        };
+        assert_eq!(none_writer.read_argb(0, 0), 0);
+        none_writer.write_argb(0, 0, 0xFF_11_22_33);
+    }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_surface_desc_all_buffered_image_types_and_display_surfaces()
+    -> ristretto_types::Result<()> {
+        use crate::sun::awt::display_state::AwtDisplayState;
+        use crate::sun::awt::display_state::test_support::headful_thread;
+        use ristretto_types::{Rect, WindowId};
+
+        let (vm, _thread, _backend) = headful_thread().await?;
+
+        // Null checks.
+        assert!(SurfaceDesc::from_surface_data(vm.as_ref(), &Value::Object(None))?.is_none());
+        assert!(SurfaceDesc::from_buffered_image(&Value::Object(None))?.is_none());
+        assert!(
+            SurfaceDesc::from_raster_and_cm(&Value::Object(None), &Value::Object(None), 0)?
+                .is_none()
+        );
+        assert!(SurfaceDesc::from_display_p_data(vm.as_ref(), 0).is_none());
+
+        // Exercise ALL standard Java BufferedImage types (1..=13).
+        for image_type in 1..=13 {
+            let bi = vm
+                .object(
+                    "java/awt/image/BufferedImage",
+                    "III",
+                    &[4, 4, image_type].map(Value::Int),
+                )
+                .await?;
+            let desc = SurfaceDesc::from_buffered_image(&bi)?.expect("surface desc");
+            desc.with_writer(|writer| {
+                writer.write_argb(1, 1, 0xFF_CC_66_33);
+                let _ = writer.read_argb(1, 1);
+            })?;
+            let full = desc.snapshot_argb()?;
+            assert_eq!(full.width, 4);
+            let (_, _, sub) = desc.snapshot_argb_rect(1, 1, 2, 2)?;
+            assert_eq!(sub.width, 2);
+            let (_, _, empty_sub) = desc.snapshot_argb_rect(10, 10, 2, 2)?;
+            assert_eq!(empty_sub.width, 0);
+            desc.write_pixel_raw(0, 0, 0x1234)?;
+            let _ = desc.read_pixel_raw(0, 0)?;
+            assert_eq!(desc.read_pixel_raw(-1, 0)?, -1);
+        }
+
+        // OffHeapColorGlyph SurfaceDesc.
+        let glyph_desc = SurfaceDesc {
+            width: 2,
+            height: 2,
+            pixel_stride: 1,
+            scanline_stride: 2,
+            base_offset: 0,
+            format: PixelFormat::IntArgbPre,
+            backing_kind: BackingKind::OffHeapColorGlyph,
+            data_array: Value::Object(None),
+            off_heap_argb_pre: Some(vec![0xFF_11_22_33, 0x80_40_20_10, 0, 0xFF_AA_BB_CC]),
+            display_surface: None,
+        };
+        assert_eq!(glyph_desc.snapshot_argb()?.width, 2);
+        assert_eq!(glyph_desc.snapshot_argb_rect(0, 0, 2, 2)?.2.width, 2);
+        assert_eq!(
+            glyph_desc.read_pixel_raw(0, 0)?,
+            0xFF_11_22_33u32.cast_signed()
+        );
+        glyph_desc.write_pixel_raw(0, 0, 0)?;
+        glyph_desc.with_writer(|w| assert_eq!(w.read_argb(0, 0), 0))?;
+
+        // DisplaySurface (Window + Pixmap) snapshot, raw read/write, and deferred flush.
+        let state = AwtDisplayState::for_vm(vm.as_ref())?;
+        let win_sd = state.register_surface_for_backend_window(WindowId(1));
+        let pix = state.create_pixmap(4, 4, 32);
+        let pix_sd = state.register_surface_for_drawable(pix);
+        for p_data in [win_sd, pix_sd] {
+            let desc = SurfaceDesc::from_display_p_data(vm.as_ref(), p_data).expect("display desc");
+            desc.write_pixel_raw(1, 1, 0xFF_DE_AD_BEu32.cast_signed())?;
+            assert_eq!(desc.read_pixel_raw(1, 1)?, 0xFF_DE_AD_BEu32.cast_signed());
+            let _ = desc.snapshot_argb()?;
+            let _ = desc.snapshot_argb_rect(0, 0, 3, 3)?;
+            desc.with_writer_dirty(Some(Rect::new(0, 0, 2, 2)), |w| {
+                w.write_argb(0, 0, 0xFF_01_02_03);
+            })?;
+        }
+
+        // Custom BufferedImage / Raster + ColorModel paths (image_type == 0, TYPE_CUSTOM):
+        // Int DirectColorModel (ARGB, ARGB_PRE, RGB, custom masks, null CM)
+        let int_bi = vm
+            .object(
+                "java/awt/image/BufferedImage",
+                "III",
+                &[4, 4, 2].map(Value::Int),
+            )
+            .await?;
+        let int_raster = int_bi.as_object_ref()?.value("raster")?;
+        for cm in [
+            vm.object(
+                "java/awt/image/DirectColorModel",
+                "IIIII",
+                &[
+                    Value::Int(32),
+                    Value::Int(0x00FF_0000),
+                    Value::Int(0x0000_FF00),
+                    Value::Int(0x0000_00FF),
+                    Value::Int(0xFF00_0000u32.cast_signed()),
+                ],
+            )
+            .await?,
+            vm.object(
+                "java/awt/image/DirectColorModel",
+                "IIIII",
+                &[
+                    Value::Int(24),
+                    Value::Int(0x00FF_0000),
+                    Value::Int(0x0000_FF00),
+                    Value::Int(0x0000_00FF),
+                    Value::Int(0),
+                ],
+            )
+            .await?,
+            Value::Object(None),
+        ] {
+            let d = SurfaceDesc::from_raster_and_cm(&int_raster, &cm, 0)?.expect("custom int");
+            assert_eq!(d.width, 4);
+        }
+        // Premultiplied Int DirectColorModel
+        let pre_bi = vm
+            .object(
+                "java/awt/image/BufferedImage",
+                "III",
+                &[4, 4, 3].map(Value::Int),
+            )
+            .await?;
+        let pre_cm = pre_bi.as_object_ref()?.value("colorModel")?;
+        assert!(SurfaceDesc::from_raster_and_cm(&int_raster, &pre_cm, 0)?.is_some());
+
+        // Short raster with image_type == 0: IndexColorModel, DirectColorModel (565, 555, 4444, custom), null CM
+        let short_bi = vm
+            .object(
+                "java/awt/image/BufferedImage",
+                "III",
+                &[4, 4, 8].map(Value::Int),
+            )
+            .await?;
+        let short_raster = short_bi.as_object_ref()?.value("raster")?;
+        let short_555_bi = vm
+            .object(
+                "java/awt/image/BufferedImage",
+                "III",
+                &[4, 4, 9].map(Value::Int),
+            )
+            .await?;
+        let cmap_arr = Value::try_new_object_async(
+            vm.garbage_collector(),
+            ristretto_classloader::Reference::from(vec![0i8, 0, 0, -1, -1, -1]),
+        )
+        .await?;
+        let icm = vm
+            .object(
+                "java/awt/image/IndexColorModel",
+                "II[BIZ",
+                &[
+                    Value::Int(8),
+                    Value::Int(2),
+                    cmap_arr,
+                    Value::Int(0),
+                    Value::from(false),
+                ],
+            )
+            .await?;
+        let cm_4444 = vm
+            .object(
+                "java/awt/image/DirectColorModel",
+                "IIIII",
+                &[
+                    Value::Int(16),
+                    Value::Int(0x0F00),
+                    Value::Int(0x00F0),
+                    Value::Int(0x000F),
+                    Value::Int(0xF000),
+                ],
+            )
+            .await?;
+        let cm_custom_short = vm
+            .object(
+                "java/awt/image/DirectColorModel",
+                "IIIII",
+                &[
+                    Value::Int(16),
+                    Value::Int(0x001F),
+                    Value::Int(0x03E0),
+                    Value::Int(0x7C00),
+                    Value::Int(0),
+                ],
+            )
+            .await?;
+        for cm in [
+            icm.clone(),
+            short_bi.as_object_ref()?.value("colorModel")?,
+            short_555_bi.as_object_ref()?.value("colorModel")?,
+            cm_4444,
+            cm_custom_short,
+            Value::Object(None),
+        ] {
+            assert!(SurfaceDesc::from_raster_and_cm(&short_raster, &cm, 0)?.is_some());
+        }
+
+        // Byte rasters with image_type == 0 (indexed, 4-band, 3-band, 1-band) & null CM for 12/13
+        let byte_gray_bi = vm
+            .object(
+                "java/awt/image/BufferedImage",
+                "III",
+                &[4, 4, 10].map(Value::Int),
+            )
+            .await?;
+        let byte_bgr_bi = vm
+            .object(
+                "java/awt/image/BufferedImage",
+                "III",
+                &[4, 4, 5].map(Value::Int),
+            )
+            .await?;
+        let four_byte_bi = vm
+            .object(
+                "java/awt/image/BufferedImage",
+                "III",
+                &[4, 4, 6].map(Value::Int),
+            )
+            .await?;
+        let byte_gray_r = byte_gray_bi.as_object_ref()?.value("raster")?;
+        let byte_bgr_r = byte_bgr_bi.as_object_ref()?.value("raster")?;
+        let four_byte_r = four_byte_bi.as_object_ref()?.value("raster")?;
+        assert!(SurfaceDesc::from_raster_and_cm(&byte_gray_r, &icm, 0)?.is_some());
+        assert!(SurfaceDesc::from_raster_and_cm(&four_byte_r, &Value::Object(None), 0)?.is_some());
+        assert!(SurfaceDesc::from_raster_and_cm(&byte_bgr_r, &Value::Object(None), 0)?.is_some());
+        assert!(SurfaceDesc::from_raster_and_cm(&byte_gray_r, &Value::Object(None), 0)?.is_some());
+        assert!(SurfaceDesc::from_raster_and_cm(&byte_gray_r, &Value::Object(None), 12)?.is_some());
+        assert!(SurfaceDesc::from_raster_and_cm(&byte_gray_r, &Value::Object(None), 13)?.is_some());
+
+        // Int pixel_stride > 1 snapshot + can_direct_read_int_for self-aliasing
+        let mut strided_desc = SurfaceDesc::from_buffered_image(&int_bi)?.expect("int_bi");
+        assert!(
+            strided_desc
+                .can_direct_read_int_for(&strided_desc)
+                .is_none()
+        );
+        strided_desc.pixel_stride = 2;
+        strided_desc.width = 2;
+        let _ = strided_desc.snapshot_argb()?;
+        let _ = strided_desc.snapshot_argb_rect(0, 0, 2, 2)?;
+        assert_eq!(
+            super::extract_color_model_info(&Value::Int(0)).direct_masks,
+            None
+        );
+
+        // Writer edge cases: out-of-bounds, empty slices, pixel_stride > 1, Argb 8-wide src_is_argb=true
+        let wide_desc = dummy_desc(10, 4, PixelFormat::IntArgb);
+        let mut wide_fb = vec![0u32; 12 * 4];
+        let src_10 = vec![0xFF_11_22_33u32.cast_signed(); 10 * 4];
+        {
+            let mut w = SurfaceWriter {
+                desc: &wide_desc,
+                storage: WriterStorage::Argb {
+                    pixels: &mut wide_fb,
+                    fb_stride: 12,
+                    fb_height: 4,
+                    offset_x: 1,
+                    offset_y: 0,
+                },
+            };
+            let comp = CompositeOp::default();
+            // src_is_argb=true with len >= 8 covers copy_i32_to_argb_slice chunk loop
+            w.blit_int_rect(&src_10, 0, 10, 4, true, 0, 0, 10, 0, 4, 0, comp);
+            // Out-of-bounds & empty-slice early returns across writer methods
+            w.write_argb_scanline(99, 0, &[0]);
+            w.blend_argb_scanline(-1, 0, &[0], comp);
+            w.blend_argb_scanline(0, 0, &[], comp);
+            w.blend_mask_fill_row(-1, 0, &[1], 0xFF_00_00_00, comp);
+            w.blend_mask_fill_row(0, 0, &[], 0xFF_00_00_00, comp);
+            w.blend_mask_blit_row(-1, 0, &[0], Some(&[1]), comp);
+            w.blend_mask_blit_row(0, 0, &[], Some(&[1]), comp);
+            w.blend_glyph_aa_row_opaque_src_over(-1, 0, &[1], 0xFF_00_00_00);
+            w.blend_glyph_aa_row_opaque_src_over(0, 0, &[], 0xFF_00_00_00);
+            w.blend_glyph_lcd_row(
+                -1,
+                0,
+                &[1, 2, 3],
+                true,
+                0xFF_00_00_00,
+                super::LcdGammaLut::default_lut(),
+            );
+            w.blend_glyph_lcd_row(
+                0,
+                0,
+                &[],
+                true,
+                0xFF_00_00_00,
+                super::LcdGammaLut::default_lut(),
+            );
+            w.blit_int_row(-1, 0, true, &[0], comp);
+            w.blit_int_row(0, 0, true, &[], comp);
+            w.mask_blit_int_row(-1, 0, true, &[0], Some(&[1]), comp);
+            w.mask_blit_int_row(0, 0, true, &[], Some(&[1]), comp);
+            w.blit_int_rect(&src_10, 0, 10, 4, true, 0, -1, 10, 0, 4, 0, comp);
+            w.blit_int_rect(&src_10, 0, 10, 4, true, 0, 99, 10, 0, 4, 0, comp);
+            w.blit_int_rect(&src_10, 0, 10, 4, true, 0, 0, 0, 0, 4, 0, comp);
+        }
+        // Argb fb_stride overflow & negative/large row clipping in blit_int_rect
+        {
+            let mut w = SurfaceWriter {
+                desc: &wide_desc,
+                storage: WriterStorage::Argb {
+                    pixels: &mut wide_fb,
+                    fb_stride: 12,
+                    fb_height: 4,
+                    offset_x: 5,
+                    offset_y: -1,
+                },
+            };
+            w.blit_int_rect(
+                &src_10,
+                0,
+                10,
+                4,
+                true,
+                0,
+                0,
+                10,
+                0,
+                4,
+                0,
+                CompositeOp::default(),
+            );
+        }
+        // pixel_stride > 1 in SurfaceWriter
+        let mut p2_desc = dummy_desc(4, 2, PixelFormat::IntArgb);
+        p2_desc.pixel_stride = 2;
+        p2_desc.scanline_stride = 8;
+        let mut p2_data = vec![0i32; 16];
+        {
+            let mut w = SurfaceWriter {
+                desc: &p2_desc,
+                storage: WriterStorage::Int(&mut p2_data),
+            };
+            w.blend_argb_scanline(0, 0, &[0xFF_11_22_33], CompositeOp::default());
+        }
+        Ok(())
+    }
 }

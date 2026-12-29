@@ -412,4 +412,63 @@ mod tests {
         assert_eq!(result, Some(Value::from(false)));
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_native_font_with_valid_context_and_invisible_glyph() -> Result<()> {
+        use crate::sun::font::engine::{AA_ON, FM_OFF, FontFace, IDENTITY_2X2, ScalerContext};
+
+        let (vm, thread) = crate::test::java8_thread().await?;
+        let engine = FontEngine::for_vm(vm.as_ref())?;
+        let bytes = include_bytes!("../../../tests/fixtures/RistrettoTestFont.ttf");
+        let face = Arc::new(FontFace::from_bytes(Arc::from(bytes.as_slice()), 0).expect("face"));
+        let ctx = Arc::new(ScalerContext {
+            face,
+            glyph_tx: [16.0, 0.0, 0.0, 16.0],
+            inv_dev_tx: IDENTITY_2X2,
+            aa_hint: AA_ON,
+            fm_hint: FM_OFF,
+            boldness: 1.0,
+            italic: 0.0,
+        });
+        let p_ctx = engine.insert_context(ctx);
+
+        let metrics = get_font_metrics(thread.clone(), Parameters::new(vec![Value::Long(p_ctx)]))
+            .await?
+            .expect("metrics");
+        assert!(!metrics.is_null());
+
+        assert_eq!(
+            Some(Value::Float(0.0)),
+            get_glyph_advance(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Long(p_ctx),
+                    Value::Int(INVISIBLE_GLYPH_THRESHOLD)
+                ]),
+            )?
+        );
+        let adv = get_glyph_advance(
+            thread.clone(),
+            Parameters::new(vec![Value::Long(p_ctx), Value::Int(2)]),
+        )?
+        .expect("adv")
+        .as_f32()?;
+        assert!(adv > 0.0);
+
+        assert_eq!(
+            Some(Value::Long(0)),
+            get_glyph_image_no_default(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(p_ctx), Value::Int(0)]),
+            )?
+        );
+        let img = get_glyph_image_no_default(
+            thread,
+            Parameters::new(vec![Value::Long(p_ctx), Value::Int(2)]),
+        )?
+        .expect("ptr")
+        .as_i64()?;
+        assert_ne!(0, img);
+        Ok(())
+    }
 }

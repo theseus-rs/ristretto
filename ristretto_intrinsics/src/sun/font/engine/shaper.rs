@@ -248,4 +248,30 @@ mod tests {
         assert_eq!(tokens(2, 3), [('�', 2, 1)]);
         assert_eq!(tokens(5, 9), []);
     }
+
+    #[test]
+    fn shape_run_covers_empty_invalid_rtl_zero_pt_and_ligatures() {
+        use super::super::TEST_FONT;
+        use std::sync::Arc;
+
+        let mut face = FontFace::from_bytes(Arc::from(TEST_FONT), 0).expect("valid face");
+        let text = [u16::from(b'A'), u16::from(b' '), u16::from(b'A')];
+
+        assert!(shape_run(&face, &text, 2, 2, 25, 16.0, [16.0, 0.0, 0.0, 16.0], 0).is_empty());
+        assert_eq!(
+            3,
+            shape_run(&face, &text, 0, 3, 25, 0.0, [16.0, 0.0, 0.0, 16.0], -1).len()
+        );
+        assert_eq!(
+            3,
+            shape_run(&face, &text, 0, 3, 25, 16.0, [16.0, 0.0, 0.0, 16.0], 2).len()
+        );
+        assert_eq!(
+            3,
+            shape_run(&face, &text, 0, 3, 25, 16.0, [16.0, 0.0, 0.0, 16.0], 0).len()
+        );
+
+        face.face_index = 99;
+        assert!(shape_run(&face, &text, 0, 3, 25, 16.0, [16.0, 0.0, 0.0, 16.0], 0).is_empty());
+    }
 }

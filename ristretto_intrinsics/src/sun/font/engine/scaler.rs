@@ -84,6 +84,9 @@ impl ScalerContext {
     /// Returns the effective point/pixel scale height derived from `glyph_tx`.
     #[must_use]
     pub(crate) fn point_size(&self) -> f64 {
+        if !self.glyph_tx.iter().all(|v| v.is_finite()) {
+            return f64::NAN;
+        }
         let sy = self.glyph_tx[2].hypot(self.glyph_tx[3]);
         if sy > 1e-6 {
             sy
@@ -1005,5 +1008,283 @@ mod tests {
                     .any(|[r, _, b]| r != b)
             );
         }
+    }
+
+    #[test]
+    fn scaler_metrics_bold_italic_outline_and_resolution_edges() {
+        let face = Arc::new(FontFace::from_bytes(Arc::from(TEST_FONT), 0).expect("valid face"));
+        let glyph = face.map_char(u32::from('A'));
+
+        // point_size fallback when sy == 0
+        let horiz = ScalerContext {
+            face: Arc::clone(&face),
+            glyph_tx: [16.0, 0.0, 0.0, 0.0],
+            inv_dev_tx: IDENTITY_2X2,
+            aa_hint: AA_ON,
+            fm_hint: FM_OFF,
+            boldness: 1.0,
+            italic: 0.0,
+        };
+        assert!((horiz.point_size() - 16.0).abs() < 1e-6);
+
+        // resolve_glyph_id: invisible, negative (-codepoint), positive
+        assert_eq!(None, horiz.resolve_glyph_id(INVISIBLE_GLYPH_THRESHOLD));
+        assert_eq!(Some(glyph), horiz.resolve_glyph_id(-i32::from(b'A')));
+        assert_eq!(Some(glyph), horiz.resolve_glyph_id(i32::from(glyph)));
+
+        // compute_strike_metrics: unit_em_only=true, fm_hint=FM_OFF upright, fm_hint=ON
+        let unit = horiz.compute_strike_metrics(true);
+        assert!(unit.ascent_y < 0.0);
+        let scaled = ScalerContext {
+            face: Arc::clone(&face),
+            glyph_tx: [20.0, 0.0, 0.0, 20.0],
+            inv_dev_tx: IDENTITY_2X2,
+            aa_hint: AA_ON,
+            fm_hint: 2, // FM_ON
+            boldness: 1.8,
+            italic: 0.25,
+        };
+        let fm_on_metrics = scaled.compute_strike_metrics(false);
+        assert!(fm_on_metrics.ascent_y < 0.0);
+        let mut fm_off = scaled.clone();
+        fm_off.fm_hint = FM_OFF;
+        let fm_off_metrics = fm_off.compute_strike_metrics(false);
+        assert!(fm_off_metrics.ascent_y < 0.0);
+
+        // glyph_advance with boldness > 1.01
+        let (adv_x, _) = scaled.glyph_advance(glyph, false);
+        assert!(adv_x > 12.0);
+
+        // glyph_outline with boldness + italic, and with invalid glyph id
+        let (types, coords) = scaled.glyph_outline(glyph, 0.0, 0.0);
+        assert!(!types.is_empty() && !coords.is_empty());
+        let (empty_t, empty_c) = scaled.glyph_outline(9_999, 0.0, 0.0);
+        assert!(empty_t.is_empty() && empty_c.is_empty());
+
+        // glyph_outline_bounds on space (empty points) and invalid glyph id
+        assert_eq!(
+            [0.0f32; 4].map(f32::to_bits),
+            scaled.glyph_outline_bounds(1).map(f32::to_bits)
+        );
+        assert_eq!(
+            [0.0f32; 4].map(f32::to_bits),
+            scaled.glyph_outline_bounds(9_999).map(f32::to_bits)
+        );
+
+        // glyph_contour_point with boldness + italic
+        assert!(scaled.glyph_contour_point(glyph, 0).is_some());
+    }
+
+    #[test]
+    fn scaler_rasterize_modes_dropouts_and_curve_flattening() {
+        let face = Arc::new(FontFace::from_bytes(Arc::from(TEST_FONT), 0).expect("valid face"));
+        let glyph = face.map_char(u32::from('A'));
+
+        // Non-finite point size -> empty raster
+        let nan_ctx = ScalerContext {
+            face: Arc::clone(&face),
+            glyph_tx: [f64::NAN, 0.0, 0.0, f64::NAN],
+            inv_dev_tx: IDENTITY_2X2,
+            aa_hint: AA_ON,
+            fm_hint: FM_OFF,
+            boldness: 1.0,
+            italic: 0.0,
+        };
+        assert_eq!(0, nan_ctx.rasterize_glyph(glyph, (0.0, 0.0)).width);
+
+        // AA_OFF + bold + italic, LCD + bold + italic, AA_ON + bold + italic, and space/invalid
+        for hint in [AA_OFF, AA_LCD_HRGB, AA_ON] {
+            let ctx = ScalerContext {
+                face: Arc::clone(&face),
+                glyph_tx: [20.0, 0.0, 0.0, 20.0],
+                inv_dev_tx: IDENTITY_2X2,
+                aa_hint: hint,
+                fm_hint: FM_OFF,
+                boldness: 1.8,
+                italic: 0.25,
+            };
+            let g = ctx.rasterize_glyph(glyph, (0.0, 0.0));
+            assert!(g.width > 0 && g.height > 0);
+            assert_eq!(0, ctx.rasterize_glyph(1, (0.0, 0.0)).width);
+            assert_eq!(0, ctx.rasterize_glyph(9_999, (0.0, 0.0)).width);
+        }
+
+        // Thin horizontal and vertical sub-pixel stems trigger mono dropout control
+        for tx in [[0.6, 0.0, 0.0, 20.0], [20.0, 0.0, 0.0, 0.6]] {
+            let thin = ScalerContext {
+                face: Arc::clone(&face),
+                glyph_tx: tx,
+                inv_dev_tx: IDENTITY_2X2,
+                aa_hint: AA_OFF,
+                fm_hint: 2,
+                boldness: 1.0,
+                italic: 0.0,
+            };
+            let g = thin.rasterize_glyph(glyph, (0.0, 0.0));
+            assert!(g.pixels.contains(&255));
+        }
+
+        // Oversized width (>4096) makes rasterize_mono_outline return None and falls through to
+        // Content::Mask thresholding for AA_OFF.
+        let wide_mono = ScalerContext {
+            face: Arc::clone(&face),
+            glyph_tx: [9_000.0, 0.0, 0.0, 4.0],
+            inv_dev_tx: IDENTITY_2X2,
+            aa_hint: AA_OFF,
+            fm_hint: 2,
+            boldness: 1.0,
+            italic: 0.0,
+        };
+        let _ = wide_mono.rasterize_glyph(glyph, (0.0, 0.0));
+
+        // Direct unit tests for filter_lcd_3x_alpha error cases, flatten_quad, and flatten_cubic
+        assert!(filter_lcd_3x_alpha(&[], 0, 0, 1).is_none());
+        assert!(filter_lcd_3x_alpha(&[255], 0, 1, 0).is_none());
+
+        let mut edges = Vec::new();
+        flatten_quad((0.0, 0.0), (5.0, 10.0), (10.0, 0.0), 0, &mut edges);
+        assert!(edges.len() > 2);
+        edges.clear();
+        flatten_cubic(
+            (0.0, 0.0),
+            (3.0, 12.0),
+            (7.0, -12.0),
+            (10.0, 0.0),
+            0,
+            &mut edges,
+        );
+        assert!(edges.len() > 2);
+    }
+
+    #[tokio::test]
+    async fn test_rasterize_to_glyph_info_ptr_normal_and_invisible() -> Result<()> {
+        let (vm, _thread) = crate::test::thread().await?;
+        let face = Arc::new(FontFace::from_bytes(Arc::from(TEST_FONT), 0).expect("valid face"));
+        let ctx = ScalerContext {
+            face,
+            glyph_tx: [16.0, 0.0, 0.0, 16.0],
+            inv_dev_tx: IDENTITY_2X2,
+            aa_hint: AA_ON,
+            fm_hint: FM_OFF,
+            boldness: 1.0,
+            italic: 0.0,
+        };
+        let inv_ptr =
+            rasterize_to_glyph_info_ptr(vm.as_ref(), &ctx, INVISIBLE_GLYPH_THRESHOLD, (0.0, 0.0))?;
+        assert!(inv_ptr != 0);
+        let vis_ptr = rasterize_to_glyph_info_ptr(vm.as_ref(), &ctx, 2, (0.0, 0.0))?;
+        assert!(vis_ptr != 0);
+        Ok(())
+    }
+
+    #[test]
+    fn scaler_handles_quadratic_curve_outline_and_mono_raster() {
+        // Patch point 1 flag of glyph 2 in TEST_FONT (glyf off 328 + loca[2] 36 + hdr 14 + 1 = 379)
+        // from on-curve (0x01) to off-curve (0x00) to produce a Command::QuadTo outline.
+        let mut quad_font = TEST_FONT.to_vec();
+        if let Some(flag) = quad_font.get_mut(379) {
+            *flag = 0x00;
+        }
+        let quad_face = Arc::new(FontFace::from_bytes(Arc::from(quad_font), 0).expect("quad face"));
+        let quad_ctx = ScalerContext {
+            face: quad_face,
+            glyph_tx: [20.0, 0.0, 0.0, 20.0],
+            inv_dev_tx: IDENTITY_2X2,
+            aa_hint: AA_OFF,
+            fm_hint: FM_OFF,
+            boldness: 1.0,
+            italic: 0.0,
+        };
+        let (types, _coords) = quad_ctx.glyph_outline(2, 0.0, 0.0);
+        assert!(types.contains(&SEG_QUADTO));
+        let mono_quad = quad_ctx.rasterize_glyph(2, (0.0, 0.0));
+        assert!(mono_quad.width > 0 && mono_quad.pixels.contains(&255));
+    }
+
+    fn append_sfnt_tables(base: &[u8], extra: Vec<([u8; 4], Vec<u8>)>) -> Vec<u8> {
+        let num_old = usize::from(u16::from_be_bytes([
+            base.get(4).copied().unwrap_or(0),
+            base.get(5).copied().unwrap_or(0),
+        ]));
+        let mut tables: Vec<([u8; 4], Vec<u8>)> = Vec::with_capacity(num_old + extra.len());
+        for i in 0..num_old {
+            let r = 12 + i * 16;
+            if let Some(rec) = base.get(r..r + 16)
+                && let (Ok(tag), Ok(off_b), Ok(len_b)) = (
+                    <[u8; 4]>::try_from(rec.get(0..4).unwrap_or_default()),
+                    <[u8; 4]>::try_from(rec.get(8..12).unwrap_or_default()),
+                    <[u8; 4]>::try_from(rec.get(12..16).unwrap_or_default()),
+                )
+            {
+                let off = usize::try_from(u32::from_be_bytes(off_b)).unwrap_or(0);
+                let len = usize::try_from(u32::from_be_bytes(len_b)).unwrap_or(0);
+                if let Some(data) = base.get(off..off + len) {
+                    tables.push((tag, data.to_vec()));
+                }
+            }
+        }
+        tables.extend(extra);
+        tables.sort_by_key(|(t, _)| *t);
+
+        let mut sfnt = Vec::new();
+        sfnt.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        sfnt.extend_from_slice(&u16::try_from(tables.len()).expect("nt").to_be_bytes());
+        sfnt.extend_from_slice(&[0u8; 6]);
+        let mut cur = 12 + tables.len() * 16;
+        for (tag, data) in &tables {
+            sfnt.extend_from_slice(tag);
+            sfnt.extend_from_slice(&0u32.to_be_bytes());
+            sfnt.extend_from_slice(&u32::try_from(cur).expect("off").to_be_bytes());
+            sfnt.extend_from_slice(&u32::try_from(data.len()).expect("len").to_be_bytes());
+            cur += (data.len() + 3) & !3;
+        }
+        for (_, data) in &tables {
+            sfnt.extend_from_slice(data);
+            let pad = (4 - (data.len() & 3)) & 3;
+            sfnt.resize(sfnt.len() + pad, 0);
+        }
+        sfnt
+    }
+
+    #[test]
+    fn scaler_rasterizes_colr_cpal_color_glyph() {
+        let colr: Vec<u8> = [
+            0u16.to_be_bytes().as_slice(),
+            1u16.to_be_bytes().as_slice(),
+            14u32.to_be_bytes().as_slice(),
+            20u32.to_be_bytes().as_slice(),
+            1u16.to_be_bytes().as_slice(),
+            2u16.to_be_bytes().as_slice(),
+            0u16.to_be_bytes().as_slice(),
+            1u16.to_be_bytes().as_slice(),
+            2u16.to_be_bytes().as_slice(),
+            0u16.to_be_bytes().as_slice(),
+        ]
+        .concat();
+        let cpal: Vec<u8> = [
+            0u16.to_be_bytes().as_slice(),
+            1u16.to_be_bytes().as_slice(),
+            1u16.to_be_bytes().as_slice(),
+            1u16.to_be_bytes().as_slice(),
+            14u32.to_be_bytes().as_slice(),
+            0u16.to_be_bytes().as_slice(),
+            &[0x20u8, 0x80, 0xFF, 0xC0],
+        ]
+        .concat();
+        let colr_sfnt = append_sfnt_tables(TEST_FONT, vec![(*b"COLR", colr), (*b"CPAL", cpal)]);
+        let color_face =
+            Arc::new(FontFace::from_bytes(Arc::from(colr_sfnt), 0).expect("color face"));
+        let color_ctx = ScalerContext {
+            face: color_face,
+            glyph_tx: [20.0, 0.0, 0.0, 20.0],
+            inv_dev_tx: IDENTITY_2X2,
+            aa_hint: AA_LCD_HRGB,
+            fm_hint: FM_OFF,
+            boldness: 1.0,
+            italic: 0.0,
+        };
+        let colored = color_ctx.rasterize_glyph(2, (0.0, 0.0));
+        assert!(colored.width > 0);
+        assert_eq!(colored.row_bytes, colored.width * 4);
     }
 }

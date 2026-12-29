@@ -52,10 +52,13 @@ mod tests {
 
     #[tokio::test]
     async fn test_draw_glyph_list() -> Result<()> {
-        let (_vm, thread) = crate::test::thread().await?;
+        use ristretto_classloader::Reference;
+        use ristretto_types::VM;
+
+        let (vm, thread) = crate::test::thread().await?;
         assert_eq!(
             draw_glyph_list(
-                thread,
+                thread.clone(),
                 Parameters::new(vec![
                     Value::Int(0),
                     Value::from(false),
@@ -66,6 +69,26 @@ mod tests {
                     Value::Float(0.0),
                     Value::Object(None),
                     Value::Object(None),
+                ]),
+            )?,
+            None
+        );
+        let imgs = Value::new_object(vm.garbage_collector(), Reference::from(vec![0i64]));
+        let pos = Value::new_object(vm.garbage_collector(), Reference::from(vec![0.0f32, 0.0]));
+        assert_eq!(
+            draw_glyph_list(
+                thread,
+                Parameters::new(vec![
+                    Value::Object(None),
+                    Value::Int(1),
+                    Value::from(true),
+                    Value::from(false),
+                    Value::from(true),
+                    Value::Int(140),
+                    Value::Float(1.0),
+                    Value::Float(1.0),
+                    imgs,
+                    pos,
                 ]),
             )?,
             None

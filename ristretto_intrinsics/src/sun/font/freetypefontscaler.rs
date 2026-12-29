@@ -809,4 +809,196 @@ mod tests {
         assert_eq!(result, Some(Value::Long(0)));
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_freetype_scaler_context_validation_and_advance() -> Result<()> {
+        use crate::sun::font::engine::{AA_ON, TEST_FONT};
+        use ristretto_classloader::Reference;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let engine = FontEngine::for_vm(vm.as_ref())?;
+        let face = FontFace::from_bytes(Arc::from(TEST_FONT), 0).expect("face");
+        let a = i32::from(face.map_char(u32::from('A')));
+        let face_handle = engine.insert_face(Arc::new(face));
+        let gc = vm.garbage_collector();
+
+        for mat in [
+            Value::Object(None),
+            Value::new_object(gc, Reference::from(vec![1.0, 2.0])),
+            Value::new_object(gc, Reference::from(vec![f64::NAN, 0.0, 0.0, 1.0])),
+            Value::new_object(gc, Reference::from(vec![1.0, 0.0, 0.0, 0.0])),
+        ] {
+            let params = Parameters::new(vec![
+                Value::Long(face_handle),
+                mat,
+                Value::Int(AA_ON),
+                Value::Int(0),
+                Value::Float(1.0),
+                Value::Float(0.0),
+            ]);
+            assert_eq!(
+                Some(Value::Long(0)),
+                create_scaler_context_native(thread.clone(), params)?
+            );
+        }
+
+        let mat = Value::new_object(gc, Reference::from(vec![20.0, 0.0, 0.0, 20.0]));
+        let ctx = create_scaler_context_native(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Long(face_handle),
+                mat,
+                Value::Int(AA_ON),
+                Value::Int(0),
+                Value::Float(1.0),
+                Value::Float(0.0),
+            ]),
+        )?
+        .expect("ctx");
+
+        assert_eq!(
+            Some(Value::Int(a)),
+            get_glyph_code_native(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Object(None),
+                    Value::Long(face_handle),
+                    Value::Int(i32::from(b'A'))
+                ]),
+            )?
+        );
+        assert_eq!(
+            Some(Value::Float(0.0)),
+            get_glyph_advance_native(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Object(None),
+                    ctx.clone(),
+                    Value::Long(face_handle),
+                    Value::Int(INVISIBLE_GLYPH_THRESHOLD)
+                ]),
+            )?
+        );
+        let adv = get_glyph_advance_native(
+            thread,
+            Parameters::new(vec![
+                Value::Object(None),
+                ctx,
+                Value::Long(face_handle),
+                Value::Int(a),
+            ]),
+        )?
+        .expect("float")
+        .as_f32()?;
+        assert!(adv > 0.0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_freetype_scaler_images_outlines_and_metrics_edges() -> Result<()> {
+        use crate::sun::font::engine::{AA_ON, TEST_FONT};
+        use ristretto_classloader::Reference;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let engine = FontEngine::for_vm(vm.as_ref())?;
+        let face = FontFace::from_bytes(Arc::from(TEST_FONT), 0).expect("face");
+        let a = i32::from(face.map_char(u32::from('A')));
+        let face_handle = engine.insert_face(Arc::new(face));
+        let mat = Value::new_object(
+            vm.garbage_collector(),
+            Reference::from(vec![20.0, 0.0, 0.0, 20.0]),
+        );
+        let ctx = create_scaler_context_native(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Long(face_handle),
+                mat,
+                Value::Int(AA_ON),
+                Value::Int(0),
+                Value::Float(1.0),
+                Value::Float(0.0),
+            ]),
+        )?
+        .expect("ctx");
+
+        for gc in [INVISIBLE_GLYPH_THRESHOLD, a] {
+            let base = vec![
+                Value::Object(None),
+                ctx.clone(),
+                Value::Long(face_handle),
+                Value::Int(gc),
+            ];
+            let img = get_glyph_image_native(thread.clone(), Parameters::new(base.clone()))?
+                .expect("ptr")
+                .as_i64()?;
+            assert_ne!(0, img);
+            let _ = get_glyph_outline_bounds_native(thread.clone(), Parameters::new(base.clone()))
+                .await?;
+            let mut out_args = base;
+            out_args.extend([Value::Float(0.0), Value::Float(0.0)]);
+            let _ = get_glyph_outline_native(thread.clone(), Parameters::new(out_args)).await?;
+        }
+
+        let point = vm
+            .object("java/awt/geom/Point2D$Float", "", &[] as &[Value])
+            .await?;
+        get_glyph_metrics_native(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Object(None),
+                ctx.clone(),
+                Value::Long(face_handle),
+                Value::Int(INVISIBLE_GLYPH_THRESHOLD),
+                point,
+            ]),
+        )?;
+        let _ = get_glyph_point_native(
+            thread,
+            Parameters::new(vec![
+                Value::Object(None),
+                ctx,
+                Value::Long(face_handle),
+                Value::Int(a),
+                Value::Int(-1),
+            ]),
+        )
+        .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_init_native_scaler_valid_and_corrupt_files() -> Result<()> {
+        use crate::sun::font::engine::TEST_FONT;
+        use ristretto_classloader::Object;
+        use ristretto_types::JavaObject;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let tmp = tempfile::tempdir_in(crate::properties::host_temp_dir())?;
+        let good_path = tmp.path().join("good.ttf");
+        let bad_path = tmp.path().join("bad.ttf");
+        std::fs::write(&good_path, TEST_FONT)?;
+        std::fs::write(&bad_path, b"not a font")?;
+        let font_cls = thread.class("sun/font/TrueTypeFont").await?;
+        for (path, expect_nonzero) in [(&good_path, true), (&bad_path, false)] {
+            let mut f = Object::new(font_cls.clone())?;
+            let path_val = path.to_string_lossy().as_ref().to_object(&thread).await?;
+            let _ = f.set_value("platName", path_val);
+            let f_val = Value::from_object(vm.garbage_collector(), f);
+            let handle = init_native_scaler(
+                thread.clone(),
+                Parameters::new(vec![
+                    f_val,
+                    Value::Int(TRUETYPE_FONT),
+                    Value::Int(0),
+                    Value::from(false),
+                    Value::Int(0),
+                ]),
+            )
+            .await?
+            .expect("handle")
+            .as_i64()?;
+            assert_eq!(expect_nonzero, handle != 0);
+        }
+        Ok(())
+    }
 }

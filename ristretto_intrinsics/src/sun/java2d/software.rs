@@ -179,3 +179,167 @@ pub(crate) fn invert_affine(m: [f64; 6]) -> Option<[f64; 6]> {
     let i12 = -i11.mul_add(m[5], i10 * m[4]);
     Some([i00, i10, i01, i11, i02, i12])
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sun::font::strikecache;
+    use ristretto_classloader::{Object, Reference};
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_java2d_state_cache_and_glyph_draw_modes() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let state = Java2DState::for_vm(vm.as_ref())?;
+        assert!(Java2DState::try_for_vm(vm.as_ref()).is_some());
+
+        // Exercise ring cache insertion, re-registration, eviction past 256, lookup, and removal.
+        for i in 1..=260i64 {
+            state.register_surface_object(i, Value::Object(None));
+        }
+        state.register_surface_object(260, Value::Object(None));
+        assert!(state.lookup_surface_object(260).is_some());
+        assert!(state.lookup_surface_object(1).is_none());
+        state.remove_surface_object(260);
+        assert!(state.lookup_surface_object(260).is_none());
+
+        // Affine transform extraction & inversion edge cases.
+        assert_eq!(
+            extract_affine_transform(&Value::Object(None)),
+            [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+        );
+        assert!(invert_affine([0.0; 6]).is_none());
+        assert!(invert_affine([2.0, 0.0, 0.0, 2.0, 4.0, 6.0]).is_some());
+
+        // Exercise software::glyph::draw_glyph_list across Mono (byte & 1-bit), AA, and LCD
+        // (RGB & BGR, custom contrast, explicit positions, skipped prefix, complex clip, translucent).
+        let bi = vm
+            .object(
+                "java/awt/image/BufferedImage",
+                "III",
+                &[16, 16, 2].map(Value::Int),
+            )
+            .await?;
+        let sg2d = vm
+            .try_invoke(
+                "java/awt/image/BufferedImage",
+                "createGraphics()Ljava/awt/Graphics2D;",
+                std::slice::from_ref(&bi),
+            )
+            .await?;
+        let sd = vm
+            .try_invoke(
+                "sun/awt/image/BufImgSurfaceData",
+                "createData(Ljava/awt/image/BufferedImage;)Lsun/java2d/SurfaceData;",
+                &[bi],
+            )
+            .await?;
+
+        let gray_g = strikecache::write_glyph_info(
+            vm.as_ref(),
+            4.0,
+            0.0,
+            2,
+            2,
+            2,
+            0.0,
+            0.0,
+            &[255, 128, 64, 0],
+        )?;
+        let mono_g =
+            strikecache::write_glyph_info(vm.as_ref(), 4.0, 0.0, 8, 2, 1, 0.0, 0.0, &[0xAA, 0x55])?;
+        let lcd_g = strikecache::write_glyph_info(
+            vm.as_ref(),
+            4.0,
+            0.0,
+            2,
+            2,
+            6,
+            0.0,
+            0.0,
+            &[255, 128, 64, 10, 20, 30, 0, 0, 0, 200, 100, 50],
+        )?;
+        let empty_g = strikecache::write_glyph_info(vm.as_ref(), 2.0, 0.0, 0, 0, 0, 0.0, 0.0, &[])?;
+
+        let gc = vm.garbage_collector();
+        let gl_cls = vm.class("sun/font/GlyphList").await?;
+        let make_gl = |use_pos: bool, rgb_order: bool| -> Result<Value> {
+            let mut obj = Object::new(gl_cls.clone())?;
+            obj.set_value("len", Value::Int(4))?;
+            obj.set_value("x", Value::Float(2.0))?;
+            obj.set_value("y", Value::Float(2.0))?;
+            obj.set_value("usePositions", Value::from(use_pos))?;
+            obj.set_value("lcdRGBOrder", Value::from(rgb_order))?;
+            obj.set_value(
+                "images",
+                Value::new_object(gc, Reference::from(vec![empty_g, gray_g, mono_g, lcd_g])),
+            )?;
+            obj.set_value(
+                "positions",
+                Value::new_object(
+                    gc,
+                    Reference::from(vec![0.0f32, 0.0, 2.0, 0.0, 6.0, 0.0, 10.0, 0.0]),
+                ),
+            )?;
+            Ok(Value::new_object(gc, Reference::Object(obj)))
+        };
+
+        let gl_adv = make_gl(false, true)?;
+        let gl_pos = make_gl(true, false)?;
+        for mode in [
+            GlyphDrawMode::Mono,
+            GlyphDrawMode::Antialiased,
+            GlyphDrawMode::Lcd,
+        ] {
+            draw_glyph_list(&thread, &sg2d, &sd, &gl_adv, Some(1), Some(4), mode)?;
+            draw_glyph_list(&thread, &sg2d, &sd, &gl_pos, None, None, mode)?;
+        }
+
+        // Translucent composite + custom LCD contrast + complex multi-band clip path.
+        let half = vm
+            .try_invoke(
+                "java/awt/AlphaComposite",
+                "getInstance(IF)Ljava/awt/AlphaComposite;",
+                &[Value::Int(3), Value::Float(0.5)],
+            )
+            .await?;
+        vm.invoke(
+            "sun/java2d/SunGraphics2D",
+            "setComposite(Ljava/awt/Composite;)V",
+            &[sg2d.clone(), half],
+        )
+        .await?;
+        sg2d.as_object_mut()?
+            .set_value("lcdTextContrast", Value::Int(180))?;
+        let r1 = vm
+            .try_invoke(
+                "sun/java2d/pipe/Region",
+                "getInstanceXYWH(IIII)Lsun/java2d/pipe/Region;",
+                &[0, 0, 8, 8].map(Value::Int),
+            )
+            .await?;
+        let r2 = vm
+            .try_invoke(
+                "sun/java2d/pipe/Region",
+                "getInstanceXYWH(IIII)Lsun/java2d/pipe/Region;",
+                &[8, 8, 8, 8].map(Value::Int),
+            )
+            .await?;
+        let union = vm
+            .try_invoke(
+                "sun/java2d/pipe/Region",
+                "getUnion(Lsun/java2d/pipe/Region;)Lsun/java2d/pipe/Region;",
+                &[r1, r2],
+            )
+            .await?;
+        sg2d.as_object_mut()?.set_value("constrainClip", union)?;
+        for mode in [
+            GlyphDrawMode::Mono,
+            GlyphDrawMode::Antialiased,
+            GlyphDrawMode::Lcd,
+        ] {
+            draw_glyph_list(&thread, &sg2d, &sd, &gl_pos, None, None, mode)?;
+        }
+        Ok(())
+    }
+}

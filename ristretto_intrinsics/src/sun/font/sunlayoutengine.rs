@@ -380,4 +380,160 @@ mod tests {
         assert_eq!(result, Some(Value::from(false)));
         Ok(())
     }
+
+    async fn make_gvdata(
+        vm: &Arc<ristretto_vm::VM>,
+        thread: &Arc<ristretto_vm::Thread>,
+    ) -> Result<Value> {
+        use ristretto_classloader::{Object, Reference};
+
+        let gv_cls = thread.class("sun/font/GlyphLayout$GVData").await?;
+        let mut gv = Object::new(gv_cls)?;
+        let gc = vm.garbage_collector();
+        let _ = gv.set_value("_count", Value::Int(0));
+        let _ = gv.set_value(
+            "_glyphs",
+            Value::new_object(gc, Reference::from(vec![0i32; 1])),
+        );
+        let _ = gv.set_value(
+            "_positions",
+            Value::new_object(gc, Reference::from(vec![0.0f32; 2])),
+        );
+        let _ = gv.set_value(
+            "_indices",
+            Value::new_object(gc, Reference::from(vec![0i32; 1])),
+        );
+        Ok(Value::from_object(gc, gv))
+    }
+
+    #[tokio::test]
+    async fn test_create_face_and_shape_with_real_font() -> Result<()> {
+        use crate::sun::font::engine::{FontFace, TEST_FONT};
+        use ristretto_classloader::Reference;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let engine = FontEngine::for_vm(vm.as_ref())?;
+        let face = Arc::new(FontFace::from_bytes(Arc::from(TEST_FONT), 0).expect("face"));
+        let face_ptr = engine.insert_face(face);
+        let created = create_face(
+            thread.clone(),
+            Parameters::new(vec![Value::Object(None), Value::Long(face_ptr)]),
+        )
+        .await?
+        .expect("handle")
+        .as_i64()?;
+        assert_ne!(0, created);
+
+        let text = Value::new_object(
+            vm.garbage_collector(),
+            Reference::CharArray(vec![u16::from(b'A'), u16::from(b' '), u16::from(b'A')]),
+        );
+        let mat = Value::new_object(
+            vm.garbage_collector(),
+            Reference::from(vec![20.0f32, 0.0, 0.0, 20.0]),
+        );
+        let pt = vm
+            .object("java/awt/geom/Point2D$Float", "", &[] as &[Value])
+            .await?;
+
+        let run_shape = |p_face: i64, m: Value, start: Value, gv: Value| {
+            Parameters::new(vec![
+                Value::Object(None),
+                Value::Object(None),
+                Value::Float(20.0),
+                m,
+                Value::Long(p_face),
+                text.clone(),
+                gv,
+                Value::Int(25),
+                Value::Int(0),
+                Value::Int(3),
+                Value::Int(0),
+                start,
+                Value::Int(0),
+                Value::Int(0),
+            ])
+        };
+
+        let gv = make_gvdata(&vm, &thread).await?;
+        assert_eq!(
+            Some(Value::from(false)),
+            shape(
+                thread.clone(),
+                run_shape(
+                    999_999,
+                    Value::Object(None),
+                    Value::Object(None),
+                    gv.clone()
+                )
+            )
+            .await?
+        );
+        assert_eq!(
+            Some(Value::from(true)),
+            shape(
+                thread.clone(),
+                run_shape(created, mat, pt.clone(), gv.clone())
+            )
+            .await?
+        );
+        assert!(gv.as_object_ref()?.value("_count")?.as_i32()? > 0);
+        assert!(pt.as_object_ref()?.value("x")?.as_f32()? > 0.0);
+
+        let gv2 = make_gvdata(&vm, &thread).await?;
+        assert_eq!(
+            Some(Value::from(true)),
+            shape(
+                thread,
+                run_shape(created, Value::Object(None), Value::Object(None), gv2)
+            )
+            .await?
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_native_layout_java8_with_matrix_and_zero_sy() -> Result<()> {
+        use crate::sun::font::engine::{FontFace, TEST_FONT};
+        use ristretto_classloader::Reference;
+
+        let (vm, thread) = crate::test::java8_thread().await?;
+        let engine = FontEngine::for_vm(vm.as_ref())?;
+        let face = Arc::new(FontFace::from_bytes(Arc::from(TEST_FONT), 0).expect("face"));
+        let face_ptr = engine.insert_face(face);
+        let text = Value::new_object(
+            vm.garbage_collector(),
+            Reference::CharArray(vec![u16::from(b'A')]),
+        );
+
+        for m in [vec![16.0f32, 0.0, 0.0, 16.0], vec![16.0f32, 0.0, 0.0, 0.0]] {
+            let gv = make_gvdata(&vm, &thread).await?;
+            let mat = Value::new_object(vm.garbage_collector(), Reference::from(m));
+            let res = native_layout(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Object(None),
+                    Value::Object(None),
+                    mat,
+                    Value::Int(0),
+                    Value::Int(0),
+                    text.clone(),
+                    Value::Int(0),
+                    Value::Int(1),
+                    Value::Int(0),
+                    Value::Int(1),
+                    Value::Int(25),
+                    Value::Int(0),
+                    Value::Int(0),
+                    Value::Object(None),
+                    gv,
+                    Value::Long(1000),
+                    Value::Long(face_ptr),
+                ]),
+            )
+            .await?;
+            assert!(res.is_none());
+        }
+        Ok(())
+    }
 }

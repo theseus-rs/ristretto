@@ -503,3 +503,129 @@ pub(super) fn icc_profile(header: &[u8]) -> std::result::Result<Option<Vec<u8>>,
     }
     Ok(Some(profile))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app2_icc_segment(seq: u8, total: u8, payload: &[u8]) -> Vec<u8> {
+        let body_len = 12 + 2 + payload.len();
+        let seg_len = u16::try_from(body_len + 2).expect("len");
+        let mut out = vec![0xff, 0xe2];
+        out.extend_from_slice(&seg_len.to_be_bytes());
+        out.extend_from_slice(b"ICC_PROFILE\0");
+        out.push(seq);
+        out.push(total);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn test_icc_profile_assembly_and_errors() {
+        // No APP2 -> Ok(None)
+        let plain = [0xffu8, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0x00, 0x00, 0xff, 0xda];
+        assert_eq!(icc_profile(&plain), Ok(None));
+
+        // 2 chunks out of order with padding 0xff + RST0 marker
+        let mut multi = vec![0xff, 0xd8, 0xff, 0xff, 0xd0];
+        multi.extend_from_slice(&app2_icc_segment(2, 2, b"WORLD"));
+        multi.extend_from_slice(&app2_icc_segment(1, 2, b"HELLO"));
+        multi.extend_from_slice(&[0xff, 0xda]);
+        assert_eq!(icc_profile(&multi), Ok(Some(b"HELLOWORLD".to_vec())));
+
+        // Missing chunk -> Err
+        let mut missing = vec![0xff, 0xd8];
+        missing.extend_from_slice(&app2_icc_segment(1, 2, b"ONLY1"));
+        missing.extend_from_slice(&[0xff, 0xd9]);
+        assert!(icc_profile(&missing).is_err());
+
+        // Duplicate chunk -> Err
+        let mut dup = vec![0xff, 0xd8];
+        dup.extend_from_slice(&app2_icc_segment(1, 2, b"A"));
+        dup.extend_from_slice(&app2_icc_segment(1, 2, b"B"));
+        assert!(icc_profile(&dup).is_err());
+
+        // Invalid index 0 -> Err
+        let mut zero_idx = vec![0xff, 0xd8];
+        zero_idx.extend_from_slice(&app2_icc_segment(0, 1, b"X"));
+        assert!(icc_profile(&zero_idx).is_err());
+
+        // Truncated APP2 ICC_PROFILE without seq/count -> Err
+        let trunc = [
+            0xffu8, 0xd8, 0xff, 0xe2, 0x00, 0x0f, b'I', b'C', b'C', b'_', b'P', b'R', b'O', b'F',
+            b'I', b'L', b'E', 0x00, 0x01,
+        ];
+        assert!(icc_profile(&trunc).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_tables_validation_and_helpers() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+
+        assert!(nonnull(&Value::Object(None)).is_err());
+        let err = checked(thread.as_ref(), Err::<(), String>("boom".to_string())).await;
+        assert!(matches!(err, Err(Error::Throwable(_))));
+        assert_eq!(checked(thread.as_ref(), Ok(42)).await?, 42);
+
+        // Null tables -> default
+        let default_t = tables(
+            &Value::Object(None),
+            &Value::Object(None),
+            &Value::Object(None),
+        )?;
+        assert_eq!(default_t.nq, 0);
+
+        // Valid standard Java JPEGQTable & JPEGHuffmanTable
+        let q_cls = thread
+            .class("javax/imageio/plugins/jpeg/JPEGQTable")
+            .await?;
+        let std_q = q_cls.static_value("K1Luminance")?;
+        let h_cls = thread
+            .class("javax/imageio/plugins/jpeg/JPEGHuffmanTable")
+            .await?;
+        let dc_table = h_cls.static_value("StdDCLuminance")?;
+        let ac_table = h_cls.static_value("StdACLuminance")?;
+
+        let q_arr_cls = thread
+            .class("[Ljavax/imageio/plugins/jpeg/JPEGQTable;")
+            .await?;
+        let h_arr_cls = thread
+            .class("[Ljavax/imageio/plugins/jpeg/JPEGHuffmanTable;")
+            .await?;
+        let q_arr = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::try_from((q_arr_cls.clone(), vec![std_q.clone()]))?,
+        )
+        .await?;
+        let dc_arr = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::try_from((h_arr_cls.clone(), vec![dc_table.clone()]))?,
+        )
+        .await?;
+        let ac_arr = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::try_from((h_arr_cls.clone(), vec![ac_table]))?,
+        )
+        .await?;
+        let parsed = tables(&q_arr, &dc_arr, &ac_arr)?;
+        assert_eq!(parsed.nq, 1);
+        assert_eq!(parsed.ndc, 1);
+        assert_eq!(parsed.nac, 1);
+
+        // Too many Q / Huffman tables (> 4) fail
+        let too_many_q = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::try_from((q_arr_cls, vec![std_q; 5]))?,
+        )
+        .await?;
+        assert!(tables(&too_many_q, &Value::Object(None), &Value::Object(None)).is_err());
+
+        let too_many_h = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::try_from((h_arr_cls, vec![dc_table; 5]))?,
+        )
+        .await?;
+        assert!(tables(&Value::Object(None), &too_many_h, &Value::Object(None)).is_err());
+        Ok(())
+    }
+}

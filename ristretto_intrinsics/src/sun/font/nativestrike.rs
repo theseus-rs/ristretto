@@ -258,4 +258,39 @@ mod tests {
         assert_eq!(result, Some(Value::Int(0)));
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_create_scaler_context_with_xlfd_and_nonpositive_scale() -> Result<()> {
+        use ristretto_classloader::Reference;
+
+        let (vm, thread) = crate::test::java8_thread().await?;
+        let engine = FontEngine::for_vm(vm.as_ref())?;
+        let tmp = tempfile::tempdir_in(crate::properties::host_temp_dir())?;
+        let font_path = tmp.path().join("RistrettoTestFont.ttf");
+        std::fs::write(
+            &font_path,
+            include_bytes!("../../../tests/fixtures/RistrettoTestFont.ttf"),
+        )?;
+        let _ = engine.register_extra_font_file(&font_path);
+
+        let xlfd_bytes: Vec<i8> = b"-*-RistrettoTestFont-medium-r-normal\0"
+            .iter()
+            .copied()
+            .map(u8::cast_signed)
+            .collect();
+        let name_arr = Value::new_object(vm.garbage_collector(), Reference::from(xlfd_bytes));
+        let ptr = create_scaler_context(
+            thread.clone(),
+            Parameters::new(vec![name_arr, Value::Int(12), Value::Double(0.0)]),
+        )?
+        .expect("ptr")
+        .as_i64()?;
+        assert_ne!(0, ptr);
+
+        let max = get_max_glyph(thread, Parameters::new(vec![Value::Long(ptr)]))?
+            .expect("max")
+            .as_i32()?;
+        assert!(max > 0);
+        Ok(())
+    }
 }

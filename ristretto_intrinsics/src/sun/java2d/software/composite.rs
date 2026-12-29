@@ -693,5 +693,177 @@ mod tests {
         assert_eq!(blended >> 24, 0xC0);
         assert_eq!((blended >> 16) & 0xFF, 0xAA);
         assert_eq!(blended & 0xFF, 0x55);
+        assert_eq!(blend_over_bg(0x80FF_0000, 0xFF00_0000) >> 24, 0xFF);
+    }
+
+    #[test]
+    fn test_all_porter_duff_rules_xor_and_clip_region() {
+        let rules = [
+            RULE_CLEAR,
+            RULE_SRC,
+            RULE_DST,
+            RULE_SRC_OVER,
+            RULE_DST_OVER,
+            RULE_SRC_IN,
+            RULE_DST_IN,
+            RULE_SRC_OUT,
+            RULE_DST_OUT,
+            RULE_SRC_ATOP,
+            RULE_DST_ATOP,
+            RULE_XOR,
+            99, // fallback arm
+        ];
+        for rule in rules {
+            let full = CompositeOp::Alpha {
+                rule,
+                extra_alpha: 1.0,
+            };
+            let _ = full.blend_argb(0x80_CC_44_22, 0x80_22_44_CC, 255);
+            let _ = full.blend_argb(0x80_CC_44_22, 0x80_22_44_CC, 128);
+            let _ = full.blend_argb(0x80_CC_44_22, 0x80_22_44_CC, 0);
+            let _ = full.blend_argb(0x00_00_00_00, 0x00_00_00_00, 255);
+            let partial = CompositeOp::Alpha {
+                rule,
+                extra_alpha: 0.5,
+            };
+            let _ = partial.blend_argb(0xFF_CC_44_22, 0xFF_22_44_CC, 200);
+            let zero = CompositeOp::Alpha {
+                rule,
+                extra_alpha: 0.0,
+            };
+            let _ = zero.blend_argb(0xFF_CC_44_22, 0xFF_22_44_CC, 255);
+            let _ = partial.effective_src_over_alpha(0xFF_11_22_33);
+            let _ = zero.effective_src_over_alpha(0xFF_11_22_33);
+        }
+
+        assert!(
+            CompositeOp::Alpha {
+                rule: RULE_SRC,
+                extra_alpha: 1.0,
+            }
+            .is_opaque_src()
+        );
+        assert!(CompositeOp::default().is_full_src_over());
+        assert_eq!(
+            CompositeOp::default().effective_src_over_alpha(0x80_11_22_33),
+            Some(0x80)
+        );
+
+        let xor = CompositeOp::Xor {
+            xor_pixel: 0x00FF_00FF,
+            alpha_mask: 0xFF00_0000u32.cast_signed(),
+        };
+        assert_eq!(
+            xor.blend_argb(0xFF_11_22_33, 0xFF_44_55_66, 64),
+            0xFF_44_55_66
+        );
+        assert_ne!(
+            xor.blend_argb(0xFF_11_22_33, 0xFF_44_55_66, 200),
+            0xFF_44_55_66
+        );
+        assert_eq!(xor.effective_src_over_alpha(0xFF_11_22_33), None);
+
+        // ClipRegion operations: unbounded, empty, rect, multi-band rects.
+        let empty = ClipRegion::empty();
+        assert!(empty.is_empty());
+        assert!(!empty.contains(0, 0));
+        assert!(empty.clipped_bounds(0, 0, 10, 10, 10, 10).is_none());
+
+        let banded = ClipRegion {
+            lox: 0,
+            loy: 0,
+            hix: 20,
+            hiy: 20,
+            rects: Some(vec![[0, 0, 5, 5], [10, 10, 15, 15]]),
+        };
+        assert!(banded.contains(2, 2));
+        assert!(!banded.contains(7, 7));
+        assert!(banded.contains(12, 12));
+        let mut visited = 0usize;
+        banded.for_each_clipped_rect(0, 0, 20, 20, |_, _, _, _| {
+            visited += 1;
+        });
+        assert_eq!(visited, 2);
+        banded.for_each_clipped_rect(50, 50, 60, 60, |_, _, _, _| {
+            visited += 100;
+        });
+        assert_eq!(visited, 2);
+    }
+
+    #[tokio::test]
+    async fn test_sg2d_draw_context_and_region_extraction() -> Result<()> {
+        let (vm, _thread) = crate::test::thread().await?;
+        let null_ctx = Sg2dDrawContext::from_sg2d(&Value::Object(None), None)?;
+        assert_eq!(null_ctx.color_argb, 0xFF00_0000);
+
+        let bi = vm
+            .object(
+                "java/awt/image/BufferedImage",
+                "III",
+                &[8, 8, 2].map(Value::Int),
+            )
+            .await?;
+        let g = vm
+            .try_invoke(
+                "java/awt/image/BufferedImage",
+                "createGraphics()Ljava/awt/Graphics2D;",
+                &[bi],
+            )
+            .await?;
+        let ac = vm
+            .try_invoke(
+                "java/awt/AlphaComposite",
+                "getInstance(IF)Ljava/awt/AlphaComposite;",
+                &[Value::Int(RULE_SRC_OVER), Value::Float(0.5)],
+            )
+            .await?;
+        vm.invoke(
+            "sun/java2d/SunGraphics2D",
+            "setComposite(Ljava/awt/Composite;)V",
+            &[g.clone(), ac.clone()],
+        )
+        .await?;
+        let ctx = Sg2dDrawContext::from_sg2d(&g, None)?;
+        assert!(matches!(ctx.composite, CompositeOp::Alpha { .. }));
+
+        // XOR mode composite extraction.
+        let red = vm.class("java/awt/Color").await?.static_value("RED")?;
+        vm.invoke(
+            "sun/java2d/SunGraphics2D",
+            "setXORMode(Ljava/awt/Color;)V",
+            &[g.clone(), red],
+        )
+        .await?;
+        let xor_ctx = Sg2dDrawContext::from_sg2d(&g, None)?;
+        assert!(matches!(xor_ctx.composite, CompositeOp::Xor { .. }));
+
+        // Multi-band Region extraction.
+        let r1 = vm
+            .try_invoke(
+                "sun/java2d/pipe/Region",
+                "getInstanceXYWH(IIII)Lsun/java2d/pipe/Region;",
+                &[0, 0, 3, 3].map(Value::Int),
+            )
+            .await?;
+        let r2 = vm
+            .try_invoke(
+                "sun/java2d/pipe/Region",
+                "getInstanceXYWH(IIII)Lsun/java2d/pipe/Region;",
+                &[5, 5, 3, 3].map(Value::Int),
+            )
+            .await?;
+        let union = vm
+            .try_invoke(
+                "sun/java2d/pipe/Region",
+                "getUnion(Lsun/java2d/pipe/Region;)Lsun/java2d/pipe/Region;",
+                &[r1, r2],
+            )
+            .await?;
+        let clip = ClipRegion::from_region_value(&union)?;
+        assert!(clip.rects.is_some());
+        assert!(clip.contains(1, 1));
+        assert!(!clip.contains(4, 4));
+        assert!(clip.contains(6, 6));
+        Ok(())
     }
 }
