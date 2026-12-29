@@ -105,3 +105,35 @@ fn jshell_error_exit_code(error: &JShellError) -> ExitCode {
     }
     u8::try_from(error.exit_code()).map_or_else(|_| ExitCode::from(1), ExitCode::from)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_exit_code_maps_variants() {
+        let invalid = JShellError::InvalidArguments("bad flag".to_string());
+        assert_eq!(
+            format!("{:?}", ExitCode::from(1)),
+            format!("{:?}", jshell_error_exit_code(&invalid))
+        );
+
+        let vm_error = JShellError::Vm(ristretto_vm::Error::InternalError("boom".to_string()));
+        assert_eq!(
+            format!("{:?}", ExitCode::from(1)),
+            format!("{:?}", jshell_error_exit_code(&vm_error))
+        );
+
+        let failed = JShellError::ExecutionFailed { exit_code: 42 };
+        assert_eq!(
+            format!("{:?}", ExitCode::from(42)),
+            format!("{:?}", jshell_error_exit_code(&failed))
+        );
+
+        let out_of_range = JShellError::ExecutionFailed { exit_code: -1 };
+        assert_eq!(
+            format!("{:?}", ExitCode::from(1)),
+            format!("{:?}", jshell_error_exit_code(&out_of_range))
+        );
+    }
+}

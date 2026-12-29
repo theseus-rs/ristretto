@@ -734,3 +734,46 @@ fn zero_operand_mnemonic(instruction: &Instruction) -> &'static str {
         _ => "unknown",
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn covers_non_verbose_extra_attr_invalid_catch_type_and_mnemonic_fallback() {
+        let cp = ConstantPool::default();
+        let mut out = String::new();
+        let mut writer = IndentWriter::new(&mut out);
+        let options = Options {
+            show_disassembled: true,
+            show_line_and_local_variable_tables: true,
+            verbose: false,
+            ..Options::default()
+        };
+        let attrs = vec![Attribute::StackMapTable {
+            name_index: 1,
+            frames: Vec::new(),
+        }];
+        let exc = vec![ExceptionTableEntry {
+            range_pc: 0..1,
+            handler_pc: 1,
+            catch_type: 99,
+        }];
+        write_code(
+            &mut writer,
+            &cp,
+            1,
+            MethodAccessFlags::empty(),
+            "()V",
+            1,
+            1,
+            &[Instruction::Return],
+            &exc,
+            &attrs,
+            &options,
+        )
+        .unwrap();
+        assert!(out.contains("Class #99"));
+        assert_eq!(zero_operand_mnemonic(&Instruction::Ldc(1)), "unknown");
+    }
+}

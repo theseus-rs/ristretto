@@ -112,3 +112,16 @@ impl<W: Write> IndentWriter<W> {
         self.line_col += spaces;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn println_empty_string_emits_newline_only() {
+        let mut out = String::new();
+        let mut writer = IndentWriter::new(&mut out);
+        writer.println("").unwrap();
+        assert_eq!(out, "\n");
+    }
+}

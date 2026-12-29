@@ -3,6 +3,10 @@
 //! Exercises AWT `Applet`, Swing `JApplet`, lifecycle callbacks, HTML parameters, `LiveConnect`
 //! `JSObject`, and sandbox enforcement.
 #![cfg(not(target_family = "wasm"))]
+#![expect(
+    clippy::panic_in_result_fn,
+    reason = "integration tests use assertions in Result-returning tests"
+)]
 
 use parking_lot::Mutex;
 use ristretto_appletviewer::{AppletLaunchOptions, AppletViewer, compile_applet_runtime_classes};
@@ -281,4 +285,114 @@ async fn applet_lifecycle_and_liveconnect_java_25() -> ristretto_appletviewer::R
 #[tokio::test]
 async fn applet_lifecycle_and_liveconnect_java_8() -> ristretto_appletviewer::Result<()> {
     run_applet_suite(JAVA_8_VERSION).await
+}
+
+#[tokio::test]
+async fn applet_launch_html_file_start_all_and_no_sandbox() -> ristretto_appletviewer::Result<()> {
+    let (java_home, _, _) =
+        ristretto_classloader::runtime::version_class_loader(JAVA_25_VERSION).await?;
+    let tmp = tempfile::tempdir()?;
+    let applets_cp = compile_test_applets(&java_home, tmp.path()).await?;
+
+    // Write an HTML file with no `name` attribute (covers None branch in launch_single_applet)
+    // and launch via launch_html_file (auto-deriving base_dir & document_base) with no_sandbox
+    // and custom system_properties.
+    let html_path = tmp.path().join("test.html");
+    std::fs::write(
+        &html_path,
+        r#"<html><body><applet code="TestAwtApplet.class" width="240" height="160"></applet></body></html>"#,
+    )?;
+
+    let mut sys_props = HashMap::new();
+    sys_props.insert("applet.custom.prop".to_string(), "ok".to_string());
+
+    let backend = Arc::new(VirtualDisplayBackend::new(640, 480));
+    let options = AppletLaunchOptions {
+        java_version: Some(JAVA_25_VERSION.to_string()),
+        java_home: Some(java_home),
+        memory_class_path: vec![applets_cp],
+        system_properties: sys_props,
+        display_backend: Some(backend),
+        no_sandbox: true,
+        ..AppletLaunchOptions::default()
+    };
+
+    let viewer = AppletViewer::launch_html_file(&html_path, options).await?;
+    assert_eq!(viewer.frames().len(), 1);
+    viewer.stop_all().await?;
+    viewer.start_all().await?;
+    viewer.destroy_all().await?;
+
+    let cls = viewer.vm().class("TestAwtApplet").await?;
+    let log = cls.static_value("lifecycleLog")?.as_string()?;
+    assert_eq!(log, "init;start;stop;start;stop;destroy;");
+    Ok(())
+}
+
+#[tokio::test]
+async fn applet_launch_with_signed_jar_signature_check_and_default_base_dir()
+-> ristretto_appletviewer::Result<()> {
+    use std::io::Write as _;
+
+    let (java_home, _, _) =
+        ristretto_classloader::runtime::version_class_loader(JAVA_25_VERSION).await?;
+    let tmp = tempfile::tempdir()?;
+    let applets_cp = compile_test_applets(&java_home, tmp.path()).await?;
+
+    // Create a JAR with a META-INF/*.SF file so all_jars_have_signatures() returns true
+    // and launch_descriptors executes the verify_jars_with_jarsigner() branch.
+    let jar_path = tmp.path().join("signed_stub.jar");
+    {
+        let f = std::fs::File::create(&jar_path)?;
+        let mut zw = zip::ZipWriter::new(f);
+        zw.start_file("META-INF/STUB.SF", zip::write::SimpleFileOptions::default())
+            .map_err(|e| {
+                ristretto_appletviewer::AppletViewerError::SignatureVerification(e.to_string())
+            })?;
+        zw.write_all(b"Signature-Version: 1.0\r\n")?;
+        zw.finish().map_err(|e| {
+            ristretto_appletviewer::AppletViewerError::SignatureVerification(e.to_string())
+        })?;
+    }
+
+    let html = format!(
+        r#"<applet code="TestSwingApplet.class" archive="{}" width="240" height="160"></applet>"#,
+        jar_path.display()
+    );
+    let options = AppletLaunchOptions {
+        java_version: Some(JAVA_25_VERSION.to_string()),
+        java_home: Some(java_home),
+        memory_class_path: vec![applets_cp],
+        display_backend: Some(Arc::new(VirtualDisplayBackend::new(640, 480))),
+        // Intentionally leave base_dir = None to exercise current_dir() fallback
+        ..AppletLaunchOptions::default()
+    };
+    let viewer = AppletViewer::launch_html(&html, options).await?;
+    assert_eq!(viewer.frames().len(), 1);
+    viewer.destroy_all().await?;
+    Ok(())
+}
+
+#[test]
+fn appletviewer_cli_binary_help_version_and_error() -> std::io::Result<()> {
+    let bin = env!("CARGO_BIN_EXE_appletviewer");
+
+    let out_help = std::process::Command::new(bin).arg("-help").output()?;
+    assert!(out_help.status.success());
+    let stdout = String::from_utf8_lossy(&out_help.stdout);
+    assert!(stdout.contains("Usage: appletviewer"));
+
+    let out_ver = std::process::Command::new(bin).arg("-version").output()?;
+    assert!(out_ver.status.success());
+    let ver_out = String::from_utf8_lossy(&out_ver.stdout);
+    assert!(ver_out.contains("appletviewer "));
+
+    let out_empty = std::process::Command::new(bin).output()?;
+    assert!(out_empty.status.success());
+
+    let out_err = std::process::Command::new(bin)
+        .arg("/nonexistent/path/missing.html")
+        .output()?;
+    assert!(!out_err.status.success());
+    Ok(())
 }

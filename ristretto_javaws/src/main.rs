@@ -102,11 +102,18 @@ fn parse_cli_args(args: &[String], options: &mut JavaWsLaunchOptions) -> ParsedA
 }
 
 async fn run_cli(display_backend: Option<Arc<dyn DisplayBackend>>) -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    run_cli_with_args(&args, display_backend).await
+}
+
+async fn run_cli_with_args(
+    args: &[String],
+    display_backend: Option<Arc<dyn DisplayBackend>>,
+) -> Result<()> {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .try_init();
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty()
         || args
             .iter()
@@ -125,7 +132,7 @@ async fn run_cli(display_backend: Option<Arc<dyn DisplayBackend>>) -> Result<()>
         display_backend,
         ..JavaWsLaunchOptions::default()
     };
-    let parsed = parse_cli_args(&args, &mut options);
+    let parsed = parse_cli_args(args, &mut options);
 
     if parsed.clear_cache {
         let root = options
@@ -156,24 +163,40 @@ async fn run_cli(display_backend: Option<Arc<dyn DisplayBackend>>) -> Result<()>
 }
 
 fn interactive_cli_trust_prompt(req: &TrustRequest) -> bool {
-    println!(
+    let stdin = std::io::stdin();
+    let mut reader = stdin.lock();
+    let mut stdout = std::io::stdout();
+    interactive_cli_trust_prompt_io(req, &mut reader, &mut stdout)
+}
+
+fn interactive_cli_trust_prompt_io(
+    req: &TrustRequest,
+    reader: &mut dyn std::io::BufRead,
+    writer: &mut dyn Write,
+) -> bool {
+    let _ = writeln!(
+        writer,
         "\nSecurity Warning: `{}` requests unrestricted (<all-permissions/>) access.",
         req.title
     );
     if let Some(vendor) = &req.vendor {
-        println!("  Vendor:   {vendor}");
+        let _ = writeln!(writer, "  Vendor:   {vendor}");
     }
     if let Some(cb) = &req.codebase {
-        println!("  Codebase: {cb}");
+        let _ = writeln!(writer, "  Codebase: {cb}");
     }
-    println!(
+    let _ = writeln!(
+        writer,
         "  JAR Signature Verified: {}",
         if req.jars_verified { "YES" } else { "NO" }
     );
-    print!("Allow this application to run outside the sandbox? [y/N]: ");
-    let _ = std::io::stdout().flush();
+    let _ = write!(
+        writer,
+        "Allow this application to run outside the sandbox? [y/N]: "
+    );
+    let _ = writer.flush();
     let mut line = String::new();
-    std::io::stdin().read_line(&mut line).is_ok()
+    reader.read_line(&mut line).is_ok()
         && matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
@@ -194,4 +217,146 @@ fn print_usage() {
          \x20 -version              Print version and exit\n\
          \x20 -help                 Print this help message"
     );
+}
+
+#[cfg(test)]
+#[expect(clippy::panic_in_result_fn)]
+mod tests {
+    use super::*;
+
+    fn to_args(slice: &[&str]) -> Vec<String> {
+        slice.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn parse_cli_args_handles_all_flags() {
+        let mut opts = JavaWsLaunchOptions::default();
+        let args = to_args(&[
+            "-offline",
+            "-Xnosplash",
+            "-Xclearcache",
+            "-Xtrustall",
+            "--allow-remote",
+            "-wait",
+            "-verbose",
+            "-viewer",
+            "-codebase",
+            "https://example.org/",
+            "--java-version",
+            "25",
+            "-J-Da=1",
+            "-Db=2",
+            "-J-Xmx256m",
+            "app.jnlp",
+            "ignored.jnlp",
+        ]);
+        let parsed = parse_cli_args(&args, &mut opts);
+        assert!(opts.offline);
+        assert!(opts.no_splash);
+        assert!(parsed.clear_cache);
+        assert!(opts.trust_all);
+        assert!(opts.allow_remote_fetch);
+        assert_eq!(
+            opts.codebase_override.as_deref(),
+            Some("https://example.org/")
+        );
+        assert_eq!(opts.java_version.as_deref(), Some("25"));
+        assert_eq!(
+            opts.system_properties.get("a").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            opts.system_properties.get("b").map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(parsed.target.as_deref(), Some("app.jnlp"));
+
+        let mut opts2 = JavaWsLaunchOptions::default();
+        let parsed2 = parse_cli_args(
+            &to_args(&[
+                "-uninstall",
+                "--no-sandbox",
+                "-java-version",
+                "21",
+                "-Dnoeq",
+            ]),
+            &mut opts2,
+        );
+        assert!(parsed2.clear_cache);
+        assert!(opts2.trust_all);
+        assert_eq!(opts2.java_version.as_deref(), Some("21"));
+        assert!(opts2.system_properties.is_empty());
+        assert!(parsed2.target.is_none());
+
+        // Trailing -codebase / --java-version without a following argument do not panic.
+        let mut opts3 = JavaWsLaunchOptions::default();
+        let parsed3 = parse_cli_args(&to_args(&["-codebase"]), &mut opts3);
+        assert!(opts3.codebase_override.is_none());
+        assert!(parsed3.target.is_none());
+        let mut opts4 = JavaWsLaunchOptions::default();
+        let parsed4 = parse_cli_args(&to_args(&["--java-version"]), &mut opts4);
+        assert!(opts4.java_version.is_none());
+        assert!(parsed4.target.is_none());
+    }
+
+    #[test]
+    fn interactive_trust_prompt_io_handles_yes_and_no() {
+        let req = TrustRequest {
+            title: "Demo".to_string(),
+            vendor: Some("Ristretto".to_string()),
+            codebase: Some("https://example.org/".to_string()),
+            jars_verified: true,
+        };
+        let mut out = Vec::new();
+        let mut yes_in = std::io::Cursor::new(b"yes\n");
+        assert!(interactive_cli_trust_prompt_io(&req, &mut yes_in, &mut out));
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("Vendor:   Ristretto"));
+        assert!(text.contains("Codebase: https://example.org/"));
+        assert!(text.contains("YES"));
+
+        let req_unverified = TrustRequest {
+            title: "Untrusted".to_string(),
+            vendor: None,
+            codebase: None,
+            jars_verified: false,
+        };
+        let mut out2 = Vec::new();
+        let mut no_in = std::io::Cursor::new(b"n\n");
+        assert!(!interactive_cli_trust_prompt_io(
+            &req_unverified,
+            &mut no_in,
+            &mut out2
+        ));
+        assert!(String::from_utf8_lossy(&out2).contains("NO"));
+    }
+
+    #[tokio::test]
+    async fn run_cli_with_args_covers_help_version_component_and_errors() -> Result<()> {
+        run_cli_with_args(&[], None).await?;
+        run_cli_with_args(&to_args(&["-help"]), None).await?;
+        run_cli_with_args(&to_args(&["--version"]), None).await?;
+        run_cli_with_args(&to_args(&["-Xnosplash"]), None).await?;
+
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let tmp = tempfile::tempdir()?;
+            let comp_path = tmp.path().join("component.jnlp");
+            std::fs::write(&comp_path, "<jnlp><component-desc/></jnlp>")?;
+            run_cli_with_args(
+                &to_args(&[
+                    "-Xnosplash",
+                    "--java-version",
+                    "25",
+                    &comp_path.to_string_lossy(),
+                ]),
+                None,
+            )
+            .await?;
+        }
+
+        let err = run_cli_with_args(&to_args(&["/nonexistent/app.jnlp"]), None).await;
+        assert!(err.is_err());
+        Ok(())
+    }
 }

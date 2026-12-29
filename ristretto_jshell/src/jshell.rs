@@ -497,3 +497,61 @@ impl Debug for JShell {
         f.debug_struct("JShell").finish_non_exhaustive()
     }
 }
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+    use crate::options::FeedbackMode;
+
+    #[tokio::test(flavor = "current_thread")]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "unit test asserts JShell default, debug, window size, and error paths"
+    )]
+    async fn default_debug_window_size_and_start_builder_paths() -> Result<(), JShellError> {
+        let jshell = JShell::default().await?;
+        assert!(format!("{jshell:?}").contains("JShell"));
+
+        let window_options = JShellOptions::new()
+            .with_feedback(FeedbackMode::Concise)
+            .with_no_startup(true)
+            .with_window_size(80, 24);
+        let output = jshell
+            .eval_script("1 + 1\n/exit\n", &window_options)
+            .await?;
+        assert!(output.is_success());
+        assert!(output.stdout.contains("$1 ==> 2"));
+
+        // Invoking start_builder on a non-builder Java object triggers a VM MethodNotFound error.
+        let non_builder = jshell
+            .vm()
+            .object("java.lang.Object", "", &[] as &[Value])
+            .await?;
+        let vm_err = jshell
+            .start_builder(non_builder, &[] as &[&str])
+            .await
+            .expect_err("expected VM error for non-builder receiver");
+        assert!(matches!(vm_err, JShellError::Vm(_)));
+
+        // Calling System.exit inside local execution propagates Error::Exit through start_builder.
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let exit_script = temp_dir.path().join("exit.jsh");
+        std::fs::write(&exit_script, "System.exit(42);\n").expect("write exit script");
+        let exit_options = JShellOptions::new()
+            .with_feedback(FeedbackMode::Silent)
+            .with_no_startup(true)
+            .with_interactive_terminal(false)
+            .with_script(exit_script.to_string_lossy());
+        let exit_err = jshell
+            .run_with_options(&exit_options)
+            .await
+            .expect_err("expected ExecutionFailed from System.exit(42)");
+        assert!(matches!(
+            exit_err,
+            JShellError::ExecutionFailed { exit_code: 42 }
+        ));
+
+        jshell.shutdown().await?;
+        Ok(())
+    }
+}

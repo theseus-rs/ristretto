@@ -587,3 +587,61 @@ pub(crate) const fn reference_kind_name(kind: ReferenceKind) -> &'static str {
         ReferenceKind::InvokeInterface => "REF_invokeInterface",
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ristretto_classfile::JavaString;
+
+    #[test]
+    fn covers_constant_writer_fallbacks_and_all_instruction_tags() {
+        let mut cp = ConstantPool::default();
+        let utf8_idx = cp.add_utf8("hello").unwrap();
+        assert_eq!(
+            string_value_depth(&cp, utf8_idx, MAX_RESOLVE_DEPTH),
+            format!("#{utf8_idx}")
+        );
+        assert_eq!(string_value(&cp, 99), "#99");
+        assert_eq!(string_value(&cp, utf8_idx), "hello");
+        assert_eq!(format_instruction_comment(&cp, 1, 99), "#99");
+        assert_eq!(format_verbose_constant_value(&cp, 99), "#99");
+        assert_eq!(resolve_utf8_or_fallback(&cp, 99), "#99");
+        assert_eq!(ensure_decimal_in_scientific("123"), "123");
+
+        assert_eq!(
+            instruction_tag_name(&Constant::Utf8(JavaString::from("a").into())),
+            "Utf8"
+        );
+        assert_eq!(
+            instruction_tag_name(&Constant::NameAndType {
+                name_index: 1,
+                descriptor_index: 1,
+            }),
+            "NameAndType"
+        );
+        assert_eq!(
+            instruction_tag_name(&Constant::MethodHandle {
+                reference_kind: ReferenceKind::InvokeStatic,
+                reference_index: 1,
+            }),
+            "MethodHandle"
+        );
+        assert_eq!(instruction_tag_name(&Constant::MethodType(1)), "MethodType");
+        assert_eq!(
+            instruction_tag_name(&Constant::Dynamic {
+                bootstrap_method_attr_index: 0,
+                name_and_type_index: 1,
+            }),
+            "Dynamic"
+        );
+        assert_eq!(
+            instruction_tag_name(&Constant::InvokeDynamic {
+                bootstrap_method_attr_index: 0,
+                name_and_type_index: 1,
+            }),
+            "InvokeDynamic"
+        );
+        assert_eq!(instruction_tag_name(&Constant::Module(1)), "Module");
+        assert_eq!(instruction_tag_name(&Constant::Package(1)), "Package");
+    }
+}

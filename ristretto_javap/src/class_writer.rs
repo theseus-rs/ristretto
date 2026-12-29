@@ -955,3 +955,172 @@ fn format_flags_line(bits: u16, names: &[&str]) -> String {
         format!("(0x{bits:04x}) {}", names.join(", "))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ristretto_classfile::attributes::{
+        Exports, ExportsFlags, Opens, OpensFlags, Provides, Requires,
+    };
+    use ristretto_classfile::{Field, FieldAccessFlags, Method, MethodAccessFlags, Version};
+    use std::time::Duration;
+
+    #[test]
+    #[expect(clippy::too_many_lines)]
+    fn covers_sysinfo_dates_module_and_dangling_cp_fallbacks() {
+        // Cover all 12 months, pre-1970, and overflow returning None in format_last_modified
+        for month_idx in 0u64..12 {
+            let secs = month_idx * 31 * 86_400 + 86_400;
+            assert!(format_last_modified(UNIX_EPOCH + Duration::from_secs(secs)).is_some());
+        }
+        assert!(format_last_modified(UNIX_EPOCH - Duration::from_hours(24)).is_some());
+        let far_future = UNIX_EPOCH + Duration::from_hours(80_000_000);
+        assert!(format_last_modified(far_future).is_none());
+
+        let mut out = String::new();
+        let mut writer = IndentWriter::new(&mut out);
+        let meta_mod_only = ClassMetadata {
+            source: Some("Test.class".to_string()),
+            last_modified: Some(UNIX_EPOCH + Duration::from_hours(24)),
+            size: None,
+            sha256: None,
+        };
+        write_sysinfo(&mut writer, Some(&meta_mod_only), true).unwrap();
+        let meta_bad_date = ClassMetadata {
+            source: None,
+            last_modified: Some(far_future),
+            size: Some(42),
+            sha256: None,
+        };
+        write_sysinfo(&mut writer, Some(&meta_bad_date), false).unwrap();
+        assert!(out.contains("size 42 bytes"));
+
+        // Module class without Module attribute
+        let mut cp = ConstantPool::default();
+        let init_name = cp.add_utf8("<init>").unwrap();
+        let void_desc = cp.add_utf8("()V").unwrap();
+        let bad_field_desc = cp.add_utf8("???").unwrap();
+        let field_name = cp.add_utf8("x").unwrap();
+        let sig_name = cp.add_utf8("Signature").unwrap();
+        let multi_iface_sig = cp
+            .add_utf8("Ljava/lang/Object;Ljava/io/Serializable;Ljava/lang/Cloneable;")
+            .unwrap();
+        let exc_name = cp.add_utf8("Exceptions").unwrap();
+
+        let no_attr_module = ClassFile {
+            version: Version::Java21 { minor: 0 },
+            constant_pool: cp.clone(),
+            access_flags: ClassAccessFlags::MODULE,
+            this_class: 99,
+            super_class: 0,
+            interfaces: Vec::new(),
+            fields: Vec::new(),
+            methods: Vec::new(),
+            attributes: Vec::new(),
+            code_source_url: None,
+        };
+        let mut out = String::new();
+        write_class_file(&mut out, &no_attr_module, None, &Options::verbose()).unwrap();
+        assert!(out.contains("module #99"));
+
+        // Module class WITH Module attribute containing dangling indices
+        let dangling_module = ClassFile {
+            version: Version::Java21 { minor: 0 },
+            constant_pool: cp.clone(),
+            access_flags: ClassAccessFlags::MODULE,
+            this_class: 99,
+            super_class: 0,
+            interfaces: Vec::new(),
+            fields: Vec::new(),
+            methods: Vec::new(),
+            attributes: vec![Attribute::Module {
+                name_index: 1,
+                module: Box::new(ModuleAttribute {
+                    module_name_index: 99,
+                    flags: ModuleAccessFlags::OPEN,
+                    version_index: 0,
+                    requires: vec![Requires {
+                        index: 99,
+                        flags: RequiresFlags::STATIC_PHASE | RequiresFlags::TRANSITIVE,
+                        version_index: 0,
+                    }],
+                    exports: vec![Exports {
+                        index: 99,
+                        flags: ExportsFlags::empty(),
+                        to_index: vec![98, 97],
+                    }],
+                    opens: vec![Opens {
+                        index: 99,
+                        flags: OpensFlags::empty(),
+                        to_index: vec![98],
+                    }],
+                    uses: vec![99],
+                    provides: vec![Provides {
+                        index: 99,
+                        with_index: vec![98, 97],
+                    }],
+                }),
+            }],
+            code_source_url: None,
+        };
+        let mut out = String::new();
+        write_class_file(&mut out, &dangling_module, None, &Options::default()).unwrap();
+        assert!(out.contains("open module #99"));
+
+        // Regular class with dangling this_class, multiple interfaces, bad field descriptor,
+        // dangling <init> constructor & Exceptions, and super_class = 0
+        let dangling_class = ClassFile {
+            version: Version::Java21 { minor: 0 },
+            constant_pool: cp.clone(),
+            access_flags: ClassAccessFlags::PUBLIC,
+            this_class: 99,
+            super_class: 0,
+            interfaces: vec![98, 97],
+            fields: vec![Field {
+                access_flags: FieldAccessFlags::PUBLIC,
+                name_index: field_name,
+                descriptor_index: bad_field_desc,
+                field_type: ristretto_classfile::FieldType::Base(
+                    ristretto_classfile::BaseType::Int,
+                ),
+                attributes: Vec::new(),
+            }],
+            methods: vec![Method {
+                access_flags: MethodAccessFlags::PUBLIC,
+                name_index: init_name,
+                descriptor_index: void_desc,
+                attributes: vec![Attribute::Exceptions {
+                    name_index: exc_name,
+                    exception_indexes: vec![98],
+                }],
+            }],
+            attributes: Vec::new(),
+            code_source_url: None,
+        };
+        let mut out = String::new();
+        write_class_file(&mut out, &dangling_class, None, &Options::verbose()).unwrap();
+        assert!(out.contains("class #99"));
+        assert!(out.contains("??? x;"));
+        assert!(out.contains("throws #98"));
+
+        // Class with Signature implementing 2 interfaces (covers `, ` separator at line 364)
+        let sig_class = ClassFile {
+            version: Version::Java21 { minor: 0 },
+            constant_pool: cp,
+            access_flags: ClassAccessFlags::PUBLIC,
+            this_class: 99,
+            super_class: 0,
+            interfaces: Vec::new(),
+            fields: Vec::new(),
+            methods: Vec::new(),
+            attributes: vec![Attribute::Signature {
+                name_index: sig_name,
+                signature_index: multi_iface_sig,
+            }],
+            code_source_url: None,
+        };
+        let mut out = String::new();
+        write_class_file(&mut out, &sig_class, None, &Options::default()).unwrap();
+        assert!(out.contains("java.io.Serializable, java.lang.Cloneable"));
+    }
+}

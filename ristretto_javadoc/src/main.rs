@@ -97,3 +97,61 @@ fn javadoc_error_exit_code(error: &JavadocError) -> ExitCode {
     }
     u8::try_from(error.exit_code()).map_or_else(|_| ExitCode::from(3), ExitCode::from)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_javadoc_error_exit_code() {
+        assert_eq!(
+            format!("{:?}", ExitCode::from(1)),
+            format!("{:?}", javadoc_error_exit_code(&JavadocError::Error))
+        );
+        assert_eq!(
+            format!("{:?}", ExitCode::from(2)),
+            format!("{:?}", javadoc_error_exit_code(&JavadocError::CommandError))
+        );
+        assert_eq!(
+            format!("{:?}", ExitCode::from(3)),
+            format!("{:?}", javadoc_error_exit_code(&JavadocError::SystemError))
+        );
+        assert_eq!(
+            format!("{:?}", ExitCode::from(4)),
+            format!(
+                "{:?}",
+                javadoc_error_exit_code(&JavadocError::AbnormalTermination)
+            )
+        );
+        assert_eq!(
+            format!("{:?}", ExitCode::from(1)),
+            format!(
+                "{:?}",
+                javadoc_error_exit_code(&JavadocError::InvalidVmOption("bad".to_string()))
+            )
+        );
+        assert_eq!(
+            format!("{:?}", ExitCode::from(3)),
+            format!(
+                "{:?}",
+                javadoc_error_exit_code(&JavadocError::Vm(ristretto_vm::Error::InternalError(
+                    "boom".to_string()
+                )))
+            )
+        );
+        assert_eq!(
+            format!("{:?}", ExitCode::from(42)),
+            format!(
+                "{:?}",
+                javadoc_error_exit_code(&JavadocError::UnknownExitCode(42))
+            )
+        );
+        assert_eq!(
+            format!("{:?}", ExitCode::from(3)),
+            format!(
+                "{:?}",
+                javadoc_error_exit_code(&JavadocError::UnknownExitCode(-1))
+            )
+        );
+    }
+}

@@ -472,4 +472,17 @@ mod tests {
         assert!(args.contains(&"pkg.a".to_string()));
         assert!(args.contains(&"B.java".to_string()));
     }
+
+    #[test]
+    fn test_join_path_list_fallback_when_env_join_paths_fails() {
+        let disallowed = if cfg!(windows) { "\"" } else { ":" };
+        let separator = if cfg!(windows) { ";" } else { ":" };
+        let first = format!("a{disallowed}b");
+        let second = format!("c{disallowed}d");
+        let joined = join_path_list(&[PathBuf::from(&first), PathBuf::from(&second)]);
+        assert_eq!(
+            OsString::from(format!("{first}{separator}{second}")),
+            joined
+        );
+    }
 }

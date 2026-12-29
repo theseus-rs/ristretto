@@ -178,6 +178,8 @@ mod tests {
         assert_eq!("java.base", opens.source);
         assert_eq!("java.lang.reflect", opens.package);
         assert_eq!("my.module", opens.target);
+        assert!(parse_opens("invalid").is_none());
+        assert!(parse_opens("java.base=my.module").is_none());
     }
 
     #[test]
@@ -275,6 +277,10 @@ mod tests {
             "invalid",
             "--add-exports",
             "also/invalid",
+            "--add-opens",
+            "valid/openpkg=target",
+            "--add-opens",
+            "invalid",
             "--patch-module",
             "valid=/path",
             "--patch-module",

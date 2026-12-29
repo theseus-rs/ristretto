@@ -435,6 +435,40 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "unit test asserts additional VM option modes and module flags"
+    )]
+    fn test_apply_vm_options_verify_finalization_and_short_module_path() -> Result<(), JavadocError>
+    {
+        let remote = apply_vm_options(
+            ConfigurationBuilder::new(),
+            &[
+                "-Xverify:remote".to_string(),
+                "--finalization=enabled".to_string(),
+                "-p".to_string(),
+                "/tmp/mods-short".to_string(),
+                "-p=/tmp/mods-eq".to_string(),
+                "--add-exports-extra".to_string(),
+                "-print".to_string(),
+            ],
+        )?
+        .build()?;
+        assert_eq!(VerifyMode::Remote, remote.verify_mode());
+        assert!(remote.finalization_enabled());
+        assert_eq!(2, remote.module_path().len());
+
+        let all = apply_vm_options(ConfigurationBuilder::new(), &["-Xverify:all".to_string()])?
+            .build()?;
+        assert_eq!(VerifyMode::All, all.verify_mode());
+
+        let noverify =
+            apply_vm_options(ConfigurationBuilder::new(), &["-noverify".to_string()])?.build()?;
+        assert_eq!(VerifyMode::None, noverify.verify_mode());
+        Ok(())
+    }
+
+    #[test]
     fn test_apply_vm_options_invalid_values() {
         for invalid in [
             vec!["-D=value".to_string()],
@@ -444,10 +478,29 @@ mod tests {
             vec!["-Xssbad".to_string()],
             vec!["--finalization=maybe".to_string()],
             vec!["--add-exports=invalid".to_string()],
+            vec!["--add-exports=java.base=ALL-UNNAMED".to_string()],
+            vec!["--add-exports=/pkg=ALL-UNNAMED".to_string()],
+            vec!["--add-exports=mod/=ALL-UNNAMED".to_string()],
+            vec!["--add-exports=mod/pkg=".to_string()],
+            vec!["--add-exports=mod/pkg=,,,".to_string()],
             vec!["--add-exports".to_string()],
             vec!["--add-opens=invalid".to_string()],
+            vec!["--add-opens=java.base=ALL-UNNAMED".to_string()],
+            vec!["--add-opens=/pkg=ALL-UNNAMED".to_string()],
+            vec!["--add-opens=mod/=ALL-UNNAMED".to_string()],
+            vec!["--add-opens=mod/pkg=".to_string()],
+            vec!["--add-opens=mod/pkg=,,,".to_string()],
+            vec!["--add-opens".to_string()],
             vec!["--add-reads=invalid".to_string()],
+            vec!["--add-reads==ALL-UNNAMED".to_string()],
+            vec!["--add-reads=my.mod=".to_string()],
+            vec!["--add-reads=my.mod=,,,".to_string()],
+            vec!["--add-reads".to_string()],
             vec!["--patch-module=invalid".to_string()],
+            vec!["--patch-module==/tmp/patch".to_string()],
+            vec!["--patch-module=java.base=".to_string()],
+            vec!["--patch-module".to_string()],
+            vec!["-p".to_string()],
         ] {
             let result = apply_vm_options(ConfigurationBuilder::new(), &invalid);
             assert!(
@@ -464,6 +517,17 @@ mod tests {
         assert_eq!(Some(2048), parse_memory_size("2K"));
         assert_eq!(Some(64 * 1024 * 1024), parse_memory_size("64m"));
         assert_eq!(Some(1024 * 1024 * 1024), parse_memory_size("1G"));
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(
+            Some(1024usize * 1024 * 1024 * 1024),
+            parse_memory_size("1t")
+        );
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(
+            Some(2usize * 1024 * 1024 * 1024 * 1024),
+            parse_memory_size("2T")
+        );
+        assert_eq!(None, parse_memory_size("18446744073709551615t"));
         assert_eq!(None, parse_memory_size(""));
         assert_eq!(None, parse_memory_size("0"));
         assert_eq!(None, parse_memory_size("m"));

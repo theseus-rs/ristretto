@@ -557,3 +557,280 @@ async fn verify_jars_with_jarsigner(jars: &[PathBuf], java_version: Option<&str>
     let _ = signer.shutdown().await;
     all_ok
 }
+
+#[cfg(test)]
+#[expect(clippy::panic_in_result_fn)]
+mod tests {
+    use super::*;
+    #[cfg(not(target_family = "wasm"))]
+    use std::io::Write as _;
+
+    #[test]
+    fn resolve_codebase_dir_variants() {
+        let base = Path::new("/tmp/app");
+        assert_eq!(resolve_codebase_dir(base, None), PathBuf::from("/tmp/app"));
+        assert_eq!(
+            resolve_codebase_dir(base, Some("http://example.com/cb")),
+            PathBuf::from("/tmp/app")
+        );
+        assert_eq!(
+            resolve_codebase_dir(base, Some("https://example.com/cb")),
+            PathBuf::from("/tmp/app")
+        );
+        assert_eq!(
+            resolve_codebase_dir(base, Some("file:///opt/classes")),
+            PathBuf::from("/opt/classes")
+        );
+        assert_eq!(
+            resolve_codebase_dir(base, Some("classes/sub")),
+            PathBuf::from("/tmp/app/classes/sub")
+        );
+    }
+
+    #[test]
+    fn resolve_codebase_url_and_file_url_variants() {
+        let base = Path::new("/tmp/app");
+        assert_eq!(
+            resolve_codebase_url(base, "file:///tmp/app/index.html", None),
+            "file:///tmp/app/"
+        );
+        assert_eq!(
+            resolve_codebase_url(Path::new("/tmp/app/"), "file:///tmp/app/index.html", None),
+            "file:///tmp/app/"
+        );
+        assert_eq!(
+            resolve_codebase_url(
+                base,
+                "file:///tmp/app/index.html",
+                Some("https://example.com/cb")
+            ),
+            "https://example.com/cb/"
+        );
+        assert_eq!(
+            resolve_codebase_url(
+                base,
+                "file:///tmp/app/index.html",
+                Some("http://example.com/cb/")
+            ),
+            "http://example.com/cb/"
+        );
+        assert_eq!(
+            resolve_codebase_url(base, "file:///tmp/app/index.html", Some("file:///opt/cb")),
+            "file:///opt/cb/"
+        );
+        assert_eq!(
+            resolve_codebase_url(base, "https://example.com/app/page.html", Some("classes")),
+            "https://example.com/app/classes/"
+        );
+        assert_eq!(
+            resolve_codebase_url(base, "http://example.com/app/page.html", Some("classes/")),
+            "http://example.com/app/classes/"
+        );
+        assert_eq!(
+            resolve_codebase_url(base, "file:///tmp/app/index.html", Some("classes")),
+            "file:///tmp/app/classes/"
+        );
+        assert_eq!(path_to_file_url(Path::new("rel/dir")), "file:///rel/dir");
+    }
+
+    #[test]
+    fn extract_url_host_variants() {
+        assert_eq!(
+            extract_url_host("https://example.com:8443/app/index.html").as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(
+            extract_url_host("http://localhost/demo").as_deref(),
+            Some("localhost")
+        );
+        assert_eq!(extract_url_host("http:///empty"), None);
+        assert_eq!(extract_url_host("file:///tmp/index.html"), None);
+    }
+
+    fn create_tempdir() -> std::io::Result<tempfile::TempDir> {
+        #[cfg(target_family = "wasm")]
+        {
+            let base = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".to_string());
+            tempfile::tempdir_in(base)
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            tempfile::tempdir()
+        }
+    }
+
+    #[test]
+    fn collect_classpath_and_jars_handles_local_fallback_and_remote() -> std::io::Result<()> {
+        let tmp = create_tempdir()?;
+        let base = tmp.path();
+        let cb = base.join("classes");
+        std::fs::create_dir_all(&cb)?;
+        let jar_in_cb = cb.join("cb.jar");
+        let jar_in_base = base.join("base.jar");
+        std::fs::write(&jar_in_cb, b"dummy")?;
+        std::fs::write(&jar_in_base, b"dummy")?;
+
+        let mut desc = AppletDescriptor::for_class("Demo", 300, 200);
+        desc.codebase = Some("classes".to_string());
+        desc.archives = vec![
+            "https://example.com/remote.jar".to_string(),
+            "cb.jar".to_string(),
+            "base.jar".to_string(),
+            "missing.jar".to_string(),
+        ];
+
+        let opts = AppletLaunchOptions {
+            extra_class_path: vec![base.to_path_buf()],
+            ..AppletLaunchOptions::default()
+        };
+        let (entries, jars) = collect_classpath_and_jars(&[desc], &opts, base);
+        assert_eq!(jars, vec![jar_in_cb, jar_in_base]);
+        // extra_cp + cb_dir + remote + cb.jar + base.jar
+        assert_eq!(entries.len(), 5);
+        Ok(())
+    }
+
+    #[test]
+    fn build_sandbox_policy_allows_origin_and_paths() {
+        let opts = AppletLaunchOptions {
+            document_base: Some("https://example.com:8443/page.html".to_string()),
+            allow_codebase_network: true,
+            extra_class_path: vec![PathBuf::from("/tmp/extra")],
+            ..AppletLaunchOptions::default()
+        };
+        let policy = build_sandbox_policy(
+            &opts,
+            Path::new("/tmp/jdk"),
+            Path::new("/tmp/base"),
+            &[PathBuf::from("/tmp/app.jar")],
+        );
+        assert!(format!("{policy:?}").contains("example.com"));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn all_jars_have_signatures_checks_meta_inf_entries() -> std::io::Result<()> {
+        let tmp = create_tempdir()?;
+        let missing = tmp.path().join("missing.jar");
+        assert!(!all_jars_have_signatures(std::slice::from_ref(&missing)));
+
+        let not_zip = tmp.path().join("notzip.jar");
+        std::fs::write(&not_zip, b"not a zip file")?;
+        assert!(!all_jars_have_signatures(std::slice::from_ref(&not_zip)));
+
+        let unsigned = tmp.path().join("unsigned.jar");
+        {
+            let f = std::fs::File::create(&unsigned)?;
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("Demo.class", zip::write::SimpleFileOptions::default())?;
+            zw.write_all(b"class")?;
+            zw.finish()?;
+        }
+        assert!(!all_jars_have_signatures(std::slice::from_ref(&unsigned)));
+
+        let signed = tmp.path().join("signed.jar");
+        {
+            let f = std::fs::File::create(&signed)?;
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("META-INF/TEST.SF", zip::write::SimpleFileOptions::default())?;
+            zw.write_all(b"sig")?;
+            zw.finish()?;
+        }
+        assert!(all_jars_have_signatures(std::slice::from_ref(&signed)));
+
+        let rsa_jar = tmp.path().join("signed_rsa.jar");
+        {
+            let f = std::fs::File::create(&rsa_jar)?;
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file(
+                "META-INF/TEST.RSA",
+                zip::write::SimpleFileOptions::default(),
+            )?;
+            zw.write_all(b"rsa")?;
+            zw.finish()?;
+        }
+        assert!(all_jars_have_signatures(std::slice::from_ref(&rsa_jar)));
+
+        let dsa_archive = tmp.path().join("signed_dsa.jar");
+        {
+            let f = std::fs::File::create(&dsa_archive)?;
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file(
+                "META-INF/TEST.DSA",
+                zip::write::SimpleFileOptions::default(),
+            )?;
+            zw.write_all(b"dsa")?;
+            zw.finish()?;
+        }
+        assert!(all_jars_have_signatures(std::slice::from_ref(&dsa_archive)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn launch_validation_errors_and_compile_error() -> std::io::Result<()> {
+        let empty_desc =
+            AppletViewer::launch_descriptors(&[], AppletLaunchOptions::default()).await;
+        assert!(matches!(
+            empty_desc,
+            Err(AppletViewerError::NoAppletsFound(_))
+        ));
+
+        let empty_html = AppletViewer::launch_html(
+            "<html><body>none</body></html>",
+            AppletLaunchOptions::default(),
+        )
+        .await;
+        assert!(matches!(
+            empty_html,
+            Err(AppletViewerError::NoAppletsFound(_))
+        ));
+
+        let tmp = create_tempdir()?;
+        let no_applets = tmp.path().join("empty.html");
+        std::fs::write(&no_applets, "<html></html>")?;
+        let file_res =
+            AppletViewer::launch_html_file(&no_applets, AppletLaunchOptions::default()).await;
+        assert!(matches!(
+            file_res,
+            Err(AppletViewerError::NoAppletsFound(_))
+        ));
+
+        let missing_res = AppletViewer::launch_html_file(
+            &tmp.path().join("does_not_exist.html"),
+            AppletLaunchOptions::default(),
+        )
+        .await;
+        assert!(matches!(missing_res, Err(AppletViewerError::Io(_))));
+
+        let bad_compile = compile_applet_runtime_classes(&tmp.path().join("nonexistent-jdk")).await;
+        assert!(matches!(bad_compile, Err(AppletViewerError::Compiler(_))));
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn resolve_java_home_and_verify_jars() -> std::io::Result<()> {
+        let opts = AppletLaunchOptions {
+            java_version: Some(ristretto_classloader::JAVA_25_VERSION.to_string()),
+            ..AppletLaunchOptions::default()
+        };
+        let home = resolve_java_home(&opts).await;
+        assert!(home.is_ok());
+
+        // Empty jar list returns true immediately after initializing JarSigner
+        let ok =
+            verify_jars_with_jarsigner(&[], Some(ristretto_classloader::JAVA_25_VERSION)).await;
+        assert!(ok);
+
+        // Missing/corrupt jar fails verification and breaks out of the loop
+        let tmp = create_tempdir()?;
+        let missing_jar = tmp.path().join("does-not-exist.jar");
+        let not_ok = verify_jars_with_jarsigner(
+            &[missing_jar],
+            Some(ristretto_classloader::JAVA_25_VERSION),
+        )
+        .await;
+        assert!(!not_ok);
+        Ok(())
+    }
+}

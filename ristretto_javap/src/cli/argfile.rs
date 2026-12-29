@@ -123,3 +123,17 @@ fn tokenize_argfile(content: &str) -> Vec<String> {
 
     tokens
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokenize_argfile_handles_crlf_and_cr_continuations() {
+        assert_eq!(
+            tokenize_argfile("\"hello\\\r\n  \tworld\""),
+            vec!["helloworld"]
+        );
+        assert_eq!(tokenize_argfile("\"hello\\\r  world\""), vec!["helloworld"]);
+    }
+}

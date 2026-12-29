@@ -443,3 +443,17 @@ fn sha1_to_suid(data: &[u8]) -> i64 {
     }
     i64::from_le_bytes(bytes)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cmp_mutf8_java_falls_back_to_byte_order_on_invalid_mutf8() {
+        assert_eq!(cmp_mutf8_java(&[0xFF, 0x01], &[0xFF, 0x02]), Ordering::Less);
+        assert_eq!(
+            cmp_mutf8_java(&[0xFF, 0x02], &[0xFF, 0x01]),
+            Ordering::Greater
+        );
+    }
+}

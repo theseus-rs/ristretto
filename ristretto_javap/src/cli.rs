@@ -415,3 +415,150 @@ fn parse_multi_release(value: &str) -> MultiRelease {
         MultiRelease::Base
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ristretto_classfile::{ClassAccessFlags, ClassFile, ConstantPool, Version};
+
+    struct MaybeFailWriter {
+        buf: Vec<u8>,
+        fail: bool,
+    }
+
+    impl MaybeFailWriter {
+        fn ok() -> Self {
+            Self {
+                buf: Vec::new(),
+                fail: false,
+            }
+        }
+
+        fn failing() -> Self {
+            Self {
+                buf: Vec::new(),
+                fail: true,
+            }
+        }
+    }
+
+    impl Write for MaybeFailWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.fail {
+                return Err(std::io::Error::other("simulated write failure"));
+            }
+            self.buf.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn covers_cli_run_paths_in_single_writer_instantiation() {
+        #[cfg(target_family = "wasm")]
+        let dir =
+            tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".to_string()))
+                .unwrap();
+        #[cfg(not(target_family = "wasm"))]
+        let dir = tempfile::tempdir().unwrap();
+
+        // Build a valid class file
+        let mut cp = ConstantPool::default();
+        let this_cls = cp.add_class("Demo").unwrap();
+        let super_cls = cp.add_class("java/lang/Object").unwrap();
+        let valid_cf = ClassFile {
+            version: Version::Java21 { minor: 0 },
+            constant_pool: cp.clone(),
+            access_flags: ClassAccessFlags::PUBLIC,
+            this_class: this_cls,
+            super_class: super_cls,
+            interfaces: Vec::new(),
+            fields: Vec::new(),
+            methods: Vec::new(),
+            attributes: Vec::new(),
+            code_source_url: None,
+        };
+        let mut valid_bytes = Vec::new();
+        valid_cf.to_bytes(&mut valid_bytes).unwrap();
+        let valid_path = dir.path().join("Demo.class");
+        std::fs::write(&valid_path, &valid_bytes).unwrap();
+
+        // Build an unverifiable class file (INTERFACE without ABSTRACT)
+        let bad_verify_cf = ClassFile {
+            version: Version::Java21 { minor: 0 },
+            constant_pool: cp,
+            access_flags: ClassAccessFlags::INTERFACE | ClassAccessFlags::FINAL,
+            this_class: this_cls,
+            super_class: super_cls,
+            interfaces: Vec::new(),
+            fields: Vec::new(),
+            methods: Vec::new(),
+            attributes: Vec::new(),
+            code_source_url: None,
+        };
+        let mut bad_verify_bytes = Vec::new();
+        bad_verify_cf.to_bytes(&mut bad_verify_bytes).unwrap();
+        let bad_verify_path = dir.path().join("BadVerify.class");
+        std::fs::write(&bad_verify_path, &bad_verify_bytes).unwrap();
+
+        // Corrupt class file
+        let corrupt_path = dir.path().join("Corrupt.class");
+        std::fs::write(&corrupt_path, b"not a class").unwrap();
+
+        let s = |v: &str| v.to_string();
+        let valid_str = valid_path.to_str().unwrap().to_string();
+        let bad_verify_str = bad_verify_path.to_str().unwrap().to_string();
+        let corrupt_str = corrupt_path.to_str().unwrap().to_string();
+
+        // 1. Empty args, --help, --version, -fullversion, invalid arg, invalid --system, -l without -c, no classes
+        for (args, expected) in [
+            (vec![], EXIT_CMDERR),
+            (vec![s("-help")], EXIT_OK),
+            (vec![s("-version")], EXIT_OK),
+            (vec![s("-fullversion")], EXIT_OK),
+            (vec![s("-bogus")], EXIT_CMDERR),
+            (
+                vec![s("-public"), s("-private"), valid_str.clone()],
+                EXIT_CMDERR,
+            ),
+            (
+                vec![s("--system"), s("/no/such/jdk/dir"), valid_str.clone()],
+                EXIT_CMDERR,
+            ),
+            (vec![s("-v")], EXIT_CMDERR),
+            (vec![s("-l"), valid_str.clone()], EXIT_OK),
+            (vec![s("NonExistentClass999")], EXIT_ERROR),
+            (vec![corrupt_str], EXIT_ERROR),
+            (vec![s("-verify"), bad_verify_str.clone()], EXIT_ERROR),
+            (vec![s("-v"), valid_str.clone()], EXIT_OK),
+        ] {
+            let mut out = MaybeFailWriter::ok();
+            let mut err = MaybeFailWriter::ok();
+            let code = run(&args, &mut out, &mut err);
+            assert_eq!(code, expected, "args={args:?}");
+        }
+
+        // 2. Argfile error
+        let mut out = MaybeFailWriter::ok();
+        let mut err = MaybeFailWriter::ok();
+        assert_eq!(
+            run(&[s("@/no/such/argfile_xyz")], &mut out, &mut err),
+            EXIT_CMDERR
+        );
+
+        // 3. Failing stdout on Ok(()) and on Error::Verification(_)
+        let mut out = MaybeFailWriter::failing();
+        let mut err = MaybeFailWriter::ok();
+        assert_eq!(run(&[valid_str], &mut out, &mut err), EXIT_SYSERR);
+
+        let mut out = MaybeFailWriter::failing();
+        let mut err = MaybeFailWriter::ok();
+        assert_eq!(
+            run(&[s("-verify"), bad_verify_str], &mut out, &mut err),
+            EXIT_SYSERR
+        );
+    }
+}

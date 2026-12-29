@@ -687,4 +687,187 @@ mod tests {
         assert!(parse_system_property("").is_err());
         assert!(parse_system_property("=value").is_err());
     }
+
+    #[tokio::test]
+    async fn test_handle_info_flags_and_common_main_shortcuts() -> Result<()> {
+        for argv in [
+            vec!["java", "-h"],
+            vec!["java", "--version"],
+            vec!["java", "-X"],
+            vec!["java", "--help-extra"],
+        ] {
+            let cli = Arguments::try_parse_args(argv).expect("valid info flag");
+            assert!(handle_info_flags(&cli)?);
+            let mut vm_holder = None;
+            common_main(cli, &mut vm_holder).await?;
+            assert!(vm_holder.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_configure_memory_and_gc_options() {
+        let cli = Arguments::try_parse_args([
+            "java",
+            "-Xms8m",
+            "-Xmx64m",
+            "-Xss512k",
+            "-XX:MaxMetaspaceSize=32m",
+            "Main",
+        ])
+        .expect("valid memory flags");
+        let config = configure_memory_and_gc(&cli, ConfigurationBuilder::new())
+            .build()
+            .expect("valid config");
+        assert_eq!(config.initial_heap_size(), 8 * 1024 * 1024);
+        assert_eq!(config.max_heap_size(), 64 * 1024 * 1024);
+        assert_eq!(config.max_java_stack_size(), 512 * 1024);
+        assert_eq!(config.max_metaspace_size(), 32 * 1024 * 1024);
+
+        let unlimited = Arguments::try_parse_args(["java", "-Xmx0", "-Xss0", "Main"])
+            .expect("valid zero memory flags");
+        let config2 = configure_memory_and_gc(&unlimited, ConfigurationBuilder::new())
+            .build()
+            .expect("valid config");
+        assert_eq!(config2.max_heap_size(), usize::MAX);
+    }
+
+    #[tokio::test]
+    async fn test_common_main_with_display_verify_preview_jdwp_and_cds_error() {
+        #[cfg(target_family = "wasm")]
+        let dir = tempfile::tempdir_in(env::var("TMPDIR").unwrap_or_else(|_| "/tmp".to_string()))
+            .expect("tempdir");
+        #[cfg(not(target_family = "wasm"))]
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing_cds = dir.path().join("missing.rcds");
+        let cds_flag = format!("-XX:SharedArchiveFile={}", missing_cds.display());
+
+        // Exercises display_backend, VerifyMode::All, enable_preview, and VM::new error -> process_error
+        let cli1 = Arguments::try_parse_args([
+            "java",
+            "-Xint",
+            "-Xverify:all",
+            "--enable-preview",
+            "-Xshare:on",
+            &cds_flag,
+            "Main",
+        ])
+        .expect("valid cli1");
+        let mut vm_holder = None;
+        let res1 = common_main_with_display(
+            cli1,
+            &mut vm_holder,
+            Some(Arc::new(ristretto_vm::HeadlessDisplayBackend)),
+        )
+        .await;
+        assert!(res1.is_err());
+
+        // Exercises VerifyMode::None, jdwp, and shared_archive_file without share_mode -> VM::new error
+        let cli2 = Arguments::try_parse_args([
+            "java",
+            "-Xint",
+            "-Xverify:none",
+            "-agentlib:jdwp=transport=dt_socket,server=n,suspend=n,address=127.0.0.1:1",
+            &cds_flag,
+            "Main",
+        ])
+        .expect("valid cli2");
+        let mut vm_holder2 = None;
+        let res2 = common_main_with_display(cli2, &mut vm_holder2, None).await;
+        assert!(res2.is_err());
+    }
+
+    async fn make_stack_trace_element(
+        vm: &VM,
+        class: &str,
+        method: &str,
+        file: Option<&str>,
+        line: i32,
+    ) -> Result<Value> {
+        let cls = vm.to_object(class).await?;
+        let meth = vm.to_object(method).await?;
+        let file_val = match file {
+            Some(name) => vm.to_object(name).await?,
+            None => Value::Object(None),
+        };
+        vm.object(
+            "java/lang/StackTraceElement",
+            "Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I",
+            &[cls, meth, file_val, Value::Int(line)],
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn test_process_error_formats_throwable_chains_and_stack_traces() -> Result<()> {
+        assert!(process_error(InternalError("plain internal error".to_string())).is_err());
+
+        let config = ConfigurationBuilder::new().interpreted(true).build()?;
+        let vm = VM::new(config).await?;
+        let gc = vm.garbage_collector();
+
+        let elements = vec![
+            make_stack_trace_element(&vm, "com.example.App", "run", Some("App.java"), 42).await?,
+            make_stack_trace_element(&vm, "com.example.App", "generated", None, 17).await?,
+            make_stack_trace_element(&vm, "com.example.App", "nativeMethod", Some("App.java"), -1)
+                .await?,
+            make_stack_trace_element(&vm, "com.example.App", "unknown", None, -1).await?,
+            Value::Object(None),
+        ];
+
+        let ste_array_class = vm.class("[Ljava/lang/StackTraceElement;").await?;
+        let backtrace_arr = Value::try_new_object(
+            gc,
+            ristretto_classloader::Reference::Array(ristretto_classloader::ObjectArray {
+                class: ste_array_class.clone(),
+                elements,
+            }),
+        )?;
+        let empty_arr = Value::try_new_object(
+            gc,
+            ristretto_classloader::Reference::Array(ristretto_classloader::ObjectArray {
+                class: ste_array_class,
+                elements: Vec::new(),
+            }),
+        )?;
+
+        let inner = vm
+            .object(
+                "java/lang/RuntimeException",
+                "Ljava/lang/String;",
+                &[vm.to_object("inner cause").await?],
+            )
+            .await?;
+        inner
+            .as_object_mut()?
+            .set_value("backtrace", empty_arr.clone())?;
+
+        let outer = vm
+            .object(
+                "java/lang/RuntimeException",
+                "Ljava/lang/String;Ljava/lang/Throwable;",
+                &[vm.to_object("outer failure").await?, inner],
+            )
+            .await?;
+        outer
+            .as_object_mut()?
+            .set_value("backtrace", backtrace_arr)?;
+        assert!(process_error(Throwable(outer)).is_err());
+
+        let null_cause = vm
+            .object(
+                "java/lang/RuntimeException",
+                "Ljava/lang/String;",
+                &[vm.to_object("null cause").await?],
+            )
+            .await?;
+        {
+            let mut obj = null_cause.as_object_mut()?;
+            obj.set_value("backtrace", empty_arr)?;
+            obj.set_value("cause", Value::Object(None))?;
+        }
+        assert!(process_error(Throwable(null_cause)).is_err());
+
+        Ok(())
+    }
 }

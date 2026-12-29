@@ -489,3 +489,243 @@ fn parse_release_file_major_version(contents: &str) -> Option<u16> {
     }
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use zip::ZipWriter;
+    use zip::write::SimpleFileOptions;
+
+    fn write_zip(path: &Path, entries: &[(&str, &[u8])]) -> std::io::Result<()> {
+        let file = File::create(path)?;
+        let mut zip = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default();
+        for &(name, data) in entries {
+            zip.start_file(name, opts)?;
+            zip.write_all(data)?;
+        }
+        zip.finish()?;
+        Ok(())
+    }
+
+    fn create_tempdir() -> std::io::Result<tempfile::TempDir> {
+        #[cfg(target_family = "wasm")]
+        {
+            let base = env::var("TMPDIR").unwrap_or_else(|_| "/tmp".to_string());
+            tempfile::tempdir_in(base)
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            tempfile::tempdir()
+        }
+    }
+
+    #[test]
+    fn wildcard_jar_dir_and_classpath_parsing() {
+        assert_eq!(wildcard_jar_dir("*"), Some(PathBuf::from(".")));
+        assert_eq!(wildcard_jar_dir("/*"), Some(PathBuf::from("/")));
+        assert_eq!(
+            wildcard_jar_dir("/opt/jars/*"),
+            Some(PathBuf::from("/opt/jars"))
+        );
+        assert_eq!(wildcard_jar_dir("/opt/jars"), None);
+
+        let dir = create_tempdir().unwrap();
+        let nonexistent = dir.path().join("does_not_exist");
+        assert_eq!(list_jars_in_dir(&nonexistent), Vec::<PathBuf>::new());
+
+        let jar_a = dir.path().join("a.jar");
+        let jar_b = dir.path().join("b.JAR");
+        let txt = dir.path().join("readme.txt");
+        let dir_jar = dir.path().join("sub.jar");
+        fs::write(&jar_a, b"not a zip").unwrap();
+        fs::write(&jar_b, b"not a zip").unwrap();
+        fs::write(&txt, b"hello").unwrap();
+        fs::create_dir_all(&dir_jar).unwrap();
+
+        let listed = list_jars_in_dir(dir.path());
+        assert_eq!(listed, vec![jar_a.clone(), jar_b]);
+
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let cp = format!(
+            "{sep}{}{sep}{}{sep}{}",
+            nonexistent.display(),
+            dir.path().display(),
+            jar_a.display()
+        );
+        let entries = parse_classpath_entries(&cp);
+        assert_eq!(entries.len(), 3);
+        assert!(
+            matches!(entries.first(), Some(ClasspathEntry::Directory(p)) if p == Path::new("."))
+        );
+        assert!(matches!(entries.get(1), Some(ClasspathEntry::Directory(p)) if p == dir.path()));
+        assert!(
+            matches!(entries.get(2), Some(ClasspathEntry::Jar { path, multi_release: false }) if path == &jar_a)
+        );
+    }
+
+    #[test]
+    fn jar_and_zip_reading_error_and_fallback_paths() {
+        let dir = create_tempdir().unwrap();
+        let missing = dir.path().join("missing.jar");
+        let bad_zip = dir.path().join("bad.jar");
+        fs::write(&bad_zip, b"not a zip archive").unwrap();
+
+        assert!(
+            read_jar_entry(&missing, "A.class", false, 25)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            read_jar_entry(&bad_zip, "A.class", false, 25)
+                .unwrap()
+                .is_none()
+        );
+        assert!(read_zip_entry(&missing, "A.class").unwrap().is_none());
+        assert!(read_zip_entry(&bad_zip, "A.class").unwrap().is_none());
+        assert!(!is_multi_release_jar(&missing));
+        assert!(!is_multi_release_jar(&bad_zip));
+
+        // Zip with invalid UTF-8 manifest
+        let bad_manifest_jar = dir.path().join("bad_manifest.jar");
+        write_zip(
+            &bad_manifest_jar,
+            &[("META-INF/MANIFEST.MF", &[0xFF, 0xFE])],
+        )
+        .unwrap();
+        assert!(!is_multi_release_jar(&bad_manifest_jar));
+        assert!(
+            read_zip_entry(&bad_manifest_jar, "Missing.class")
+                .unwrap()
+                .is_none()
+        );
+
+        // Multi-release JAR where entry is only in base, and where entry is missing entirely
+        let mr_jar = dir.path().join("mr_fallback.jar");
+        write_zip(
+            &mr_jar,
+            &[
+                (
+                    "META-INF/MANIFEST.MF",
+                    b"Manifest-Version: 1.0\r\nMulti-Re\r\n lease: true\r\n",
+                ),
+                ("demo/BaseOnly.class", b"base-bytes"),
+            ],
+        )
+        .unwrap();
+        assert!(is_multi_release_jar(&mr_jar));
+        assert_eq!(
+            read_jar_entry(&mr_jar, "demo/BaseOnly.class", true, 25).unwrap(),
+            Some(b"base-bytes".to_vec())
+        );
+        assert!(
+            read_jar_entry(&mr_jar, "demo/Absent.class", true, 25)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn manifest_multi_release_parsing_handles_bom_continuations_and_sections() {
+        assert!(parse_manifest_multi_release(
+            "\u{feff}Manifest-Version: 1.0\r\nMulti-Re\r\n lease: TRUE\r\n\r\nName: x\r\n"
+        ));
+        assert!(!parse_manifest_multi_release(
+            " leading continuation\nManifest-Version: 1.0\n\nMulti-Release: true\n"
+        ));
+        assert!(!parse_manifest_multi_release(
+            "Manifest-Version: 1.0\nMulti-Release: false\n"
+        ));
+        assert!(!parse_manifest_multi_release("Manifest-Version: 1.0\n"));
+    }
+
+    #[test]
+    fn jdk_home_resolution_version_parsing_and_release_detection() {
+        let dir = create_tempdir().unwrap();
+
+        // Empty dir -> not a JDK home
+        assert!(find_rt_jar(dir.path()).is_none());
+        assert!(resolve_jdk_home_candidate(dir.path()).is_none());
+
+        // lib/rt.jar layout
+        let jdk_lib = dir.path().join("jdk_lib");
+        fs::create_dir_all(jdk_lib.join("lib")).unwrap();
+        fs::write(jdk_lib.join("lib/rt.jar"), b"").unwrap();
+        assert_eq!(find_rt_jar(&jdk_lib), Some(jdk_lib.join("lib/rt.jar")));
+        assert_eq!(resolve_jdk_home_candidate(&jdk_lib), Some(jdk_lib.clone()));
+
+        // jre/lib/rt.jar layout
+        let jdk_jre = dir.path().join("jdk_jre");
+        fs::create_dir_all(jdk_jre.join("jre/lib")).unwrap();
+        fs::write(jdk_jre.join("jre/lib/rt.jar"), b"").unwrap();
+        assert_eq!(find_rt_jar(&jdk_jre), Some(jdk_jre.join("jre/lib/rt.jar")));
+        assert!(is_jdk_home(&jdk_jre));
+
+        // macOS Contents/Home layout
+        let mac_bundle = dir.path().join("jdk.jdk");
+        let mac_home = mac_bundle.join("Contents/Home");
+        fs::create_dir_all(mac_home.join("lib")).unwrap();
+        fs::write(mac_home.join("lib/rt.jar"), b"").unwrap();
+        assert_eq!(resolve_jdk_home_candidate(&mac_bundle), Some(mac_home));
+
+        // Platform dir scanning with non-dirs, non-JDK dirs, and versioned/unversioned JDK dirs
+        let plat = dir.path().join("platform");
+        fs::create_dir_all(&plat).unwrap();
+        fs::write(plat.join("stray.txt"), b"").unwrap();
+        fs::create_dir_all(plat.join("not_a_jdk")).unwrap();
+        for name in ["alpha", "17", "25.0.2+10", "25.0.1"] {
+            let home = plat.join(name);
+            fs::create_dir_all(home.join("lib")).unwrap();
+            fs::write(home.join("lib/rt.jar"), b"").unwrap();
+        }
+        let best = find_best_jdk_in_platform_dir(&plat).unwrap();
+        assert_eq!(best.0, vec![25, 0, 2, 10]);
+        assert_eq!(best.1, "25.0.2+10");
+        assert_eq!(best.2, plat.join("25.0.2+10"));
+        assert!(find_best_jdk_in_platform_dir(&dir.path().join("missing_plat")).is_none());
+
+        // Version component parsing
+        assert_eq!(parse_version_components("25.0.2+10"), vec![25, 0, 2, 10]);
+        assert_eq!(parse_version_components("21_0-ea"), vec![21, 0]);
+        assert_eq!(parse_version_components("17.0.abc"), vec![17, 0]);
+        assert_eq!(parse_version_components("jdk-25"), Vec::<u64>::new());
+        assert_eq!(parse_version_components(""), Vec::<u64>::new());
+
+        // Release file major version parsing
+        assert_eq!(
+            parse_release_file_major_version(
+                "# comment\nIMPLEMENTOR=\"OpenJDK\"\nJAVA_VERSION=\"1.8.0_402\"\n"
+            ),
+            Some(8)
+        );
+        assert_eq!(
+            parse_release_file_major_version("JAVA_VERSION='25.0.1'\n"),
+            Some(25)
+        );
+        assert_eq!(
+            parse_release_file_major_version("JAVA_VERSION=\"0\"\n"),
+            None
+        );
+        assert_eq!(
+            parse_release_file_major_version("JAVA_VERSION=\"abc\"\n"),
+            None
+        );
+        assert_eq!(parse_release_file_major_version("NO_EQUALS_LINE\n"), None);
+
+        // host_platform_dir returns a non-empty identifier
+        assert_ne!(host_platform_dir(), "");
+
+        // detect_jdk_major_version falls back to jimage Object.class major version when release is absent
+        assert_eq!(detect_jdk_major_version(dir.path(), None), None);
+        if let Some(jdk_home) = discover_jdk_home() {
+            let modules = jdk_home.join("lib").join("modules");
+            if modules.is_file()
+                && let Ok(image) = Image::from_file(&modules)
+            {
+                let major = detect_jdk_major_version(dir.path(), Some(&image));
+                assert!(major.is_some_and(|v| v >= JAVA_9.java()));
+            }
+        }
+    }
+}

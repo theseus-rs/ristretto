@@ -1178,4 +1178,221 @@ mod tests {
             Some(tie_dir.path().join("alpha-x64").join("21"))
         );
     }
+
+    #[test]
+    #[expect(clippy::too_many_lines)]
+    fn covers_resolver_module_jar_jmod_rtjar_and_helper_edges() {
+        use ristretto_classfile::{ClassAccessFlags, ClassFile, ConstantPool, Version};
+
+        let dir = create_tempdir().unwrap();
+        let mut cp = ConstantPool::default();
+        let this_cls = cp.add_class("pkg/Demo").unwrap();
+        let super_cls = cp.add_class("java/lang/Object").unwrap();
+        let cf = ClassFile {
+            version: Version::Java21 { minor: 0 },
+            constant_pool: cp,
+            access_flags: ClassAccessFlags::PUBLIC,
+            this_class: this_cls,
+            super_class: super_cls,
+            interfaces: Vec::new(),
+            fields: Vec::new(),
+            methods: Vec::new(),
+            attributes: Vec::new(),
+            code_source_url: None,
+        };
+        let mut class_bytes = Vec::new();
+        cf.to_bytes(&mut class_bytes).unwrap();
+
+        // 1. jar:file:/... (single slash) URL
+        let jar_path = dir.path().join("demo.jar");
+        write_jar(&jar_path, &[("pkg/Demo.class", &class_bytes)]);
+        let cfg = ResolverConfig {
+            system: Some("none".to_string()),
+            class_path: Some(vec![dir.path().join("empty_cp")]),
+            ..ResolverConfig::default()
+        };
+        let resolver = ClassResolver::new(cfg).unwrap();
+        let jar_url = format!("jar:file:{}!/pkg/Demo.class", jar_path.display());
+        assert!(resolver.resolve(&jar_url).is_ok());
+        assert!(
+            resolver
+                .resolve(&format!(
+                    "file:{}",
+                    dir.path().join("missing.class").display()
+                ))
+                .is_err()
+        );
+
+        // 2. --module not found, jmod mismatch, exploded direct_dir, subdir with expected_module=None
+        let mod_root = dir.path().join("mods");
+        let exploded_mod = mod_root.join("my.mod").join("pkg");
+        fs::create_dir_all(&exploded_mod).unwrap();
+        fs::write(exploded_mod.join("Demo.class"), &class_bytes).unwrap();
+        let other_jmod = mod_root.join("other.jmod");
+        write_jar(&other_jmod, &[("classes/pkg/Demo.class", &class_bytes)]);
+
+        let cfg_mod = ResolverConfig {
+            system: Some("none".to_string()),
+            module: Some("my.mod".to_string()),
+            module_path: vec![other_jmod, mod_root.clone()],
+            ..ResolverConfig::default()
+        };
+        let r_mod = ClassResolver::new(cfg_mod).unwrap();
+        assert!(r_mod.resolve("pkg.Demo").is_ok());
+        assert!(r_mod.resolve("pkg.Missing").is_err());
+
+        let cfg_mp = ResolverConfig {
+            system: Some("none".to_string()),
+            class_path: Some(Vec::new()),
+            module_path: vec![mod_root],
+            ..ResolverConfig::default()
+        };
+        let r_mp = ClassResolver::new(cfg_mp).unwrap();
+        assert!(r_mp.resolve("pkg.Demo").is_ok());
+        assert!(r_mp.resolve("pkg.Missing").is_err());
+
+        // 3. Java 8 rt.jar fallback in search_system
+        let fake_jdk8 = dir.path().join("jdk8");
+        fs::create_dir_all(fake_jdk8.join("jre/lib")).unwrap();
+        write_jar(
+            &fake_jdk8.join("jre/lib/rt.jar"),
+            &[("pkg/Demo.class", &class_bytes)],
+        );
+        let cfg_jdk8 = ResolverConfig {
+            system: Some(fake_jdk8.to_str().unwrap().to_string()),
+            class_path: Some(Vec::new()),
+            ..ResolverConfig::default()
+        };
+        let r_jdk8 = ClassResolver::new(cfg_jdk8).unwrap();
+        assert!(r_jdk8.resolve("pkg.Demo").is_ok());
+
+        // 4. Non-zip file in read_zip_entry
+        let bad_zip = dir.path().join("corrupt.jar");
+        fs::write(&bad_zip, b"not a zip").unwrap();
+        assert!(
+            read_zip_entry(&bad_zip, "pkg/Demo.class", None)
+                .unwrap()
+                .is_none()
+        );
+
+        // 5. Helper edge cases: manifest leading space, no-.jar stem, extract_module_name without Module attr,
+        //    parse_release_file without '=', host_platform_dir, resolve_jdk_home_candidate None,
+        //    parse_version_components, find_best_jdk_in_platform_dir, find_cached_jdk_in, percent_decode, hex_digit
+        assert_eq!(
+            parse_manifest_main_attribute(" leading\nKey: val\n", "Key").as_deref(),
+            Some("val")
+        );
+        assert_eq!(
+            derive_automatic_module_name_from_filename("plain-lib-1.0").as_deref(),
+            Some("plain.lib")
+        );
+        assert_eq!(extract_module_name(&class_bytes), None);
+        assert_eq!(
+            parse_release_file_major_version("no_equals_line\nJAVA_VERSION=\"21\"\n"),
+            Some(21)
+        );
+        assert_ne!(host_platform_dir(), "");
+        assert_eq!(resolve_jdk_home_candidate(dir.path()), None);
+        assert_eq!(parse_version_components("ea-25"), Vec::<u64>::new());
+        assert_eq!(parse_version_components("25..1"), vec![25]);
+
+        let plat_dir = dir.path().join("plat_test");
+        fs::create_dir_all(plat_dir.join("not_a_jdk")).unwrap();
+        fs::write(plat_dir.join("a_file"), b"x").unwrap();
+        assert!(find_best_jdk_in_platform_dir(&plat_dir).is_none());
+
+        assert!(find_cached_jdk_in(&dir.path().join("does_not_exist"), "linux-x64").is_none());
+        let cache_base = dir.path().join("cache_base");
+        fs::create_dir_all(cache_base.join("empty-plat")).unwrap();
+        fs::write(cache_base.join("stray_file"), b"x").unwrap();
+        assert!(find_cached_jdk_in(&cache_base, "linux-x64").is_none());
+
+        let _ = find_ristretto_cached_jdk();
+        assert_eq!(percent_decode("a%20b%2f%2F%ZZ%2"), "a b//%ZZ%2");
+        assert_eq!(hex_digit(b'a'), Some(10));
+        assert_eq!(hex_digit(b'F'), Some(15));
+        assert_eq!(hex_digit(b'z'), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "subprocess fixture for resolver env tests"]
+    fn resolver_env_child() {
+        match env::var("RISTRETTO_JAVAP_ENV_CASE").as_deref() {
+            Ok("classpath") => {
+                let resolver = ClassResolver::new(ResolverConfig {
+                    system: Some("none".to_string()),
+                    ..ResolverConfig::default()
+                })
+                .unwrap();
+                let cp = resolver.effective_class_path();
+                assert_eq!(cp, vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")]);
+            }
+            Ok("java_home" | "cached_jdk") => {
+                let home = resolve_system_home(None).unwrap();
+                assert!(home.is_some());
+            }
+            Ok("no_home") => {
+                let home = resolve_system_home(None).unwrap();
+                assert!(home.is_none());
+            }
+            other => panic!("unexpected case: {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn covers_env_classpath_and_system_home_via_subprocess() {
+        use std::process::Command;
+
+        let dir = create_tempdir().unwrap();
+        let fake_jdk = dir.path().join("jdk");
+        create_fake_jdk_modules(&fake_jdk);
+
+        let fake_home = dir.path().join("home");
+        create_fake_jdk_modules(
+            &fake_home
+                .join(".ristretto")
+                .join(host_platform_dir())
+                .join("25"),
+        );
+
+        let run_case = |case: &str, envs: &[(&str, &str)], remove: &[&str]| {
+            let exe = env::current_exe().unwrap();
+            let module = module_path!().split_once("::").map_or("", |(_, m)| m);
+            let mut cmd = Command::new(exe);
+            cmd.args([
+                "--exact",
+                &format!("{module}::resolver_env_child"),
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("RISTRETTO_JAVAP_ENV_CASE", case);
+            for k in remove {
+                cmd.env_remove(k);
+            }
+            for (k, v) in envs {
+                cmd.env(k, v);
+            }
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "case={case} out={out:?}");
+        };
+
+        run_case("classpath", &[("CLASSPATH", "/tmp/a::/tmp/b")], &[]);
+        run_case(
+            "java_home",
+            &[("JAVA_HOME", fake_jdk.to_str().unwrap())],
+            &[],
+        );
+        run_case(
+            "no_home",
+            &[("HOME", dir.path().to_str().unwrap())],
+            &["JAVA_HOME", "USERPROFILE"],
+        );
+        run_case(
+            "cached_jdk",
+            &[("HOME", fake_home.to_str().unwrap())],
+            &["JAVA_HOME"],
+        );
+    }
 }

@@ -913,3 +913,195 @@ public strictfp class StrictClass implements Serializable {
     assert_eq!(jdk_out, our_out);
     assert_eq!(jdk_err, our_err);
 }
+
+#[test]
+fn cli_reports_other_errors_and_jar_miss_fallthrough() {
+    let dir = create_tempdir().unwrap();
+    let root = dir.path();
+
+    // 1. Corrupt .class file -> Error::ClassFile catch-all branch in cli.rs
+    let classes_dir = root.join("classes");
+    fs::create_dir_all(classes_dir.join("demo")).unwrap();
+    fs::write(classes_dir.join("demo/Corrupt.class"), b"not a valid class").unwrap();
+
+    // 2. Class extending a missing superclass -> Error::MissingSupertype catch-all branch in cli.rs
+    let mut orphan_pool = ConstantPool::default();
+    let orphan_this = orphan_pool.add_class("demo/Orphan").unwrap();
+    let orphan_super = orphan_pool.add_class("demo/MissingBase").unwrap();
+    let orphan_class = ClassFile {
+        version: JAVA_21,
+        access_flags: ClassAccessFlags::PUBLIC,
+        constant_pool: orphan_pool,
+        this_class: orphan_this,
+        super_class: orphan_super,
+        ..Default::default()
+    };
+    let mut orphan_bytes = Vec::new();
+    orphan_class.to_bytes(&mut orphan_bytes).unwrap();
+    fs::write(classes_dir.join("demo/Orphan.class"), &orphan_bytes).unwrap();
+
+    let ser_bytes = sample_serializable_bytes("demo/Found").unwrap();
+    fs::write(classes_dir.join("demo/Found.class"), &ser_bytes).unwrap();
+
+    // 3. JAR that does NOT contain `demo/Found.class`, followed by `classes_dir` that DOES
+    let empty_jar = root.join("other.jar");
+    {
+        let file = File::create(&empty_jar).unwrap();
+        let mut zip = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default();
+        zip.start_file("demo/Other.class", opts).unwrap();
+        zip.write_all(&sample_plain_bytes("demo/Other").unwrap())
+            .unwrap();
+        zip.finish().unwrap();
+    }
+
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let cp = format!("{}{sep}{}", empty_jar.display(), classes_dir.display());
+    let (code, out, err) = run_cli_no_jdk(&[
+        "-classpath",
+        &cp,
+        "demo.Found",
+        "demo.Corrupt",
+        "demo.Orphan",
+    ]);
+    assert_eq!(code, EXIT_ERROR);
+    assert!(out.contains("demo.Found:    private static final long serialVersionUID = "));
+    assert!(err.contains("class file error:"));
+    assert!(err.contains("not found while resolving hierarchy"));
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[expect(
+    clippy::expect_used,
+    reason = "integration test helper fails immediately if the binary cannot spawn"
+)]
+fn run_serialver_with_env(
+    args: &[&str],
+    remove_env: &[&str],
+    set_env: &[(&str, &str)],
+) -> (i32, String, String) {
+    let our_serialver = PathBuf::from(env!("CARGO_BIN_EXE_serialver"));
+    let mut cmd = Command::new(our_serialver);
+    cmd.args(args);
+    for key in remove_env {
+        cmd.env_remove(key);
+    }
+    for &(k, v) in set_env {
+        cmd.env(k, v);
+    }
+    let output = cmd.output().expect("failed to execute serialver");
+    (
+        output.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"),
+        String::from_utf8_lossy(&output.stderr).replace("\r\n", "\n"),
+    )
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn write_fake_rt_jar(
+    rt_jar_path: &Path,
+    internal_name: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(parent) = rt_jar_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let file = File::create(rt_jar_path)?;
+    let mut zip = ZipWriter::new(file);
+    let opts = SimpleFileOptions::default();
+    let entry_name = format!("{internal_name}.class");
+    zip.start_file(&entry_name, opts)?;
+    zip.write_all(&sample_serializable_bytes(internal_name)?)?;
+    zip.finish()?;
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn cli_jdk_auto_discovery_env_and_ristretto_cache_fallbacks() {
+    let tmp = create_tempdir().unwrap();
+    let root = tmp.path();
+
+    // 1. Invalid JAVA_HOME falls through to RISTRETTO_JDK_25_HOME (using macOS Contents/Home/lib/rt.jar)
+    let jdk25_bundle = root.join("jdk25_bundle");
+    write_fake_rt_jar(
+        &jdk25_bundle.join("Contents/Home/lib/rt.jar"),
+        "java/lang/FromJdk25Env",
+    )
+    .unwrap();
+    let (code, out, err) = run_serialver_with_env(
+        &["java.lang.FromJdk25Env"],
+        &["CLASSPATH"],
+        &[
+            ("JAVA_HOME", root.join("not_a_jdk").to_str().unwrap()),
+            ("RISTRETTO_JDK_25_HOME", jdk25_bundle.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    assert!(out.starts_with("java.lang.FromJdk25Env:    "));
+
+    // 2. No JAVA_HOME, no RISTRETTO_JDK_25_HOME, HOME has no `.ristretto` directory
+    let empty_home = root.join("empty_home");
+    fs::create_dir_all(&empty_home).unwrap();
+    let (code, out, err) = run_serialver_with_env(
+        &["[I"],
+        &["JAVA_HOME", "RISTRETTO_JDK_25_HOME", "CLASSPATH"],
+        &[("HOME", empty_home.to_str().unwrap())],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    assert!(out.starts_with("[I:    "));
+
+    // 3. Cached JDK in `.ristretto/<host_platform>/25/lib/rt.jar` wins over `21`
+    let host_home = root.join("host_home");
+    let host_plat = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "x86_64") => "macos-x64",
+        ("macos", _) => "macos-aarch64",
+        ("windows", "x86") => "windows-x86",
+        ("windows", _) => "windows-x64",
+        (_, "aarch64") if cfg!(target_env = "musl") => "alpine-linux-aarch64",
+        (_, _) if cfg!(target_env = "musl") => "alpine-linux-x64",
+        (_, "aarch64") => "linux-aarch64",
+        _ => "linux-x64",
+    };
+    let host_plat_dir = host_home.join(".ristretto").join(host_plat);
+    write_fake_rt_jar(&host_plat_dir.join("21/lib/rt.jar"), "java/lang/FromOld").unwrap();
+    write_fake_rt_jar(
+        &host_plat_dir.join("25/lib/rt.jar"),
+        "java/lang/FromHostCache",
+    )
+    .unwrap();
+    let (code, out, err) = run_serialver_with_env(
+        &["java.lang.FromHostCache"],
+        &["JAVA_HOME", "RISTRETTO_JDK_25_HOME", "CLASSPATH"],
+        &[("HOME", host_home.to_str().unwrap())],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    assert!(out.starts_with("java.lang.FromHostCache:    "));
+
+    // 4. Fallback scanning across non-host platform directories under `.ristretto`
+    let fallback_home = root.join("fallback_home");
+    let ristretto_dir = fallback_home.join(".ristretto");
+    fs::create_dir_all(ristretto_dir.join("empty_plat")).unwrap();
+    fs::write(ristretto_dir.join("stray_file.txt"), b"ignored").unwrap();
+    write_fake_rt_jar(
+        &ristretto_dir.join("plat-a/21/lib/rt.jar"),
+        "java/lang/FromPlatA",
+    )
+    .unwrap();
+    write_fake_rt_jar(
+        &ristretto_dir.join("plat-b/25.0.2/lib/rt.jar"),
+        "java/lang/FromBestFallback",
+    )
+    .unwrap();
+    write_fake_rt_jar(
+        &ristretto_dir.join("plat-c/17/lib/rt.jar"),
+        "java/lang/FromPlatC",
+    )
+    .unwrap();
+    let (code, out, err) = run_serialver_with_env(
+        &["java.lang.FromBestFallback"],
+        &["JAVA_HOME", "RISTRETTO_JDK_25_HOME", "CLASSPATH"],
+        &[("HOME", fallback_home.to_str().unwrap())],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    assert!(out.starts_with("java.lang.FromBestFallback:    "));
+}

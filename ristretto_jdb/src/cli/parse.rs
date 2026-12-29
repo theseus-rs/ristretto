@@ -235,4 +235,55 @@ mod tests {
             assert!(error.to_string().contains(diagnostic), "{command}: {error}");
         }
     }
+
+    #[test]
+    fn test_parse_id_catch_watch_and_inverted_parens() {
+        assert!(parse_id_token("not_a_number").is_err());
+        assert!(parse_id_token("0xZZ").is_err());
+        assert_eq!(parse_id_token("0x10").expect("hex"), 16);
+        assert_eq!(parse_id_token("42").expect("dec"), 42);
+
+        // Inverted parens triggers invalid method signature check
+        assert!(parse_breakpoint_target("Main.run)bad(").is_err());
+
+        // parse_catch_args all variants
+        assert!(parse_catch_args("").is_err());
+        assert_eq!(
+            parse_catch_args("caught java.io.IOException").expect("caught"),
+            (true, false, "java.io.IOException".to_string())
+        );
+        assert_eq!(
+            parse_catch_args("uncaught java.lang.Error").expect("uncaught"),
+            (false, true, "java.lang.Error".to_string())
+        );
+        assert_eq!(
+            parse_catch_args("all *").expect("all"),
+            (true, true, "*".to_string())
+        );
+        assert_eq!(
+            parse_catch_args("other java.lang.Exception").expect("other"),
+            (true, true, "other java.lang.Exception".to_string())
+        );
+        assert_eq!(
+            parse_catch_args("java.lang.Exception").expect("bare"),
+            (true, true, "java.lang.Exception".to_string())
+        );
+
+        // parse_watch_args all variants
+        assert_eq!(
+            parse_watch_args("access Foo.bar").expect("access"),
+            (WatchKind::Access, "Foo".to_string(), "bar".to_string())
+        );
+        assert_eq!(
+            parse_watch_args("other Foo.bar").expect("other"),
+            (
+                WatchKind::Modification,
+                "other Foo".to_string(),
+                "bar".to_string()
+            )
+        );
+        assert!(parse_watch_args("nodot").is_err());
+        assert!(parse_watch_args(".field").is_err());
+        assert!(parse_watch_args("Class.").is_err());
+    }
 }

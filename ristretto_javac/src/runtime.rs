@@ -413,6 +413,22 @@ mod tests {
         std::fs::write(h_j8.join("jre/lib/rt.jar"), b"zip").expect("rt8");
         assert!(is_valid_jdk_dir(&h_j8));
         assert_eq!(Some(8), detect_jdk_major_from_home(&h_j8));
+        assert!(home_matches(&h_j8, "8"));
+        assert!(!home_matches(&h_j8, "11"));
+
+        let h_j8_rel = dir.path().join("jdk8_rel");
+        std::fs::create_dir_all(h_j8_rel.join("jre/lib")).expect("mkdir");
+        std::fs::write(h_j8_rel.join("jre/lib/rt.jar"), b"zip").expect("rt8");
+        std::fs::write(h_j8_rel.join("release"), "JAVA_VERSION=\"1.8.0_402\"\n").expect("release");
+        assert!(home_matches(&h_j8_rel, "8"));
+
+        let h_bad_rel = dir.path().join("jdk_bad_rel");
+        std::fs::create_dir_all(h_bad_rel.join("lib")).expect("mkdir");
+        std::fs::write(h_bad_rel.join("lib/modules"), b"jimg").expect("modules");
+        std::fs::write(h_bad_rel.join("release"), "JAVA_VERSION=\"not-a-number\"\n")
+            .expect("release");
+        std::fs::write(h_bad_rel.join("version.txt"), "17.0.1\n").expect("vtxt");
+        assert_eq!(Some(17), detect_jdk_major_from_home(&h_bad_rel));
 
         let empty = dir.path().join("empty");
         std::fs::create_dir_all(&empty).expect("mkdir");
@@ -435,13 +451,70 @@ mod tests {
             "0",
             "1",
             "1.0",
+            "1.abc",
             "1u8",
             "8u",
+            "999999",
             "25.invalid",
             "not-a-version",
         ] {
             assert_eq!(None, requested_major(invalid), "{invalid}");
         }
+    }
+
+    #[cfg(all(feature = "ristretto", not(target_family = "wasm")))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn resolve_native_jdk_falls_back_to_requested_version_when_home_unlabeled() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let unlabeled = dir.path().join("unlabeled_jdk");
+        std::fs::create_dir_all(unlabeled.join("lib")).expect("mkdir");
+        std::fs::write(unlabeled.join("lib/modules"), b"jimg").expect("modules");
+
+        let (home, version) = resolve_native_jdk(Some(&unlabeled), Some("17"))
+            .await
+            .expect("resolve unlabeled jdk");
+        assert_eq!(home, unlabeled);
+        assert_eq!(version, SourceVersion::Java17);
+
+        let (_, default_ver) = resolve_native_jdk(Some(&unlabeled), None)
+            .await
+            .expect("resolve unlabeled default");
+        assert_eq!(default_ver, SourceVersion::Java25);
+    }
+
+    #[cfg(all(feature = "openjdk", not(target_family = "wasm")))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn java8_tools_jar_checks_java_home_and_missing_tools_jar() {
+        use ristretto_vm::ConfigurationBuilder;
+
+        // Real Java 25 java_home -> returns Ok(None) (not Java 8)
+        let (jdk25, _, _) = runtime::version_class_loader("25").await.expect("jdk25");
+        let cfg25 = ConfigurationBuilder::new()
+            .java_home(jdk25)
+            .build()
+            .expect("cfg25");
+        assert_eq!(java8_tools_jar(&cfg25).await.expect("ok"), None);
+
+        // Synthetic Java 8 java_home without lib/tools.jar -> returns InternalError
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake_j8 = dir.path().join("jdk8");
+        std::fs::create_dir_all(fake_j8.join("jre/lib")).expect("mkdir");
+        std::fs::write(fake_j8.join("version.txt"), "8.0.402\n").expect("version.txt");
+        let (jdk8_real, _, _) = runtime::version_class_loader("8").await.expect("jdk8");
+        std::fs::copy(
+            jdk8_real.join("jre/lib/rt.jar"),
+            fake_j8.join("jre/lib/rt.jar"),
+        )
+        .expect("copy rt.jar");
+        let cfg_missing = ConfigurationBuilder::new()
+            .java_home(fake_j8)
+            .build()
+            .expect("cfg_missing");
+        let err = java8_tools_jar(&cfg_missing).await.unwrap_err();
+        assert!(
+            err.to_string().contains("Java 8 compiler tools not found"),
+            "{err}"
+        );
     }
 
     #[cfg(all(feature = "ristretto", not(target_family = "wasm")))]

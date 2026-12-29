@@ -582,3 +582,155 @@ fn diagnostic_format_names_and_precedence() {
         assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), expected);
     }
 }
+
+#[cfg(feature = "ristretto")]
+#[test]
+fn javac_cli_separate_color_and_explain_error_flags() {
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_javac"))
+            .args(args)
+            .output()
+            .expect("run javac")
+    };
+
+    // `--color` missing value, valid separate value, and invalid separate value
+    let missing_color = run(&["--color"]);
+    assert_eq!(missing_color.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&missing_color.stderr).contains("--color requires an argument")
+    );
+
+    let valid_sep_color = run(&["--color", "never", "-version"]);
+    assert_eq!(valid_sep_color.status.code(), Some(0));
+
+    let invalid_sep_color = run(&["--color", "neon", "-version"]);
+    assert_eq!(invalid_sep_color.status.code(), Some(2));
+
+    // `--explain` missing value and `--explain=` unknown code
+    let missing_explain = run(&["--explain"]);
+    assert_eq!(missing_explain.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&missing_explain.stderr)
+            .contains("--explain requires a diagnostic code")
+    );
+
+    let unknown_eq_explain = run(&["--explain=J9999"]);
+    assert_eq!(unknown_eq_explain.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&unknown_eq_explain.stderr).contains("unknown diagnostic code")
+    );
+}
+
+#[cfg(feature = "ristretto")]
+fn host_platform_dir_name() -> &'static str {
+    match std::env::consts::OS {
+        "macos" => {
+            if std::env::consts::ARCH == "x86_64" {
+                "macos-x64"
+            } else {
+                "macos-aarch64"
+            }
+        }
+        "windows" => {
+            if std::env::consts::ARCH == "x86" {
+                "windows-x86"
+            } else {
+                "windows-x64"
+            }
+        }
+        _ => {
+            if std::env::consts::ARCH == "aarch64" {
+                "linux-aarch64"
+            } else {
+                "linux-x64"
+            }
+        }
+    }
+}
+
+#[cfg(feature = "ristretto")]
+#[test]
+fn javac_cli_runtime_jdk_discovery_env_paths() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let platform = host_platform_dir_name();
+
+    let make_synthetic_jdk = |root: &std::path::Path, version: &str| {
+        fs::create_dir_all(root.join("lib")).expect("mkdir");
+        fs::write(root.join("lib/modules"), b"jimg").expect("modules");
+        fs::write(root.join("version.txt"), format!("{version}\n")).expect("version.txt");
+    };
+
+    let base_cmd = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_javac"));
+        for var in [
+            "RISTRETTO_JDK_25_HOME",
+            "RISTRETTO_JDK_23_HOME",
+            "RISTRETTO_JDKS_DIR",
+            "RISTRETTO_JDK_HOME",
+            "JAVA_HOME",
+            "HOME",
+            "USERPROFILE",
+            "RISTRETTO_LOG",
+            "RUST_LOG",
+            "JAVA_VERSION",
+        ] {
+            cmd.env_remove(var);
+        }
+        cmd
+    };
+
+    // 1. RISTRETTO_JDKS_DIR/<requested> override
+    let jdks_dir = dir.path().join("jdks");
+    make_synthetic_jdk(&jdks_dir.join("25"), "25.0.1");
+    let out1 = base_cmd()
+        .env("RISTRETTO_JDKS_DIR", &jdks_dir)
+        .env("JAVA_VERSION", "25")
+        .arg("-version")
+        .output()
+        .expect("jdks_dir");
+    assert!(out1.status.success(), "{out1:?}");
+    assert!(String::from_utf8_lossy(&out1.stdout).contains("javac 25"));
+
+    // 2. USERPROFILE fallback when HOME is unset
+    let user_profile = dir.path().join("userprofile");
+    make_synthetic_jdk(
+        &user_profile.join(".ristretto").join(platform).join("25"),
+        "25.0.2",
+    );
+    let out2 = base_cmd()
+        .env("USERPROFILE", &user_profile)
+        .env("JAVA_VERSION", "25")
+        .arg("-version")
+        .output()
+        .expect("userprofile");
+    assert!(out2.status.success(), "{out2:?}");
+
+    // 3. Directory scan for non-LTS version (23) with multiple patch directories
+    let scan_home = dir.path().join("scan_home");
+    let scan_plat = scan_home.join(".ristretto").join(platform);
+    make_synthetic_jdk(&scan_plat.join("23.0.1"), "23.0.1");
+    make_synthetic_jdk(&scan_plat.join("23.0.2"), "23.0.2");
+    fs::create_dir_all(scan_plat.join("unrelated")).expect("mkdir");
+    let out3 = base_cmd()
+        .env("HOME", &scan_home)
+        .env("JAVA_VERSION", "23")
+        .arg("-version")
+        .output()
+        .expect("scan");
+    assert!(out3.status.success(), "{out3:?}");
+    assert!(String::from_utf8_lossy(&out3.stdout).contains("javac 23"));
+
+    // 4. JAVA_HOME fallback when HOME has no cached JDK
+    let empty_home = dir.path().join("empty_home");
+    fs::create_dir_all(&empty_home).expect("mkdir");
+    let java_home = dir.path().join("explicit_java_home");
+    make_synthetic_jdk(&java_home, "25.0.3");
+    let out4 = base_cmd()
+        .env("HOME", &empty_home)
+        .env("JAVA_HOME", &java_home)
+        .env("JAVA_VERSION", "25")
+        .arg("-version")
+        .output()
+        .expect("java_home");
+    assert!(out4.status.success(), "{out4:?}");
+}

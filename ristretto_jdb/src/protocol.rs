@@ -730,4 +730,172 @@ mod tests {
         let mut r = PacketReader::new(&huge_ev, sizes);
         assert!(r.read_composite_event().is_err());
     }
+
+    #[test]
+    fn test_constants_and_signatures_edge_cases() {
+        let reply = Packet::Reply(ReplyPacket::ok(77, vec![1, 2]));
+        assert_eq!(reply.id(), 77);
+        let oversized = Packet::Command(CommandPacket::new(
+            1,
+            CommandSet::VirtualMachine,
+            1,
+            vec![0u8; MAX_PACKET_LEN],
+        ));
+        assert!(oversized.encode().is_err());
+
+        assert!(Tag::from_u8(0xFF).is_err());
+        assert_eq!(Tag::from_signature(""), None);
+        assert_eq!(Tag::from_signature("X"), None);
+        for (sig, expected) in [
+            ("B", Tag::Byte),
+            ("C", Tag::Char),
+            ("D", Tag::Double),
+            ("F", Tag::Float),
+            ("I", Tag::Int),
+            ("J", Tag::Long),
+            ("S", Tag::Short),
+            ("Z", Tag::Boolean),
+            ("V", Tag::Void),
+            ("[I", Tag::Array),
+            ("Ljava/lang/Object;", Tag::Object),
+        ] {
+            assert_eq!(Tag::from_signature(sig), Some(expected));
+        }
+        assert!(Tag::Int.is_primitive());
+        assert!(Tag::Byte.is_primitive());
+        assert!(Tag::Boolean.is_primitive());
+        assert!(!Tag::Object.is_primitive());
+        assert!(!Tag::Void.is_primitive());
+
+        assert_eq!(TypeTag::from_u8(3).expect("array"), TypeTag::Array);
+        assert!(TypeTag::from_u8(99).is_err());
+
+        for (raw, kind) in [
+            (3, EventKind::FramePop),
+            (5, EventKind::UserDefined),
+            (10, EventKind::ClassLoad),
+            (30, EventKind::ExceptionCatch),
+            (100, EventKind::VmDisconnected),
+        ] {
+            assert_eq!(EventKind::from_u8(raw).expect("kind"), kind);
+            assert_eq!(kind.as_u8(), raw);
+        }
+        assert!(EventKind::from_u8(255).is_err());
+
+        assert_eq!(
+            SuspendPolicy::from_u8(0).expect("none"),
+            SuspendPolicy::None
+        );
+        assert!(SuspendPolicy::from_u8(9).is_err());
+
+        let combined = InvokeOptions::SINGLE_THREADED.union(InvokeOptions::NONVIRTUAL);
+        assert_eq!(combined.bits(), 0x03);
+
+        let all_status = ClassStatus(
+            ClassStatus::VERIFIED
+                | ClassStatus::PREPARED
+                | ClassStatus::INITIALIZED
+                | ClassStatus::ERROR,
+        );
+        assert!(all_status.is_verified());
+        assert!(all_status.is_prepared());
+        assert!(all_status.is_initialized());
+        assert!(all_status.is_error());
+        assert!(!ClassStatus(0).is_verified());
+        assert!(!ClassStatus(0).is_initialized());
+        assert!(!ClassStatus(0).is_error());
+
+        for (raw, status, text) in [
+            (0, ThreadStatus::Zombie, "zombie"),
+            (1, ThreadStatus::Running, "running"),
+            (2, ThreadStatus::Sleeping, "sleeping"),
+            (3, ThreadStatus::Monitor, "cond. waiting"),
+            (4, ThreadStatus::Wait, "waiting in a monitor"),
+        ] {
+            assert_eq!(ThreadStatus::from_i32(raw).expect("status"), status);
+            assert_eq!(status.as_i32(), raw);
+            assert_eq!(status.to_string(), text);
+        }
+        assert!(ThreadStatus::from_i32(99).is_err());
+    }
+
+    #[test]
+    fn test_signatures_values_and_codec_edge_cases() {
+        assert_eq!(class_name_to_signature(""), "");
+        assert_eq!(class_name_to_signature("   "), "");
+        for (java_ty, jni_sig) in [
+            ("boolean", "Z"),
+            ("byte", "B"),
+            ("char", "C"),
+            ("short", "S"),
+            ("int", "I"),
+            ("long", "J"),
+            ("float", "F"),
+            ("double", "D"),
+            ("void", "V"),
+            ("[I", "[I"),
+            ("Ljava/lang/String;", "Ljava/lang/String;"),
+        ] {
+            assert_eq!(class_name_to_signature(java_ty), jni_sig);
+        }
+        assert_eq!(signature_to_type_name("B"), "byte");
+        assert_eq!(signature_to_type_name("C"), "char");
+        assert_eq!(signature_to_type_name("D"), "double");
+        assert_eq!(signature_to_type_name("F"), "float");
+        assert_eq!(signature_to_type_name("S"), "short");
+        assert_eq!(signature_to_type_name("Z"), "boolean");
+        assert_eq!(signature_to_type_name("J"), "long");
+        assert_eq!(signature_to_type_name("raw"), "raw");
+        assert!(parse_method_signature("no_parens").is_none());
+        assert!(parse_method_signature("(I").is_none());
+        assert!(parse_method_signature("(Ljava/lang/String)V").is_none());
+        assert!(parse_method_param_tags("no_parens").is_none());
+        assert!(parse_method_param_tags("(X)V").is_none());
+        assert!(parse_method_param_tags("()X").is_none());
+        assert!(class_pattern_matches("Main", "Main"));
+        assert!(!class_pattern_matches("Main", "Other"));
+
+        assert!(TaggedValue::Object(0).is_null());
+        assert!(TaggedValue::String(0).is_null());
+        assert!(!TaggedValue::Object(1).is_null());
+        assert!(!TaggedValue::Int(0).is_null());
+
+        let sizes = IdSizes::default();
+        let mut w = PacketWriter::new(sizes);
+        w.write_u8(1);
+        assert_eq!(w.as_bytes(), &[1]);
+        assert!(w.write_count(usize::MAX).is_err());
+        assert!(w.write_id(1, 0).is_err());
+        assert!(w.write_id(1, 9).is_err());
+
+        let mut r = PacketReader::new(&[1, 2], sizes);
+        assert_eq!(r.id_sizes(), sizes);
+        assert_eq!(r.read_u8().expect("u8"), 1);
+        assert!(r.read_bytes(usize::MAX).is_err());
+        assert!(r.read_id(0).is_err());
+        assert!(r.read_id(9).is_err());
+
+        let bad_utf8 = [0, 0, 0, 2, 0xFF, 0xFE];
+        let mut r = PacketReader::new(&bad_utf8, sizes);
+        assert!(r.read_string().is_err());
+
+        let neg_count = (-1i32).to_be_bytes();
+        let mut r = PacketReader::new(&neg_count, sizes);
+        assert!(r.read_count().is_err());
+
+        let unsupported_ev = [
+            SuspendPolicy::All.as_u8(),
+            0,
+            0,
+            0,
+            1,
+            EventKind::FramePop.as_u8(),
+            0,
+            0,
+            0,
+            7,
+        ];
+        let mut r = PacketReader::new(&unsupported_ev, sizes);
+        assert!(r.read_composite_event().is_err());
+    }
 }
