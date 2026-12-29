@@ -190,3 +190,42 @@ impl Drop for IdRegistry {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ConfigurationBuilder, VM};
+    use std::ptr::null_mut;
+
+    #[tokio::test]
+    async fn id_registry_intern_lookup_and_null_handling() -> crate::Result<()> {
+        let vm = VM::new(ConfigurationBuilder::default().interpreted(true).build()?).await?;
+        let thread = vm.primordial_thread().await?;
+        let integer_cls = thread.class("java/lang/Integer").await?;
+        let method = integer_cls.try_get_method("intValue", "()I")?;
+        let field = integer_cls.declared_field("value")?;
+
+        let registry = IdRegistry::default();
+        assert!(!registry.contains_method(null_mut()));
+        assert!(!registry.contains_field(null_mut()));
+
+        let mid1 = registry.intern_method(Arc::clone(&integer_cls), Arc::clone(&method));
+        let mid2 = registry.intern_method(Arc::clone(&integer_cls), method);
+        assert_eq!(mid1, mid2);
+        assert!(registry.contains_method(mid1));
+
+        let fid1 = registry.intern_field(Arc::clone(&integer_cls), Arc::clone(&field));
+        let fid2 = registry.intern_field(integer_cls, field);
+        assert_eq!(fid1, fid2);
+        assert!(registry.contains_field(fid1));
+
+        // SAFETY: `mid1`, `fid1` were issued by `registry`; null pointers return `None`.
+        unsafe {
+            assert!(registry.resolve_method(null_mut()).is_none());
+            assert!(registry.resolve_field(null_mut()).is_none());
+            assert!(registry.resolve_method(mid1).is_some());
+            assert!(registry.resolve_field(fid1).is_some());
+        }
+        Ok(())
+    }
+}

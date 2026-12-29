@@ -1123,4 +1123,154 @@ mod tests {
         check_jpms_access_for_class(&thread, &unnamed_caller, &unsafe_class)?;
         Ok(())
     }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises validate_class_kind, check_jpms_access, check_class_access, check_method_access, and is_class_not_found_exception"
+    )]
+    #[tokio::test]
+    async fn test_method_resolver_error_paths_and_validate_class_kind() -> Result<()> {
+        use ristretto_classfile::{
+            ClassAccessFlags, ClassFile, ConstantPool, JAVA_21, Method, MethodAccessFlags,
+        };
+        use ristretto_classloader::Class;
+        let (_vm, thread, frame) = crate::test::frame().await?;
+        let obj_cls = thread.class("java/lang/Object").await?;
+        let cs_cls = thread.class("java/lang/CharSequence").await?;
+
+        // Invalid CP index & wrong CP tag via resolve_method_ref_for_class
+        assert!(
+            resolve_method_ref_for_class(&thread, frame.class(), 999, InvokeKind::Static)
+                .await
+                .is_err()
+        );
+        assert!(
+            resolve_method_ref_for_class(&thread, frame.class(), 1, InvokeKind::Static)
+                .await
+                .is_err()
+        );
+
+        // validate_class_kind: every IncompatibleClassChangeError mismatch arm
+        assert!(
+            validate_class_kind(&obj_cls, InvokeKind::Static, true, "java/lang/Object").is_err()
+        );
+        assert!(
+            validate_class_kind(&cs_cls, InvokeKind::Static, false, "java/lang/CharSequence")
+                .is_err()
+        );
+        assert!(
+            validate_class_kind(&obj_cls, InvokeKind::Interface, true, "java/lang/Object").is_err()
+        );
+        assert!(
+            validate_class_kind(
+                &cs_cls,
+                InvokeKind::Virtual,
+                false,
+                "java/lang/CharSequence"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_class_kind(&obj_cls, InvokeKind::Special, true, "java/lang/Object").is_err()
+        );
+        assert!(
+            validate_class_kind(
+                &cs_cls,
+                InvokeKind::Special,
+                false,
+                "java/lang/CharSequence"
+            )
+            .is_err()
+        );
+
+        // check_jpms_access with primitive array, reference array, and normal class
+        let prim_arr = thread.class("[I").await?;
+        let str_arr = thread.class("[Ljava/lang/String;").await?;
+        check_jpms_access(&frame, &prim_arr)?;
+        check_jpms_access(&frame, &str_arr)?;
+        check_jpms_access(&frame, &obj_cls)?;
+
+        // `check_class_access` & `check_method_access` cross-package private/package-private/protected
+        // violations -> IllegalAccessError!
+        let make_cls = |name: &str,
+                        cflags: ClassAccessFlags,
+                        mflags: MethodAccessFlags|
+         -> Result<Arc<Class>> {
+            let mut cp = ConstantPool::default();
+            let this_c = cp.add_class(name)?;
+            let super_c = cp.add_class("java/lang/Object")?;
+            let mn = cp.add_utf8("secret")?;
+            let md = cp.add_utf8("()V")?;
+            let cls = Class::from(
+                None,
+                ClassFile {
+                    version: JAVA_21,
+                    access_flags: cflags,
+                    constant_pool: cp,
+                    this_class: this_c,
+                    super_class: super_c,
+                    methods: vec![Method {
+                        access_flags: mflags,
+                        name_index: mn,
+                        descriptor_index: md,
+                        attributes: Vec::new(),
+                    }],
+                    ..Default::default()
+                },
+            )?;
+            cls.set_parent(Some(obj_cls.clone()))?;
+            cls.finalize_field_layout()?;
+            Ok(cls)
+        };
+        let pkg_a_caller = make_cls(
+            "pkg/a/Caller",
+            ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+            MethodAccessFlags::PUBLIC,
+        )?;
+        let pkg_b_hidden = make_cls(
+            "pkg/b/Hidden",
+            ClassAccessFlags::SUPER, // package-private!
+            MethodAccessFlags::PUBLIC,
+        )?;
+        let pkg_b_priv_m = make_cls(
+            "pkg/b/PrivMethod",
+            ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+            MethodAccessFlags::PRIVATE,
+        )?;
+        let pkg_b_pkg_m = make_cls(
+            "pkg/b/PkgMethod",
+            ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+            MethodAccessFlags::empty(), // package-private!
+        )?;
+        let pkg_b_prot_m = make_cls(
+            "pkg/b/ProtMethod",
+            ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+            MethodAccessFlags::PROTECTED,
+        )?;
+        assert!(
+            check_class_access(&thread, &pkg_a_caller, &pkg_b_hidden)
+                .await
+                .is_err()
+        );
+        assert!(
+            check_class_access(&thread, &pkg_a_caller, &pkg_b_priv_m)
+                .await
+                .is_ok()
+        );
+        for target in [&pkg_b_priv_m, &pkg_b_pkg_m, &pkg_b_prot_m] {
+            let m = target.try_get_method("secret", "()V")?;
+            assert!(
+                check_method_access(&thread, &pkg_a_caller, target, target, &m)
+                    .await
+                    .is_err()
+            );
+        }
+
+        // `is_class_not_found_exception` on CNFE vs non-CNFE Throwable class.
+        let cnfe_cls = thread.class("java/lang/ClassNotFoundException").await?;
+        assert!(is_class_not_found_exception(&cnfe_cls)?);
+        let npe_cls = thread.class("java/lang/NullPointerException").await?;
+        assert!(!is_class_not_found_exception(&npe_cls)?);
+        Ok(())
+    }
 }

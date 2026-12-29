@@ -989,6 +989,10 @@ mod tests {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers field mismatch errors and null-env guards across all 38 JNI field entry points"
+    )]
     #[tokio::test]
     async fn field_error_and_mismatch_paths() -> crate::Result<()> {
         let vm = VM::new(ConfigurationBuilder::default().build()?).await?;
@@ -1064,6 +1068,66 @@ mod tests {
         assert!(env_box.take_pending_exception().is_some());
         write_static_field(env_box, mismatched_static_fid, Value::Int(1));
         assert!(env_box.take_pending_exception().is_some());
+
+        // Null `JNIEnv*` early returns across all 38 JNI field lookup / get / set entry points.
+        // SAFETY: Passing null `JNIEnv*` is guarded by `env_ref`.
+        unsafe {
+            assert!(
+                get_field_id(null_mut(), null_mut(), std::ptr::null(), std::ptr::null()).is_null()
+            );
+            assert!(
+                get_static_field_id(null_mut(), null_mut(), std::ptr::null(), std::ptr::null())
+                    .is_null()
+            );
+            assert!(get_object_field(null_mut(), null_mut(), null_mut()).is_null());
+            assert_eq!(get_boolean_field(null_mut(), null_mut(), null_mut()), 0);
+            assert_eq!(get_byte_field(null_mut(), null_mut(), null_mut()), 0);
+            assert_eq!(get_char_field(null_mut(), null_mut(), null_mut()), 0);
+            assert_eq!(get_short_field(null_mut(), null_mut(), null_mut()), 0);
+            assert_eq!(get_int_field(null_mut(), null_mut(), null_mut()), 0);
+            assert_eq!(get_long_field(null_mut(), null_mut(), null_mut()), 0);
+            assert_eq!(get_float_field(null_mut(), null_mut(), null_mut()), 0.0);
+            assert_eq!(get_double_field(null_mut(), null_mut(), null_mut()), 0.0);
+            set_object_field(null_mut(), null_mut(), null_mut(), null_mut());
+            set_boolean_field(null_mut(), null_mut(), null_mut(), 0);
+            set_byte_field(null_mut(), null_mut(), null_mut(), 0);
+            set_char_field(null_mut(), null_mut(), null_mut(), 0);
+            set_short_field(null_mut(), null_mut(), null_mut(), 0);
+            set_int_field(null_mut(), null_mut(), null_mut(), 0);
+            set_long_field(null_mut(), null_mut(), null_mut(), 0);
+            set_float_field(null_mut(), null_mut(), null_mut(), 0.0);
+            set_double_field(null_mut(), null_mut(), null_mut(), 0.0);
+            assert!(get_static_object_field(null_mut(), null_mut(), null_mut()).is_null());
+            assert_eq!(
+                get_static_boolean_field(null_mut(), null_mut(), null_mut()),
+                0
+            );
+            assert_eq!(get_static_byte_field(null_mut(), null_mut(), null_mut()), 0);
+            assert_eq!(get_static_char_field(null_mut(), null_mut(), null_mut()), 0);
+            assert_eq!(
+                get_static_short_field(null_mut(), null_mut(), null_mut()),
+                0
+            );
+            assert_eq!(get_static_int_field(null_mut(), null_mut(), null_mut()), 0);
+            assert_eq!(get_static_long_field(null_mut(), null_mut(), null_mut()), 0);
+            assert_eq!(
+                get_static_float_field(null_mut(), null_mut(), null_mut()),
+                0.0
+            );
+            assert_eq!(
+                get_static_double_field(null_mut(), null_mut(), null_mut()),
+                0.0
+            );
+            set_static_object_field(null_mut(), null_mut(), null_mut(), null_mut());
+            set_static_boolean_field(null_mut(), null_mut(), null_mut(), 0);
+            set_static_byte_field(null_mut(), null_mut(), null_mut(), 0);
+            set_static_char_field(null_mut(), null_mut(), null_mut(), 0);
+            set_static_short_field(null_mut(), null_mut(), null_mut(), 0);
+            set_static_int_field(null_mut(), null_mut(), null_mut(), 0);
+            set_static_long_field(null_mut(), null_mut(), null_mut(), 0);
+            set_static_float_field(null_mut(), null_mut(), null_mut(), 0.0);
+            set_static_double_field(null_mut(), null_mut(), null_mut(), 0.0);
+        }
 
         drop(guard);
         Ok(())

@@ -628,4 +628,301 @@ mod tests {
         );
         Ok(())
     }
+
+    unsafe extern "system" fn native_instance_add(
+        _env: *mut JNIEnv,
+        _this: crate::jni::types::jobject,
+        a: i32,
+        b: i32,
+    ) -> i32 {
+        a + b
+    }
+
+    unsafe extern "system" fn native_echo_obj(
+        _env: *mut JNIEnv,
+        _cls: crate::jni::types::jobject,
+        obj: crate::jni::types::jobject,
+    ) -> crate::jni::types::jobject {
+        obj
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises FullGuard re-entrant JNI enter/exit, thin-lock inflation, pending exception, JniSync trampoline, and synchronized native gate"
+    )]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn jni_bridge_full_guard_reentry_thin_lock_and_sync_trampoline() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let mut cp = ConstantPool::default();
+        let this_cls = cp.add_class("JniBridgeFullGuardTest")?;
+        let super_cls = cp.add_class("java/lang/Object")?;
+        let obj_init = cp.add_method_ref(super_cls, "<init>", "()V")?;
+        let init_name = cp.add_utf8("<init>")?;
+        let init_desc = cp.add_utf8("()V")?;
+        let mix_name = cp.add_utf8("mix")?;
+        let mix_desc = cp.add_utf8("(ZBSCIJFD)J")?;
+        let mix_ref = cp.add_method_ref(this_cls, "mix", "(ZBSCIJFD)J")?;
+        let throw_name = cp.add_utf8("throwNative")?;
+        let throw_desc = cp.add_utf8("()I")?;
+        let throw_ref = cp.add_method_ref(this_cls, "throwNative", "()I")?;
+        let inst_add_name = cp.add_utf8("instAdd")?;
+        let inst_add_desc = cp.add_utf8("(II)I")?;
+        let inst_add_ref = cp.add_method_ref(this_cls, "instAdd", "(II)I")?;
+        let echo_name = cp.add_utf8("echo")?;
+        let echo_desc = cp.add_utf8("(Ljava/lang/Object;)Ljava/lang/Object;")?;
+        let echo_ref =
+            cp.add_method_ref(this_cls, "echo", "(Ljava/lang/Object;)Ljava/lang/Object;")?;
+        let sync_nat_name = cp.add_utf8("syncNative")?;
+        let sync_nat_desc = cp.add_utf8("()I")?;
+        let call_sync_lock_name = cp.add_utf8("callWithThinLock")?;
+        let call_sync_lock_desc = cp.add_utf8("(Ljava/lang/Object;J)J")?;
+        let call_throw_only_name = cp.add_utf8("callThrowOnly")?;
+        let call_throw_only_desc = cp.add_utf8("()I")?;
+        let call_inst_name = cp.add_utf8("callInstAndEcho")?;
+        let call_inst_desc = cp.add_utf8("(Ljava/lang/Object;)I")?;
+        let code_utf8 = cp.add_utf8("Code")?;
+
+        let cf = ClassFile {
+            version: Version::Java21 { minor: 0 },
+            constant_pool: cp,
+            access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+            this_class: this_cls,
+            super_class: super_cls,
+            methods: vec![
+                Method {
+                    access_flags: MethodAccessFlags::PUBLIC,
+                    name_index: init_name,
+                    descriptor_index: init_desc,
+                    attributes: vec![Attribute::Code {
+                        name_index: code_utf8,
+                        max_stack: 1,
+                        max_locals: 1,
+                        code: vec![
+                            Instruction::Aload_0,
+                            Instruction::Invokespecial(obj_init),
+                            Instruction::Return,
+                        ],
+                        exception_table: vec![],
+                        attributes: vec![],
+                    }],
+                },
+                Method {
+                    access_flags: MethodAccessFlags::PUBLIC
+                        | MethodAccessFlags::STATIC
+                        | MethodAccessFlags::NATIVE,
+                    name_index: mix_name,
+                    descriptor_index: mix_desc,
+                    attributes: vec![],
+                },
+                Method {
+                    access_flags: MethodAccessFlags::PUBLIC
+                        | MethodAccessFlags::STATIC
+                        | MethodAccessFlags::NATIVE,
+                    name_index: throw_name,
+                    descriptor_index: throw_desc,
+                    attributes: vec![],
+                },
+                Method {
+                    access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::NATIVE,
+                    name_index: inst_add_name,
+                    descriptor_index: inst_add_desc,
+                    attributes: vec![],
+                },
+                Method {
+                    access_flags: MethodAccessFlags::PUBLIC
+                        | MethodAccessFlags::STATIC
+                        | MethodAccessFlags::NATIVE,
+                    name_index: echo_name,
+                    descriptor_index: echo_desc,
+                    attributes: vec![],
+                },
+                Method {
+                    access_flags: MethodAccessFlags::PUBLIC
+                        | MethodAccessFlags::STATIC
+                        | MethodAccessFlags::SYNCHRONIZED
+                        | MethodAccessFlags::NATIVE,
+                    name_index: sync_nat_name,
+                    descriptor_index: sync_nat_desc,
+                    attributes: vec![],
+                },
+                // Holds a thin lock on arg0 while invoking direct JNI `mix`!
+                Method {
+                    access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                    name_index: call_sync_lock_name,
+                    descriptor_index: call_sync_lock_desc,
+                    attributes: vec![Attribute::Code {
+                        name_index: code_utf8,
+                        max_stack: 16,
+                        max_locals: 5,
+                        code: vec![
+                            Instruction::Aload_0,
+                            Instruction::Monitorenter,
+                            Instruction::Iconst_1,
+                            Instruction::Iconst_0,
+                            Instruction::Iconst_0,
+                            Instruction::Iconst_0,
+                            Instruction::Iconst_0,
+                            Instruction::Lload_1,
+                            Instruction::Fconst_0,
+                            Instruction::Dconst_0,
+                            Instruction::Invokestatic(mix_ref),
+                            Instruction::Lstore_3,
+                            Instruction::Aload_0,
+                            Instruction::Monitorexit,
+                            Instruction::Lload_3,
+                            Instruction::Lreturn,
+                        ],
+                        exception_table: vec![],
+                        attributes: vec![],
+                    }],
+                },
+                Method {
+                    access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                    name_index: call_throw_only_name,
+                    descriptor_index: call_throw_only_desc,
+                    attributes: vec![Attribute::Code {
+                        name_index: code_utf8,
+                        max_stack: 4,
+                        max_locals: 1,
+                        code: vec![Instruction::Invokestatic(throw_ref), Instruction::Ireturn],
+                        exception_table: vec![],
+                        attributes: vec![],
+                    }],
+                },
+                Method {
+                    access_flags: MethodAccessFlags::PUBLIC,
+                    name_index: call_inst_name,
+                    descriptor_index: call_inst_desc,
+                    attributes: vec![Attribute::Code {
+                        name_index: code_utf8,
+                        max_stack: 4,
+                        max_locals: 2,
+                        code: vec![
+                            Instruction::Aload_1,
+                            Instruction::Invokestatic(echo_ref),
+                            Instruction::Pop,
+                            Instruction::Aload_0,
+                            Instruction::Bipush(17),
+                            Instruction::Bipush(25),
+                            Instruction::Invokevirtual(inst_add_ref),
+                            Instruction::Ireturn,
+                        ],
+                        exception_table: vec![],
+                        attributes: vec![],
+                    }],
+                },
+            ],
+            ..Default::default()
+        };
+
+        let class = Class::from(None, cf)?;
+        thread.register_class(class.clone()).await?;
+        let compiler = vm.compiler().expect("JIT compiler enabled");
+        let rt = vm.jni_runtime();
+        rt.register_native(
+            &class,
+            "mix".to_owned(),
+            "(ZBSCIJFD)J".to_owned(),
+            native_mix_v1 as *const () as usize,
+        );
+        rt.register_native(
+            &class,
+            "throwNative".to_owned(),
+            "()I".to_owned(),
+            native_throw_iae as *const () as usize,
+        );
+        rt.register_native(
+            &class,
+            "instAdd".to_owned(),
+            "(II)I".to_owned(),
+            native_instance_add as *const () as usize,
+        );
+        rt.register_native(
+            &class,
+            "echo".to_owned(),
+            "(Ljava/lang/Object;)Ljava/lang/Object;".to_owned(),
+            native_echo_obj as *const () as usize,
+        );
+        rt.register_native(
+            &class,
+            "syncNative".to_owned(),
+            "()I".to_owned(),
+            native_throw_iae as *const () as usize,
+        );
+
+        let lock_m = class.try_get_method("callWithThinLock", "(Ljava/lang/Object;J)J")?;
+        let throw_only_m = class.try_get_method("callThrowOnly", "()I")?;
+        let inst_call_m = class.try_get_method("callInstAndEcho", "(Ljava/lang/Object;)I")?;
+        let sync_nat_m = class.try_get_method("syncNative", "()I")?;
+
+        // Synchronized native method returns None from `compile_jni_trampoline`.
+        assert!(
+            compiler
+                .compile_jni_trampoline(
+                    &vm,
+                    &thread,
+                    &class,
+                    &sync_nat_m,
+                    native_throw_iae as *const () as usize,
+                    None,
+                    0,
+                )
+                .is_none()
+        );
+
+        let _ = compiler
+            .compile_fast_eager(&vm, &thread, &class, &lock_m)
+            .await
+            .expect("lock_m compiled");
+        let _ = compiler
+            .compile_fast_eager(&vm, &thread, &class, &throw_only_m)
+            .await
+            .expect("throw_only_m compiled");
+        let _ = compiler
+            .compile_fast_eager(&vm, &thread, &class, &inst_call_m)
+            .await
+            .expect("inst_call_m compiled");
+
+        let obj_cls = thread.class("java/lang/Object").await?;
+        let lock_obj = Value::from_object(
+            vm.garbage_collector(),
+            ristretto_classloader::Object::new(obj_cls)?,
+        );
+
+        // 1. Call direct JNI while holding a thin lock -> inflates thin lock inside `jit_fast_jni_enter`.
+        let r1 = thread
+            .execute(&class, &lock_m, &[lock_obj.clone(), Value::Long(10)])
+            .await?;
+        assert_eq!(r1, Some(Value::Long(11)));
+
+        // 2. Re-entrant direct JNI (outer `enter_native_call` holds `native_call_depth = 1`) ->
+        //    forces `EnterPlan::FullGuard` in `jit_fast_jni_enter` & `jit_fast_jni_exit`,
+        //    both for normal return AND for pending exception!
+        {
+            let _outer_guard = rt.enter_native_call(thread.clone());
+            let r2 = thread
+                .execute(&class, &lock_m, &[lock_obj.clone(), Value::Long(20)])
+                .await?;
+            assert_eq!(r2, Some(Value::Long(21)));
+
+            let err = thread
+                .execute(&class, &throw_only_m, &[] as &[Value])
+                .await
+                .expect_err("expected IAE via FullGuard");
+            assert!(format!("{err}").contains("IllegalArgumentException"));
+        }
+
+        // 3. Instance native + Object-returning static native -> compiles & executes
+        //    `SyncTrampolineIntrinsic::JniSync` in `compile_jni_trampoline` and
+        //    `dispatch_trampoline_intrinsic`!
+        let inst = thread.object(class.name(), "", &[] as &[Value]).await?;
+        for _ in 0..4 {
+            let sum = thread
+                .execute(&class, &inst_call_m, &[inst.clone(), lock_obj.clone()])
+                .await?;
+            assert_eq!(sum, Some(Value::Int(42)));
+        }
+
+        Ok(())
+    }
 }

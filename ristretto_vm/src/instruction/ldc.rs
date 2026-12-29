@@ -835,6 +835,48 @@ mod test {
             &fast.as_object_ref()?.value("module")?,
             &real_module
         ));
+        assert!(same_ref(&Value::Object(None), &Value::Object(None)));
+        assert!(!same_ref(&Value::Object(None), &fast));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_resolve_reference_constant_method_type_handle_and_invalid() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let mut cp = ristretto_classfile::ConstantPool::default();
+        let this_cls = cp.add_class("LdcRefConstTest")?;
+        let super_cls = cp.add_class("java/lang/Object")?;
+        let str_idx = cp.add_string("ldc-ref-str")?;
+        let mt_idx = cp.add_method_type("(I)I")?;
+        let mref_idx = cp.add_method_ref(super_cls, "hashCode", "()I")?;
+        let handle_idx =
+            cp.add_method_handle(ristretto_classfile::ReferenceKind::InvokeVirtual, mref_idx)?;
+        let cls = Class::from(
+            None,
+            ristretto_classfile::ClassFile {
+                constant_pool: cp,
+                this_class: this_cls,
+                super_class: super_cls,
+                ..Default::default()
+            },
+        )?;
+
+        let s_val = resolve_reference_constant(&thread, &cls, str_idx).await?;
+        assert!(!s_val.is_null());
+        let mt_val = resolve_reference_constant(&thread, &cls, mt_idx).await?;
+        assert!(!mt_val.is_null());
+        let handle_val = resolve_reference_constant(&thread, &cls, handle_idx).await?;
+        assert!(!handle_val.is_null());
+        assert!(
+            resolve_reference_constant(&thread, &cls, 999)
+                .await
+                .is_err()
+        );
+        assert!(
+            resolve_reference_constant(&thread, &cls, mref_idx)
+                .await
+                .is_err()
+        );
         Ok(())
     }
 }

@@ -614,3 +614,91 @@ impl MethodRefError {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ristretto_types::Thread as _;
+
+    #[tokio::test]
+    async fn test_method_ref_entry_overflow_gc_unloading_and_errors() -> crate::Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let obj_cls = thread.class("java/lang/Object").await?;
+        let str_cls = thread.class("java/lang/String").await?;
+        let to_str = obj_cls.try_get_method("toString", "()Ljava/lang/String;")?;
+        let hash_code = obj_cls.try_get_method("hashCode", "()I")?;
+        let equals = obj_cls.try_get_method("equals", "(Ljava/lang/Object;)Z")?;
+        let val_of = str_cls.try_get_method("valueOf", "(I)Ljava/lang/String;")?;
+
+        let entry = MethodRefEntry::default();
+        let make_ref = |kind: InvokeKind, cls: &Arc<Class>, m: &Arc<Method>| {
+            Arc::new(ResolvedMethodRef::new(
+                cls.clone(),
+                cls.clone(),
+                m.clone(),
+                kind,
+                m.descriptor(),
+                None,
+            ))
+        };
+
+        let r_static = make_ref(InvokeKind::Static, &str_cls, &val_of);
+        let r_special = make_ref(InvokeKind::Special, &obj_cls, &to_str);
+        let r_virtual = make_ref(InvokeKind::Virtual, &obj_cls, &hash_code);
+        let r_iface = make_ref(InvokeKind::Interface, &obj_cls, &equals);
+
+        let _ = entry.store(r_static);
+        let _ = entry.store(r_special);
+        let _ = entry.store(r_virtual.clone());
+        let _ = entry.store(r_iface);
+        assert!(entry.get(InvokeKind::Static).is_some());
+        assert!(entry.get(InvokeKind::Special).is_some());
+        assert!(entry.get(InvokeKind::Virtual).is_some());
+        assert!(entry.get(InvokeKind::Interface).is_some());
+
+        // visit_heap_refs across primary and all overflow slots
+        let mut visited = 0usize;
+        entry.visit_heap_refs(&mut |_| visited += 1);
+        assert_eq!(visited, 0);
+
+        // references_unloaded_classes checking primary and overflow slots
+        let mut unloaded = AHashSet::new();
+        assert!(!entry.references_unloaded_classes(&unloaded));
+        unloaded.insert(Arc::as_ptr(&obj_cls) as usize);
+        assert!(entry.references_unloaded_classes(&unloaded));
+        let mut unloaded_str = AHashSet::new();
+        unloaded_str.insert(Arc::as_ptr(&str_cls) as usize);
+        assert!(entry.references_unloaded_classes(&unloaded_str));
+
+        // ReceiverCache store, duplicate receiver, tid=0 miss, and unloading check
+        let rcache = ReceiverCache::default();
+        let target = ReceiverTarget {
+            receiver_type_id: 100,
+            receiver_class: obj_cls.clone(),
+            class: obj_cls,
+            method: hash_code,
+            intrinsic: None,
+            can_inline_interpret: false,
+        };
+        rcache.store(target.clone());
+        rcache.store(target);
+        assert!(rcache.get_slot_by_type_id(0).is_none());
+        assert!(rcache.get_slot_by_type_id(999).is_none());
+        assert!(rcache.references_unloaded_classes(&unloaded));
+        assert_eq!(r_virtual.method_descriptor(), "()I");
+
+        // All MethodRefErrorKind -> Error conversions
+        for kind in [
+            MethodRefErrorKind::ModuleNotReadable,
+            MethodRefErrorKind::PackageNotExported,
+            MethodRefErrorKind::MemberNotAccessible,
+            MethodRefErrorKind::NoSuchMethod,
+            MethodRefErrorKind::IncompatibleClassChange,
+            MethodRefErrorKind::InternalError,
+        ] {
+            let err = MethodRefError::new(kind, "msg".to_owned()).to_vm_error();
+            assert_ne!(err.to_string(), "");
+        }
+        Ok(())
+    }
+}

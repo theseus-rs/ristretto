@@ -799,3 +799,206 @@ async fn test_record_jit_slow_call_populates_invocations_in_tiered_mode() -> cra
     );
     Ok(())
 }
+
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_compiler_profiling_deopt_mega_merge_and_cha_unloading() -> crate::Result<()> {
+    let configuration = crate::ConfigurationBuilder::new()
+        .verify_mode(crate::VerifyMode::None)
+        .build()?;
+    let vm = crate::VM::new(configuration).await?;
+    let thread = crate::Thread::new(&Arc::downgrade(&vm), 1);
+    let compiler = vm.compiler().expect("compiler");
+
+    // 1. record_call_receiver: invalid inputs, dedup, polymorphic (<=8), megamorphic (>8)
+    let mptr = 0x1234_5678usize;
+    compiler.record_call_receiver(0, 10, 1);
+    compiler.record_call_receiver(mptr, 10, 0);
+    compiler.record_call_receiver(mptr, 10, u32::MAX);
+    assert_eq!(
+        compiler.observed_call_receivers(mptr, 10),
+        Vec::<u32>::new()
+    );
+    assert_eq!(
+        compiler.observed_call_receivers_all(mptr, 10),
+        Vec::<u32>::new()
+    );
+    assert!(!compiler.is_call_site_megamorphic(mptr, 10));
+
+    for tid in 1u32..=8 {
+        compiler.record_call_receiver(mptr, 10, tid);
+    }
+    compiler.record_call_receiver(mptr, 10, 3); // duplicate ignored
+    assert_eq!(compiler.observed_call_receivers(mptr, 10).len(), 8);
+    assert!(!compiler.is_call_site_megamorphic(mptr, 10));
+
+    // Cross megamorphic threshold (9..=26 fills all 24 slots and tests overflow)
+    for tid in 9u32..=26 {
+        compiler.record_call_receiver(mptr, 10, tid);
+    }
+    assert!(compiler.is_call_site_megamorphic(mptr, 10));
+    assert_eq!(
+        compiler.observed_call_receivers(mptr, 10),
+        Vec::<u32>::new()
+    );
+    assert_eq!(compiler.observed_call_receivers_all(mptr, 10).len(), 24);
+
+    // 2. merge_and_select_mega_targets & merge_mega_profile (empty, phase 1, phase 2 scaling, noise)
+    assert_eq!(
+        compiler.merge_and_select_mega_targets(mptr, 20, &[(0, 10), (1, 0)], 2, 16),
+        Vec::<u32>::new()
+    );
+    let p1 = compiler.merge_and_select_mega_targets(
+        mptr,
+        20,
+        &[(100, 500), (101, 400), (102, 5)],
+        2,
+        16,
+    );
+    assert_eq!(p1, vec![100, 101]);
+    let p2 = compiler.merge_and_select_mega_targets(mptr, 20, &[(103, 5_000), (104, 1)], 3, 16);
+    assert!(p2.contains(&103));
+
+    // 3. on_deopt below threshold & hitting MAX_DEOPTS_BEFORE_INTERP blacklist
+    let cls = build_gc_detach_compile_class()?;
+    let obj_cls = thread.class("java/lang/Object").await?;
+    cls.set_parent(Some(obj_cls.clone()))?;
+    cls.finalize_field_layout()?;
+    let _ = cls.verify_cached_with(|| Ok(()));
+    thread.register_class(cls.clone()).await?;
+    let method = cls.try_get_method("compute_0", "(I)I")?;
+    let mkey = cache_key(&method);
+    let _ = compiler
+        .compile_fast_eager(&vm, &thread, &cls, &method)
+        .await;
+    assert!(compiler.is_fast_compiled_entry(&method));
+    compiler.osr_bci_index.insert((mkey, 0), true);
+    compiler.on_deopt(&cls, &method);
+    assert!(!compiler.is_fast_compiled_entry(&method));
+    for _ in 0..4 {
+        compiler.osr_bci_index.insert((mkey, 0), true);
+        compiler.on_deopt(&cls, &method);
+    }
+    assert!(compiler.is_fast_rejected(&cls, &method));
+    assert!(compiler.retired_fast_functions_len() >= 1);
+
+    // 4. invalidate_all_jni_trampolines, bump_fast_cache_epoch, on_classes_unloaded, CHA queries
+    compiler.invalidate_all_jni_trampolines();
+    compiler.bump_fast_cache_epoch();
+    let str_cls = thread.class("java/lang/String").await?;
+    assert!(!cha::is_class_assignable_to(&obj_cls, &str_cls));
+    assert!(cha::is_class_assignable_to(&str_cls, &obj_cls));
+    let mut unloaded_cls = ahash::AHashSet::new();
+    unloaded_cls.insert(Arc::as_ptr(&cls) as usize);
+    let mut unloaded_tids = ahash::AHashSet::new();
+    unloaded_tids.insert(100u32);
+    compiler.on_classes_unloaded(&unloaded_cls, &unloaded_tids);
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_poll_reopt_candidates_enqueue_tier1_bg_and_ic_callee_edges() -> crate::Result<()> {
+    use portable_atomic::AtomicU64;
+    use std::sync::atomic::Ordering;
+
+    let configuration = crate::ConfigurationBuilder::new()
+        .verify_mode(crate::VerifyMode::None)
+        .batch_compilation(true)
+        .build()?;
+    let vm = crate::VM::new(configuration).await?;
+    let thread = crate::Thread::new(&Arc::downgrade(&vm), 1);
+    let compiler = vm.compiler().expect("tiered compiler");
+
+    let cls = build_gc_detach_compile_class()?;
+    let obj_cls = thread.class("java/lang/Object").await?;
+    cls.set_parent(Some(obj_cls))?;
+    cls.finalize_field_layout()?;
+    let _ = cls.verify_cached_with(|| Ok(()));
+    thread.register_class(cls.clone()).await?;
+    let m0 = cls.try_get_method("compute_0", "(I)I")?;
+    let m1 = cls.try_get_method("compute_1", "(I)I")?;
+    let m2 = cls.try_get_method("compute_2", "(I)I")?;
+    let key0 = cache_key(&m0);
+
+    // 1. Direct `enqueue_tier1_background` path on a dedicated method `m2`.
+    compiler.enqueue_tier1_background(&vm, &cls, &m2);
+
+    // 2. Compile `m0` eagerly, then exercise `poll_reopt_candidates` across:
+    //    - stale key (missing from fast_cache)
+    //    - stale key (MAX_TIER2_ATTEMPTS exhausted)
+    //    - active key with `pic_miss_reopt_ready` -> triggers `maybe_enqueue_tier2_inner`!
+    let compiled0 = compiler
+        .compile_fast_eager(&vm, &thread, &cls, &m0)
+        .await
+        .expect("compiled m0");
+    let compiled1 = compiler
+        .compile_fast_eager(&vm, &thread, &cls, &m1)
+        .await
+        .expect("compiled m1");
+    compiler.reopt_candidate_methods.insert(
+        0xDEAD_BEEF,
+        (
+            cls.clone(),
+            m0.clone(),
+            false,
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+        ),
+    );
+    compiler
+        .tier2_attempts
+        .insert(0xDEAD_CAFE, MAX_TIER2_ATTEMPTS);
+    compiler.reopt_candidate_methods.insert(
+        0xDEAD_CAFE,
+        (
+            cls.clone(),
+            m0.clone(),
+            false,
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+        ),
+    );
+    compiler.reopt_candidate_methods.insert(
+        key0,
+        (
+            cls.clone(),
+            m0.clone(),
+            false,
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+        ),
+    );
+    compiled0.ic_table().mark_pic_miss_reopt_ready();
+    // Reset tick counter to 0 so the very first poll runs the scan (mask 63 -> tick 0 passes).
+    compiler.reopt_poll_ticks.store(0, Ordering::Release);
+    let _ = compiler.poll_reopt_candidates(&vm);
+    assert!(!compiler.reopt_candidate_methods.contains_key(&0xDEAD_BEEF));
+    assert!(!compiler.reopt_candidate_methods.contains_key(&0xDEAD_CAFE));
+
+    // 3. `record_ic_callee_edge` (zero addr, active replacement in `retired_target_map`,
+    //    evicted None in `retired_target_map`) + `invalidate_evicted_target_addrs` +
+    //    `on_classes_unloaded` with active caller->callee IC edges!
+    let addr0 = compiled0.entry_point_addr();
+    let addr1 = compiled1.entry_point_addr();
+    compiler.record_ic_callee_edge(0, compiled0.ic_table());
+    compiler.record_ic_callee_edge(addr1, compiled0.ic_table());
+    compiler.record_ic_callee_edge(addr1, compiled0.ic_table());
+    // Replaced target in retired_target_map (Some((new_addr, weak_fn)))
+    compiler
+        .retired_target_map
+        .insert(0x1111_0000, Some((addr1, Arc::downgrade(&compiled1))));
+    compiler.record_ic_callee_edge(0x1111_0000, compiled0.ic_table());
+    // Evicted target in retired_target_map (None)
+    compiler.retired_target_map.insert(0x2222_0000, None);
+    compiler.record_ic_callee_edge(0x2222_0000, compiled0.ic_table());
+
+    compiler.invalidate_evicted_target_addrs(&[addr0, addr1]);
+    let mut unloaded_cls = ahash::AHashSet::new();
+    unloaded_cls.insert(Arc::as_ptr(&cls) as usize);
+    compiler.on_classes_unloaded(&unloaded_cls, &ahash::AHashSet::new());
+
+    // Wait briefly so any background Tier-1/Tier-2 job drains cleanly before VM drop.
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    Ok(())
+}

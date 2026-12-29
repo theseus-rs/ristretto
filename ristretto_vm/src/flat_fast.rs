@@ -975,6 +975,62 @@ mod tests {
             int_1d.heap_ref()
         ));
 
+        // Additional interface & subtype checks covering implements_interface_direct & is_non_array_assignable_sync
+        let sb_cls = thread.class("java/lang/StringBuilder").await?;
+        let cs_cls = thread.class("java/lang/CharSequence").await?;
+        let serializable_cls = thread.class("java/io/Serializable").await?;
+        let num_cls = thread.class("java/lang/Number").await?;
+        let int_cls = thread.class("java/lang/Integer").await?;
+        assert!(is_non_array_assignable_sync(&cs_cls, &sb_cls));
+        assert!(is_non_array_assignable_sync(&serializable_cls, &sb_cls));
+        assert!(is_non_array_assignable_sync(&num_cls, &int_cls));
+        assert!(!is_non_array_assignable_sync(&cs_cls, &int_cls));
+
+        // try_write_ref_elem_subtype edge cases: null array, out-of-bounds, primitive array target, null value
+        assert!(!try_write_ref_elem_subtype(
+            gc,
+            HeapRef::NULL,
+            0,
+            str_inst.heap_ref()
+        ));
+        assert!(!try_write_ref_elem_subtype(
+            gc,
+            int_1d.heap_ref(),
+            0,
+            str_inst.heap_ref()
+        ));
+        assert!(!try_write_ref_elem_subtype(
+            gc,
+            obj_1d.heap_ref(),
+            -1,
+            str_inst.heap_ref()
+        ));
+        assert!(!try_write_ref_elem_subtype(
+            gc,
+            obj_1d.heap_ref(),
+            99,
+            str_inst.heap_ref()
+        ));
+        assert!(!try_write_ref_elem_subtype(
+            gc,
+            str_1d.heap_ref(),
+            0,
+            int_1d.heap_ref()
+        ));
+        assert!(!try_write_ref_elem_subtype(
+            gc,
+            str_2d.heap_ref(),
+            0,
+            cs_2d.heap_ref()
+        ));
+
+        // AllocRefEntry::references_unloaded with Hierarchy type check
+        let mut unloaded = AHashSet::new();
+        unloaded.insert(Arc::as_ptr(&str_cls) as usize);
+        let entry = AllocRefEntry::default();
+        entry.set_type_check(CachedTypeCheck::Hierarchy(str_cls.clone()));
+        assert!(entry.references_unloaded(&unloaded, &AHashSet::new()));
+
         Ok(())
     }
 }

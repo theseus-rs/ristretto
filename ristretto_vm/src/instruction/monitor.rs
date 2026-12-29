@@ -49,7 +49,28 @@ pub(crate) async fn monitorexit(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use ristretto_classloader::Value;
 
-    // Tests need full Frame/Thread setup which is not easily mockable here without integration test helpers.
-    // Skipping unit tests here in favor of integration tests.
+    #[tokio::test]
+    async fn test_monitorenter_and_monitorexit_null_and_valid() -> Result<()> {
+        let (_vm, thread, frame) = crate::test::frame().await?;
+        let mut stack = OperandStack::with_max_size(4);
+
+        // Null monitorenter and monitorexit -> NullPointerException
+        stack.push(Value::Object(None))?;
+        assert!(monitorenter(&frame, &mut stack).await.is_err());
+        stack.push(Value::Object(None))?;
+        assert!(monitorexit(&frame, &mut stack).await.is_err());
+
+        // Valid enter and exit
+        let obj = thread
+            .object("java/lang/Object", "", &[] as &[Value])
+            .await?;
+        stack.push(obj.clone())?;
+        assert!(matches!(monitorenter(&frame, &mut stack).await?, Continue));
+        stack.push(obj)?;
+        assert!(matches!(monitorexit(&frame, &mut stack).await?, Continue));
+        Ok(())
+    }
 }

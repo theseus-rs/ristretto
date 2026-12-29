@@ -1605,4 +1605,244 @@ mod tests {
         );
         Ok(())
     }
+
+    #[expect(
+        clippy::too_many_lines,
+        clippy::similar_names,
+        reason = "exercises try_resolve_constructor_fast, VolatileCallSite, populate_indy_constant/slow_only"
+    )]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn indy_constructor_fast_volatile_callsite_and_ic_population() -> crate::Result<()> {
+        use ristretto_classfile::attributes::Attribute;
+        use ristretto_classfile::{
+            ClassAccessFlags, ClassFile, ConstantPool, Field, FieldAccessFlags, JAVA_17, Method,
+            MethodAccessFlags,
+        };
+        use ristretto_classloader::{Class, Reference};
+
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+        let object_cls = thread.class("java/lang/Object").await?;
+
+        // Class with non-trivial constructor `(CharSequence, [Ljava/lang/Object;, I)V`.
+        let ctor_box = {
+            let mut cp = ConstantPool::default();
+            let this_cls = cp.add_class("FastIndyCtorBox")?;
+            let super_cls = cp.add_class("java/lang/Object")?;
+            let obj_init = cp.add_method_ref(super_cls, "<init>", "()V")?;
+            let f_cs = cp.add_utf8("cs")?;
+            let d_cs = cp.add_utf8("Ljava/lang/CharSequence;")?;
+            let f_arr = cp.add_utf8("arr")?;
+            let d_arr = cp.add_utf8("[Ljava/lang/Object;")?;
+            let f_n = cp.add_utf8("n")?;
+            let d_n = cp.add_utf8("I")?;
+            let fr_cs = cp.add_field_ref(this_cls, "cs", "Ljava/lang/CharSequence;")?;
+            let fr_arr = cp.add_field_ref(this_cls, "arr", "[Ljava/lang/Object;")?;
+            let fr_n = cp.add_field_ref(this_cls, "n", "I")?;
+            let init_name = cp.add_utf8("<init>")?;
+            let init_desc = cp.add_utf8("(Ljava/lang/CharSequence;[Ljava/lang/Object;I)V")?;
+            let code_utf8 = cp.add_utf8("Code")?;
+            let cls = Class::from(
+                None,
+                ClassFile {
+                    version: JAVA_17,
+                    constant_pool: cp,
+                    access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                    this_class: this_cls,
+                    super_class: super_cls,
+                    fields: vec![
+                        Field {
+                            access_flags: FieldAccessFlags::PUBLIC,
+                            name_index: f_cs,
+                            descriptor_index: d_cs,
+                            field_type: FieldType::Object(
+                                JavaStr::cow_from_str("java/lang/CharSequence").into_owned(),
+                            ),
+                            attributes: Vec::new(),
+                        },
+                        Field {
+                            access_flags: FieldAccessFlags::PUBLIC,
+                            name_index: f_arr,
+                            descriptor_index: d_arr,
+                            field_type: FieldType::Array(Box::new(FieldType::Object(
+                                JavaStr::cow_from_str("java/lang/Object").into_owned(),
+                            ))),
+                            attributes: Vec::new(),
+                        },
+                        Field {
+                            access_flags: FieldAccessFlags::PUBLIC,
+                            name_index: f_n,
+                            descriptor_index: d_n,
+                            field_type: FieldType::Base(BaseType::Int),
+                            attributes: Vec::new(),
+                        },
+                    ],
+                    methods: vec![Method {
+                        access_flags: MethodAccessFlags::PUBLIC,
+                        name_index: init_name,
+                        descriptor_index: init_desc,
+                        attributes: vec![Attribute::Code {
+                            name_index: code_utf8,
+                            max_stack: 4,
+                            max_locals: 4,
+                            code: vec![
+                                ristretto_classfile::attributes::Instruction::Aload_0,
+                                ristretto_classfile::attributes::Instruction::Invokespecial(
+                                    obj_init,
+                                ),
+                                ristretto_classfile::attributes::Instruction::Aload_0,
+                                ristretto_classfile::attributes::Instruction::Aload_1,
+                                ristretto_classfile::attributes::Instruction::Putfield(fr_cs),
+                                ristretto_classfile::attributes::Instruction::Aload_0,
+                                ristretto_classfile::attributes::Instruction::Aload_2,
+                                ristretto_classfile::attributes::Instruction::Putfield(fr_arr),
+                                ristretto_classfile::attributes::Instruction::Iinc(3, 2),
+                                ristretto_classfile::attributes::Instruction::Aload_0,
+                                ristretto_classfile::attributes::Instruction::Iload_3,
+                                ristretto_classfile::attributes::Instruction::Putfield(fr_n),
+                                ristretto_classfile::attributes::Instruction::Return,
+                            ],
+                            exception_table: Vec::new(),
+                            attributes: Vec::new(),
+                        }],
+                    }],
+                    ..Default::default()
+                },
+            )?;
+            cls.set_parent(Some(object_cls.clone()))?;
+            cls.finalize_field_layout()?;
+            thread.register_class(cls.clone()).await?;
+            cls
+        };
+
+        let lookup_cls = thread
+            .class("java/lang/invoke/MethodHandles$Lookup")
+            .await?;
+        let impl_lookup = lookup_cls.static_value("IMPL_LOOKUP")?;
+        let cls_arr_cls = thread.class("[Ljava/lang/Class;").await?;
+        let void_m = thread.class("void").await?.to_object(&thread).await?;
+        let cs_m = thread
+            .class("java/lang/CharSequence")
+            .await?
+            .to_object(&thread)
+            .await?;
+        let obj_arr_m = thread
+            .class("[Ljava/lang/Object;")
+            .await?
+            .to_object(&thread)
+            .await?;
+        let int_m = thread.class("int").await?.to_object(&thread).await?;
+        let p_arr = Value::new_object(
+            gc,
+            Reference::try_from((cls_arr_cls, vec![cs_m, obj_arr_m, int_m]))?,
+        );
+        let ctor_mt = thread
+            .try_invoke(
+                "java/lang/invoke/MethodType",
+                "methodType(Ljava/lang/Class;[Ljava/lang/Class;)Ljava/lang/invoke/MethodType;",
+                &[void_m, p_arr],
+            )
+            .await?;
+        let ctor_mh = thread
+            .try_invoke(
+                lookup_cls.name(),
+                "findConstructor(Ljava/lang/Class;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                &[impl_lookup, ctor_box.to_object(&thread).await?, ctor_mt],
+            )
+            .await?;
+
+        let str_ft = FieldType::Object(JavaStr::cow_from_str("java/lang/String").into_owned());
+        let str_arr_ft = FieldType::Array(Box::new(str_ft.clone()));
+        let int_ft = FieldType::Base(BaseType::Int);
+        let box_ft = FieldType::Object(JavaStr::cow_from_str("FastIndyCtorBox").into_owned());
+
+        // 1. Happy path: subtype `String` -> `CharSequence`, `[String` -> `[Object`, `int`.
+        let resolved = try_resolve_constructor_fast(
+            &vm,
+            &thread,
+            gc,
+            &ctor_mh,
+            &[str_ft.clone(), str_arr_ft.clone(), int_ft.clone()],
+            Some(&box_ft),
+        )
+        .await?;
+        assert!(resolved.is_some());
+
+        // 2. Rejections: wrong arity, primitive where ref expected, incompatible ref (`Integer`).
+        assert!(
+            try_resolve_constructor_fast(
+                &vm,
+                &thread,
+                gc,
+                &ctor_mh,
+                std::slice::from_ref(&str_ft),
+                Some(&box_ft),
+            )
+            .await?
+            .is_none()
+        );
+        assert!(
+            try_resolve_constructor_fast(
+                &vm,
+                &thread,
+                gc,
+                &ctor_mh,
+                &[int_ft.clone(), str_arr_ft.clone(), int_ft.clone()],
+                Some(&box_ft),
+            )
+            .await?
+            .is_none()
+        );
+        let integer_ft = FieldType::Object(JavaStr::cow_from_str("java/lang/Integer").into_owned());
+        assert!(
+            try_resolve_constructor_fast(
+                &vm,
+                &thread,
+                gc,
+                &ctor_mh,
+                &[integer_ft, str_arr_ft, int_ft],
+                Some(&box_ft),
+            )
+            .await?
+            .is_none()
+        );
+
+        // 3. `try_read_standard_call_site_target` for `VolatileCallSite` and non-CallSite object.
+        let vcs = thread
+            .object(
+                "java/lang/invoke/VolatileCallSite",
+                "Ljava/lang/invoke/MethodHandle;",
+                std::slice::from_ref(&ctor_mh),
+            )
+            .await?;
+        assert!(try_read_standard_call_site_target(&vcs).is_some());
+        assert!(try_read_standard_call_site_target(&Value::Object(None)).is_none());
+        let plain_obj = Value::from_object(gc, ristretto_classloader::Object::new(object_cls)?);
+        assert!(try_read_standard_call_site_target(&plain_obj).is_none());
+
+        // 4. `populate_indy_constant` & `populate_indy_slow_only`
+        let ic_table = FastIcTable::new(0, 0, 0, 0, 0, 1, Vec::new());
+        let ic = ic_table.indys.first().expect("indy ic");
+        let str_val = "const-indy".to_object(&thread).await?;
+        let Value::Object(Some(str_gc)) = str_val else {
+            panic!("expected String");
+        };
+        let payload = str_gc.header_ptr() as usize as u64;
+        let epoch = ic_table.call_epoch();
+        populate_indy_constant(ic, &ic_table, epoch.wrapping_add(1), payload, None);
+        populate_indy_constant(ic, &ic_table, epoch, payload, Some(str_gc));
+        assert_eq!(ic.state_value(), IndyIc::CONSTANT_VALUE);
+        // Second call hits already-populated branch.
+        populate_indy_constant(ic, &ic_table, epoch, payload, None);
+
+        let ic_table2 = FastIcTable::new(0, 0, 0, 0, 0, 1, Vec::new());
+        let ic2 = ic_table2.indys.first().expect("indy ic 2");
+        let epoch2 = ic_table2.call_epoch();
+        populate_indy_slow_only(ic2, &ic_table2, epoch2.wrapping_add(1));
+        populate_indy_slow_only(ic2, &ic_table2, epoch2);
+        assert_eq!(ic2.state_value(), IndyIc::SLOW_ONLY);
+        // Second call hits already-populated branch.
+        populate_indy_slow_only(ic2, &ic_table2, epoch2);
+        Ok(())
+    }
 }

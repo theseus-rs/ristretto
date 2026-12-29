@@ -414,3 +414,167 @@ impl Thread {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame::FrameState;
+    use crate::{LocalVariables, OperandStack};
+    use ristretto_classfile::attributes::{Attribute, ExceptionTableEntry, Instruction};
+    use ristretto_classfile::{ClassFile, ConstantPool, MethodAccessFlags};
+    use ristretto_classloader::Class;
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers debug locals, this, catch location, and pop-frame operations"
+    )]
+    #[tokio::test]
+    async fn test_debug_locals_this_catch_location_and_pop_frames() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+
+        // Empty stack paths
+        assert_eq!(thread.debug_top_location(), (0, 0, 0, 0));
+        assert!(matches!(
+            thread.debug_get_local(0, 0),
+            Err(crate::jvmti::JvmtiError::NoMoreFrames)
+        ));
+        assert!(matches!(
+            thread.debug_set_local(0, 0, Value::Int(1)),
+            Err(crate::jvmti::JvmtiError::NoMoreFrames)
+        ));
+        assert!(matches!(
+            thread.debug_get_this(0),
+            Err(crate::jvmti::JvmtiError::NoMoreFrames)
+        ));
+        thread.service_debug_suspend_simple().await?;
+
+        // Build a synthetic class with an exception table (specific catch + catch-all)
+        let mut cp = ConstantPool::default();
+        let this_cls = cp.add_class("DebugTarget")?;
+        let super_cls = cp.add_class("java/lang/Object")?;
+        let ex_cls = cp.add_class("java/lang/RuntimeException")?;
+        let n_inst = cp.add_utf8("inst")?;
+        let n_stat = cp.add_utf8("stat")?;
+        let desc = cp.add_utf8("()V")?;
+        let code_name = cp.add_utf8("Code")?;
+        let cls = Class::from(
+            None,
+            ClassFile {
+                constant_pool: cp,
+                this_class: this_cls,
+                super_class: super_cls,
+                methods: vec![
+                    ristretto_classfile::Method {
+                        access_flags: MethodAccessFlags::PUBLIC,
+                        name_index: n_inst,
+                        descriptor_index: desc,
+                        attributes: vec![Attribute::Code {
+                            name_index: code_name,
+                            max_stack: 4,
+                            max_locals: 4,
+                            code: vec![Instruction::Nop, Instruction::Return],
+                            exception_table: vec![
+                                ExceptionTableEntry {
+                                    range_pc: 0..2,
+                                    handler_pc: 1,
+                                    catch_type: ex_cls,
+                                },
+                                ExceptionTableEntry {
+                                    range_pc: 0..2,
+                                    handler_pc: 1,
+                                    catch_type: 0,
+                                },
+                            ],
+                            attributes: Vec::new(),
+                        }],
+                    },
+                    ristretto_classfile::Method {
+                        access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                        name_index: n_stat,
+                        descriptor_index: desc,
+                        attributes: vec![Attribute::Code {
+                            name_index: code_name,
+                            max_stack: 2,
+                            max_locals: 2,
+                            code: vec![Instruction::Return],
+                            exception_table: Vec::new(),
+                            attributes: Vec::new(),
+                        }],
+                    },
+                ],
+                ..Default::default()
+            },
+        )?;
+        let inst_m = cls.try_get_method("inst", "()V")?;
+        let stat_m = cls.try_get_method("stat", "()V")?;
+        let f_inst = Arc::new(Frame::new(&Arc::downgrade(&thread), &cls, &inst_m));
+        let f_stat = Arc::new(Frame::new(&Arc::downgrade(&thread), &cls, &stat_m));
+
+        // Push interpreted frame with locals and test debug_get_local / debug_set_local (narrow & wide) / debug_get_this
+        {
+            let mut st = FrameState {
+                locals: LocalVariables::with_max_size(4),
+                stack: OperandStack::with_max_size(4),
+            };
+            st.locals.set(0, Value::Object(None))?;
+            st.locals.set(1, Value::Int(10))?;
+            st.locals.set(2, Value::Int(20))?;
+            st.locals.set(3, Value::Int(30))?;
+            let mut stack = thread.stack.write();
+            stack.push_jit(
+                f_inst.clone(),
+                false,
+                crate::thread::MonitorGuard::default(),
+            )?;
+            if let Some(top) = stack.entries.last_mut() {
+                top.state = Some(st);
+                top.is_jit = false;
+            }
+        }
+        assert_eq!(thread.debug_top_location().0, 1);
+        assert_eq!(thread.debug_get_local(0, 1).ok(), Some(Value::Int(10)));
+        assert!(matches!(
+            thread.debug_get_local(0, 99),
+            Err(crate::jvmti::JvmtiError::InvalidSlot)
+        ));
+        assert!(thread.debug_set_local(0, 1, Value::Int(55)).is_ok());
+        assert_eq!(thread.debug_get_local(0, 1).ok(), Some(Value::Int(55)));
+        assert!(thread.debug_set_local(0, 1, Value::Long(999)).is_ok());
+        assert_eq!(thread.debug_get_local(0, 1).ok(), Some(Value::Long(999)));
+        assert!(matches!(
+            thread.debug_set_local(0, 3, Value::Long(1)),
+            Err(crate::jvmti::JvmtiError::InvalidSlot)
+        ));
+        assert!(matches!(
+            thread.debug_set_local(0, 99, Value::Int(1)),
+            Err(crate::jvmti::JvmtiError::InvalidSlot)
+        ));
+        assert!(thread.debug_get_this(0).is_ok_and(|v| v.is_null()));
+
+        // find_catch_location: specific match (IllegalArgumentException extends RuntimeException) and catch-all (Error)
+        let iae = thread
+            .object("java/lang/IllegalArgumentException", "", &[] as &[Value])
+            .await?;
+        let loc_specific = thread.find_catch_location(&f_inst, &iae);
+        assert!(loc_specific.is_some());
+        let err_obj = thread
+            .object("java/lang/Error", "", &[] as &[Value])
+            .await?;
+        let loc_catch_all = thread.find_catch_location(&f_inst, &err_obj);
+        assert!(loc_catch_all.is_some());
+
+        // Static frame on top -> debug_get_this returns null, debug_pop_frames_for_reinvoke pops it
+        {
+            let mut stack = thread.stack.write();
+            stack.push_jit(f_stat, false, crate::thread::MonitorGuard::default())?;
+            if let Some(top) = stack.entries.last_mut() {
+                top.pop_frame_args = Some(vec![Value::Int(7)]);
+            }
+        }
+        assert!(thread.debug_get_this(0).is_ok_and(|v| v.is_null()));
+        thread.debug_pop_frames_for_reinvoke(0, 1)?;
+        assert_eq!(thread.debug_top_location().0, 1);
+        let _ = thread.pop_frame();
+        Ok(())
+    }
+}

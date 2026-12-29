@@ -735,3 +735,318 @@ mod c_exports {
         unsafe { get_created_java_vms(vm_buf, buf_len, n_vms) }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jni::types::{
+        JNI_FALSE, JNI_VERSION_1_1, JNI_VERSION_1_4, JNI_VERSION_24, JNIEnv, JavaVmOption,
+    };
+
+    #[test]
+    fn default_init_args_and_create_vm_validation_errors() {
+        // SAFETY: Exercising Invocation API argument validation with controlled stack structs.
+        unsafe {
+            assert_eq!(get_default_java_vm_init_args(null_mut()), JNI_EINVAL);
+
+            let mut args = JavaVmInitArgs {
+                version: 0,
+                n_options: 0,
+                options: null_mut(),
+                ignore_unrecognized: JNI_FALSE,
+            };
+            assert_eq!(
+                get_default_java_vm_init_args((&raw mut args).cast::<c_void>()),
+                JNI_OK
+            );
+            assert_eq!(args.version, JNI_VERSION_1_8);
+
+            args.version = JNI_VERSION_1_1;
+            assert_eq!(
+                get_default_java_vm_init_args((&raw mut args).cast::<c_void>()),
+                JNI_EVERSION
+            );
+
+            args.version = JNI_VERSION_1_4;
+            assert_eq!(
+                get_default_java_vm_init_args((&raw mut args).cast::<c_void>()),
+                JNI_OK
+            );
+
+            // `create_java_vm` error branches.
+            let mut jvm: *mut JavaVM = null_mut();
+            let mut env: *mut c_void = null_mut();
+            assert_eq!(
+                create_java_vm(null_mut(), &raw mut env, null_mut()),
+                JNI_EINVAL
+            );
+
+            args.version = JNI_VERSION_1_1;
+            assert_eq!(
+                create_java_vm(&raw mut jvm, &raw mut env, (&raw mut args).cast::<c_void>()),
+                JNI_EVERSION
+            );
+
+            args.version = JNI_VERSION_1_8;
+            args.n_options = -1;
+            assert_eq!(
+                create_java_vm(&raw mut jvm, &raw mut env, (&raw mut args).cast::<c_void>()),
+                JNI_EINVAL
+            );
+            args.n_options = 1;
+            args.options = null_mut();
+            assert_eq!(
+                create_java_vm(&raw mut jvm, &raw mut env, (&raw mut args).cast::<c_void>()),
+                JNI_EINVAL
+            );
+
+            // Invalid memory size / unrecognized options.
+            for bad_opt in [c"-Xmxnotanumber", c"-Xmsbad", c"-Xssbad", c"-Xunknownopt"] {
+                let mut opt = JavaVmOption {
+                    option_string: bad_opt.as_ptr().cast_mut(),
+                    extra_info: null_mut(),
+                };
+                args.n_options = 1;
+                args.options = &raw mut opt;
+                args.ignore_unrecognized = JNI_FALSE;
+                assert_eq!(
+                    create_java_vm(&raw mut jvm, &raw mut env, (&raw mut args).cast::<c_void>()),
+                    JNI_EINVAL
+                );
+            }
+
+            // Null JavaVM* rejected by invoke functions.
+            assert_eq!(destroy_java_vm(null_mut()), JNI_ERR);
+            assert_eq!(
+                attach_current_thread(null_mut(), &raw mut env, null_mut()),
+                JNI_EINVAL
+            );
+            assert_eq!(detach_current_thread(null_mut()), JNI_ERR);
+            assert_eq!(get_env(null_mut(), &raw mut env, JNI_VERSION_1_8), JNI_ERR);
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        reason = "exercises full JNI Invocation API lifecycle including options, attach/detach, GetEnv, JVMTI, and DestroyJavaVM"
+    )]
+    #[test]
+    fn invocation_api_full_lifecycle_attach_detach_get_env_and_destroy() {
+        let mut opts = [
+            JavaVmOption {
+                option_string: null_mut(),
+                extra_info: null_mut(),
+            },
+            JavaVmOption {
+                option_string: c"-Dtest.key=val".as_ptr().cast_mut(),
+                extra_info: null_mut(),
+            },
+            JavaVmOption {
+                option_string: c"-Dtest.flag".as_ptr().cast_mut(),
+                extra_info: null_mut(),
+            },
+            JavaVmOption {
+                option_string: c"-Djava.class.path=.".as_ptr().cast_mut(),
+                extra_info: null_mut(),
+            },
+            JavaVmOption {
+                option_string: c"-Xint".as_ptr().cast_mut(),
+                extra_info: null_mut(),
+            },
+            JavaVmOption {
+                option_string: c"-Xcheck:jni".as_ptr().cast_mut(),
+                extra_info: null_mut(),
+            },
+            JavaVmOption {
+                option_string: c"-Xmx256m".as_ptr().cast_mut(),
+                extra_info: null_mut(),
+            },
+            JavaVmOption {
+                option_string: c"-Xms16m".as_ptr().cast_mut(),
+                extra_info: null_mut(),
+            },
+            JavaVmOption {
+                option_string: c"-Xss1m".as_ptr().cast_mut(),
+                extra_info: null_mut(),
+            },
+            JavaVmOption {
+                option_string: c"--enable-preview".as_ptr().cast_mut(),
+                extra_info: null_mut(),
+            },
+            JavaVmOption {
+                option_string: c"--finalization=disabled".as_ptr().cast_mut(),
+                extra_info: null_mut(),
+            },
+            JavaVmOption {
+                option_string: c"--finalization=enabled".as_ptr().cast_mut(),
+                extra_info: null_mut(),
+            },
+            JavaVmOption {
+                option_string: c"-Xbatch".as_ptr().cast_mut(),
+                extra_info: null_mut(),
+            },
+            JavaVmOption {
+                option_string: c"vfprintf".as_ptr().cast_mut(),
+                extra_info: null_mut(),
+            },
+            JavaVmOption {
+                option_string: c"-Xignored_custom".as_ptr().cast_mut(),
+                extra_info: null_mut(),
+            },
+        ];
+        let mut init_args = JavaVmInitArgs {
+            version: JNI_VERSION_24,
+            n_options: opts.len() as jint,
+            options: opts.as_mut_ptr(),
+            ignore_unrecognized: JNI_TRUE,
+        };
+        let mut jvm: *mut JavaVM = null_mut();
+        let mut env_void: *mut c_void = null_mut();
+
+        // SAFETY: `init_args`, `jvm`, and `env_void` are valid Invocation API pointers.
+        unsafe {
+            assert_eq!(
+                create_java_vm(
+                    &raw mut jvm,
+                    &raw mut env_void,
+                    (&raw mut init_args).cast::<c_void>()
+                ),
+                JNI_OK
+            );
+            assert!(!jvm.is_null());
+            assert!(!env_void.is_null());
+
+            // `get_created_java_vms` with valid buffer, null buffer, and null count.
+            let mut found = [null_mut::<JavaVM>(); 4];
+            let mut count: jsize = 0;
+            assert_eq!(
+                get_created_java_vms(found.as_mut_ptr(), 4, &raw mut count),
+                JNI_OK
+            );
+            assert!(count >= 1);
+            assert_eq!(get_created_java_vms(null_mut(), 0, null_mut()), JNI_OK);
+
+            let invoke = &*(*jvm);
+            // `GetEnv` for JNI (valid + unsupported version) and JVMTI (valid + invalid version).
+            let mut got_env: *mut c_void = null_mut();
+            assert_eq!(
+                (invoke.get_env)(jvm, &raw mut got_env, JNI_VERSION_1_8),
+                JNI_OK
+            );
+            assert_eq!(got_env, env_void);
+            assert_eq!(
+                (invoke.get_env)(jvm, &raw mut got_env, 0x00FF_0000),
+                JNI_EVERSION
+            );
+            assert_eq!(
+                (invoke.get_env)(jvm, &raw mut got_env, 0x30FF_0000),
+                JNI_EVERSION
+            );
+
+            let mut jvmti_ptr: *mut c_void = null_mut();
+            assert_eq!(
+                (invoke.get_env)(jvm, &raw mut jvmti_ptr, 0x3001_0000),
+                JNI_OK
+            );
+            assert!(!jvmti_ptr.is_null());
+
+            // Re-attaching the already-attached calling thread is an idempotent no-op.
+            let mut re_env: *mut c_void = null_mut();
+            assert_eq!(
+                (invoke.attach_current_thread)(jvm, &raw mut re_env, null_mut()),
+                JNI_OK
+            );
+            assert_eq!(re_env, env_void);
+
+            // Create a global String ref (non-ThreadGroup) and a ThreadGroup global ref to test AttachArgs.
+            let env = env_void.cast::<JNIEnv>();
+            let fns = &*(*env);
+            let s = (fns.new_string_utf)(env, c"not_a_group".as_ptr());
+            let bad_group_gref = (fns.new_global_ref)(env, s);
+            let tg_cls = (fns.find_class)(env, c"java/lang/ThreadGroup".as_ptr());
+            let tg_ctor = (fns.get_method_id)(
+                env,
+                tg_cls,
+                c"<init>".as_ptr(),
+                c"(Ljava/lang/String;)V".as_ptr(),
+            );
+            let tg_obj = (fns.new_object)(env, tg_cls, tg_ctor, s);
+            let good_group_gref = (fns.new_global_ref)(env, tg_obj);
+
+            // Attach & detach on a fresh foreign OS thread.
+            let jvm_addr = jvm.expose_provenance();
+            let bad_grp_addr = bad_group_gref.expose_provenance();
+            let good_grp_addr = good_group_gref.expose_provenance();
+            let handle = std::thread::spawn(move || {
+                let vm_p = std::ptr::with_exposed_provenance_mut::<JavaVM>(jvm_addr);
+                let bad_grp = std::ptr::with_exposed_provenance_mut::<c_void>(bad_grp_addr);
+                let good_grp = std::ptr::with_exposed_provenance_mut::<c_void>(good_grp_addr);
+                let inv = &*(*vm_p);
+                let mut t_env: *mut c_void = null_mut();
+
+                // Detached GetEnv -> JNI_EDETACHED; detached DetachCurrentThread -> JNI_OK.
+                assert_eq!(
+                    (inv.get_env)(vm_p, &raw mut t_env, JNI_VERSION_1_8),
+                    JNI_EDETACHED
+                );
+                assert_eq!((inv.detach_current_thread)(vm_p), JNI_OK);
+
+                // Bad attach args: invalid version, invalid handle, non-ThreadGroup handle.
+                let mut bad_ver = JavaVmAttachArgs {
+                    version: JNI_VERSION_1_1,
+                    name: null_mut(),
+                    group: null_mut(),
+                };
+                assert_eq!(
+                    (inv.attach_current_thread)(vm_p, &raw mut t_env, (&raw mut bad_ver).cast()),
+                    JNI_EVERSION
+                );
+                let mut bogus_grp = JavaVmAttachArgs {
+                    version: JNI_VERSION_1_8,
+                    name: c"worker".as_ptr().cast_mut(),
+                    group: std::ptr::with_exposed_provenance_mut::<c_void>(0x1234),
+                };
+                assert_eq!(
+                    (inv.attach_current_thread)(vm_p, &raw mut t_env, (&raw mut bogus_grp).cast()),
+                    JNI_EINVAL
+                );
+                let mut wrong_grp = JavaVmAttachArgs {
+                    version: JNI_VERSION_1_8,
+                    name: c"worker".as_ptr().cast_mut(),
+                    group: bad_grp,
+                };
+                assert_eq!(
+                    (inv.attach_current_thread)(vm_p, &raw mut t_env, (&raw mut wrong_grp).cast()),
+                    JNI_EINVAL
+                );
+
+                // Valid daemon attach with ThreadGroup and name, then detach.
+                let mut good_args = JavaVmAttachArgs {
+                    version: JNI_VERSION_1_8,
+                    name: c"jni-daemon".as_ptr().cast_mut(),
+                    group: good_grp,
+                };
+                assert_eq!(
+                    (inv.attach_current_thread_as_daemon)(
+                        vm_p,
+                        &raw mut t_env,
+                        (&raw mut good_args).cast()
+                    ),
+                    JNI_OK
+                );
+                assert!(!t_env.is_null());
+                assert_eq!((inv.detach_current_thread)(vm_p), JNI_OK);
+            });
+            assert!(handle.join().is_ok());
+
+            (fns.delete_global_ref)(env, bad_group_gref);
+            (fns.delete_global_ref)(env, good_group_gref);
+
+            // DestroyJavaVM succeeds once and rejects duplicate calls.
+            assert_eq!((invoke.destroy_java_vm)(jvm), JNI_OK);
+            assert_eq!((invoke.destroy_java_vm)(jvm), JNI_ERR);
+        }
+    }
+}

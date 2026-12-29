@@ -1329,6 +1329,10 @@ mod tests {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises pre-boot stub upgrade, canonical module updates, and Platform loader mirror"
+    )]
     #[tokio::test]
     async fn stub_named_boot_module_is_not_pinned_and_upgrades_to_real_module() -> Result<()> {
         let (vm, thread) = crate::test::thread().await?;
@@ -1407,6 +1411,59 @@ mod tests {
             panic!("real_module should be an object");
         };
         assert_eq!(class.canonical_module_header(), real_gc.header_ptr());
+
+        // Exercise canonical_boot_module_for_class, get_component_type_object, to_class_loader_object
+        let int_arr = thread.class("[I").await?;
+        let comp = get_component_type_object(&thread, &int_arr).await?;
+        assert!(!comp.is_null());
+        let obj_cls = thread.class("java/lang/Object").await?;
+        assert!(
+            get_component_type_object(&thread, &obj_cls)
+                .await?
+                .is_null()
+        );
+        let _ = canonical_boot_module_for_class(&vm, &obj_cls);
+        let loader = vm.class_loader().read().await.clone();
+        let loader_obj = to_class_loader_object(&thread, &loader).await?;
+        let _ = get_class_module(&thread, &obj_cls, &loader_obj).await?;
+
+        // Cover `update_cached_class_module` custom-loader unnamed module upgrade (`L580-603`),
+        // no-loader boot unnamed module fallback (`L608-612`), and Platform builtin loader (`L258-268`)!
+        let custom_cl = ClassLoader::new_custom(
+            "mod-upgrade-cl",
+            ristretto_classloader::ClassPath::new(Vec::new()),
+        );
+        let mut upgrade_cp = ristretto_classfile::ConstantPool::default();
+        let tc_u = upgrade_cp.add_class("custom/pkg/ModUpgrade")?;
+        let sc_u = upgrade_cp.add_class("java/lang/Object")?;
+        let cf_u = ristretto_classfile::ClassFile {
+            constant_pool: upgrade_cp,
+            this_class: tc_u,
+            super_class: sc_u,
+            ..Default::default()
+        };
+        let cls_with_cl = Class::from(Some(Arc::downgrade(&custom_cl)), cf_u.clone())?;
+        let mirror_cl = cls_with_cl.to_object(&thread).await?;
+        mirror_cl
+            .as_object_mut()?
+            .set_value_unchecked("module", Value::Object(None))?;
+        update_cached_class_module(&thread, &cls_with_cl, &mirror_cl).await?;
+        assert!(!mirror_cl.as_object_ref()?.value("module")?.is_null());
+
+        let cls_no_cl = Class::from(None, cf_u)?;
+        let mirror_no_cl = cls_no_cl.to_object(&thread).await?;
+        mirror_no_cl
+            .as_object_mut()?
+            .set_value_unchecked("module", Value::Object(None))?;
+        update_cached_class_module(&thread, &cls_no_cl, &mirror_no_cl).await?;
+        assert!(!mirror_no_cl.as_object_ref()?.value("module")?.is_null());
+
+        let plat_cl = ClassLoader::new_builtin(
+            ClassLoaderType::Platform,
+            ristretto_classloader::ClassPath::new(Vec::new()),
+        );
+        let plat_obj = to_class_loader_object(&thread, &plat_cl).await?;
+        assert!(!plat_obj.is_null());
         Ok(())
     }
 }

@@ -4419,3 +4419,567 @@ async fn reg_vm_indy_fast_paths_key_call_site_cache_by_bci_not_jvm_idx() -> Resu
 
     Ok(())
 }
+
+#[cfg(not(target_family = "wasm"))]
+#[expect(
+    clippy::too_many_lines,
+    reason = "covers reg_vm const-folded ALU, dup2_x2, ldc2_w condy, athrow fallback, and MethodHandle invokeBasic/linkTo* fast paths"
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reg_vm_poly_mh_const_fold_ldc_dynamic_and_fallback_coverage() -> Result<()> {
+    use crate::{ConfigurationBuilder, JavaObject};
+    use ristretto_classfile::attributes::{Attribute, BootstrapMethod};
+    use ristretto_classfile::{
+        ClassAccessFlags, ClassFile, ConstantPool, Field, FieldAccessFlags, FieldType, JAVA_11,
+        ReferenceKind,
+    };
+    use ristretto_classloader::{Object, Reference, Value};
+
+    let vm = VM::new(ConfigurationBuilder::default().build()?).await?;
+    assert!(
+        vm.is_jit_enabled(),
+        "multi-thread VM must enable JIT so Tier-0 uses reg_vm"
+    );
+    if let Some(compiler) = vm.compiler() {
+        compiler.set_bootstrapping(true);
+    }
+    let thread = vm.primordial_thread().await?;
+    let gc = vm.garbage_collector();
+
+    // 1. Constant-folded Iadd/Isub both WITH destination store forwarding and WITHOUT forwarding.
+    let cf_add = run_reg(
+        &thread,
+        "RegConstFoldAdd",
+        "()I",
+        4,
+        2,
+        vec![
+            Instruction::Iconst_2,
+            Instruction::Iconst_3,
+            Instruction::Iadd,
+            Instruction::Istore_0,
+            Instruction::Iconst_5,
+            Instruction::Iconst_2,
+            Instruction::Isub,
+            Instruction::Iload_0,
+            Instruction::Iadd,
+            Instruction::Ireturn,
+        ],
+        &[],
+    )
+    .await?;
+    assert_eq!(cf_add, Some(Value::Int(8)));
+
+    // 2. Dup2_x2 all 4 Cat1/Cat2 shapes + Swap + Pop2.
+    let stack_ops = run_reg(
+        &thread,
+        "RegDup2X2AllForms",
+        "()I",
+        10,
+        4,
+        vec![
+            // Form 1: Cat1, Cat1, Cat1, Cat1
+            Instruction::Iconst_1,
+            Instruction::Iconst_2,
+            Instruction::Iconst_3,
+            Instruction::Iconst_4,
+            Instruction::Dup2_x2,
+            Instruction::Swap,
+            Instruction::Iadd,
+            Instruction::Istore_0,
+            Instruction::Pop2,
+            Instruction::Pop2,
+            // Form 2: Cat2 (top) over Cat1, Cat1 -> value1(Cat2), value2(Cat1), value3(Cat1)
+            Instruction::Iconst_1,
+            Instruction::Iconst_2,
+            Instruction::Lconst_1,
+            Instruction::Dup2_x2,
+            Instruction::Pop2,
+            Instruction::Pop2,
+            Instruction::Pop2,
+            // Form 3: Cat1, Cat1 over Cat2
+            Instruction::Lconst_1,
+            Instruction::Iconst_2,
+            Instruction::Iconst_3,
+            Instruction::Dup2_x2,
+            Instruction::Pop2,
+            Instruction::Pop2,
+            Instruction::Pop2,
+            // Form 4: Cat2 over Cat2
+            Instruction::Lconst_0,
+            Instruction::Lconst_1,
+            Instruction::Dup2_x2,
+            Instruction::Pop2,
+            Instruction::Pop2,
+            Instruction::Pop2,
+            Instruction::Iload_0,
+            Instruction::Ireturn,
+        ],
+        &[],
+    )
+    .await?;
+    assert_eq!(stack_ops, Some(Value::Int(7)));
+
+    // 3. Ldc2_w with Constant::Dynamic (long) -> exercises lower_const_or_ldc wide fallback + try_resolve_ldc_sync.
+    {
+        let mut cp = ConstantPool::default();
+        let this_cls = cp.add_class("RegCondyLongHost")?;
+        let super_cls = cp.add_class("java/lang/Object")?;
+        let bsm_owner = cp.add_class("java/lang/invoke/ConstantBootstraps")?;
+        let bsm_mref = cp.add_method_ref(
+            bsm_owner,
+            "explicitCast",
+            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/Class;Ljava/lang/Object;)Ljava/lang/Object;",
+        )?;
+        let bsm_handle = cp.add_method_handle(ReferenceKind::InvokeStatic, bsm_mref)?;
+        let int_val = cp.add_integer(123)?;
+        let condy_idx = cp.add_dynamic(0, "c", "J")?;
+        let bsm_attr = cp.add_utf8("BootstrapMethods")?;
+        let code_attr = cp.add_utf8("Code")?;
+        let name_idx = cp.add_utf8("get")?;
+        let desc_idx = cp.add_utf8("()J")?;
+        let cls = Class::from(
+            None,
+            ClassFile {
+                version: JAVA_11,
+                constant_pool: cp,
+                access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                this_class: this_cls,
+                super_class: super_cls,
+                methods: vec![ristretto_classfile::Method {
+                    access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                    name_index: name_idx,
+                    descriptor_index: desc_idx,
+                    attributes: vec![Attribute::Code {
+                        name_index: code_attr,
+                        max_stack: 4,
+                        max_locals: 0,
+                        code: vec![Instruction::Ldc2_w(condy_idx), Instruction::Lreturn],
+                        exception_table: Vec::new(),
+                        attributes: Vec::new(),
+                    }],
+                }],
+                attributes: vec![Attribute::BootstrapMethods {
+                    name_index: bsm_attr,
+                    methods: vec![BootstrapMethod {
+                        bootstrap_method_ref: bsm_handle,
+                        arguments: vec![int_val],
+                    }],
+                }],
+                ..Default::default()
+            },
+        )?;
+        cls.set_parent(Some(thread.class("java/lang/Object").await?))?;
+        thread.register_class(cls.clone()).await?;
+        let m = cls.try_get_method("get", "()J")?;
+        assert_eq!(
+            thread.execute(&cls, &m, &[] as &[Value]).await?,
+            Some(Value::Long(123))
+        );
+        // Second execution hits cached resolved constant in try_resolve_ldc_sync.
+        assert_eq!(
+            thread.execute(&cls, &m, &[] as &[Value]).await?,
+            Some(Value::Long(123))
+        );
+    }
+
+    // 4. Explicit Athrow (non-null Throwable AND null -> NPE) in reg_vm exec_fallback.
+    let npe_err = run_reg(
+        &thread,
+        "RegAthrowNull",
+        "()V",
+        2,
+        0,
+        vec![Instruction::Aconst_null, Instruction::Athrow],
+        &[],
+    )
+    .await
+    .expect_err("athrow null must throw NPE");
+    assert!(matches!(npe_err, crate::Error::Throwable(_)));
+
+    let exc_obj = thread
+        .object(
+            "java/lang/IllegalStateException",
+            "Ljava/lang/String;",
+            &["boom".to_object(&thread).await?],
+        )
+        .await?;
+    let thrown = run_reg(
+        &thread,
+        "RegAthrowObj",
+        "(Ljava/lang/Throwable;)V",
+        2,
+        1,
+        vec![Instruction::Aload_0, Instruction::Athrow],
+        &[exc_obj],
+    )
+    .await
+    .expect_err("athrow obj must throw");
+    assert!(matches!(thrown, crate::Error::Throwable(_)));
+
+    // 5. Tier-0 Register-VM MethodHandle invokeBasic/invokeExact/Accessor/StaticAccessor/null-MH
+    //    exercising `try_resolve_reg_poly_mh`, `read_member_descriptor_to_buf`, `reg_args_match_method`,
+    //    and `exec_invoke_miss_cold`.
+    {
+        let mut cp = ConstantPool::default();
+        let this_cls = cp.add_class("java/lang/invoke/RegPolyMhHost")?;
+        let obj_cls = cp.add_class("java/lang/Object")?;
+        let mh_cls = cp.add_class("java/lang/invoke/MethodHandle")?;
+
+        let f_inst_n = cp.add_utf8("iv")?;
+        let f_int_d = cp.add_utf8("I")?;
+        let f_stat_n = cp.add_utf8("sv")?;
+        let inv_get_inst =
+            cp.add_method_ref(mh_cls, "invokeBasic", "(Ljava/lang/invoke/RegPolyMhHost;)I")?;
+        let inv_get_stat = cp.add_method_ref(mh_cls, "invokeBasic", "()I")?;
+        let inv_str_len = cp.add_method_ref(mh_cls, "invokeBasic", "(Ljava/lang/String;)I")?;
+        let inv_static_val = cp.add_method_ref(mh_cls, "invokeBasic", "(I)I")?;
+        let code_attr = cp.add_utf8("Code")?;
+
+        let add_m = |cp: &mut ConstantPool<'static>,
+                     name: &str,
+                     desc: &str,
+                     max_s: u16,
+                     max_l: u16,
+                     code: Vec<Instruction>|
+         -> Result<ristretto_classfile::Method> {
+            let ni = cp.add_utf8(name)?;
+            let di = cp.add_utf8(desc)?;
+            Ok(ristretto_classfile::Method {
+                access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                name_index: ni,
+                descriptor_index: di,
+                attributes: vec![Attribute::Code {
+                    name_index: code_attr,
+                    max_stack: max_s,
+                    max_locals: max_l,
+                    code,
+                    exception_table: Vec::new(),
+                    attributes: Vec::new(),
+                }],
+            })
+        };
+
+        let m_inst = add_m(
+            &mut cp,
+            "callInst",
+            "(Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/RegPolyMhHost;)I",
+            4,
+            2,
+            vec![
+                Instruction::Aload_0,
+                Instruction::Aload_1,
+                Instruction::Invokevirtual(inv_get_inst),
+                Instruction::Ireturn,
+            ],
+        )?;
+        let m_stat = add_m(
+            &mut cp,
+            "callStat",
+            "(Ljava/lang/invoke/MethodHandle;)I",
+            4,
+            1,
+            vec![
+                Instruction::Aload_0,
+                Instruction::Invokevirtual(inv_get_stat),
+                Instruction::Ireturn,
+            ],
+        )?;
+        let m_virt = add_m(
+            &mut cp,
+            "callVirt",
+            "(Ljava/lang/invoke/MethodHandle;Ljava/lang/String;)I",
+            4,
+            2,
+            vec![
+                Instruction::Aload_0,
+                Instruction::Aload_1,
+                Instruction::Invokevirtual(inv_str_len),
+                Instruction::Ireturn,
+            ],
+        )?;
+        let m_inc = add_m(
+            &mut cp,
+            "inc",
+            "(I)I",
+            2,
+            1,
+            vec![
+                Instruction::Iload_0,
+                Instruction::Iconst_1,
+                Instruction::Iadd,
+                Instruction::Ireturn,
+            ],
+        )?;
+        let m_call_static = add_m(
+            &mut cp,
+            "callStatic",
+            "(Ljava/lang/invoke/MethodHandle;I)I",
+            4,
+            2,
+            vec![
+                Instruction::Aload_0,
+                Instruction::Iload_1,
+                Instruction::Invokevirtual(inv_static_val),
+                Instruction::Ireturn,
+            ],
+        )?;
+
+        let host = Class::from(
+            None,
+            ClassFile {
+                version: JAVA_11,
+                constant_pool: cp,
+                access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                this_class: this_cls,
+                super_class: obj_cls,
+                fields: vec![
+                    Field {
+                        access_flags: FieldAccessFlags::PUBLIC,
+                        name_index: f_inst_n,
+                        descriptor_index: f_int_d,
+                        field_type: FieldType::Base(BaseType::Int),
+                        attributes: Vec::new(),
+                    },
+                    Field {
+                        access_flags: FieldAccessFlags::PUBLIC | FieldAccessFlags::STATIC,
+                        name_index: f_stat_n,
+                        descriptor_index: f_int_d,
+                        field_type: FieldType::Base(BaseType::Int),
+                        attributes: Vec::new(),
+                    },
+                ],
+                methods: vec![m_inst, m_stat, m_virt, m_inc, m_call_static],
+                ..Default::default()
+            },
+        )?;
+        host.set_parent(Some(thread.class("java/lang/Object").await?))?;
+        host.finalize_field_layout()?;
+        thread.register_class(host.clone()).await?;
+        host.set_static_value("sv", Value::Int(55))?;
+        let mut inst_obj = Object::new(host.clone())?;
+        inst_obj.set_value("iv", Value::Int(33))?;
+        let inst_val = Value::new_object(gc, Reference::Object(inst_obj));
+
+        let lookup_cls = thread
+            .class("java/lang/invoke/MethodHandles$Lookup")
+            .await?;
+        let impl_lookup = lookup_cls.static_value("IMPL_LOOKUP")?;
+        let host_mirror = host.to_object(&thread).await?;
+        let int_mirror = thread.class("int").await?.to_object(&thread).await?;
+        let str_mirror = thread
+            .class("java/lang/String")
+            .await?
+            .to_object(&thread)
+            .await?;
+
+        let mh_get_inst = thread
+            .try_invoke(
+                lookup_cls.name(),
+                "findGetter(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;",
+                &[
+                    impl_lookup.clone(),
+                    host_mirror.clone(),
+                    "iv".to_object(&thread).await?,
+                    int_mirror.clone(),
+                ],
+            )
+            .await?;
+        let mh_get_stat = thread
+            .try_invoke(
+                lookup_cls.name(),
+                "findStaticGetter(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;",
+                &[
+                    impl_lookup.clone(),
+                    host_mirror.clone(),
+                    "sv".to_object(&thread).await?,
+                    int_mirror.clone(),
+                ],
+            )
+            .await?;
+        let mt_ii = thread
+            .try_invoke(
+                "java/lang/invoke/MethodType",
+                "methodType(Ljava/lang/Class;Ljava/lang/Class;)Ljava/lang/invoke/MethodType;",
+                &[int_mirror.clone(), int_mirror.clone()],
+            )
+            .await?;
+        let inc_handle = thread
+            .try_invoke(
+                lookup_cls.name(),
+                "findStatic(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                &[
+                    impl_lookup.clone(),
+                    host_mirror,
+                    "inc".to_object(&thread).await?,
+                    mt_ii,
+                ],
+            )
+            .await?;
+        let mt_len = thread
+            .try_invoke(
+                "java/lang/invoke/MethodType",
+                "methodType(Ljava/lang/Class;)Ljava/lang/invoke/MethodType;",
+                std::slice::from_ref(&int_mirror),
+            )
+            .await?;
+        let len_handle = thread
+            .try_invoke(
+                lookup_cls.name(),
+                "findVirtual(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                &[
+                    impl_lookup,
+                    str_mirror,
+                    "length".to_object(&thread).await?,
+                    mt_len,
+                ],
+            )
+            .await?;
+
+        let cm_inst = host.try_get_method(
+            "callInst",
+            "(Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/RegPolyMhHost;)I",
+        )?;
+        let cm_stat = host.try_get_method("callStat", "(Ljava/lang/invoke/MethodHandle;)I")?;
+        let cm_virt = host.try_get_method(
+            "callVirt",
+            "(Ljava/lang/invoke/MethodHandle;Ljava/lang/String;)I",
+        )?;
+        let cm_static = host.try_get_method("callStatic", "(Ljava/lang/invoke/MethodHandle;I)I")?;
+
+        assert_eq!(
+            thread
+                .execute(&host, &cm_inst, &[mh_get_inst, inst_val.clone()])
+                .await?,
+            Some(Value::Int(33))
+        );
+        // Null receiver on DirectMethodHandle$Accessor -> NPE
+        assert!(
+            thread
+                .execute(&host, &cm_inst, &[Value::Object(None), inst_val])
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            thread.execute(&host, &cm_stat, &[mh_get_stat]).await?,
+            Some(Value::Int(55))
+        );
+        let s_val = "abcdef".to_object(&thread).await?;
+        assert_eq!(
+            thread
+                .execute(&host, &cm_virt, &[len_handle, s_val])
+                .await?,
+            Some(Value::Int(6))
+        );
+        assert_eq!(
+            thread
+                .execute(&host, &cm_static, &[inc_handle, Value::Int(41)])
+                .await?,
+            Some(Value::Int(42))
+        );
+    }
+
+    // Cover cold helper functions: `empty_frames_err`, `exit_oob_reg_cold`, `exit_async_cold`
+    // (missing JVM op), and `exec_fallback` (empty frames, missing op, OOB reg)!
+    assert!(super::empty_frames_err().to_string().contains("empty"));
+    {
+        let obj_cls = thread.class("java/lang/Object").await?;
+        let mut stack = thread.stack_for_test().write();
+        assert!(super::exec_fallback(&thread, &vm, &mut stack, 0, 0, 0).is_err());
+
+        let mut cp_fb = ConstantPool::default();
+        let tc_fb = cp_fb.add_class("RegColdHelperHost")?;
+        let sc_fb = cp_fb.add_class("java/lang/Object")?;
+        let mn = cp_fb.add_utf8("throwIt")?;
+        let md = cp_fb.add_utf8("(Ljava/lang/Object;)V")?;
+        let ci = cp_fb.add_utf8("Code")?;
+        let fb_cls = Class::from(
+            None,
+            ClassFile {
+                version: JAVA_11,
+                access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                constant_pool: cp_fb,
+                this_class: tc_fb,
+                super_class: sc_fb,
+                methods: vec![ristretto_classfile::Method {
+                    access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                    name_index: mn,
+                    descriptor_index: md,
+                    attributes: vec![Attribute::Code {
+                        name_index: ci,
+                        max_stack: 2,
+                        max_locals: 2,
+                        code: vec![Instruction::Aload_0, Instruction::Athrow],
+                        exception_table: Vec::new(),
+                        attributes: Vec::new(),
+                    }],
+                }],
+                ..Default::default()
+            },
+        )?;
+        fb_cls.set_parent(Some(obj_cls))?;
+        fb_cls.finalize_field_layout()?;
+        let fb_m = fb_cls.try_get_method("throwIt", "(Ljava/lang/Object;)V")?;
+
+        let push_dummy = |stack: &mut crate::thread::JavaStack| -> usize {
+            let frame = stack.take_frame(thread.weak_self(), &fb_cls, &fb_m);
+            let mut state = stack.take_state();
+            state.locals.reset([Value::Int(7)], 2);
+            let _ = state.unpin_for_sync(gc);
+            state.stack.reset(2);
+            stack.push_materialized_reg_frame(frame, state, 0, true);
+            super::init_reg_batch(&vm, stack).expect("init_reg_batch")
+        };
+
+        let start_pc = push_dummy(&mut stack);
+        let oob_res = super::exit_oob_reg_cold(&thread, &vm, &mut stack, start_pc, 99)?;
+        assert!(matches!(
+            oob_res,
+            super::RegBatchOutcome::Exit(super::BatchExit::Fault(_))
+        ));
+        stack.entries.clear();
+        stack.reg_window.frames.clear();
+
+        let start_pc = push_dummy(&mut stack);
+        let fb_oob_op = super::exec_fallback(&thread, &vm, &mut stack, start_pc, 0, 999)?;
+        assert!(matches!(
+            fb_oob_op,
+            super::RegBatchOutcome::Exit(super::BatchExit::Fault(_))
+        ));
+        stack.entries.clear();
+        stack.reg_window.frames.clear();
+
+        // Find the pc of the `Fallback` (athrow) op in the lowered program.
+        let start_pc = push_dummy(&mut stack);
+        let fb_pc = stack
+            .reg_window
+            .frames
+            .last()
+            .expect("frame")
+            .cached
+            .program
+            .ops
+            .iter()
+            .position(|op| matches!(op, super::RegOp::Fallback { .. }))
+            .unwrap_or(start_pc);
+        let fb_bad_obj = super::exec_fallback(&thread, &vm, &mut stack, fb_pc, 0, 1)?;
+        assert!(matches!(
+            fb_bad_obj,
+            super::RegBatchOutcome::Exit(super::BatchExit::Fault(_))
+        ));
+        stack.entries.clear();
+        stack.reg_window.frames.clear();
+
+        let _ = push_dummy(&mut stack);
+        let fb_oob_reg = super::exec_fallback(&thread, &vm, &mut stack, fb_pc, 100, 1)?;
+        assert!(matches!(
+            fb_oob_reg,
+            super::RegBatchOutcome::Exit(super::BatchExit::Fault(_))
+        ));
+        stack.entries.clear();
+        stack.reg_window.frames.clear();
+        stack.reg_window.regs.clear();
+    }
+
+    Ok(())
+}

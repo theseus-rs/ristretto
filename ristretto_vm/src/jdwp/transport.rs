@@ -270,3 +270,238 @@ pub(crate) async fn connect_client(options: &JdwpOptions) -> Result<JdwpConnecti
     conn.handshake(timeout).await?;
     Ok(conn)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_socket_address_variants() {
+        assert_eq!(normalize_socket_address(None, true), "127.0.0.1:0");
+        assert_eq!(normalize_socket_address(Some("  "), true), "127.0.0.1:0");
+        assert_eq!(
+            normalize_socket_address(Some("*:8000"), true),
+            "0.0.0.0:8000"
+        );
+        assert_eq!(
+            normalize_socket_address(Some(":8000"), true),
+            "0.0.0.0:8000"
+        );
+        assert_eq!(
+            normalize_socket_address(Some("5005"), true),
+            "127.0.0.1:5005"
+        );
+        assert_eq!(
+            normalize_socket_address(Some("127.0.0.1:5005"), false),
+            "127.0.0.1:5005"
+        );
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests JDWP listener/client handshake, timeouts, and packet framing"
+    )]
+    #[tokio::test]
+    async fn transport_listener_client_handshake_and_packet_errors() -> Result<()> {
+        // Unsupported dt_shmem transport rejected by both bind_listener and connect_client.
+        let shmem_opts = JdwpOptions {
+            transport: JdwpTransport::Shmem,
+            address: Some("test".to_owned()),
+            server: true,
+            suspend: false,
+            quiet: true,
+            timeout: None,
+            include_virtual_threads: true,
+            ..JdwpOptions::default()
+        };
+        assert!(bind_listener(&shmem_opts).await.is_err());
+        assert!(connect_client(&shmem_opts).await.is_err());
+
+        // Bind with quiet=false and quiet=true, plus accept timeout.
+        let opts_loud = JdwpOptions {
+            transport: JdwpTransport::Socket,
+            address: Some("127.0.0.1:0".to_owned()),
+            server: true,
+            suspend: false,
+            quiet: false,
+            timeout: Some(25),
+            include_virtual_threads: true,
+            ..JdwpOptions::default()
+        };
+        let listener = bind_listener(&opts_loud).await?;
+        let addr = listener.local_addr();
+        assert!(
+            listener
+                .accept(Some(Duration::from_millis(20)))
+                .await
+                .is_err()
+        );
+
+        // Bad handshake banner rejected.
+        let client_bad = tokio::spawn(async move {
+            let mut s = TcpStream::connect(addr).await?;
+            s.write_all(b"NOT-A-JDWP-HDR").await?;
+            Ok::<(), std::io::Error>(())
+        });
+        assert!(listener.accept(Some(Duration::from_secs(2))).await.is_err());
+        let _ = client_bad.await;
+
+        // Handshake timeout rejected when peer sends nothing.
+        let client_silent = tokio::spawn(async move {
+            let _s = TcpStream::connect(addr).await?;
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            Ok::<(), std::io::Error>(())
+        });
+        assert!(
+            listener
+                .accept(Some(Duration::from_millis(30)))
+                .await
+                .is_err()
+        );
+        let _ = client_silent.await;
+
+        // Successful connect_client <-> listener.accept handshake + packet round-trip + short-len error + clean EOF.
+        let client_opts = JdwpOptions {
+            transport: JdwpTransport::Socket,
+            address: Some(addr.to_string()),
+            server: false,
+            suspend: false,
+            quiet: true,
+            timeout: Some(2000),
+            include_virtual_threads: true,
+            ..JdwpOptions::default()
+        };
+        let accept_task = tokio::spawn(async move { listener.accept(None).await });
+        // `connect_client` runs `handshake` expecting peer to send first; have the server side wait
+        // only after sending? Wait: both `accept` and `connect_client` call `handshake` which reads
+        // before writing; test `connect_client` against a raw TcpListener that writes first!
+        drop(accept_task);
+
+        let raw_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| InternalError(e.to_string()))?;
+        let raw_addr = raw_listener
+            .local_addr()
+            .map_err(|e| InternalError(e.to_string()))?;
+        let peer = tokio::spawn(async move {
+            let (mut s, _) = raw_listener.accept().await?;
+            s.write_all(JDWP_HANDSHAKE).await?;
+            let mut ack = [0u8; 14];
+            s.read_exact(&mut ack).await?;
+            assert_eq!(&ack, JDWP_HANDSHAKE);
+            // Send a valid 11-byte packet, then an invalid short length (4 bytes), then close.
+            let mut valid = [0u8; 11];
+            if let Some(prefix) = valid.get_mut(0..4) {
+                prefix.copy_from_slice(&11u32.to_be_bytes());
+            }
+            s.write_all(&valid).await?;
+            s.write_all(&5u32.to_be_bytes()).await?;
+            Ok::<(), std::io::Error>(())
+        });
+        let conn = connect_client(&JdwpOptions {
+            address: Some(raw_addr.to_string()),
+            ..client_opts
+        })
+        .await?;
+        let (mut reader, mut writer) = conn.split();
+        let pkt = reader.read_packet().await?;
+        assert!(pkt.is_some());
+        writer
+            .write_packet(&[0, 0, 0, 11, 0, 0, 0, 1, 0x80, 0, 0])
+            .await?;
+        assert!(reader.read_packet().await.is_err());
+        let _ = peer.await;
+
+        // `bind_listener` on an invalid address returns ConfigurationError.
+        assert!(
+            bind_listener(&JdwpOptions {
+                transport: JdwpTransport::Socket,
+                address: Some("256.256.256.256:99999".to_owned()),
+                server: true,
+                ..JdwpOptions::default()
+            })
+            .await
+            .is_err()
+        );
+
+        // Truncated packet body after a valid 4-byte length header triggers body read error!
+        let trunc_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| InternalError(e.to_string()))?;
+        let trunc_addr = trunc_listener
+            .local_addr()
+            .map_err(|e| InternalError(e.to_string()))?;
+        let trunc_peer = tokio::spawn(async move {
+            let (mut s, _) = trunc_listener.accept().await?;
+            s.write_all(JDWP_HANDSHAKE).await?;
+            let mut ack = [0u8; 14];
+            let _ = s.read_exact(&mut ack).await;
+            // Claim 20-byte packet, only send 4-byte header + 2 bytes, then close!
+            s.write_all(&20u32.to_be_bytes()).await?;
+            s.write_all(&[1, 2]).await?;
+            drop(s);
+            Ok::<(), std::io::Error>(())
+        });
+        let trunc_conn = connect_client(&JdwpOptions {
+            transport: JdwpTransport::Socket,
+            address: Some(trunc_addr.to_string()),
+            server: false,
+            suspend: false,
+            quiet: true,
+            timeout: Some(2000),
+            include_virtual_threads: true,
+            ..JdwpOptions::default()
+        })
+        .await?;
+        let (mut trunc_reader, _) = trunc_conn.split();
+        assert!(trunc_reader.read_packet().await.is_err());
+        let _ = trunc_peer.await;
+
+        // Clean EOF returns Ok(None).
+        let eof_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| InternalError(e.to_string()))?;
+        let eof_addr = eof_listener
+            .local_addr()
+            .map_err(|e| InternalError(e.to_string()))?;
+        let eof_peer = tokio::spawn(async move {
+            let (mut s, _) = eof_listener.accept().await?;
+            s.write_all(JDWP_HANDSHAKE).await?;
+            let mut ack = [0u8; 14];
+            let _ = s.read_exact(&mut ack).await;
+            drop(s);
+            Ok::<(), std::io::Error>(())
+        });
+        let eof_conn = connect_client(&JdwpOptions {
+            transport: JdwpTransport::Socket,
+            address: Some(eof_addr.to_string()),
+            server: false,
+            suspend: false,
+            quiet: true,
+            timeout: None,
+            include_virtual_threads: true,
+            ..JdwpOptions::default()
+        })
+        .await?;
+        let (mut eof_reader, _eof_writer) = eof_conn.split();
+        assert!(eof_reader.read_packet().await?.is_none());
+        let _ = eof_peer.await;
+
+        // Connection refused fails with ConfigurationError.
+        assert!(
+            connect_client(&JdwpOptions {
+                transport: JdwpTransport::Socket,
+                address: Some("127.0.0.1:1".to_owned()),
+                server: false,
+                suspend: false,
+                quiet: true,
+                timeout: Some(200),
+                include_virtual_threads: true,
+                ..JdwpOptions::default()
+            })
+            .await
+            .is_err()
+        );
+        Ok(())
+    }
+}

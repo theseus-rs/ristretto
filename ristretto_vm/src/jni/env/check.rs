@@ -3689,4 +3689,958 @@ mod tests {
         drop(guard);
         Ok(())
     }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "builds a synthetic test class covering all JNI field and method types"
+    )]
+    fn build_jni_harness_class_bytes() -> crate::Result<Vec<u8>> {
+        use ristretto_classfile::attributes::{Attribute, Instruction};
+        use ristretto_classfile::{
+            ClassAccessFlags, ClassFile, ConstantPool, Field, FieldAccessFlags, JAVA_8, Method,
+            MethodAccessFlags,
+        };
+
+        let mut cp = ConstantPool::new();
+        let this_cls = cp.add_class("JniHarness")?;
+        let super_cls = cp.add_class("java/lang/Object")?;
+        let super_ctor = cp.add_method_ref(super_cls, CONSTRUCTOR_NAME, "()V")?;
+        let code_name = cp.add_utf8("Code")?;
+
+        let make_code = |max_stack: u16, max_locals: u16, code: Vec<Instruction>| Attribute::Code {
+            name_index: code_name,
+            max_stack,
+            max_locals,
+            code,
+            exception_table: Vec::new(),
+            attributes: Vec::new(),
+        };
+
+        let mut fields = Vec::new();
+        let field_specs: &[(&str, &str, FieldType)] = &[
+            ("fz", "Z", FieldType::Base(BaseType::Boolean)),
+            ("fb", "B", FieldType::Base(BaseType::Byte)),
+            ("fc", "C", FieldType::Base(BaseType::Char)),
+            ("fs", "S", FieldType::Base(BaseType::Short)),
+            ("fi", "I", FieldType::Base(BaseType::Int)),
+            ("fj", "J", FieldType::Base(BaseType::Long)),
+            ("ff", "F", FieldType::Base(BaseType::Float)),
+            ("fd", "D", FieldType::Base(BaseType::Double)),
+            (
+                "fl",
+                "Ljava/lang/String;",
+                FieldType::Object(JavaString::from("java/lang/String")),
+            ),
+        ];
+        for (name, desc, ft) in field_specs {
+            fields.push(Field {
+                access_flags: FieldAccessFlags::PUBLIC,
+                name_index: cp.add_utf8(*name)?,
+                descriptor_index: cp.add_utf8(*desc)?,
+                field_type: ft.clone(),
+                attributes: Vec::new(),
+            });
+            let sname = format!("s{name}");
+            fields.push(Field {
+                access_flags: FieldAccessFlags::PUBLIC | FieldAccessFlags::STATIC,
+                name_index: cp.add_utf8(sname)?,
+                descriptor_index: cp.add_utf8(*desc)?,
+                field_type: ft.clone(),
+                attributes: Vec::new(),
+            });
+        }
+
+        let mut methods = vec![
+            Method {
+                access_flags: MethodAccessFlags::PUBLIC,
+                name_index: cp.add_utf8(CONSTRUCTOR_NAME)?,
+                descriptor_index: cp.add_utf8("()V")?,
+                attributes: vec![make_code(
+                    2,
+                    2,
+                    vec![
+                        Instruction::Aload_0,
+                        Instruction::Invokespecial(super_ctor),
+                        Instruction::Return,
+                    ],
+                )],
+            },
+            Method {
+                access_flags: MethodAccessFlags::PUBLIC,
+                name_index: cp.add_utf8(CONSTRUCTOR_NAME)?,
+                descriptor_index: cp.add_utf8("(I)V")?,
+                attributes: vec![make_code(
+                    2,
+                    3,
+                    vec![
+                        Instruction::Aload_0,
+                        Instruction::Invokespecial(super_ctor),
+                        Instruction::Return,
+                    ],
+                )],
+            },
+            Method {
+                access_flags: MethodAccessFlags::PUBLIC,
+                name_index: cp.add_utf8("allArgs")?,
+                descriptor_index: cp.add_utf8("(ZBCSIJFDLjava/lang/String;[I)I")?,
+                attributes: vec![make_code(
+                    2,
+                    16,
+                    vec![Instruction::Iconst_1, Instruction::Ireturn],
+                )],
+            },
+            Method {
+                access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::NATIVE,
+                name_index: cp.add_utf8("nativeFn")?,
+                descriptor_index: cp.add_utf8("()I")?,
+                attributes: Vec::new(),
+            },
+        ];
+
+        let ret_specs: &[(&str, &str, Vec<Instruction>)] = &[
+            ("mVoid", "()V", vec![Instruction::Return]),
+            (
+                "mObj",
+                "()Ljava/lang/Object;",
+                vec![Instruction::Aconst_null, Instruction::Areturn],
+            ),
+            (
+                "mBool",
+                "()Z",
+                vec![Instruction::Iconst_1, Instruction::Ireturn],
+            ),
+            (
+                "mByte",
+                "()B",
+                vec![Instruction::Iconst_1, Instruction::Ireturn],
+            ),
+            (
+                "mChar",
+                "()C",
+                vec![Instruction::Iconst_1, Instruction::Ireturn],
+            ),
+            (
+                "mShort",
+                "()S",
+                vec![Instruction::Iconst_1, Instruction::Ireturn],
+            ),
+            (
+                "mInt",
+                "()I",
+                vec![Instruction::Iconst_1, Instruction::Ireturn],
+            ),
+            (
+                "mLong",
+                "()J",
+                vec![Instruction::Lconst_1, Instruction::Lreturn],
+            ),
+            (
+                "mFloat",
+                "()F",
+                vec![Instruction::Fconst_1, Instruction::Freturn],
+            ),
+            (
+                "mDouble",
+                "()D",
+                vec![Instruction::Dconst_1, Instruction::Dreturn],
+            ),
+        ];
+        for (name, desc, body) in ret_specs {
+            methods.push(Method {
+                access_flags: MethodAccessFlags::PUBLIC,
+                name_index: cp.add_utf8(*name)?,
+                descriptor_index: cp.add_utf8(*desc)?,
+                attributes: vec![make_code(2, 2, body.clone())],
+            });
+            let sname = format!("s{name}");
+            methods.push(Method {
+                access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                name_index: cp.add_utf8(sname)?,
+                descriptor_index: cp.add_utf8(*desc)?,
+                attributes: vec![make_code(2, 2, body.clone())],
+            });
+        }
+
+        let cf = ClassFile {
+            version: JAVA_8,
+            constant_pool: cp,
+            access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+            this_class: this_cls,
+            super_class: super_cls,
+            fields,
+            methods,
+            ..Default::default()
+        };
+        let mut bytes = Vec::new();
+        cf.to_bytes(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    unsafe extern "C" fn call_with_va<R>(
+        f: unsafe extern "system" fn(*mut JNIEnv, jobject, jmethodID, VaList<'_>) -> R,
+        env: *mut JNIEnv,
+        obj: jobject,
+        mid: jmethodID,
+        args: ...
+    ) -> R {
+        // SAFETY: Forward C variadic `VaList` to the target `*V` JNI entry point.
+        unsafe { f(env, obj, mid, args) }
+    }
+
+    unsafe extern "C" fn call_nv_with_va<R>(
+        f: unsafe extern "system" fn(*mut JNIEnv, jobject, jclass, jmethodID, VaList<'_>) -> R,
+        env: *mut JNIEnv,
+        obj: jobject,
+        cls: jclass,
+        mid: jmethodID,
+        args: ...
+    ) -> R {
+        // SAFETY: Forward C variadic `VaList` to the target nonvirtual `*V` JNI entry point.
+        unsafe { f(env, obj, cls, mid, args) }
+    }
+
+    unsafe extern "system" fn dummy_native_fn(_env: *mut JNIEnv, _this: jobject) -> jint {
+        42
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        reason = "comprehensive end-to-end test over all checked JNI method, field, object, and reflection slots"
+    )]
+    #[tokio::test]
+    async fn checked_jni_all_methods_fields_objects_and_reflection() -> crate::Result<()> {
+        let vm = VM::new(
+            ConfigurationBuilder::default()
+                .check_jni(true)
+                .interpreted(true)
+                .build()?,
+        )
+        .await?;
+        let runtime = vm.jni_runtime().clone();
+        let thread = vm.primordial_thread().await?;
+        let harness_bytes = build_jni_harness_class_bytes()?;
+        let guard = runtime.enter_native_call(thread);
+        let env_box = guard.env_box();
+        let env = guard.env_ptr();
+
+        let bogus_id = std::ptr::without_provenance_mut::<c_void>(0x1234);
+        let bogus_ref = std::ptr::without_provenance_mut::<c_void>(0x5678);
+
+        // SAFETY: `env` is valid for the lifetime of `guard`; synthetic class bytes and C strings are valid.
+        unsafe {
+            // Version, FindClass, DefineClass, Superclass, Assignable, Module, VirtualThread.
+            assert!(chk_get_version(env) > 0);
+            assert!(chk_find_class(env, null()).is_null());
+            let _ = env_box.take_pending_exception();
+            let obj_cls = chk_find_class(env, c"java/lang/Object".as_ptr());
+            let str_cls = chk_find_class(env, c"java/lang/String".as_ptr());
+            assert!(!obj_cls.is_null());
+            assert!(!str_cls.is_null());
+
+            let h_cls = chk_define_class(
+                env,
+                c"JniHarness".as_ptr(),
+                null_mut(),
+                harness_bytes.as_ptr().cast::<jbyte>(),
+                harness_bytes.len() as jsize,
+            );
+            assert!(!h_cls.is_null());
+            assert!(!chk_get_superclass(env, h_cls).is_null());
+            assert_eq!(chk_is_assignable_from(env, h_cls, obj_cls), 1);
+            let _ = chk_get_module(env, str_cls);
+            assert_eq!(chk_is_virtual_thread(env, str_cls), JNI_FALSE);
+
+            // AllocObject, NewObject, NewObjectV, NewObjectA, GetObjectClass, IsInstanceOf.
+            let alloc_inst = chk_alloc_object(env, h_cls);
+            assert!(!alloc_inst.is_null());
+            let ctor0 = chk_get_method_id(env, h_cls, c"<init>".as_ptr(), c"()V".as_ptr());
+            let ctor1 = chk_get_method_id(env, h_cls, c"<init>".as_ptr(), c"(I)V".as_ptr());
+            let obj_ctor = chk_get_method_id(env, obj_cls, c"<init>".as_ptr(), c"()V".as_ptr());
+            assert!(!ctor0.is_null() && !ctor1.is_null() && !obj_ctor.is_null());
+
+            let inst1 = chk_new_object(env, h_cls, ctor0);
+            let inst2 = call_with_va(chk_new_object_v, env, h_cls, ctor1, 7i32);
+            let arg1 = JValue { i: 9 };
+            let inst3 = chk_new_object_a(env, h_cls, ctor1, &raw const arg1);
+            assert!(!inst1.is_null() && !inst2.is_null() && !inst3.is_null());
+            // Constructor mismatch, null env, and unregistered mid branches.
+            assert!(chk_new_object(null_mut(), h_cls, ctor0).is_null());
+            assert!(chk_new_object_a(null_mut(), h_cls, ctor0, null()).is_null());
+            assert!(chk_new_object(env, h_cls, bogus_id).is_null());
+            assert!(chk_new_object_a(env, h_cls, bogus_id, null()).is_null());
+            assert!(chk_new_object(env, h_cls, obj_ctor).is_null());
+            let _ = env_box.take_pending_exception();
+            assert!(chk_new_object(env, h_cls, null_mut()).is_null());
+            let _ = env_box.take_pending_exception();
+
+            assert!(!chk_get_object_class(env, inst1).is_null());
+            assert_eq!(chk_is_instance_of(env, inst1, h_cls), 1);
+
+            // Null name/signature checks on Get*ID.
+            assert!(chk_get_method_id(env, h_cls, null(), c"()V".as_ptr()).is_null());
+            let _ = env_box.take_pending_exception();
+            assert!(chk_get_static_method_id(env, h_cls, null(), c"()V".as_ptr()).is_null());
+            let _ = env_box.take_pending_exception();
+            assert!(chk_get_field_id(env, h_cls, null(), c"I".as_ptr()).is_null());
+            let _ = env_box.take_pending_exception();
+            assert!(chk_get_static_field_id(env, h_cls, null(), c"I".as_ptr()).is_null());
+            let _ = env_box.take_pending_exception();
+
+            // Instance fields: get & set for all 9 types + invalid fid + null env.
+            let fz = chk_get_field_id(env, h_cls, c"fz".as_ptr(), c"Z".as_ptr());
+            let fb = chk_get_field_id(env, h_cls, c"fb".as_ptr(), c"B".as_ptr());
+            let fc = chk_get_field_id(env, h_cls, c"fc".as_ptr(), c"C".as_ptr());
+            let fs = chk_get_field_id(env, h_cls, c"fs".as_ptr(), c"S".as_ptr());
+            let fi = chk_get_field_id(env, h_cls, c"fi".as_ptr(), c"I".as_ptr());
+            let fj = chk_get_field_id(env, h_cls, c"fj".as_ptr(), c"J".as_ptr());
+            let ff = chk_get_field_id(env, h_cls, c"ff".as_ptr(), c"F".as_ptr());
+            let fd = chk_get_field_id(env, h_cls, c"fd".as_ptr(), c"D".as_ptr());
+            let fl = chk_get_field_id(env, h_cls, c"fl".as_ptr(), c"Ljava/lang/String;".as_ptr());
+            let s_val = chk_new_string_utf(env, c"hi".as_ptr());
+
+            chk_set_boolean_field(env, inst1, fz, 1);
+            assert_eq!(chk_get_boolean_field(env, inst1, fz), 1);
+            chk_set_byte_field(env, inst1, fb, -5);
+            assert_eq!(chk_get_byte_field(env, inst1, fb), -5);
+            chk_set_char_field(env, inst1, fc, 65);
+            assert_eq!(chk_get_char_field(env, inst1, fc), 65);
+            chk_set_short_field(env, inst1, fs, -123);
+            assert_eq!(chk_get_short_field(env, inst1, fs), -123);
+            chk_set_int_field(env, inst1, fi, 42);
+            assert_eq!(chk_get_int_field(env, inst1, fi), 42);
+            chk_set_long_field(env, inst1, fj, 999);
+            assert_eq!(chk_get_long_field(env, inst1, fj), 999);
+            chk_set_float_field(env, inst1, ff, 1.5);
+            assert_eq!(
+                chk_get_float_field(env, inst1, ff).to_bits(),
+                1.5f32.to_bits()
+            );
+            chk_set_double_field(env, inst1, fd, 2.5);
+            assert_eq!(
+                chk_get_double_field(env, inst1, fd).to_bits(),
+                2.5f64.to_bits()
+            );
+            chk_set_object_field(env, inst1, fl, s_val);
+            assert!(!chk_get_object_field(env, inst1, fl).is_null());
+
+            // Bogus fid & null env on instance field accessors.
+            assert_eq!(chk_get_int_field(null_mut(), inst1, fi), 0);
+            assert_eq!(chk_get_int_field(env, inst1, bogus_id), 0);
+            chk_set_int_field(null_mut(), inst1, fi, 1);
+            chk_set_int_field(env, inst1, bogus_id, 1);
+            chk_set_object_field(null_mut(), inst1, fl, s_val);
+            chk_set_object_field(env, inst1, bogus_id, s_val);
+            // Type mismatch & incompatible receiver warnings.
+            let _ = chk_get_int_field(env, s_val, fi);
+            let _ = env_box.take_pending_exception();
+            let _ = chk_get_boolean_field(env, inst1, fi);
+            let _ = env_box.take_pending_exception();
+
+            // Static fields: get & set for all 9 types + invalid fid + null env.
+            let sfz = chk_get_static_field_id(env, h_cls, c"sfz".as_ptr(), c"Z".as_ptr());
+            let sfb = chk_get_static_field_id(env, h_cls, c"sfb".as_ptr(), c"B".as_ptr());
+            let sfc = chk_get_static_field_id(env, h_cls, c"sfc".as_ptr(), c"C".as_ptr());
+            let sfs = chk_get_static_field_id(env, h_cls, c"sfs".as_ptr(), c"S".as_ptr());
+            let sfi = chk_get_static_field_id(env, h_cls, c"sfi".as_ptr(), c"I".as_ptr());
+            let sfj = chk_get_static_field_id(env, h_cls, c"sfj".as_ptr(), c"J".as_ptr());
+            let sff = chk_get_static_field_id(env, h_cls, c"sff".as_ptr(), c"F".as_ptr());
+            let sfd = chk_get_static_field_id(env, h_cls, c"sfd".as_ptr(), c"D".as_ptr());
+            let sfl = chk_get_static_field_id(
+                env,
+                h_cls,
+                c"sfl".as_ptr(),
+                c"Ljava/lang/String;".as_ptr(),
+            );
+
+            chk_set_static_boolean_field(env, h_cls, sfz, 1);
+            assert_eq!(chk_get_static_boolean_field(env, h_cls, sfz), 1);
+            chk_set_static_byte_field(env, h_cls, sfb, 3);
+            assert_eq!(chk_get_static_byte_field(env, h_cls, sfb), 3);
+            chk_set_static_char_field(env, h_cls, sfc, 66);
+            assert_eq!(chk_get_static_char_field(env, h_cls, sfc), 66);
+            chk_set_static_short_field(env, h_cls, sfs, 77);
+            assert_eq!(chk_get_static_short_field(env, h_cls, sfs), 77);
+            chk_set_static_int_field(env, h_cls, sfi, 88);
+            assert_eq!(chk_get_static_int_field(env, h_cls, sfi), 88);
+            chk_set_static_long_field(env, h_cls, sfj, 99);
+            assert_eq!(chk_get_static_long_field(env, h_cls, sfj), 99);
+            chk_set_static_float_field(env, h_cls, sff, 3.5);
+            assert_eq!(
+                chk_get_static_float_field(env, h_cls, sff).to_bits(),
+                3.5f32.to_bits()
+            );
+            chk_set_static_double_field(env, h_cls, sfd, 4.5);
+            assert_eq!(
+                chk_get_static_double_field(env, h_cls, sfd).to_bits(),
+                4.5f64.to_bits()
+            );
+            chk_set_static_object_field(env, h_cls, sfl, s_val);
+            assert!(!chk_get_static_object_field(env, h_cls, sfl).is_null());
+            chk_set_static_object_field(null_mut(), h_cls, sfl, s_val);
+            chk_set_static_object_field(env, h_cls, bogus_id, s_val);
+
+            // Virtual, nonvirtual, and static method calls across all 10 return types and ..., V, A.
+            let m_void = chk_get_method_id(env, h_cls, c"mVoid".as_ptr(), c"()V".as_ptr());
+            let m_obj = chk_get_method_id(
+                env,
+                h_cls,
+                c"mObj".as_ptr(),
+                c"()Ljava/lang/Object;".as_ptr(),
+            );
+            let m_bool = chk_get_method_id(env, h_cls, c"mBool".as_ptr(), c"()Z".as_ptr());
+            let m_byte = chk_get_method_id(env, h_cls, c"mByte".as_ptr(), c"()B".as_ptr());
+            let m_char = chk_get_method_id(env, h_cls, c"mChar".as_ptr(), c"()C".as_ptr());
+            let m_short = chk_get_method_id(env, h_cls, c"mShort".as_ptr(), c"()S".as_ptr());
+            let m_int = chk_get_method_id(env, h_cls, c"mInt".as_ptr(), c"()I".as_ptr());
+            let m_long = chk_get_method_id(env, h_cls, c"mLong".as_ptr(), c"()J".as_ptr());
+            let m_float = chk_get_method_id(env, h_cls, c"mFloat".as_ptr(), c"()F".as_ptr());
+            let m_double = chk_get_method_id(env, h_cls, c"mDouble".as_ptr(), c"()D".as_ptr());
+            let m_all = chk_get_method_id(
+                env,
+                h_cls,
+                c"allArgs".as_ptr(),
+                c"(ZBCSIJFDLjava/lang/String;[I)I".as_ptr(),
+            );
+
+            // Exercise all primitive & ref argument unpackers in both VaList and JValue*.
+            let iarr = chk_new_int_array(env, 2);
+            assert_eq!(
+                chk_call_int_method(
+                    env, inst1, m_all, 1i32, -2i32, 65i32, -3i32, 4i32, 5i64, 1.5f64, 2.5f64,
+                    s_val, iarr
+                ),
+                1
+            );
+            let all_jvals = [
+                JValue { z: 1 },
+                JValue { b: -2 },
+                JValue { c: 65 },
+                JValue { s: -3 },
+                JValue { i: 4 },
+                JValue { j: 5 },
+                JValue { f: 1.5 },
+                JValue { d: 2.5 },
+                JValue { l: s_val },
+                JValue { l: iarr },
+            ];
+            assert_eq!(
+                chk_call_int_method_a(env, inst1, m_all, all_jvals.as_ptr()),
+                1
+            );
+
+            // Virtual calls: ..., V, A for all 10 return types.
+            chk_call_void_method(env, inst1, m_void);
+            call_with_va(chk_call_void_method_v, env, inst1, m_void);
+            chk_call_void_method_a(env, inst1, m_void, null());
+            let _ = chk_call_object_method(env, inst1, m_obj);
+            let _ = call_with_va(chk_call_object_method_v, env, inst1, m_obj);
+            let _ = chk_call_object_method_a(env, inst1, m_obj, null());
+            assert_eq!(chk_call_boolean_method(env, inst1, m_bool), 1);
+            assert_eq!(
+                call_with_va(chk_call_boolean_method_v, env, inst1, m_bool),
+                1
+            );
+            assert_eq!(chk_call_boolean_method_a(env, inst1, m_bool, null()), 1);
+            assert_eq!(chk_call_byte_method(env, inst1, m_byte), 1);
+            assert_eq!(call_with_va(chk_call_byte_method_v, env, inst1, m_byte), 1);
+            assert_eq!(chk_call_byte_method_a(env, inst1, m_byte, null()), 1);
+            assert_eq!(chk_call_char_method(env, inst1, m_char), 1);
+            assert_eq!(call_with_va(chk_call_char_method_v, env, inst1, m_char), 1);
+            assert_eq!(chk_call_char_method_a(env, inst1, m_char, null()), 1);
+            assert_eq!(chk_call_short_method(env, inst1, m_short), 1);
+            assert_eq!(
+                call_with_va(chk_call_short_method_v, env, inst1, m_short),
+                1
+            );
+            assert_eq!(chk_call_short_method_a(env, inst1, m_short, null()), 1);
+            assert_eq!(chk_call_int_method(env, inst1, m_int), 1);
+            assert_eq!(call_with_va(chk_call_int_method_v, env, inst1, m_int), 1);
+            assert_eq!(chk_call_int_method_a(env, inst1, m_int, null()), 1);
+            assert_eq!(chk_call_long_method(env, inst1, m_long), 1);
+            assert_eq!(call_with_va(chk_call_long_method_v, env, inst1, m_long), 1);
+            assert_eq!(chk_call_long_method_a(env, inst1, m_long, null()), 1);
+            assert_eq!(
+                chk_call_float_method(env, inst1, m_float).to_bits(),
+                1.0f32.to_bits()
+            );
+            assert_eq!(
+                call_with_va(chk_call_float_method_v, env, inst1, m_float).to_bits(),
+                1.0f32.to_bits()
+            );
+            assert_eq!(
+                chk_call_float_method_a(env, inst1, m_float, null()).to_bits(),
+                1.0f32.to_bits()
+            );
+            assert_eq!(
+                chk_call_double_method(env, inst1, m_double).to_bits(),
+                1.0f64.to_bits()
+            );
+            assert_eq!(
+                call_with_va(chk_call_double_method_v, env, inst1, m_double).to_bits(),
+                1.0f64.to_bits()
+            );
+            assert_eq!(
+                chk_call_double_method_a(env, inst1, m_double, null()).to_bits(),
+                1.0f64.to_bits()
+            );
+
+            // Nonvirtual calls: ..., V, A for all 10 return types.
+            chk_call_nv_void(env, inst1, h_cls, m_void);
+            call_nv_with_va(chk_call_nv_void_v, env, inst1, h_cls, m_void);
+            chk_call_nv_void_a(env, inst1, h_cls, m_void, null());
+            let _ = chk_call_nv_object(env, inst1, h_cls, m_obj);
+            let _ = call_nv_with_va(chk_call_nv_object_v, env, inst1, h_cls, m_obj);
+            let _ = chk_call_nv_object_a(env, inst1, h_cls, m_obj, null());
+            assert_eq!(chk_call_nv_boolean(env, inst1, h_cls, m_bool), 1);
+            assert_eq!(
+                call_nv_with_va(chk_call_nv_boolean_v, env, inst1, h_cls, m_bool),
+                1
+            );
+            assert_eq!(chk_call_nv_boolean_a(env, inst1, h_cls, m_bool, null()), 1);
+            assert_eq!(chk_call_nv_byte(env, inst1, h_cls, m_byte), 1);
+            assert_eq!(
+                call_nv_with_va(chk_call_nv_byte_v, env, inst1, h_cls, m_byte),
+                1
+            );
+            assert_eq!(chk_call_nv_byte_a(env, inst1, h_cls, m_byte, null()), 1);
+            assert_eq!(chk_call_nv_char(env, inst1, h_cls, m_char), 1);
+            assert_eq!(
+                call_nv_with_va(chk_call_nv_char_v, env, inst1, h_cls, m_char),
+                1
+            );
+            assert_eq!(chk_call_nv_char_a(env, inst1, h_cls, m_char, null()), 1);
+            assert_eq!(chk_call_nv_short(env, inst1, h_cls, m_short), 1);
+            assert_eq!(
+                call_nv_with_va(chk_call_nv_short_v, env, inst1, h_cls, m_short),
+                1
+            );
+            assert_eq!(chk_call_nv_short_a(env, inst1, h_cls, m_short, null()), 1);
+            assert_eq!(chk_call_nv_int(env, inst1, h_cls, m_int), 1);
+            assert_eq!(
+                call_nv_with_va(chk_call_nv_int_v, env, inst1, h_cls, m_int),
+                1
+            );
+            assert_eq!(chk_call_nv_int_a(env, inst1, h_cls, m_int, null()), 1);
+            assert_eq!(chk_call_nv_long(env, inst1, h_cls, m_long), 1);
+            assert_eq!(
+                call_nv_with_va(chk_call_nv_long_v, env, inst1, h_cls, m_long),
+                1
+            );
+            assert_eq!(chk_call_nv_long_a(env, inst1, h_cls, m_long, null()), 1);
+            assert_eq!(
+                chk_call_nv_float(env, inst1, h_cls, m_float).to_bits(),
+                1.0f32.to_bits()
+            );
+            assert_eq!(
+                call_nv_with_va(chk_call_nv_float_v, env, inst1, h_cls, m_float).to_bits(),
+                1.0f32.to_bits()
+            );
+            assert_eq!(
+                chk_call_nv_float_a(env, inst1, h_cls, m_float, null()).to_bits(),
+                1.0f32.to_bits()
+            );
+            assert_eq!(
+                chk_call_nv_double(env, inst1, h_cls, m_double).to_bits(),
+                1.0f64.to_bits()
+            );
+            assert_eq!(
+                call_nv_with_va(chk_call_nv_double_v, env, inst1, h_cls, m_double).to_bits(),
+                1.0f64.to_bits()
+            );
+            assert_eq!(
+                chk_call_nv_double_a(env, inst1, h_cls, m_double, null()).to_bits(),
+                1.0f64.to_bits()
+            );
+
+            // Static calls: ..., V, A for all 10 return types.
+            let sm_void = chk_get_static_method_id(env, h_cls, c"smVoid".as_ptr(), c"()V".as_ptr());
+            let sm_obj = chk_get_static_method_id(
+                env,
+                h_cls,
+                c"smObj".as_ptr(),
+                c"()Ljava/lang/Object;".as_ptr(),
+            );
+            let sm_bool = chk_get_static_method_id(env, h_cls, c"smBool".as_ptr(), c"()Z".as_ptr());
+            let sm_byte = chk_get_static_method_id(env, h_cls, c"smByte".as_ptr(), c"()B".as_ptr());
+            let sm_char = chk_get_static_method_id(env, h_cls, c"smChar".as_ptr(), c"()C".as_ptr());
+            let sm_short =
+                chk_get_static_method_id(env, h_cls, c"smShort".as_ptr(), c"()S".as_ptr());
+            let sm_int = chk_get_static_method_id(env, h_cls, c"smInt".as_ptr(), c"()I".as_ptr());
+            let sm_long = chk_get_static_method_id(env, h_cls, c"smLong".as_ptr(), c"()J".as_ptr());
+            let sm_float =
+                chk_get_static_method_id(env, h_cls, c"smFloat".as_ptr(), c"()F".as_ptr());
+            let sm_double =
+                chk_get_static_method_id(env, h_cls, c"smDouble".as_ptr(), c"()D".as_ptr());
+
+            chk_call_static_void(env, h_cls, sm_void);
+            call_with_va(chk_call_static_void_v, env, h_cls, sm_void);
+            chk_call_static_void_a(env, h_cls, sm_void, null());
+            let _ = chk_call_static_object(env, h_cls, sm_obj);
+            let _ = call_with_va(chk_call_static_object_v, env, h_cls, sm_obj);
+            let _ = chk_call_static_object_a(env, h_cls, sm_obj, null());
+            assert_eq!(chk_call_static_boolean(env, h_cls, sm_bool), 1);
+            assert_eq!(
+                call_with_va(chk_call_static_boolean_v, env, h_cls, sm_bool),
+                1
+            );
+            assert_eq!(chk_call_static_boolean_a(env, h_cls, sm_bool, null()), 1);
+            assert_eq!(chk_call_static_byte(env, h_cls, sm_byte), 1);
+            assert_eq!(call_with_va(chk_call_static_byte_v, env, h_cls, sm_byte), 1);
+            assert_eq!(chk_call_static_byte_a(env, h_cls, sm_byte, null()), 1);
+            assert_eq!(chk_call_static_char(env, h_cls, sm_char), 1);
+            assert_eq!(call_with_va(chk_call_static_char_v, env, h_cls, sm_char), 1);
+            assert_eq!(chk_call_static_char_a(env, h_cls, sm_char, null()), 1);
+            assert_eq!(chk_call_static_short(env, h_cls, sm_short), 1);
+            assert_eq!(
+                call_with_va(chk_call_static_short_v, env, h_cls, sm_short),
+                1
+            );
+            assert_eq!(chk_call_static_short_a(env, h_cls, sm_short, null()), 1);
+            assert_eq!(chk_call_static_int(env, h_cls, sm_int), 1);
+            assert_eq!(call_with_va(chk_call_static_int_v, env, h_cls, sm_int), 1);
+            assert_eq!(chk_call_static_int_a(env, h_cls, sm_int, null()), 1);
+            assert_eq!(chk_call_static_long(env, h_cls, sm_long), 1);
+            assert_eq!(call_with_va(chk_call_static_long_v, env, h_cls, sm_long), 1);
+            assert_eq!(chk_call_static_long_a(env, h_cls, sm_long, null()), 1);
+            assert_eq!(
+                chk_call_static_float(env, h_cls, sm_float).to_bits(),
+                1.0f32.to_bits()
+            );
+            assert_eq!(
+                call_with_va(chk_call_static_float_v, env, h_cls, sm_float).to_bits(),
+                1.0f32.to_bits()
+            );
+            assert_eq!(
+                chk_call_static_float_a(env, h_cls, sm_float, null()).to_bits(),
+                1.0f32.to_bits()
+            );
+            assert_eq!(
+                chk_call_static_double(env, h_cls, sm_double).to_bits(),
+                1.0f64.to_bits()
+            );
+            assert_eq!(
+                call_with_va(chk_call_static_double_v, env, h_cls, sm_double).to_bits(),
+                1.0f64.to_bits()
+            );
+            assert_eq!(
+                chk_call_static_double_a(env, h_cls, sm_double, null()).to_bits(),
+                1.0f64.to_bits()
+            );
+
+            // Invalid/unregistered jmethodID and null JNIEnv* paths across void/non-void & nv/virtual/static.
+            chk_call_void_method(null_mut(), inst1, m_void);
+            chk_call_void_method(env, inst1, bogus_id);
+            call_with_va(chk_call_void_method_v, null_mut(), inst1, m_void);
+            call_with_va(chk_call_void_method_v, env, inst1, bogus_id);
+            chk_call_void_method_a(null_mut(), inst1, m_void, null());
+            chk_call_void_method_a(env, inst1, bogus_id, null());
+            assert_eq!(chk_call_int_method(null_mut(), inst1, m_int), 0);
+            assert_eq!(chk_call_int_method(env, inst1, bogus_id), 0);
+            assert_eq!(
+                call_with_va(chk_call_int_method_v, null_mut(), inst1, m_int),
+                0
+            );
+            assert_eq!(call_with_va(chk_call_int_method_v, env, inst1, bogus_id), 0);
+            assert_eq!(chk_call_int_method_a(null_mut(), inst1, m_int, null()), 0);
+            assert_eq!(chk_call_int_method_a(env, inst1, bogus_id, null()), 0);
+            chk_call_nv_void(null_mut(), inst1, h_cls, m_void);
+            chk_call_nv_void(env, inst1, h_cls, bogus_id);
+            call_nv_with_va(chk_call_nv_void_v, null_mut(), inst1, h_cls, m_void);
+            call_nv_with_va(chk_call_nv_void_v, env, inst1, h_cls, bogus_id);
+            chk_call_nv_void_a(null_mut(), inst1, h_cls, m_void, null());
+            chk_call_nv_void_a(env, inst1, h_cls, bogus_id, null());
+            assert_eq!(chk_call_nv_int(null_mut(), inst1, h_cls, m_int), 0);
+            assert_eq!(chk_call_nv_int(env, inst1, h_cls, bogus_id), 0);
+            assert_eq!(
+                call_nv_with_va(chk_call_nv_int_v, null_mut(), inst1, h_cls, m_int),
+                0
+            );
+            assert_eq!(
+                call_nv_with_va(chk_call_nv_int_v, env, inst1, h_cls, bogus_id),
+                0
+            );
+            assert_eq!(
+                chk_call_nv_int_a(null_mut(), inst1, h_cls, m_int, null()),
+                0
+            );
+            assert_eq!(chk_call_nv_int_a(env, inst1, h_cls, bogus_id, null()), 0);
+            chk_call_static_void(env, h_cls, bogus_id);
+            assert_eq!(chk_call_static_int(env, h_cls, bogus_id), 0);
+
+            // Reflection round-trips + invalid IDs.
+            let refl_m = chk_to_reflected_method(env, h_cls, m_int, JNI_FALSE);
+            assert!(!refl_m.is_null());
+            assert_eq!(chk_from_reflected_method(env, refl_m), m_int);
+            assert!(chk_to_reflected_method(null_mut(), h_cls, m_int, 0).is_null());
+            assert!(chk_to_reflected_method(env, h_cls, bogus_id, 0).is_null());
+            assert!(chk_to_reflected_method(env, h_cls, null_mut(), 0).is_null());
+            let _ = env_box.take_pending_exception();
+            let _ = chk_to_reflected_method(env, h_cls, sm_int, JNI_FALSE);
+
+            let refl_f = chk_to_reflected_field(env, h_cls, fi, JNI_FALSE);
+            assert!(!refl_f.is_null());
+            assert_eq!(chk_from_reflected_field(env, refl_f), fi);
+            assert!(chk_to_reflected_field(null_mut(), h_cls, fi, 0).is_null());
+            assert!(chk_to_reflected_field(env, h_cls, bogus_id, 0).is_null());
+            assert!(chk_to_reflected_field(env, h_cls, null_mut(), 0).is_null());
+            let _ = env_box.take_pending_exception();
+            let _ = chk_to_reflected_field(env, h_cls, sfi, JNI_FALSE);
+
+            // RegisterNatives, UnregisterNatives, MonitorEnter/Exit, GetJavaVM, DirectByteBuffer.
+            let native_desc = JniNativeMethod {
+                name: c"nativeFn".as_ptr().cast_mut(),
+                signature: c"()I".as_ptr().cast_mut(),
+                fn_ptr: (dummy_native_fn as *const c_void).cast_mut(),
+            };
+            assert_eq!(
+                chk_register_natives(env, h_cls, &raw const native_desc, 1),
+                0
+            );
+            assert_eq!(chk_unregister_natives(env, h_cls), 0);
+            assert_eq!(chk_monitor_enter(env, inst1), 0);
+            assert_eq!(chk_monitor_exit(env, inst1), 0);
+            let mut jvm_out: *mut JavaVM = null_mut();
+            assert_eq!(chk_get_java_vm(env, &raw mut jvm_out), 0);
+            assert!(!jvm_out.is_null());
+            assert_eq!(chk_get_java_vm(env, null_mut()), JNI_ERR);
+
+            let mut backing = [0u8; 16];
+            let dbuf = chk_new_direct_byte_buffer(env, backing.as_mut_ptr().cast::<c_void>(), 16);
+            assert!(!dbuf.is_null());
+            assert_eq!(
+                chk_get_direct_buffer_address(env, dbuf),
+                backing.as_mut_ptr().cast::<c_void>()
+            );
+            assert_eq!(chk_get_direct_buffer_capacity(env, dbuf), 16);
+            // Invalid ref check.
+            let _ = chk_get_object_class(env, bogus_ref);
+            let _ = env_box.take_pending_exception();
+        }
+
+        drop(guard);
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises all checked JNI array, string, reference, exception, and diagnostic warning paths"
+    )]
+    #[tokio::test]
+    async fn checked_jni_all_arrays_strings_refs_exceptions_and_warnings() -> crate::Result<()> {
+        let vm = VM::new(
+            ConfigurationBuilder::default()
+                .check_jni(true)
+                .interpreted(true)
+                .build()?,
+        )
+        .await?;
+        let runtime = vm.jni_runtime().clone();
+        let thread = vm.primordial_thread().await?;
+        let guard = runtime.enter_native_call(thread);
+        let env_box = guard.env_box();
+        let env = guard.env_ptr();
+
+        // SAFETY: `env` and all local/global/weak handles are valid within `guard`.
+        unsafe {
+            // References: PushLocalFrame, PopLocalFrame (+ underflow), Global, Weak, Same, RefType, Capacity.
+            let s1 = chk_new_string_utf(env, c"alpha".as_ptr());
+            let s2 = chk_new_string_utf(env, c"beta".as_ptr());
+            assert!(!s1.is_null() && !s2.is_null());
+            assert_eq!(chk_get_object_ref_type(env, s1), JObjectRefType::Local);
+            let gref = chk_new_global_ref(env, s1);
+            assert_eq!(chk_get_object_ref_type(env, gref), JObjectRefType::Global);
+            let wref = chk_new_weak_global_ref(env, s1);
+            assert_eq!(
+                chk_get_object_ref_type(env, wref),
+                JObjectRefType::WeakGlobal
+            );
+            assert_eq!(chk_is_same_object(env, s1, gref), 1);
+            assert_eq!(chk_is_same_object(env, s1, wref), 1);
+            assert_eq!(chk_is_same_object(env, s1, s2), JNI_FALSE);
+
+            assert_eq!(chk_push_local_frame(env, 4), 0);
+            let lref = chk_new_local_ref(env, gref);
+            assert!(!lref.is_null());
+            assert_eq!(chk_ensure_local_capacity(env, 4), 0);
+            // Trigger local capacity overflow warning (`count == cap + 1`).
+            for _ in 0..5 {
+                let _ = chk_new_local_ref(env, gref);
+            }
+            let popped = chk_pop_local_frame(env, lref);
+            assert!(!popped.is_null());
+            // Root frame underflow warning.
+            let _ = chk_pop_local_frame(env, null_mut());
+
+            // Delete local/global/weak valid + invalid warnings.
+            chk_delete_local_ref(env, gref); // wrong kind
+            chk_delete_local_ref(env, popped);
+            chk_delete_global_ref(env, s1); // wrong kind
+            chk_delete_global_ref(env, gref);
+            chk_delete_weak_global_ref(env, s1); // wrong kind
+            chk_delete_weak_global_ref(env, wref);
+
+            // Strings: NewString, GetStringLength, UTF length / AsLong, Region, UTFRegion, invalid MUTF-8.
+            let u16_chars: [jchar; 3] = [b'x'.into(), b'y'.into(), b'z'.into()];
+            let js = chk_new_string(env, u16_chars.as_ptr(), 3);
+            assert_eq!(chk_get_string_length(env, js), 3);
+            assert_eq!(chk_get_string_utf_length(env, js), 3);
+            assert_eq!(chk_get_string_utf_length_as_long(env, js), 3);
+            let mut u16_out = [0u16; 3];
+            chk_get_string_region(env, js, 0, 3, u16_out.as_mut_ptr());
+            assert_eq!(u16_out, u16_chars);
+            let mut utf_out = [0 as c_char; 8];
+            chk_get_string_utf_region(env, js, 0, 3, utf_out.as_mut_ptr());
+            chk_get_string_utf_region(env, js, 0, 1, null_mut());
+            let _ = env_box.take_pending_exception();
+            // Invalid MUTF-8 (4-byte UTF-8 sequence) triggers warning in chk_new_string_utf.
+            let bad_utf: [u8; 5] = [0xF0, 0x9F, 0x98, 0x80, 0];
+            let _ = chk_new_string_utf(env, bad_utf.as_ptr().cast::<c_char>());
+            // ReleaseStringChars / ReleaseStringUTFChars with unknown buffer + ReleaseStringCritical outside critical.
+            let dummy_c: jchar = 0;
+            let dummy_b: c_char = 0;
+            chk_release_string_chars(env, js, &raw const dummy_c);
+            chk_release_string_utf_chars(env, js, &raw const dummy_b);
+            chk_release_string_critical(env, js, &raw const dummy_c);
+            // Non-String and NULL checks.
+            let str_cls = chk_find_class(env, c"java/lang/String".as_ptr());
+            assert_eq!(chk_get_string_length(env, null_mut()), 0);
+            assert_eq!(chk_get_string_length(env, str_cls), 0);
+
+            // Object array ops + non-array / non-object-array / NULL array warnings.
+            let obj_arr = chk_new_object_array(env, 2, str_cls, s1);
+            assert_eq!(chk_get_array_length(env, obj_arr), 2);
+            assert!(!chk_get_object_array_element(env, obj_arr, 0).is_null());
+            chk_set_object_array_element(env, obj_arr, 1, s2);
+            assert_eq!(chk_get_array_length(env, null_mut()), 0);
+            assert_eq!(chk_get_array_length(env, s1), 0);
+            assert!(chk_get_object_array_element(env, null_mut(), 0).is_null());
+            let _ = env_box.take_pending_exception();
+            assert!(chk_get_object_array_element(env, s1, 0).is_null());
+            let _ = env_box.take_pending_exception();
+            assert!(chk_get_primitive_array_critical(env, null_mut(), null_mut()).is_null());
+            assert!(chk_get_primitive_array_critical(env, obj_arr, null_mut()).is_null());
+            chk_release_primitive_array_critical(env, obj_arr, null_mut(), 0);
+
+            // All 8 primitive array families: new, get/release elements, get/set region + warnings.
+            let za = chk_new_boolean_array(env, 2);
+            assert_eq!(chk_get_array_length(env, za), 2);
+            let mut zb = [1u8, 0u8];
+            chk_set_boolean_array_region(env, za, 0, 2, zb.as_ptr());
+            chk_get_boolean_array_region(env, za, 0, 2, zb.as_mut_ptr());
+            let ze = chk_get_boolean_array_elements(env, za, null_mut());
+            chk_release_boolean_array_elements(env, za, ze, JNI_COMMIT);
+            chk_release_boolean_array_elements(env, za, ze, 0);
+
+            let ba = chk_new_byte_array(env, 2);
+            let mut bb = [1i8, -2i8];
+            chk_set_byte_array_region(env, ba, 0, 2, bb.as_ptr());
+            chk_get_byte_array_region(env, ba, 0, 2, bb.as_mut_ptr());
+            let be = chk_get_byte_array_elements(env, ba, null_mut());
+            chk_release_byte_array_elements(env, ba, be, JNI_ABORT);
+
+            let ca = chk_new_char_array(env, 2);
+            assert_eq!(chk_get_array_length(env, ca), 2);
+            let mut cb = [65u16, 66u16];
+            chk_set_char_array_region(env, ca, 0, 2, cb.as_ptr());
+            chk_get_char_array_region(env, ca, 0, 2, cb.as_mut_ptr());
+            let ce = chk_get_char_array_elements(env, ca, null_mut());
+            chk_release_char_array_elements(env, ca, ce, 0);
+
+            let sa = chk_new_short_array(env, 2);
+            assert_eq!(chk_get_array_length(env, sa), 2);
+            let mut sb = [10i16, -20i16];
+            chk_set_short_array_region(env, sa, 0, 2, sb.as_ptr());
+            chk_get_short_array_region(env, sa, 0, 2, sb.as_mut_ptr());
+            let se = chk_get_short_array_elements(env, sa, null_mut());
+            chk_release_short_array_elements(env, sa, se, 0);
+
+            let ia = chk_new_int_array(env, 2);
+            let ia2 = chk_new_int_array(env, 2);
+            let mut ib = [100i32, 200i32];
+            chk_set_int_array_region(env, ia, 0, 2, ib.as_ptr());
+            chk_get_int_array_region(env, ia, 0, 2, ib.as_mut_ptr());
+            let ie = chk_get_int_array_elements(env, ia, null_mut());
+            // Mismatched array handle + invalid mode + already released warnings.
+            chk_release_int_array_elements(env, ia2, ie, 99);
+            chk_release_int_array_elements(env, ia, ie, 0);
+
+            let ja = chk_new_long_array(env, 2);
+            assert_eq!(chk_get_array_length(env, ja), 2);
+            let mut jb = [1i64, 2i64];
+            chk_set_long_array_region(env, ja, 0, 2, jb.as_ptr());
+            chk_get_long_array_region(env, ja, 0, 2, jb.as_mut_ptr());
+            let je = chk_get_long_array_elements(env, ja, null_mut());
+            chk_release_long_array_elements(env, ja, je, 0);
+
+            let fa = chk_new_float_array(env, 2);
+            assert_eq!(chk_get_array_length(env, fa), 2);
+            let mut fb_arr = [1.5f32, 2.5f32];
+            chk_set_float_array_region(env, fa, 0, 2, fb_arr.as_ptr());
+            chk_get_float_array_region(env, fa, 0, 2, fb_arr.as_mut_ptr());
+            let fe = chk_get_float_array_elements(env, fa, null_mut());
+            chk_release_float_array_elements(env, fa, fe, 0);
+
+            let da = chk_new_double_array(env, 2);
+            assert_eq!(chk_get_array_length(env, da), 2);
+            let mut db_arr = [3.5f64, 4.5f64];
+            chk_set_double_array_region(env, da, 0, 2, db_arr.as_ptr());
+            chk_get_double_array_region(env, da, 0, 2, db_arr.as_mut_ptr());
+            let de = chk_get_double_array_elements(env, da, null_mut());
+            chk_release_double_array_elements(env, da, de, 0);
+
+            // Wrong primitive array kind warning + valid critical pin/release + call inside critical warning.
+            let _ = chk_get_int_array_elements(env, ba, null_mut());
+            let _ = env_box.take_pending_exception();
+            let crit_ptr = chk_get_primitive_array_critical(env, ia, null_mut());
+            assert!(!crit_ptr.is_null());
+            // Calling a disallowed JNI function inside a critical section triggers warning.
+            let _ = chk_get_version(env);
+            chk_release_primitive_array_critical(env, ia, crit_ptr, 0);
+
+            // Exceptions: ThrowNew, ExceptionCheck, ExceptionOccurred, Throw, ExceptionDescribe, ExceptionClear.
+            let iae_cls = chk_find_class(env, c"java/lang/IllegalArgumentException".as_ptr());
+            assert_eq!(chk_throw_new(env, iae_cls, c"boom".as_ptr()), 0);
+            assert_eq!(chk_exception_check(env), 1);
+            // Calling a function when pending exception exists triggers warning.
+            let _ = chk_get_array_length(env, ia);
+            let exc = chk_exception_occurred(env);
+            assert!(!exc.is_null());
+            chk_exception_clear(env);
+            assert_eq!(chk_exception_check(env), JNI_FALSE);
+            assert_eq!(chk_throw(env, exc), 0);
+            chk_exception_describe(env);
+            assert_eq!(chk_exception_check(env), JNI_FALSE);
+            // Non-Throwable / NULL throw warnings + non-Class warning.
+            assert_eq!(chk_throw(env, null_mut()), JNI_ERR);
+            assert_eq!(chk_throw(env, s1), JNI_ERR);
+            let _ = env_box.take_pending_exception();
+            assert_eq!(chk_throw_new(env, str_cls, null()), JNI_ERR);
+            let _ = env_box.take_pending_exception();
+            let _ = chk_get_superclass(env, s1);
+            let _ = env_box.take_pending_exception();
+
+            // Wrong OS thread warning via `std::thread::spawn`.
+            let env_addr = env.expose_provenance();
+            let handle = std::thread::spawn(move || {
+                let raw_env = std::ptr::with_exposed_provenance_mut::<JNIEnv>(env_addr);
+                let _ = chk_get_version(raw_env);
+            });
+            assert!(handle.join().is_ok());
+
+            // Receiver compatibility warning with array receiver.
+            let obj_to_string = chk_get_method_id(
+                env,
+                chk_find_class(env, c"java/lang/Object".as_ptr()),
+                c"toString".as_ptr(),
+                c"()Ljava/lang/String;".as_ptr(),
+            );
+            let _ = chk_call_object_method(env, ia, obj_to_string);
+            let _ = env_box.take_pending_exception();
+        }
+
+        drop(guard);
+        Ok(())
+    }
 }

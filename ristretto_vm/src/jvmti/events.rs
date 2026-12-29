@@ -685,4 +685,174 @@ mod tests {
         assert_eq!(JvmtiEvent::from_code(49), None);
         assert_eq!(JvmtiEvent::from_code(91), None);
     }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises JVMTI phases, step states, and all callback dispatch variants"
+    )]
+    #[tokio::test]
+    async fn phase_step_state_and_callback_dispatch_coverage() -> crate::Result<()> {
+        assert_eq!(JvmtiPhase::from_u8(1), JvmtiPhase::OnLoad);
+        assert_eq!(JvmtiPhase::from_u8(2), JvmtiPhase::Primordial);
+        assert_eq!(JvmtiPhase::from_u8(4), JvmtiPhase::Live);
+        assert_eq!(JvmtiPhase::from_u8(6), JvmtiPhase::Start);
+        assert_eq!(JvmtiPhase::from_u8(8), JvmtiPhase::Dead);
+
+        let mut step_over_min = StepState {
+            size: StepSize::Min,
+            depth: StepDepth::Over,
+            start_depth: 2,
+            start_method_ptr: 100,
+            start_bci: 4,
+            start_line: 10,
+            moved: false,
+        };
+        assert!(!step_over_min.should_fire(2, 100, 4, 10));
+        assert!(!step_over_min.should_fire(3, 200, 0, 1));
+        assert!(step_over_min.should_fire(2, 100, 5, 10));
+
+        let mut step_into_min = StepState {
+            size: StepSize::Min,
+            depth: StepDepth::Into,
+            start_depth: 2,
+            start_method_ptr: 100,
+            start_bci: 4,
+            start_line: 10,
+            moved: true,
+        };
+        assert!(step_into_min.should_fire(2, 100, 5, 10));
+
+        let (_vm, _thread, class) = crate::test::class().await?;
+        let method = class.try_get_method("test", "()V")?;
+        let hit_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bump = || {
+            let c = Arc::clone(&hit_count);
+            Some(Arc::new(move |_: &JvmtiEventData| {
+                c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }) as JvmtiCallback)
+        };
+        let cbs = JvmtiEventCallbacks {
+            on_event: bump(),
+            on_breakpoint: bump(),
+            on_single_step: bump(),
+            on_method_entry: bump(),
+            on_method_exit: bump(),
+            on_frame_pop: bump(),
+            on_field_access: bump(),
+            on_field_modification: bump(),
+            on_exception: bump(),
+            on_exception_catch: bump(),
+            on_class_load: bump(),
+            on_class_prepare: bump(),
+            on_thread_start: bump(),
+            on_thread_end: bump(),
+            on_vm_start: bump(),
+            on_vm_init: bump(),
+            on_vm_death: bump(),
+        };
+        assert!(format!("{cbs:?}").contains("JvmtiEventCallbacks"));
+
+        let loc0 = JvmtiLocation {
+            class: Arc::clone(&class),
+            method: Arc::clone(&method),
+            bci: 0,
+        };
+        let events = vec![
+            JvmtiEventData::VmStart { thread_id: 1 },
+            JvmtiEventData::VmInit { thread_id: 1 },
+            JvmtiEventData::VmDeath,
+            JvmtiEventData::ThreadStart {
+                thread_id: 1,
+                thread_object: Value::Object(None),
+            },
+            JvmtiEventData::ThreadEnd {
+                thread_id: 1,
+                thread_object: Value::Object(None),
+            },
+            JvmtiEventData::ClassLoad {
+                thread_id: 1,
+                class: Arc::clone(&class),
+            },
+            JvmtiEventData::ClassPrepare {
+                thread_id: 1,
+                class: Arc::clone(&class),
+            },
+            JvmtiEventData::Breakpoint {
+                thread_id: 1,
+                location: loc0.clone(),
+            },
+            JvmtiEventData::SingleStep {
+                thread_id: 1,
+                location: loc0.clone(),
+            },
+            JvmtiEventData::MethodEntry {
+                thread_id: 1,
+                class: Arc::clone(&class),
+                method: Arc::clone(&method),
+            },
+            JvmtiEventData::MethodExit {
+                thread_id: 1,
+                class: Arc::clone(&class),
+                method: Arc::clone(&method),
+                was_popped_by_exception: false,
+                return_value: None,
+            },
+            JvmtiEventData::FramePop {
+                thread_id: 1,
+                class: Arc::clone(&class),
+                method: Arc::clone(&method),
+                was_popped_by_exception: false,
+            },
+            JvmtiEventData::FieldAccess {
+                thread_id: 1,
+                location: loc0.clone(),
+                field_class: Arc::clone(&class),
+                field_name: "f".to_owned(),
+                object: None,
+            },
+            JvmtiEventData::FieldModification {
+                thread_id: 1,
+                location: loc0.clone(),
+                field_class: Arc::clone(&class),
+                field_name: "f".to_owned(),
+                object: None,
+                new_value: Value::Int(1),
+            },
+            JvmtiEventData::Exception {
+                thread_id: 1,
+                location: loc0.clone(),
+                exception: Value::Object(None),
+                catch_location: None,
+            },
+            JvmtiEventData::ExceptionCatch {
+                thread_id: 1,
+                location: loc0,
+                exception: Value::Object(None),
+            },
+            JvmtiEventData::VirtualThreadStart {
+                carrier_thread_id: 1,
+                virtual_thread: Value::Object(None),
+            },
+            JvmtiEventData::VirtualThreadEnd {
+                carrier_thread_id: 1,
+                virtual_thread: Value::Object(None),
+            },
+            JvmtiEventData::VirtualThreadMount {
+                carrier_thread_id: 1,
+                virtual_thread: Value::Object(None),
+                hide: false,
+            },
+            JvmtiEventData::VirtualThreadUnmount {
+                carrier_thread_id: 1,
+                virtual_thread: Value::Object(None),
+                hide: false,
+            },
+        ];
+        for ev in &events {
+            let _ = ev.event_kind();
+            cbs.dispatch(ev);
+        }
+        assert!(hit_count.load(std::sync::atomic::Ordering::Relaxed) >= events.len());
+        Ok(())
+    }
 }

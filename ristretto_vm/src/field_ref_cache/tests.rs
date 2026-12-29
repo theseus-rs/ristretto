@@ -803,5 +803,21 @@ async fn from_pre_resolved_instance_and_static_fields() -> Result<()> {
     assert!(resolved_stat.is_static());
     resolved_stat.put_static(Value::Int(88))?;
     assert_eq!(resolved_stat.get_static()?, Value::Int(88));
+
+    // Exercise mismatch & edge-case accessors on both instance and static ResolvedFieldRef
+    let gc = vm.garbage_collector();
+    assert!(resolved_stat.raw_instance_layout().is_none());
+    assert!(resolved_inst.static_storage_arc().is_none());
+    assert!(resolved_stat.get(&obj.as_object_view()?).is_err());
+    assert!(resolved_inst.get_static().is_err());
+    assert!(resolved_inst.put_static(Value::Int(1)).is_err());
+    assert!(resolved_stat.try_get_raw(gc, obj.heap_ref()).is_none());
+    assert!(!resolved_stat.try_put_raw(gc, obj.heap_ref(), FrameValue::Int(1))?);
+    assert!(resolved_inst.try_get_static_frame(true).is_none());
+    assert!(!resolved_inst.try_put_static_primitive(FrameValue::Int(1)));
+    assert!(!resolved_inst.try_put_static_raw(gc, FrameValue::Int(1))?);
+    assert!(!resolved_stat.try_put_static_raw(gc, FrameValue::Long(1))?);
+    // Incompatible FrameValue type on instance try_put_raw returns Ok(false)
+    assert!(!resolved_inst.try_put_raw(gc, obj.heap_ref(), FrameValue::Long(1))?);
     Ok(())
 }

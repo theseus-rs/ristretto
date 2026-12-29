@@ -261,3 +261,182 @@ pub(crate) async fn execute_field(
     }
     resolved.execute(frame, stack, &instruction)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jvmti::FieldWatchKey;
+    use ristretto_classfile::attributes::Attribute;
+    use ristretto_classfile::{
+        BaseType, ClassFile, ConstantPool, Field, FieldAccessFlags, FieldType, MethodAccessFlags,
+    };
+    use ristretto_classloader::{Class, Value};
+    use std::sync::Arc;
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers field resolver null, no-gc, unexpected op, and JVMTI field watches"
+    )]
+    #[tokio::test]
+    async fn test_field_resolver_null_no_gc_unexpected_and_jvmti_watches() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+
+        let mut cp = ConstantPool::default();
+        let this_cls = cp.add_class("FieldWatchTarget")?;
+        let super_cls = cp.add_class("java/lang/Object")?;
+        let inst_name = cp.add_utf8("instField")?;
+        let stat_name = cp.add_utf8("statField")?;
+        let int_desc = cp.add_utf8("I")?;
+        let inst_fref = cp.add_field_ref(this_cls, "instField", "I")?;
+        let stat_fref = cp.add_field_ref(this_cls, "statField", "I")?;
+        let m_name = cp.add_utf8("run")?;
+        let m_desc = cp.add_utf8("()V")?;
+        let code_name = cp.add_utf8("Code")?;
+        let cls = Class::from(
+            None,
+            ClassFile {
+                constant_pool: cp,
+                this_class: this_cls,
+                super_class: super_cls,
+                fields: vec![
+                    Field {
+                        access_flags: FieldAccessFlags::PUBLIC,
+                        name_index: inst_name,
+                        descriptor_index: int_desc,
+                        field_type: FieldType::Base(BaseType::Int),
+                        attributes: Vec::new(),
+                    },
+                    Field {
+                        access_flags: FieldAccessFlags::PUBLIC | FieldAccessFlags::STATIC,
+                        name_index: stat_name,
+                        descriptor_index: int_desc,
+                        field_type: FieldType::Base(BaseType::Int),
+                        attributes: Vec::new(),
+                    },
+                ],
+                methods: vec![ristretto_classfile::Method {
+                    access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                    name_index: m_name,
+                    descriptor_index: m_desc,
+                    attributes: vec![Attribute::Code {
+                        name_index: code_name,
+                        max_stack: 4,
+                        max_locals: 2,
+                        code: vec![Instruction::Return],
+                        exception_table: Vec::new(),
+                        attributes: Vec::new(),
+                    }],
+                }],
+                ..Default::default()
+            },
+        )?;
+        let obj_cls = thread.class("java/lang/Object").await?;
+        cls.set_parent(Some(obj_cls))?;
+        cls.finalize_field_layout()?;
+        thread.register_class(cls.clone()).await?;
+        let method = cls.try_get_method("run", "()V")?;
+        let frame = Frame::new(&Arc::downgrade(&thread), &cls, &method);
+
+        // 1. Direct ResolvedFieldRef::execute error paths: Getfield/Putfield null & no-gc, unexpected op
+        let resolved_inst = resolve_field_ref(&frame, inst_fref).await?;
+        let mut stack_no_gc = OperandStack::with_max_size(4);
+        stack_no_gc.push(Value::Object(None))?;
+        assert!(
+            resolved_inst
+                .execute(&frame, &mut stack_no_gc, &Instruction::Getfield(inst_fref))
+                .is_err()
+        );
+        stack_no_gc.push(Value::Object(None))?;
+        stack_no_gc.push_int(5)?;
+        assert!(
+            resolved_inst
+                .execute(&frame, &mut stack_no_gc, &Instruction::Putfield(inst_fref))
+                .is_err()
+        );
+        let obj_gc = GcObject::try_new_instance(gc, &cls)?;
+        stack_no_gc.push_heap_ref(obj_gc.heap_ref())?;
+        assert!(
+            resolved_inst
+                .execute(&frame, &mut stack_no_gc, &Instruction::Getfield(inst_fref))
+                .is_err()
+        );
+        stack_no_gc.push_heap_ref(obj_gc.heap_ref())?;
+        stack_no_gc.push_int(9)?;
+        assert!(
+            resolved_inst
+                .execute(&frame, &mut stack_no_gc, &Instruction::Putfield(inst_fref))
+                .is_err()
+        );
+        assert!(
+            resolved_inst
+                .execute(&frame, &mut stack_no_gc, &Instruction::Nop)
+                .is_err()
+        );
+
+        // 2. Register JVMTI access + modification watches on both static & instance fields and run execute_field
+        let jvmti = vm.jvmti_manager();
+        let inst_key = FieldWatchKey::new("FieldWatchTarget", "instField");
+        let stat_key = FieldWatchKey::new("FieldWatchTarget", "statField");
+        jvmti.add_field_access_watch_ref(inst_key.clone());
+        jvmti.add_field_modification_watch_ref(inst_key.clone());
+        jvmti.add_field_access_watch_ref(stat_key.clone());
+        jvmti.add_field_modification_watch_ref(stat_key.clone());
+
+        let mut stack = OperandStack::with_max_size(4);
+        let _ = stack.unpin_for_sync(gc);
+        // try_field returns Ok(None) while watches are active
+        assert!(
+            try_field(
+                &frame,
+                &mut stack,
+                stat_fref,
+                &Instruction::Getstatic(stat_fref)
+            )?
+            .is_none()
+        );
+
+        // Putstatic, Getstatic, Putfield, Getfield with active JVMTI field watches
+        stack.push_int(42)?;
+        execute_field(
+            &frame,
+            &mut stack,
+            stat_fref,
+            Instruction::Putstatic(stat_fref),
+        )
+        .await?;
+        execute_field(
+            &frame,
+            &mut stack,
+            stat_fref,
+            Instruction::Getstatic(stat_fref),
+        )
+        .await?;
+        assert_eq!(stack.pop_int()?, 42);
+
+        stack.push_object(Some(obj_gc.clone()))?;
+        stack.push_int(77)?;
+        execute_field(
+            &frame,
+            &mut stack,
+            inst_fref,
+            Instruction::Putfield(inst_fref),
+        )
+        .await?;
+        stack.push_object(Some(obj_gc))?;
+        execute_field(
+            &frame,
+            &mut stack,
+            inst_fref,
+            Instruction::Getfield(inst_fref),
+        )
+        .await?;
+        assert_eq!(stack.pop_int()?, 77);
+
+        let _ = jvmti.clear_field_access_watch(&inst_key);
+        let _ = jvmti.clear_field_modification_watch(&inst_key);
+        let _ = jvmti.clear_field_access_watch(&stat_key);
+        let _ = jvmti.clear_field_modification_watch(&stat_key);
+        Ok(())
+    }
+}

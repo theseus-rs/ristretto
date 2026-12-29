@@ -267,3 +267,19 @@ impl std::error::Error for JvmtiError {}
 
 /// Convenience result alias for JVMTI operations.
 pub type JvmtiResult<T> = Result<T, JvmtiError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_display_and_round_trip() {
+        assert_eq!(format!("{}", JvmtiError::None), "JVMTI_ERROR_NONE");
+        assert_eq!(
+            format!("{}", JvmtiError::InvalidEnvironment),
+            "JVMTI_ERROR_INVALID_ENVIRONMENT"
+        );
+        assert_eq!(JvmtiError::from_code(0), Some(JvmtiError::None));
+        assert_eq!(JvmtiError::from_code(999), None);
+    }
+}

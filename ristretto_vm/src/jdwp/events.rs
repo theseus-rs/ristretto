@@ -1401,4 +1401,397 @@ mod tests {
         assert!(!matches_glob("TestClass", "OtherClass"));
         assert!(matches_glob("com.*.Test*", "com.example.TestApp"));
     }
+
+    #[test]
+    fn test_event_modifier_decoding_and_parse_step() {
+        let mut w = PacketWriter::new();
+        w.write_u8(modifier_kind::COUNT);
+        w.write_i32(3);
+        w.write_u8(modifier_kind::CONDITIONAL);
+        w.write_i32(7);
+        w.write_u8(modifier_kind::THREAD_ONLY);
+        w.write_id(11);
+        w.write_u8(modifier_kind::CLASS_ONLY);
+        w.write_id(22);
+        w.write_u8(modifier_kind::CLASS_MATCH);
+        w.write_string("java.*");
+        w.write_u8(modifier_kind::CLASS_EXCLUDE);
+        w.write_string("sun.*");
+        w.write_u8(modifier_kind::LOCATION_ONLY);
+        w.write_location(&JdwpLocation {
+            type_tag: 1,
+            class_id: 1,
+            method_id: 2,
+            index: 3,
+        });
+        w.write_u8(modifier_kind::EXCEPTION_ONLY);
+        w.write_id(0);
+        w.write_bool(true);
+        w.write_bool(false);
+        w.write_u8(modifier_kind::FIELD_ONLY);
+        w.write_id(10);
+        w.write_id(20);
+        w.write_u8(modifier_kind::STEP);
+        w.write_id(11);
+        w.write_i32(0);
+        w.write_i32(0);
+        w.write_u8(modifier_kind::INSTANCE_ONLY);
+        w.write_id(33);
+        w.write_u8(modifier_kind::SOURCE_NAME_MATCH);
+        w.write_string("Foo.java");
+        w.write_u8(modifier_kind::PLATFORM_THREADS_ONLY);
+        w.write_u8(99); // unknown modifier kind
+
+        let bytes = w.into_bytes();
+        let mut r = PacketReader::new(&bytes);
+        for _ in 0..13 {
+            assert!(EventModifier::read(&mut r).is_ok());
+        }
+        assert!(EventModifier::read(&mut r).is_err());
+
+        assert!(parse_jdwp_step(0, 0).is_some());
+        assert!(parse_jdwp_step(1, 1).is_some());
+        assert!(parse_jdwp_step(1, 2).is_some());
+        assert!(parse_jdwp_step(99, 0).is_none());
+        assert!(parse_jdwp_step(0, 99).is_none());
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises EventManager filtering, field watches, hold/release, and composite packet building for all event kinds"
+    )]
+    #[tokio::test]
+    async fn event_manager_all_event_kinds_modifiers_and_hold_release() -> Result<()> {
+        let (vm, _unused_thread, class) = crate::test::class().await?;
+        let thread = vm.primordial_thread().await?;
+        let method = class.try_get_method("test", "()V")?;
+        let mgr = EventManager::default();
+        let ids = IdRegistry::new();
+        let jvmti = JvmtiManager::new();
+
+        // Count(0) -> INVALID_COUNT.
+        assert_eq!(
+            mgr.insert_request(
+                event_kind::METHOD_ENTRY,
+                suspend_policy::NONE,
+                vec![EventModifier::Count(0)],
+                None,
+                None,
+                None,
+            ),
+            Err(error_code::INVALID_COUNT)
+        );
+
+        // Hold/release events.
+        assert!(mgr.maybe_hold(vec![1]).is_some());
+        mgr.hold_events();
+        assert!(mgr.maybe_hold(vec![2]).is_none());
+        assert_eq!(mgr.release_events(), vec![vec![2]]);
+
+        // Register thread object, class, method, field, instance.
+        let thread_obj = thread.java_object().await;
+        let tid_oid = ids.thread_object_id(thread.id(), &thread_obj);
+        let cls_id = ids.reference_type_id(&class);
+        let m_id = ids.method_id(&class, &method);
+        let f_id = ids.field_id(&class, "x");
+        let inst = thread
+            .object("java/lang/Object", "", &[] as &[Value])
+            .await?;
+        let inst_id = ids.object_id(&inst);
+
+        // Field access & modification watches + clear_request + clear_all.
+        let fkey = FieldWatchKey::new(class.name(), "x");
+        jvmti.add_field_access_watch_ref(fkey.clone());
+        let fa_req = mgr
+            .insert_request(
+                event_kind::FIELD_ACCESS,
+                suspend_policy::EVENT_THREAD,
+                vec![
+                    EventModifier::ThreadOnly(tid_oid),
+                    EventModifier::FieldOnly {
+                        declaring: cls_id,
+                        field_id: f_id,
+                    },
+                    EventModifier::InstanceOnly(inst_id),
+                ],
+                None,
+                Some((false, fkey.clone())),
+                None,
+            )
+            .map_err(|c| crate::Error::InternalError(format!("fa_req err {c}")))?;
+        jvmti.add_field_modification_watch_ref(fkey.clone());
+        let mod_watch_req = mgr
+            .insert_request(
+                event_kind::FIELD_MODIFICATION,
+                suspend_policy::EVENT_THREAD,
+                vec![EventModifier::FieldOnly {
+                    declaring: cls_id,
+                    field_id: f_id,
+                }],
+                None,
+                Some((true, fkey)),
+                None,
+            )
+            .map_err(|c| crate::Error::InternalError(format!("mod_watch_req err {c}")))?;
+
+        let loc0 = crate::jvmti::JvmtiLocation {
+            class: Arc::clone(&class),
+            method: Arc::clone(&method),
+            bci: 0,
+        };
+        let fa_ev = JvmtiEventData::FieldAccess {
+            thread_id: thread.id(),
+            location: loc0.clone(),
+            field_class: Arc::clone(&class),
+            field_name: "x".to_owned(),
+            object: Some(inst.clone()),
+        };
+        let (pol, matched) = mgr.match_event(&fa_ev, &ids, &jvmti);
+        assert_eq!(matched, vec![(fa_req, event_kind::FIELD_ACCESS)]);
+        let _ = mgr.build_composite_packet(pol, &matched, &fa_ev, &ids, tid_oid);
+
+        let mod_watch_ev = JvmtiEventData::FieldModification {
+            thread_id: thread.id(),
+            location: loc0.clone(),
+            field_class: Arc::clone(&class),
+            field_name: "x".to_owned(),
+            object: Some(inst.clone()),
+            new_value: Value::Int(42),
+        };
+        let (pol, matched) = mgr.match_event(&mod_watch_ev, &ids, &jvmti);
+        assert_eq!(
+            matched,
+            vec![(mod_watch_req, event_kind::FIELD_MODIFICATION)]
+        );
+        let _ = mgr.build_composite_packet(pol, &matched, &mod_watch_ev, &ids, tid_oid);
+
+        // Exercise remaining event kinds through match_event + build_composite_packet.
+        let reqs_and_events: Vec<(u8, JvmtiEventData)> = vec![
+            (
+                event_kind::VM_START,
+                JvmtiEventData::VmStart {
+                    thread_id: thread.id(),
+                },
+            ),
+            (
+                event_kind::THREAD_START,
+                JvmtiEventData::ThreadStart {
+                    thread_id: thread.id(),
+                    thread_object: thread_obj.clone(),
+                },
+            ),
+            (
+                event_kind::THREAD_DEATH,
+                JvmtiEventData::ThreadEnd {
+                    thread_id: thread.id(),
+                    thread_object: thread_obj.clone(),
+                },
+            ),
+            (
+                event_kind::CLASS_LOAD,
+                JvmtiEventData::ClassLoad {
+                    thread_id: thread.id(),
+                    class: Arc::clone(&class),
+                },
+            ),
+            (
+                event_kind::METHOD_ENTRY,
+                JvmtiEventData::MethodEntry {
+                    thread_id: thread.id(),
+                    class: Arc::clone(&class),
+                    method: Arc::clone(&method),
+                },
+            ),
+            (
+                event_kind::METHOD_EXIT_WITH_RETURN_VALUE,
+                JvmtiEventData::MethodExit {
+                    thread_id: thread.id(),
+                    class: Arc::clone(&class),
+                    method: Arc::clone(&method),
+                    was_popped_by_exception: false,
+                    return_value: Some(Value::Int(5)),
+                },
+            ),
+            (
+                event_kind::METHOD_EXIT,
+                JvmtiEventData::MethodExit {
+                    thread_id: thread.id(),
+                    class: Arc::clone(&class),
+                    method: Arc::clone(&method),
+                    was_popped_by_exception: false,
+                    return_value: None,
+                },
+            ),
+            (
+                event_kind::SINGLE_STEP,
+                JvmtiEventData::SingleStep {
+                    thread_id: thread.id(),
+                    location: loc0.clone(),
+                },
+            ),
+            (
+                event_kind::BREAKPOINT,
+                JvmtiEventData::Breakpoint {
+                    thread_id: thread.id(),
+                    location: loc0.clone(),
+                },
+            ),
+            (
+                event_kind::FRAME_POP,
+                JvmtiEventData::FramePop {
+                    thread_id: thread.id(),
+                    class: Arc::clone(&class),
+                    method: Arc::clone(&method),
+                    was_popped_by_exception: false,
+                },
+            ),
+            (
+                event_kind::EXCEPTION_CATCH,
+                JvmtiEventData::ExceptionCatch {
+                    thread_id: thread.id(),
+                    location: loc0.clone(),
+                    exception: inst.clone(),
+                },
+            ),
+            (
+                event_kind::THREAD_START,
+                JvmtiEventData::VirtualThreadStart {
+                    carrier_thread_id: thread.id(),
+                    virtual_thread: inst.clone(),
+                },
+            ),
+            (
+                event_kind::THREAD_DEATH,
+                JvmtiEventData::VirtualThreadEnd {
+                    carrier_thread_id: thread.id(),
+                    virtual_thread: inst,
+                },
+            ),
+        ];
+
+        for (kind, ev) in &reqs_and_events {
+            let rid = mgr
+                .insert_request(*kind, suspend_policy::NONE, vec![], None, None, None)
+                .map_err(|c| crate::Error::InternalError(format!("req err {c}")))?;
+            let (pol, matched) = mgr.match_event(ev, &ids, &jvmti);
+            let _ = mgr.build_composite_packet(pol, &matched, ev, &ids, tid_oid);
+            let _ = mgr.clear_request(rid, &jvmti);
+        }
+
+        // Unmatched modifier branches (wrong thread, wrong location, PlatformThreadsOnly on virtual thread, VmInit).
+        let _ = mgr.match_event(&JvmtiEventData::VmInit { thread_id: 1 }, &ids, &jvmti);
+        // `MethodExit` with Long/Float/Double/Object return values exercises `write_tagged_value`!
+        let ret_samples = [
+            Value::Long(99),
+            Value::Float(1.5),
+            Value::Double(2.5),
+            Value::Object(None),
+        ];
+        for rv in ret_samples {
+            let ev = JvmtiEventData::MethodExit {
+                thread_id: thread.id(),
+                class: Arc::clone(&class),
+                method: Arc::clone(&method),
+                was_popped_by_exception: false,
+                return_value: Some(rv),
+            };
+            let rid = mgr
+                .insert_request(
+                    event_kind::METHOD_EXIT_WITH_RETURN_VALUE,
+                    suspend_policy::NONE,
+                    vec![EventModifier::Count(1)],
+                    None,
+                    None,
+                    None,
+                )
+                .map_err(|c| crate::Error::InternalError(format!("rv err {c}")))?;
+            let (pol, matched) = mgr.match_event(&ev, &ids, &jvmti);
+            assert_eq!(matched.len(), 1);
+            assert_eq!(matched.first().map(|(id, _)| *id), Some(rid));
+            let _ = mgr.build_composite_packet(pol, &matched, &ev, &ids, tid_oid);
+            // Second match hits Count(1) expiration cleanup.
+            let (_, m2) = mgr.match_event(&ev, &ids, &jvmti);
+            assert_eq!(m2, []);
+        }
+        // `PlatformThreadsOnly` modifier rejects `VirtualThreadStart`!
+        let pt_req = mgr
+            .insert_request(
+                event_kind::THREAD_START,
+                suspend_policy::NONE,
+                vec![EventModifier::PlatformThreadsOnly],
+                None,
+                None,
+                None,
+            )
+            .map_err(|c| crate::Error::InternalError(format!("pt err {c}")))?;
+        let (_, m_vt) = mgr.match_event(
+            &JvmtiEventData::VirtualThreadStart {
+                carrier_thread_id: thread.id(),
+                virtual_thread: thread_obj.clone(),
+            },
+            &ids,
+            &jvmti,
+        );
+        assert_eq!(m_vt, []);
+        let _ = mgr.clear_request(pt_req, &jvmti);
+        // `FieldAccess` with `ClassMatch` exercises `event_class` FieldAccess arm.
+        let fa_req = mgr
+            .insert_request(
+                event_kind::FIELD_ACCESS,
+                suspend_policy::NONE,
+                vec![EventModifier::ClassMatch(class.name().replace('/', "."))],
+                None,
+                None,
+                None,
+            )
+            .map_err(|c| crate::Error::InternalError(format!("fa err {c}")))?;
+        let _ = mgr.match_event(
+            &JvmtiEventData::FieldAccess {
+                thread_id: thread.id(),
+                location: loc0.clone(),
+                field_class: Arc::clone(&class),
+                field_name: "x".to_owned(),
+                object: None,
+            },
+            &ids,
+            &jvmti,
+        );
+        let _ = mgr.clear_request(fa_req, &jvmti);
+        let loc_req = mgr
+            .insert_request(
+                event_kind::BREAKPOINT,
+                suspend_policy::NONE,
+                vec![
+                    EventModifier::LocationOnly(JdwpLocation {
+                        type_tag: crate::jdwp::protocol::type_tag::CLASS,
+                        class_id: cls_id,
+                        method_id: m_id,
+                        index: 99,
+                    }),
+                    EventModifier::ThreadOnly(999_999),
+                    EventModifier::InstanceOnly(999_999),
+                ],
+                None,
+                None,
+                None,
+            )
+            .map_err(|c| crate::Error::InternalError(format!("loc err {c}")))?;
+        let (_, m_none) = mgr.match_event(
+            &JvmtiEventData::Breakpoint {
+                thread_id: thread.id(),
+                location: loc0,
+            },
+            &ids,
+            &jvmti,
+        );
+        assert_eq!(m_none, []);
+        let _ = mgr.clear_request(loc_req, &jvmti);
+
+        // `build_vm_start_packet`, `build_vm_death_packet`, and `clear_all`.
+        let _ = mgr.build_vm_start_packet(suspend_policy::NONE, tid_oid);
+        let _ = mgr.build_vm_death_packet(suspend_policy::NONE, &[1]);
+        mgr.clear_all(&jvmti);
+        drop(vm);
+        Ok(())
+    }
 }

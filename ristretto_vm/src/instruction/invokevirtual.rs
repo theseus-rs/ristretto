@@ -239,4 +239,72 @@ mod test {
         assert!(Arc::ptr_eq(&target.method, &get_method));
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_select_virtual_target_error_paths() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+        let obj_cls = thread.class("java/lang/Object").await?;
+        let str_cls = thread.class("java/lang/String").await?;
+        let to_str = obj_cls.try_get_method("toString", "()Ljava/lang/String;")?;
+        let res = ResolvedMethodRef::new(
+            obj_cls.clone(),
+            obj_cls.clone(),
+            to_str,
+            InvokeKind::Virtual,
+            "()Ljava/lang/String;",
+            None,
+        );
+        // Null receiver -> NPE; non-object receiver -> InternalError
+        assert!(
+            select_virtual_target_for_thread(&thread, &res, &Value::Object(None))
+                .await
+                .is_err()
+        );
+        assert!(
+            select_virtual_target_for_thread(&thread, &res, &Value::Int(5))
+                .await
+                .is_err()
+        );
+
+        // Static method selected -> IncompatibleClassChangeError
+        let val_of = str_cls.try_get_method("valueOf", "(I)Ljava/lang/String;")?;
+        let static_res = ResolvedMethodRef::new(
+            str_cls.clone(),
+            str_cls.clone(),
+            val_of,
+            InvokeKind::Virtual,
+            "(I)Ljava/lang/String;",
+            None,
+        );
+        let str_val = Value::Object(Some(ristretto_classloader::GcObject::try_new_instance(
+            gc, &str_cls,
+        )?));
+        assert!(
+            select_virtual_target_for_thread(&thread, &static_res, &str_val)
+                .await
+                .is_err()
+        );
+
+        // Abstract method selected -> AbstractMethodError
+        let num_cls = thread.class("java/lang/Number").await?;
+        let int_val = num_cls.try_get_method("intValue", "()I")?;
+        let abs_res = ResolvedMethodRef::new(
+            num_cls.clone(),
+            num_cls.clone(),
+            int_val,
+            InvokeKind::Virtual,
+            "()I",
+            None,
+        );
+        let num_val = Value::Object(Some(ristretto_classloader::GcObject::try_new_instance(
+            gc, &num_cls,
+        )?));
+        assert!(
+            select_virtual_target_for_thread(&thread, &abs_res, &num_val)
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
 }

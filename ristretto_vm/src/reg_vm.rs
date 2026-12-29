@@ -1538,4 +1538,22 @@ mod tests {
         );
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_reg_vm_cache_contains_observed_and_unloaded_helpers() -> crate::Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let obj_cls = thread.class("java/lang/Object").await?;
+        let to_str = obj_cls.try_get_method("toString", "()Ljava/lang/String;")?;
+        let cache = super::RegVmCache::new();
+        assert!(!cache.contains_method(&to_str));
+        assert_eq!(cache.observed_call_receivers(&to_str, 0), Vec::<u32>::new());
+        let _ = cache.get_or_lower(&vm, &obj_cls, &to_str);
+        assert!(cache.contains_method(&to_str));
+        assert_eq!(cache.observed_call_receivers(&to_str, 0), Vec::<u32>::new());
+        let mut unloaded_cls = ahash::AHashSet::new();
+        unloaded_cls.insert(std::sync::Arc::as_ptr(&obj_cls) as usize);
+        cache.on_classes_unloaded(&unloaded_cls, &ahash::AHashSet::new());
+        assert!(!cache.contains_method(&to_str));
+        Ok(())
+    }
 }

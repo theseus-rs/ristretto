@@ -430,3 +430,102 @@ impl IdRegistry {
         self.id_to_frame.clear();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ConfigurationBuilder, JavaObject, VM};
+    use ristretto_classloader::Reference;
+
+    #[tokio::test]
+    async fn id_registry_tags_disposal_frames_and_eetop_lookup() -> crate::Result<()> {
+        let vm = VM::new(ConfigurationBuilder::default().interpreted(true).build()?).await?;
+        let thread = vm.primordial_thread().await?;
+        let ids = IdRegistry::default();
+
+        let str_cls = thread.class("java/lang/String").await?;
+        let runnable_cls = thread.class("java/lang/Runnable").await?;
+        let arr_cls = thread.class("[I").await?;
+        assert_eq!(IdRegistry::type_tag_for(&str_cls), type_tag::CLASS);
+        assert_eq!(IdRegistry::type_tag_for(&runnable_cls), type_tag::INTERFACE);
+        assert_eq!(IdRegistry::type_tag_for(&arr_cls), type_tag::ARRAY);
+
+        let str_cid = ids.reference_type_id(&str_cls);
+        assert_eq!(ids.reference_type_id(&str_cls), str_cid);
+        assert!(ids.get_class(str_cid).is_some());
+
+        let len_m = str_cls.try_get_method("length", "()I")?;
+        let mid = ids.method_id(&str_cls, &len_m);
+        assert_eq!(ids.method_id(&str_cls, &len_m), mid);
+        assert!(ids.get_method(mid).is_some());
+
+        let fid = ids.field_id(&str_cls, "value");
+        assert_eq!(ids.field_id(&str_cls, "value"), fid);
+        assert!(ids.get_field(fid).is_some());
+        let loc = ids.location(&str_cls, &len_m, 4);
+        assert_eq!(loc.index, 4);
+
+        // Null object lookup and tags across all object categories.
+        assert_eq!(ids.object_id(&Value::Object(None)), 0);
+        assert!(ids.get_object(0).is_some_and(|v| v.is_null()));
+        assert_eq!(
+            IdRegistry::tag_for_object(&Value::Object(None)),
+            tag::OBJECT
+        );
+
+        let arr_val = Value::new_object(vm.garbage_collector(), Reference::from(vec![1i32]));
+        assert_eq!(IdRegistry::tag_for_object(&arr_val), tag::ARRAY);
+        let str_val = "abc".to_object(&thread).await?;
+        assert_eq!(IdRegistry::tag_for_object(&str_val), tag::STRING);
+        let mirror_val = str_cls.to_object(&thread).await?;
+        assert_eq!(IdRegistry::tag_for_object(&mirror_val), tag::CLASS_OBJECT);
+        let thread_obj = thread.java_object().await;
+        assert_eq!(IdRegistry::tag_for_object(&thread_obj), tag::THREAD);
+        let tg_val = thread
+            .object(
+                "java/lang/ThreadGroup",
+                "Ljava/lang/String;",
+                std::slice::from_ref(&str_val),
+            )
+            .await?;
+        assert_eq!(IdRegistry::tag_for_object(&tg_val), tag::THREAD_GROUP);
+        let obj_val = thread
+            .object("java/lang/Object", "", &[] as &[Value])
+            .await?;
+        assert_eq!(IdRegistry::tag_for_object(&obj_val), tag::OBJECT);
+
+        // `thread_id_for_object_id` fallback reads `eetop` before explicit thread_object_id mapping.
+        let unmapped_tid_oid = ids.object_id(&thread_obj);
+        assert_eq!(
+            ids.thread_id_for_object_id(unmapped_tid_oid),
+            Some(thread.id())
+        );
+        assert_eq!(
+            ids.thread_object_id(thread.id(), &thread_obj),
+            unmapped_tid_oid
+        );
+        // Thread objects are protected from `dispose_object`.
+        ids.dispose_object(unmapped_tid_oid, 99);
+        assert!(ids.get_object(unmapped_tid_oid).is_some());
+
+        // Refcount, disable/enable collection, and disposal on normal object + missing id.
+        let oid = ids.object_id(&obj_val);
+        assert_eq!(ids.object_id(&obj_val), oid);
+        assert!(!ids.disable_collection(999_999));
+        assert!(!ids.enable_collection(999_999));
+        assert!(ids.disable_collection(oid));
+        ids.dispose_object(oid, 2);
+        assert!(ids.get_object(oid).is_some());
+        assert!(ids.enable_collection(oid));
+        ids.dispose_object(oid, 1);
+        assert!(ids.get_object(oid).is_none());
+
+        // Frame IDs + clear.
+        let fr_id = ids.frame_id(1, 0, 1);
+        assert_eq!(ids.frame_id(1, 0, 1), fr_id);
+        assert!(ids.get_frame(fr_id).is_some());
+        ids.clear();
+        assert!(ids.get_frame(fr_id).is_none());
+        Ok(())
+    }
+}

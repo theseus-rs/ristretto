@@ -6086,6 +6086,684 @@ mod tests {
         )
         .await?;
 
+        // Cover BasicKind::zero_value across all variants.
+        assert_eq!(BasicKind::Int.zero_value(), Value::Int(0));
+        assert_eq!(BasicKind::Long.zero_value(), Value::Long(0));
+        assert_eq!(BasicKind::Float.zero_value(), Value::Float(0.0));
+        assert_eq!(BasicKind::Double.zero_value(), Value::Double(0.0));
+        assert_eq!(BasicKind::Object.zero_value(), Value::Object(None));
+        assert_eq!(BasicKind::Void.zero_value(), Value::Object(None));
+
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        clippy::similar_names,
+        reason = "exercises MhEmitter LambdaForm DMH/Delegating/TableSwitch/IsInstance/TopCtor/DynamicInvoker paths"
+    )]
+    #[tokio::test]
+    async fn mh_compile_lambda_form_dmh_table_switch_is_instance_and_top_ctors() -> crate::Result<()>
+    {
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+        let object_cls = thread.class("java/lang/Object").await?;
+        let lookup_cls = thread
+            .class("java/lang/invoke/MethodHandles$Lookup")
+            .await?;
+        let impl_lookup = lookup_cls.static_value("IMPL_LOOKUP")?;
+        let str_cls = thread.class("java/lang/String").await?;
+        let str_mirror = str_cls.to_object(&thread).await?;
+        let obj_mirror = object_cls.to_object(&thread).await?;
+        let int_mirror = thread.class("int").await?.to_object(&thread).await?;
+        let bool_mirror = thread.class("boolean").await?.to_object(&thread).await?;
+        let void_mirror = thread.class("void").await?.to_object(&thread).await?;
+        let cs_mirror = thread
+            .class("java/lang/CharSequence")
+            .await?
+            .to_object(&thread)
+            .await?;
+        let obj_ft = FieldType::Object(JavaStr::cow_from_str("java/lang/Object").into_owned());
+        let str_ft = FieldType::Object(JavaStr::cow_from_str("java/lang/String").into_owned());
+        let int_ft = FieldType::Base(BaseType::Int);
+        let bool_ft = FieldType::Base(BaseType::Boolean);
+
+        // Helper to invoke `MethodType.methodType(Class, Class[])`.
+        let cls_arr_cls = thread.class("[Ljava/lang/Class;").await?;
+        let make_mt = |ret: Value, params: Vec<Value>| {
+            let thread = thread.clone();
+            let cls_arr_cls = cls_arr_cls.clone();
+            async move {
+                let arr = Value::new_object(
+                    gc,
+                    ristretto_classloader::Reference::try_from((cls_arr_cls, params))?,
+                );
+                thread
+                    .try_invoke(
+                        "java/lang/invoke/MethodType",
+                        "methodType(Ljava/lang/Class;[Ljava/lang/Class;)Ljava/lang/invoke/MethodType;",
+                        &[ret, arr],
+                    )
+                    .await
+            }
+        };
+
+        // 1. Direct `MhEmitter::lower_lambda_form` on real JDK DirectMethodHandles (static,
+        //    virtual, interface, field getter/setter, static getter/setter) AND DelegatingMH!
+        let mt_i_str = make_mt(str_mirror.clone(), vec![int_mirror.clone()]).await?;
+        let dmh_static = thread
+            .try_invoke(
+                lookup_cls.name(),
+                "findStatic(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                &[
+                    impl_lookup.clone(),
+                    str_mirror.clone(),
+                    "valueOf".to_object(&thread).await?,
+                    mt_i_str,
+                ],
+            )
+            .await?;
+        let mt_len = make_mt(int_mirror.clone(), Vec::new()).await?;
+        let dmh_virtual = thread
+            .try_invoke(
+                lookup_cls.name(),
+                "findVirtual(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                &[
+                    impl_lookup.clone(),
+                    str_mirror.clone(),
+                    "length".to_object(&thread).await?,
+                    mt_len.clone(),
+                ],
+            )
+            .await?;
+        let dmh_iface = thread
+            .try_invoke(
+                lookup_cls.name(),
+                "findVirtual(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                &[
+                    impl_lookup.clone(),
+                    cs_mirror.clone(),
+                    "length".to_object(&thread).await?,
+                    mt_len,
+                ],
+            )
+            .await?;
+
+        // Field getter/setter DMHs on a synthetic box class
+        let box_cls = {
+            let mut pool = ConstantPool::default();
+            let this_cls = pool.add_class("MhLfFieldBox")?;
+            let super_cls = pool.add_class("java/lang/Object")?;
+            let obj_init = pool.add_method_ref(super_cls, "<init>", "()V")?;
+            let f_s = pool.add_utf8("s")?;
+            let f_ss = pool.add_utf8("ss")?;
+            let d_str = pool.add_utf8("Ljava/lang/String;")?;
+            let d_cs = pool.add_utf8("Ljava/lang/CharSequence;")?;
+            let init_idx = pool.add_utf8("<init>")?;
+            let init_desc = pool.add_utf8("(Ljava/lang/CharSequence;)V")?;
+            let code_idx = pool.add_utf8("Code")?;
+            let init_m = CfMethod {
+                access_flags: MethodAccessFlags::PUBLIC,
+                name_index: init_idx,
+                descriptor_index: init_desc,
+                attributes: vec![Attribute::Code {
+                    name_index: code_idx,
+                    max_stack: 2,
+                    max_locals: 2,
+                    code: vec![
+                        Instruction::Aload_0,
+                        Instruction::Invokespecial(obj_init),
+                        Instruction::Return,
+                    ],
+                    exception_table: Vec::new(),
+                    attributes: Vec::new(),
+                }],
+            };
+            let cls = Class::from(
+                None,
+                ClassFile {
+                    version: JAVA_8,
+                    constant_pool: pool,
+                    access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                    this_class: this_cls,
+                    super_class: super_cls,
+                    fields: vec![
+                        ristretto_classfile::Field {
+                            access_flags: ristretto_classfile::FieldAccessFlags::PUBLIC,
+                            name_index: f_s,
+                            descriptor_index: d_str,
+                            field_type: str_ft.clone(),
+                            attributes: Vec::new(),
+                        },
+                        ristretto_classfile::Field {
+                            access_flags: ristretto_classfile::FieldAccessFlags::PUBLIC
+                                | ristretto_classfile::FieldAccessFlags::STATIC,
+                            name_index: f_ss,
+                            descriptor_index: d_cs,
+                            field_type: FieldType::Object(
+                                JavaStr::cow_from_str("java/lang/CharSequence").into_owned(),
+                            ),
+                            attributes: Vec::new(),
+                        },
+                    ],
+                    methods: vec![init_m],
+                    ..Default::default()
+                },
+            )?;
+            cls.set_parent(Some(object_cls.clone()))?;
+            cls.finalize_field_layout()?;
+            thread.register_class(cls.clone()).await?;
+            cls
+        };
+        let box_mirror = box_cls.to_object(&thread).await?;
+        let box_ft = FieldType::Object(JavaStr::cow_from_str("MhLfFieldBox").into_owned());
+        let dmh_getter = thread
+            .try_invoke(
+                lookup_cls.name(),
+                "findGetter(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;",
+                &[
+                    impl_lookup.clone(),
+                    box_mirror.clone(),
+                    "s".to_object(&thread).await?,
+                    str_mirror.clone(),
+                ],
+            )
+            .await?;
+        let dmh_setter = thread
+            .try_invoke(
+                lookup_cls.name(),
+                "findSetter(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;",
+                &[
+                    impl_lookup.clone(),
+                    box_mirror.clone(),
+                    "s".to_object(&thread).await?,
+                    str_mirror.clone(),
+                ],
+            )
+            .await?;
+        let dmh_sgetter = thread
+            .try_invoke(
+                lookup_cls.name(),
+                "findStaticGetter(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;",
+                &[
+                    impl_lookup.clone(),
+                    box_mirror.clone(),
+                    "ss".to_object(&thread).await?,
+                    cs_mirror.clone(),
+                ],
+            )
+            .await?;
+        let dmh_ssetter = thread
+            .try_invoke(
+                lookup_cls.name(),
+                "findStaticSetter(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;",
+                &[
+                    impl_lookup.clone(),
+                    box_mirror.clone(),
+                    "ss".to_object(&thread).await?,
+                    cs_mirror.clone(),
+                ],
+            )
+            .await?;
+
+        // Force lowering via `lower_lambda_form` directly so Case B (`linkToStatic`/`linkToVirtual`/
+        // `linkToInterface`) and Case C (`internalMemberName`/`internalMemberNameEnsureInit`/
+        // `ensureInitialized`/`checkBase`/`checkCast`) execute!
+        let lf_cases: Vec<(Value, Vec<FieldType>, BasicKind)> = vec![
+            (dmh_static.clone(), vec![int_ft.clone()], BasicKind::Object),
+            (dmh_virtual.clone(), vec![str_ft.clone()], BasicKind::Int),
+            (dmh_iface, vec![obj_ft.clone()], BasicKind::Int),
+            (dmh_getter, vec![box_ft.clone()], BasicKind::Object),
+            (
+                dmh_setter,
+                vec![box_ft.clone(), str_ft.clone()],
+                BasicKind::Void,
+            ),
+            (dmh_sgetter, Vec::new(), BasicKind::Object),
+            (dmh_ssetter, vec![obj_ft.clone()], BasicKind::Void),
+        ];
+        for (mh, ptypes, ret_kind) in lf_cases {
+            let form = mh.as_object_ref()?.value("form")?;
+            let (mut em, pvals) = MhEmitter::new(&thread, true, &ptypes)?;
+            let _ = em
+                .lower_lambda_form(mh, form, &pvals, ret_kind, 0, false)
+                .await?;
+        }
+
+        // Also lower `DelegatingMethodHandle` (`asVarargsCollector`), `identity`, `zero` via
+        // `lower_lambda_form`!
+        let obj_arr_mirror = thread
+            .class("[Ljava/lang/Object;")
+            .await?
+            .to_object(&thread)
+            .await?;
+        let mt_arr_str = make_mt(str_mirror.clone(), vec![obj_arr_mirror.clone()]).await?;
+        let arr_cls_mirror = thread
+            .class("java/util/Arrays")
+            .await?
+            .to_object(&thread)
+            .await?;
+        let arrays_to_str = thread
+            .try_invoke(
+                lookup_cls.name(),
+                "findStatic(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                &[
+                    impl_lookup.clone(),
+                    arr_cls_mirror,
+                    "toString".to_object(&thread).await?,
+                    mt_arr_str,
+                ],
+            )
+            .await?;
+        let varargs_mh = thread
+            .try_invoke(
+                "java/lang/invoke/MethodHandle",
+                "asVarargsCollector(Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;",
+                &[arrays_to_str, obj_arr_mirror],
+            )
+            .await?;
+        let varargs_form = varargs_mh.as_object_ref()?.value("form")?;
+        let (mut em, pvals) = MhEmitter::new(&thread, true, std::slice::from_ref(&obj_ft))?;
+        let _ = em
+            .lower_lambda_form(
+                varargs_mh,
+                varargs_form,
+                &pvals,
+                BasicKind::Object,
+                0,
+                false,
+            )
+            .await?;
+
+        let id_int = thread
+            .try_invoke(
+                "java/lang/invoke/MethodHandles",
+                "identity(Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;",
+                std::slice::from_ref(&int_mirror),
+            )
+            .await?;
+        let id_form = id_int.as_object_ref()?.value("form")?;
+        let (mut em, pvals) = MhEmitter::new(&thread, true, std::slice::from_ref(&int_ft))?;
+        let _ = em
+            .lower_lambda_form(id_int, id_form, &pvals, BasicKind::Int, 0, false)
+            .await?;
+
+        // 2. `lower_const_class_is_instance`: primitive class (`int.class`) and const null object!
+        let cls_mirror = thread
+            .class("java/lang/Class")
+            .await?
+            .to_object(&thread)
+            .await?;
+        let mt_obj_bool = make_mt(bool_mirror, vec![obj_mirror.clone()]).await?;
+        let is_inst_mh = thread
+            .try_invoke(
+                lookup_cls.name(),
+                "findVirtual(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                &[
+                    impl_lookup.clone(),
+                    cls_mirror,
+                    "isInstance".to_object(&thread).await?,
+                    mt_obj_bool,
+                ],
+            )
+            .await?;
+        let bound_prim_is_inst = thread
+            .try_invoke(
+                "java/lang/invoke/MethodHandle",
+                "bindTo(Ljava/lang/Object;)Ljava/lang/invoke/MethodHandle;",
+                &[is_inst_mh.clone(), int_mirror.clone()],
+            )
+            .await?;
+        let _ = lower_method_handle(
+            &thread,
+            gc,
+            &object_cls,
+            true,
+            &bound_prim_is_inst,
+            "(Ljava/lang/Object;)Z",
+            std::slice::from_ref(&obj_ft),
+            Some(&bool_ft),
+        )
+        .await?;
+        let bound_str_is_inst = thread
+            .try_invoke(
+                "java/lang/invoke/MethodHandle",
+                "bindTo(Ljava/lang/Object;)Ljava/lang/invoke/MethodHandle;",
+                &[is_inst_mh, str_mirror.clone()],
+            )
+            .await?;
+        let null_arg_arr = Value::new_object(
+            gc,
+            ristretto_classloader::Reference::try_from((
+                thread.class("[Ljava/lang/Object;").await?,
+                vec![Value::Object(None)],
+            ))?,
+        );
+        let bound_null_is_inst = thread
+            .try_invoke(
+                "java/lang/invoke/MethodHandles",
+                "insertArguments(Ljava/lang/invoke/MethodHandle;I[Ljava/lang/Object;)Ljava/lang/invoke/MethodHandle;",
+                &[bound_str_is_inst, Value::Int(0), null_arg_arr],
+            )
+            .await?;
+        let _ = lower_method_handle(
+            &thread,
+            gc,
+            &object_cls,
+            true,
+            &bound_null_is_inst,
+            "()Z",
+            &[],
+            Some(&bool_ft),
+        )
+        .await?;
+
+        // 3. `tableSwitch` with bound constant selector (`lower_table_switch` constant-fold path)
+        let mh_arr_cls = thread.class("[Ljava/lang/invoke/MethodHandle;").await?;
+        let c0 = thread
+            .try_invoke(
+                "java/lang/invoke/MethodHandles",
+                "constant(Ljava/lang/Class;Ljava/lang/Object;)Ljava/lang/invoke/MethodHandle;",
+                &[int_mirror.clone(), 10i32.to_object(&thread).await?],
+            )
+            .await?;
+        let c1 = thread
+            .try_invoke(
+                "java/lang/invoke/MethodHandles",
+                "constant(Ljava/lang/Class;Ljava/lang/Object;)Ljava/lang/invoke/MethodHandle;",
+                &[int_mirror.clone(), 20i32.to_object(&thread).await?],
+            )
+            .await?;
+        let int_arr_cls = Value::new_object(
+            gc,
+            ristretto_classloader::Reference::try_from((
+                cls_arr_cls.clone(),
+                vec![int_mirror.clone()],
+            ))?,
+        );
+        let drop_c0 = thread
+            .try_invoke(
+                "java/lang/invoke/MethodHandles",
+                "dropArguments(Ljava/lang/invoke/MethodHandle;I[Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;",
+                &[c0, Value::Int(0), int_arr_cls.clone()],
+            )
+            .await?;
+        let drop_c1 = thread
+            .try_invoke(
+                "java/lang/invoke/MethodHandles",
+                "dropArguments(Ljava/lang/invoke/MethodHandle;I[Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;",
+                &[c1, Value::Int(0), int_arr_cls],
+            )
+            .await?;
+        let cases_arr = Value::new_object(
+            gc,
+            ristretto_classloader::Reference::try_from((
+                mh_arr_cls,
+                vec![drop_c0.clone(), drop_c1],
+            ))?,
+        );
+        let ts_mh = thread
+            .try_invoke(
+                "java/lang/invoke/MethodHandles",
+                "tableSwitch(Ljava/lang/invoke/MethodHandle;[Ljava/lang/invoke/MethodHandle;)Ljava/lang/invoke/MethodHandle;",
+                &[drop_c0, cases_arr],
+            )
+            .await?;
+        // Lower both dynamic and constant-bound selector (`0` and `-1` default).
+        let _ = lower_method_handle(
+            &thread,
+            gc,
+            &object_cls,
+            true,
+            &ts_mh,
+            "(I)I",
+            std::slice::from_ref(&int_ft),
+            Some(&int_ft),
+        )
+        .await?;
+        for sel in [0i32, -1i32] {
+            let sel_arr = Value::new_object(
+                gc,
+                ristretto_classloader::Reference::try_from((
+                    thread.class("[Ljava/lang/Object;").await?,
+                    vec![sel.to_object(&thread).await?],
+                ))?,
+            );
+            let ts_const = thread
+                .try_invoke(
+                    "java/lang/invoke/MethodHandles",
+                    "insertArguments(Ljava/lang/invoke/MethodHandle;I[Ljava/lang/Object;)Ljava/lang/invoke/MethodHandle;",
+                    &[ts_mh.clone(), Value::Int(0), sel_arr],
+                )
+                .await?;
+            let _ = lower_method_handle(
+                &thread,
+                gc,
+                &object_cls,
+                true,
+                &ts_const,
+                "()I",
+                &[],
+                Some(&int_ft),
+            )
+            .await?;
+        }
+
+        // 4. `try_lower_top_constructor`: subtype param (`String` -> `CharSequence`), void reject,
+        //    WeakReference (`reference_kind.is_some()`) reject!
+        let box_ctor_mt = make_mt(void_mirror.clone(), vec![cs_mirror]).await?;
+        let box_ctor_mh = thread
+            .try_invoke(
+                lookup_cls.name(),
+                "findConstructor(Ljava/lang/Class;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                &[impl_lookup.clone(), box_mirror, box_ctor_mt],
+            )
+            .await?;
+        let lowered_ctor = try_lower_top_constructor(
+            &thread,
+            gc,
+            &object_cls,
+            &box_ctor_mh,
+            std::slice::from_ref(&str_ft),
+            Some(&box_ft),
+        )
+        .await?;
+        assert!(matches!(lowered_ctor, Some(LoweredMh::Constructor { .. })));
+        assert!(
+            try_lower_top_constructor(
+                &thread,
+                gc,
+                &object_cls,
+                &box_ctor_mh,
+                std::slice::from_ref(&str_ft),
+                None,
+            )
+            .await?
+            .is_none()
+        );
+        let weak_ref_mirror = thread
+            .class("java/lang/ref/WeakReference")
+            .await?
+            .to_object(&thread)
+            .await?;
+        let wr_mt = make_mt(void_mirror, vec![obj_mirror]).await?;
+        let wr_ctor = thread
+            .try_invoke(
+                lookup_cls.name(),
+                "findConstructor(Ljava/lang/Class;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                &[impl_lookup, weak_ref_mirror, wr_mt],
+            )
+            .await?;
+        let wr_ft =
+            FieldType::Object(JavaStr::cow_from_str("java/lang/ref/WeakReference").into_owned());
+        assert!(
+            try_lower_top_constructor(
+                &thread,
+                gc,
+                &object_cls,
+                &wr_ctor,
+                std::slice::from_ref(&obj_ft),
+                Some(&wr_ft),
+            )
+            .await?
+            .is_none()
+        );
+
+        // 5. `try_extract_dynamic_invoker_call_site`, `form_is_dynamic_invoker`,
+        //    `form_is_bound_zero_arg_getter`, and `resolve_member_descriptor_fast`!
+        for cs_cls_name in [
+            "java/lang/invoke/MutableCallSite",
+            "java/lang/invoke/VolatileCallSite",
+            "java/lang/invoke/ConstantCallSite",
+        ] {
+            let cs = thread
+                .object(
+                    cs_cls_name,
+                    "Ljava/lang/invoke/MethodHandle;",
+                    std::slice::from_ref(&dmh_static),
+                )
+                .await?;
+            let dyn_inv = thread
+                .try_invoke(
+                    "java/lang/invoke/CallSite",
+                    "dynamicInvoker()Ljava/lang/invoke/MethodHandle;",
+                    std::slice::from_ref(&cs),
+                )
+                .await?;
+            let extracted = try_extract_dynamic_invoker_call_site(&dyn_inv);
+            if cs_cls_name != "java/lang/invoke/ConstantCallSite" {
+                assert!(extracted.is_some());
+            }
+            if let Ok(view) = dyn_inv.as_object_ref() {
+                let _ = form_is_dynamic_invoker(&view);
+                let _ = form_is_bound_zero_arg_getter(&view);
+            }
+        }
+        // Uncached MethodType descriptor path in `resolve_member_descriptor_fast`.
+        let dmh_member = dmh_virtual.as_object_ref()?.value("member")?;
+        let mt_uncached = dmh_member.as_object_ref()?.value("type")?;
+        if let Ok(mut mt_obj) = mt_uncached.as_object_mut()
+            && mt_obj.class().name() == "java/lang/invoke/MethodType"
+        {
+            let _ = mt_obj.set_value("methodDescriptor", Value::Object(None));
+        }
+        let desc = resolve_member_descriptor_fast(&thread, Some(mt_uncached), None, false).await;
+        assert!(desc.is_some());
+
+        // 6. `guardWithTest` (both dynamic bool test -> `lower_select_alternative_invoke` for
+        //    int & void return, AND constant-bound true/false test -> constant-folded `selectAlternative`)
+        //    + `explicitCastArguments` (`MethodHandleImpl.castReference` / `lower_const_class_cast`)!
+        let true_const = thread
+            .try_invoke(
+                "java/lang/invoke/MethodHandles",
+                "constant(Ljava/lang/Class;Ljava/lang/Object;)Ljava/lang/invoke/MethodHandle;",
+                &[int_mirror.clone(), 11i32.to_object(&thread).await?],
+            )
+            .await?;
+        let false_const = thread
+            .try_invoke(
+                "java/lang/invoke/MethodHandles",
+                "constant(Ljava/lang/Class;Ljava/lang/Object;)Ljava/lang/invoke/MethodHandle;",
+                &[int_mirror.clone(), 22i32.to_object(&thread).await?],
+            )
+            .await?;
+        let bool_mirror2 = thread.class("boolean").await?.to_object(&thread).await?;
+        let bool_arr = Value::new_object(
+            gc,
+            ristretto_classloader::Reference::try_from((
+                cls_arr_cls.clone(),
+                vec![bool_mirror2.clone()],
+            ))?,
+        );
+        let t_drop = thread
+            .try_invoke(
+                "java/lang/invoke/MethodHandles",
+                "dropArguments(Ljava/lang/invoke/MethodHandle;I[Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;",
+                &[true_const, Value::Int(0), bool_arr.clone()],
+            )
+            .await?;
+        let f_drop = thread
+            .try_invoke(
+                "java/lang/invoke/MethodHandles",
+                "dropArguments(Ljava/lang/invoke/MethodHandle;I[Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;",
+                &[false_const, Value::Int(0), bool_arr],
+            )
+            .await?;
+        let id_bool = thread
+            .try_invoke(
+                "java/lang/invoke/MethodHandles",
+                "identity(Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;",
+                std::slice::from_ref(&bool_mirror2),
+            )
+            .await?;
+        let gwt = thread
+            .try_invoke(
+                "java/lang/invoke/MethodHandles",
+                "guardWithTest(Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodHandle;)Ljava/lang/invoke/MethodHandle;",
+                &[id_bool, t_drop, f_drop],
+            )
+            .await?;
+        // Dynamic selector -> lowers `selectAlternative` branch bytecode!
+        let _ = lower_method_handle(
+            &thread,
+            gc,
+            &object_cls,
+            true,
+            &gwt,
+            "(Z)I",
+            std::slice::from_ref(&bool_ft),
+            Some(&int_ft),
+        )
+        .await?;
+        // Constant true & false selectors -> constant-folds `selectAlternative`!
+        for flag in [true, false] {
+            let arg_arr = Value::new_object(
+                gc,
+                ristretto_classloader::Reference::try_from((
+                    thread.class("[Ljava/lang/Object;").await?,
+                    vec![flag.to_object(&thread).await?],
+                ))?,
+            );
+            let gwt_const = thread
+                .try_invoke(
+                    "java/lang/invoke/MethodHandles",
+                    "insertArguments(Ljava/lang/invoke/MethodHandle;I[Ljava/lang/Object;)Ljava/lang/invoke/MethodHandle;",
+                    &[gwt.clone(), Value::Int(0), arg_arr],
+                )
+                .await?;
+            let _ = lower_method_handle(
+                &thread,
+                gc,
+                &object_cls,
+                true,
+                &gwt_const,
+                "()I",
+                &[],
+                Some(&int_ft),
+            )
+            .await?;
+        }
+        // `explicitCastArguments` (`Object` -> `String` -> `length()I`) hits `castReference`!
+        let mt_obj_i = make_mt(int_mirror, vec![object_cls.to_object(&thread).await?]).await?;
+        let cast_len = thread
+            .try_invoke(
+                "java/lang/invoke/MethodHandles",
+                "explicitCastArguments(Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                &[dmh_virtual, mt_obj_i],
+            )
+            .await?;
+        let _ = lower_method_handle(
+            &thread,
+            gc,
+            &object_cls,
+            true,
+            &cast_len,
+            "(Ljava/lang/Object;)I",
+            std::slice::from_ref(&obj_ft),
+            Some(&int_ft),
+        )
+        .await?;
+
         Ok(())
     }
 }

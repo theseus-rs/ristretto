@@ -931,4 +931,102 @@ mod tests {
         assert_eq!(stack.sp(), 0);
         assert!(stack.is_empty());
     }
+
+    #[tokio::test]
+    async fn test_pinned_unpinned_slice_borrowed_and_heap_ref_paths() -> Result<()> {
+        let (vm, _thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+        let ref_val = Value::new_object(gc, Reference::from(vec![7i8, 8i8]));
+        let Value::Object(Some(gc_obj)) = ref_val else {
+            panic!("expected gc object");
+        };
+        let href = gc_obj.heap_ref();
+
+        // pin() when gc is None and with a live object
+        let mut stack = OperandStack::with_max_size(4);
+        stack.push_frame_value(FrameValue::Object(href))?;
+        stack.pin(gc);
+        assert_eq!(stack.len(), 1);
+        let popped = stack.pop_object()?;
+        assert!(popped.is_some());
+
+        // overwrite_from_frame_slice: resize beyond initial capacity, pinned with gc = Some
+        let mut pinned_with_gc = OperandStack::with_max_size(1);
+        pinned_with_gc.pin(gc);
+        pinned_with_gc.overwrite_from_frame_slice(&[
+            FrameValue::Object(href),
+            FrameValue::Int(11),
+            FrameValue::Object(HeapRef::NULL),
+        ]);
+        assert_eq!(pinned_with_gc.len(), 3);
+
+        // overwrite_from_frame_slice: pinned with gc = None
+        let mut pinned_no_gc = OperandStack::with_max_size(1);
+        pinned_no_gc.overwrite_from_frame_slice(&[FrameValue::Int(5), FrameValue::Long(9)]);
+        assert_eq!(pinned_no_gc.len(), 2);
+
+        // push_frame_value while pinned with non-null object & pop_heap_ref paths
+        pinned_with_gc.clear();
+        pinned_with_gc.push_frame_value(FrameValue::Object(href))?;
+        assert_eq!(pinned_with_gc.pop_heap_ref()?, href);
+        pinned_with_gc.push_int(3)?;
+        assert!(pinned_with_gc.pop_heap_ref().is_err());
+        assert!(matches!(
+            pinned_with_gc.pop_heap_ref(),
+            Err(OperandStackUnderflow)
+        ));
+
+        // underflows on last_values, drain_frame_values, drain_values, peek_frame_at, pop_frame_value
+        let mut empty = OperandStack::with_max_size(2);
+        assert!(matches!(empty.last_values(1), Err(OperandStackUnderflow)));
+        assert!(matches!(empty.drain_values(1), Err(OperandStackUnderflow)));
+        assert!(matches!(empty.peek_frame_at(0), Err(OperandStackUnderflow)));
+        assert!(matches!(
+            empty.pop_frame_value(),
+            Err(OperandStackUnderflow)
+        ));
+        let _ = empty.unpin_for_sync(gc);
+        assert!(matches!(
+            empty.drain_frame_values(1),
+            Err(OperandStackUnderflow)
+        ));
+        empty.push_int(1)?;
+        empty.push_object(Some(gc_obj))?;
+        let popped_unpinned = empty.pop_object()?;
+        assert!(popped_unpinned.is_some());
+        empty.push_int(2)?;
+        let drained = empty.drain_last(2);
+        assert_eq!(drained.len(), 2);
+
+        // with_borrowed_last covering Float, Unused, Object, and > 8 elements (heap Vec path)
+        let mut wide = OperandStack::with_max_size(12);
+        let _ = wide.unpin_for_sync(gc);
+        wide.overwrite_from_frame_slice(&[
+            FrameValue::Int(1),
+            FrameValue::Long(2),
+            FrameValue::Float(3.5),
+            FrameValue::Double(4.5),
+            FrameValue::Object(href),
+            FrameValue::Unused,
+            FrameValue::Int(7),
+            FrameValue::Int(8),
+            FrameValue::Int(9),
+            FrameValue::Int(10),
+        ]);
+        let count_small = wide.with_borrowed_last(6, gc, |vals| vals.len())?;
+        assert_eq!(count_small, 6);
+        let count_large = wide.with_borrowed_last(10, gc, |vals| vals.len())?;
+        assert_eq!(count_large, 10);
+
+        // overflow on push() and typed underflows
+        let mut tiny = OperandStack::with_max_size(1);
+        tiny.push(Value::Int(1))?;
+        assert!(matches!(
+            tiny.push(Value::Int(2)),
+            Err(OperandStackOverflow)
+        ));
+        assert_eq!(tiny.pop()?, Value::Int(1));
+        assert!(matches!(tiny.pop(), Err(OperandStackUnderflow)));
+        Ok(())
+    }
 }
