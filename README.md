@@ -103,12 +103,21 @@ compute geometric mean above.
   <img src="benchmarks/standard/results/graphs/startup_comparison.svg" alt="Ristretto vs OpenJDK 25 cold JVM startup and first-iteration latency">
 </p>
 
-*Additional application and subsystem suites — [DaCapo 23.11 Chopin](benchmarks/dacapo/README.md),
-[Renaissance 0.16](benchmarks/renaissance/README.md), and the
-[JMH subsystem suite](benchmarks/jmh/README.md) — are measured and graphed with separate per-suite
-and per-category geometric means via
-[`benchmarks/plot_app_suites.py`](benchmarks/plot_app_suites.py) rather than pooled into the
-AWFY + SciMark 2.0 compute geomean.*
+### Application & Subsystem Benchmarks (Per-Suite Overview)
+
+Real-world application suites (**[DaCapo 23.11 Chopin](benchmarks/dacapo/README.md)**, 9 workloads,
+and **[Renaissance 0.16](benchmarks/renaissance/README.md)**, 7 workloads) alongside AWFY Micro,
+AWFY Macro, and SciMark 2.0 on the same host (`Intel Core i9-14900`, OpenJDK 25), with each suite
+reporting its own independent geometric mean rather than pooling heterogeneous suites together.
+
+<p align="center">
+  <img src="benchmarks/results/graphs/suite_overview.svg" alt="Per-suite geometric mean overview comparing Ristretto Immix JIT against OpenJDK 25 C2 and C1 across AWFY Micro, AWFY Macro, SciMark 2.0, DaCapo, and Renaissance">
+</p>
+
+See [benchmarks/PERFORMANCE.md](benchmarks/PERFORMANCE.md) for the DaCapo and Renaissance workload
+tables, normalized charts, and peak RSS comparisons, and
+[benchmarks/jmh/README.md](benchmarks/jmh/README.md) for the Java LTS JMH subsystem suite
+(`benchmarks/plot_app_suites.py`).
 
 ## Getting Started
 

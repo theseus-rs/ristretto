@@ -1,0 +1,2210 @@
+{
+  "schema_version": 1,
+  "suite": "dacapo",
+  "version": "23.11-MR2-chopin",
+  "java_version": "25",
+  "size": "small",
+  "iterations": 5,
+  "repeats": 3,
+  "heap_mib": 1024,
+  "baseline_runtime": "openjdk-c2",
+  "runtimes": [
+    "ristretto-jit",
+    "openjdk-c2",
+    "openjdk-c1"
+  ],
+  "workloads": [
+    "avrora",
+    "batik",
+    "fop",
+    "h2",
+    "luindex",
+    "lusearch",
+    "pmd",
+    "xalan",
+    "zxing"
+  ],
+  "environment": {
+    "timestamp_utc": "2026-12-29T02:02:19.694915+00:00",
+    "os": "Linux-7.0.0-44-generic-x86_64",
+    "platform": "Linux-7.0.0-44-generic-x86_64-with-glibc2.43",
+    "python": "3.14.4",
+    "cpu": "Intel(R) Core(TM) i9-14900",
+    "logical_cpus": 32,
+    "memory_gib": 61.5,
+    "java_version": "25",
+    "java": "openjdk version \"25.0.5.1\" 2026-11-17 LTS\nOpenJDK Runtime Environment Corretto-25.0.5.1.2 (build 25.0.5.1+2-LTS)\nOpenJDK 64-Bit Server VM Corretto-25.0.5.1.2 (build 25.0.5.1+2-LTS, mixed mode, sharing)",
+    "heap_mib": 1024,
+    "suite_version": "23.11-MR2-chopin",
+    "size": "small",
+    "iterations": 5,
+    "repeats": 3
+  },
+  "failures": 0,
+  "records": [
+    {
+      "repeat": 0,
+      "workload": "avrora",
+      "runtime": "ristretto-jit",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 14.139,
+      "peak_rss_bytes": 761708544,
+      "warmup_ms": [
+        2971,
+        2635,
+        2557,
+        2617
+      ],
+      "measured_ms": [
+        2672
+      ],
+      "median_ms": 2672,
+      "passed": true
+    },
+    {
+      "repeat": 0,
+      "workload": "avrora",
+      "runtime": "openjdk-c2",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 2.132,
+      "peak_rss_bytes": 239714304,
+      "warmup_ms": [
+        469,
+        352,
+        384,
+        373
+      ],
+      "measured_ms": [
+        356
+      ],
+      "median_ms": 356,
+      "passed": true
+    },
+    {
+      "repeat": 0,
+      "workload": "avrora",
+      "runtime": "openjdk-c1",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 2.343,
+      "peak_rss_bytes": 310173696,
+      "warmup_ms": [
+        467,
+        420,
+        419,
+        416
+      ],
+      "measured_ms": [
+        402
+      ],
+      "median_ms": 402,
+      "passed": true
+    },
+    {
+      "repeat": 0,
+      "workload": "batik",
+      "runtime": "ristretto-jit",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 6.584,
+      "peak_rss_bytes": 943894528,
+      "warmup_ms": [
+        2369,
+        508,
+        442,
+        425
+      ],
+      "measured_ms": [
+        401
+      ],
+      "median_ms": 401,
+      "passed": true
+    },
+    {
+      "repeat": 0,
+      "workload": "batik",
+      "runtime": "openjdk-c2",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 1.447,
+      "peak_rss_bytes": 315011072,
+      "warmup_ms": [
+        439,
+        115,
+        102,
+        92
+      ],
+      "measured_ms": [
+        90
+      ],
+      "median_ms": 90,
+      "passed": true
+    },
+    {
+      "repeat": 0,
+      "workload": "batik",
+      "runtime": "openjdk-c1",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 1.668,
+      "peak_rss_bytes": 267882496,
+      "warmup_ms": [
+        335,
+        107,
+        100,
+        99
+      ],
+      "measured_ms": [
+        100
+      ],
+      "median_ms": 100,
+      "passed": true
+    },
+    {
+      "repeat": 0,
+      "workload": "fop",
+      "runtime": "ristretto-jit",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 4.161,
+      "peak_rss_bytes": 936214528,
+      "warmup_ms": [
+        2760,
+        227,
+        181,
+        184
+      ],
+      "measured_ms": [
+        171
+      ],
+      "median_ms": 171,
+      "passed": true
+    },
+    {
+      "repeat": 0,
+      "workload": "fop",
+      "runtime": "openjdk-c2",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.705,
+      "peak_rss_bytes": 189493248,
+      "warmup_ms": [
+        381,
+        42,
+        37,
+        32
+      ],
+      "measured_ms": [
+        30
+      ],
+      "median_ms": 30,
+      "passed": true
+    },
+    {
+      "repeat": 0,
+      "workload": "fop",
+      "runtime": "openjdk-c1",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.59,
+      "peak_rss_bytes": 166526976,
+      "warmup_ms": [
+        327,
+        32,
+        36,
+        23
+      ],
+      "measured_ms": [
+        20
+      ],
+      "median_ms": 20,
+      "passed": true
+    },
+    {
+      "repeat": 0,
+      "workload": "h2",
+      "runtime": "ristretto-jit",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 11.645,
+      "peak_rss_bytes": 1749794816,
+      "warmup_ms": [
+        724,
+        296,
+        244,
+        219
+      ],
+      "measured_ms": [
+        234
+      ],
+      "median_ms": 234,
+      "passed": true
+    },
+    {
+      "repeat": 0,
+      "workload": "h2",
+      "runtime": "openjdk-c2",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 1.977,
+      "peak_rss_bytes": 932663296,
+      "warmup_ms": [
+        107,
+        45,
+        34,
+        28
+      ],
+      "measured_ms": [
+        24
+      ],
+      "median_ms": 24,
+      "passed": true
+    },
+    {
+      "repeat": 0,
+      "workload": "h2",
+      "runtime": "openjdk-c1",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 2.541,
+      "peak_rss_bytes": 806191104,
+      "warmup_ms": [
+        44,
+        28,
+        33,
+        35
+      ],
+      "measured_ms": [
+        29
+      ],
+      "median_ms": 29,
+      "passed": true
+    },
+    {
+      "repeat": 0,
+      "workload": "luindex",
+      "runtime": "ristretto-jit",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 66.165,
+      "peak_rss_bytes": 1083027456,
+      "warmup_ms": [
+        6098,
+        5274,
+        5162,
+        5039
+      ],
+      "measured_ms": [
+        5004
+      ],
+      "median_ms": 5004,
+      "passed": true
+    },
+    {
+      "repeat": 0,
+      "workload": "luindex",
+      "runtime": "openjdk-c2",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 10.522,
+      "peak_rss_bytes": 831950848,
+      "warmup_ms": [
+        525,
+        317,
+        237,
+        271
+      ],
+      "measured_ms": [
+        221
+      ],
+      "median_ms": 221,
+      "passed": true
+    },
+    {
+      "repeat": 0,
+      "workload": "luindex",
+      "runtime": "openjdk-c1",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 18.218,
+      "peak_rss_bytes": 671461376,
+      "warmup_ms": [
+        600,
+        429,
+        392,
+        421
+      ],
+      "measured_ms": [
+        387
+      ],
+      "median_ms": 387,
+      "passed": true
+    },
+    {
+      "repeat": 0,
+      "workload": "lusearch",
+      "runtime": "ristretto-jit",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 49.402,
+      "peak_rss_bytes": 1051643904,
+      "warmup_ms": [
+        8758,
+        9161,
+        9005,
+        8917
+      ],
+      "measured_ms": [
+        8877
+      ],
+      "median_ms": 8877,
+      "passed": true
+    },
+    {
+      "repeat": 0,
+      "workload": "lusearch",
+      "runtime": "openjdk-c2",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 1.323,
+      "peak_rss_bytes": 630341632,
+      "warmup_ms": [
+        175,
+        29,
+        26,
+        23
+      ],
+      "measured_ms": [
+        22
+      ],
+      "median_ms": 22,
+      "passed": true
+    },
+    {
+      "repeat": 0,
+      "workload": "lusearch",
+      "runtime": "openjdk-c1",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 2.058,
+      "peak_rss_bytes": 535916544,
+      "warmup_ms": [
+        150,
+        38,
+        39,
+        32
+      ],
+      "measured_ms": [
+        30
+      ],
+      "median_ms": 30,
+      "passed": true
+    },
+    {
+      "repeat": 0,
+      "workload": "pmd",
+      "runtime": "ristretto-jit",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 4.448,
+      "peak_rss_bytes": 842137600,
+      "warmup_ms": [
+        1946,
+        459,
+        422,
+        418
+      ],
+      "measured_ms": [
+        295
+      ],
+      "median_ms": 295,
+      "passed": true
+    },
+    {
+      "repeat": 0,
+      "workload": "pmd",
+      "runtime": "openjdk-c2",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.522,
+      "peak_rss_bytes": 249913344,
+      "warmup_ms": [
+        145,
+        40,
+        34,
+        25
+      ],
+      "measured_ms": [
+        25
+      ],
+      "median_ms": 25,
+      "passed": true
+    },
+    {
+      "repeat": 0,
+      "workload": "pmd",
+      "runtime": "openjdk-c1",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.424,
+      "peak_rss_bytes": 216125440,
+      "warmup_ms": [
+        123,
+        29,
+        25,
+        32
+      ],
+      "measured_ms": [
+        37
+      ],
+      "median_ms": 37,
+      "passed": true
+    },
+    {
+      "repeat": 0,
+      "workload": "xalan",
+      "runtime": "ristretto-jit",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 5.294,
+      "peak_rss_bytes": 964894720,
+      "warmup_ms": [
+        1653,
+        636,
+        603,
+        568
+      ],
+      "measured_ms": [
+        576
+      ],
+      "median_ms": 576,
+      "passed": true
+    },
+    {
+      "repeat": 0,
+      "workload": "xalan",
+      "runtime": "openjdk-c2",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.42,
+      "peak_rss_bytes": 231026688,
+      "warmup_ms": [
+        77,
+        38,
+        32,
+        29
+      ],
+      "measured_ms": [
+        18
+      ],
+      "median_ms": 18,
+      "passed": true
+    },
+    {
+      "repeat": 0,
+      "workload": "xalan",
+      "runtime": "openjdk-c1",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.318,
+      "peak_rss_bytes": 197238784,
+      "warmup_ms": [
+        48,
+        14,
+        23,
+        25
+      ],
+      "measured_ms": [
+        22
+      ],
+      "median_ms": 22,
+      "passed": true
+    },
+    {
+      "repeat": 0,
+      "workload": "zxing",
+      "runtime": "ristretto-jit",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 3.504,
+      "peak_rss_bytes": 1250263040,
+      "warmup_ms": [
+        1296,
+        216,
+        233,
+        198
+      ],
+      "measured_ms": [
+        189
+      ],
+      "median_ms": 189,
+      "passed": true
+    },
+    {
+      "repeat": 0,
+      "workload": "zxing",
+      "runtime": "openjdk-c2",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.809,
+      "peak_rss_bytes": 295837696,
+      "warmup_ms": [
+        255,
+        59,
+        70,
+        51
+      ],
+      "measured_ms": [
+        50
+      ],
+      "median_ms": 50,
+      "passed": true
+    },
+    {
+      "repeat": 0,
+      "workload": "zxing",
+      "runtime": "openjdk-c1",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.763,
+      "peak_rss_bytes": 225693696,
+      "warmup_ms": [
+        142,
+        51,
+        47,
+        57
+      ],
+      "measured_ms": [
+        53
+      ],
+      "median_ms": 53,
+      "passed": true
+    },
+    {
+      "repeat": 1,
+      "workload": "avrora",
+      "runtime": "ristretto-jit",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 14.274,
+      "peak_rss_bytes": 782319616,
+      "warmup_ms": [
+        3036,
+        2616,
+        2617,
+        2643
+      ],
+      "measured_ms": [
+        2609
+      ],
+      "median_ms": 2609,
+      "passed": true
+    },
+    {
+      "repeat": 1,
+      "workload": "avrora",
+      "runtime": "openjdk-c2",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 2.076,
+      "peak_rss_bytes": 239378432,
+      "warmup_ms": [
+        484,
+        376,
+        362,
+        353
+      ],
+      "measured_ms": [
+        358
+      ],
+      "median_ms": 358,
+      "passed": true
+    },
+    {
+      "repeat": 1,
+      "workload": "avrora",
+      "runtime": "openjdk-c1",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 2.405,
+      "peak_rss_bytes": 310599680,
+      "warmup_ms": [
+        509,
+        447,
+        434,
+        420
+      ],
+      "measured_ms": [
+        422
+      ],
+      "median_ms": 422,
+      "passed": true
+    },
+    {
+      "repeat": 1,
+      "workload": "batik",
+      "runtime": "ristretto-jit",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 7.314,
+      "peak_rss_bytes": 939945984,
+      "warmup_ms": [
+        2747,
+        579,
+        499,
+        443
+      ],
+      "measured_ms": [
+        410
+      ],
+      "median_ms": 410,
+      "passed": true
+    },
+    {
+      "repeat": 1,
+      "workload": "batik",
+      "runtime": "openjdk-c2",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 1.61,
+      "peak_rss_bytes": 316715008,
+      "warmup_ms": [
+        502,
+        138,
+        125,
+        123
+      ],
+      "measured_ms": [
+        118
+      ],
+      "median_ms": 118,
+      "passed": true
+    },
+    {
+      "repeat": 1,
+      "workload": "batik",
+      "runtime": "openjdk-c1",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 1.665,
+      "peak_rss_bytes": 260919296,
+      "warmup_ms": [
+        336,
+        107,
+        101,
+        101
+      ],
+      "measured_ms": [
+        100
+      ],
+      "median_ms": 100,
+      "passed": true
+    },
+    {
+      "repeat": 1,
+      "workload": "fop",
+      "runtime": "ristretto-jit",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 4.789,
+      "peak_rss_bytes": 957423616,
+      "warmup_ms": [
+        3293,
+        266,
+        225,
+        197
+      ],
+      "measured_ms": [
+        170
+      ],
+      "median_ms": 170,
+      "passed": true
+    },
+    {
+      "repeat": 1,
+      "workload": "fop",
+      "runtime": "openjdk-c2",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.715,
+      "peak_rss_bytes": 189542400,
+      "warmup_ms": [
+        371,
+        43,
+        39,
+        33
+      ],
+      "measured_ms": [
+        32
+      ],
+      "median_ms": 32,
+      "passed": true
+    },
+    {
+      "repeat": 1,
+      "workload": "fop",
+      "runtime": "openjdk-c1",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.628,
+      "peak_rss_bytes": 166268928,
+      "warmup_ms": [
+        329,
+        30,
+        36,
+        24
+      ],
+      "measured_ms": [
+        22
+      ],
+      "median_ms": 22,
+      "passed": true
+    },
+    {
+      "repeat": 1,
+      "workload": "h2",
+      "runtime": "ristretto-jit",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 11.477,
+      "peak_rss_bytes": 1715470336,
+      "warmup_ms": [
+        713,
+        293,
+        237,
+        227
+      ],
+      "measured_ms": [
+        249
+      ],
+      "median_ms": 249,
+      "passed": true
+    },
+    {
+      "repeat": 1,
+      "workload": "h2",
+      "runtime": "openjdk-c2",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 1.978,
+      "peak_rss_bytes": 939823104,
+      "warmup_ms": [
+        102,
+        46,
+        33,
+        26
+      ],
+      "measured_ms": [
+        35
+      ],
+      "median_ms": 35,
+      "passed": true
+    },
+    {
+      "repeat": 1,
+      "workload": "h2",
+      "runtime": "openjdk-c1",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 2.556,
+      "peak_rss_bytes": 806887424,
+      "warmup_ms": [
+        46,
+        30,
+        30,
+        32
+      ],
+      "measured_ms": [
+        32
+      ],
+      "median_ms": 32,
+      "passed": true
+    },
+    {
+      "repeat": 1,
+      "workload": "luindex",
+      "runtime": "ristretto-jit",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 64.88,
+      "peak_rss_bytes": 1038024704,
+      "warmup_ms": [
+        6067,
+        5437,
+        5170,
+        5057
+      ],
+      "measured_ms": [
+        5113
+      ],
+      "median_ms": 5113,
+      "passed": true
+    },
+    {
+      "repeat": 1,
+      "workload": "luindex",
+      "runtime": "openjdk-c2",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 10.507,
+      "peak_rss_bytes": 841289728,
+      "warmup_ms": [
+        535,
+        309,
+        235,
+        264
+      ],
+      "measured_ms": [
+        215
+      ],
+      "median_ms": 215,
+      "passed": true
+    },
+    {
+      "repeat": 1,
+      "workload": "luindex",
+      "runtime": "openjdk-c1",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 18.287,
+      "peak_rss_bytes": 671023104,
+      "warmup_ms": [
+        589,
+        435,
+        393,
+        424
+      ],
+      "measured_ms": [
+        390
+      ],
+      "median_ms": 390,
+      "passed": true
+    },
+    {
+      "repeat": 1,
+      "workload": "lusearch",
+      "runtime": "ristretto-jit",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 48.926,
+      "peak_rss_bytes": 1050218496,
+      "warmup_ms": [
+        8765,
+        8919,
+        8802,
+        8754
+      ],
+      "measured_ms": [
+        8851
+      ],
+      "median_ms": 8851,
+      "passed": true
+    },
+    {
+      "repeat": 1,
+      "workload": "lusearch",
+      "runtime": "openjdk-c2",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 1.335,
+      "peak_rss_bytes": 631734272,
+      "warmup_ms": [
+        179,
+        29,
+        26,
+        24
+      ],
+      "measured_ms": [
+        19
+      ],
+      "median_ms": 19,
+      "passed": true
+    },
+    {
+      "repeat": 1,
+      "workload": "lusearch",
+      "runtime": "openjdk-c1",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 2.02,
+      "peak_rss_bytes": 535535616,
+      "warmup_ms": [
+        153,
+        39,
+        38,
+        31
+      ],
+      "measured_ms": [
+        34
+      ],
+      "median_ms": 34,
+      "passed": true
+    },
+    {
+      "repeat": 1,
+      "workload": "pmd",
+      "runtime": "ristretto-jit",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 4.444,
+      "peak_rss_bytes": 852705280,
+      "warmup_ms": [
+        1930,
+        432,
+        397,
+        393
+      ],
+      "measured_ms": [
+        378
+      ],
+      "median_ms": 378,
+      "passed": true
+    },
+    {
+      "repeat": 1,
+      "workload": "pmd",
+      "runtime": "openjdk-c2",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.501,
+      "peak_rss_bytes": 255983616,
+      "warmup_ms": [
+        141,
+        39,
+        40,
+        33
+      ],
+      "measured_ms": [
+        30
+      ],
+      "median_ms": 30,
+      "passed": true
+    },
+    {
+      "repeat": 1,
+      "workload": "pmd",
+      "runtime": "openjdk-c1",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.495,
+      "peak_rss_bytes": 215740416,
+      "warmup_ms": [
+        143,
+        23,
+        28,
+        29
+      ],
+      "measured_ms": [
+        34
+      ],
+      "median_ms": 34,
+      "passed": true
+    },
+    {
+      "repeat": 1,
+      "workload": "xalan",
+      "runtime": "ristretto-jit",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 5.304,
+      "peak_rss_bytes": 958976000,
+      "warmup_ms": [
+        1551,
+        729,
+        604,
+        583
+      ],
+      "measured_ms": [
+        568
+      ],
+      "median_ms": 568,
+      "passed": true
+    },
+    {
+      "repeat": 1,
+      "workload": "xalan",
+      "runtime": "openjdk-c2",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.402,
+      "peak_rss_bytes": 239439872,
+      "warmup_ms": [
+        74,
+        40,
+        19,
+        27
+      ],
+      "measured_ms": [
+        17
+      ],
+      "median_ms": 17,
+      "passed": true
+    },
+    {
+      "repeat": 1,
+      "workload": "xalan",
+      "runtime": "openjdk-c1",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.318,
+      "peak_rss_bytes": 195170304,
+      "warmup_ms": [
+        69,
+        12,
+        16,
+        19
+      ],
+      "measured_ms": [
+        17
+      ],
+      "median_ms": 17,
+      "passed": true
+    },
+    {
+      "repeat": 1,
+      "workload": "zxing",
+      "runtime": "ristretto-jit",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 3.439,
+      "peak_rss_bytes": 1248829440,
+      "warmup_ms": [
+        1266,
+        231,
+        216,
+        200
+      ],
+      "measured_ms": [
+        179
+      ],
+      "median_ms": 179,
+      "passed": true
+    },
+    {
+      "repeat": 1,
+      "workload": "zxing",
+      "runtime": "openjdk-c2",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.827,
+      "peak_rss_bytes": 292966400,
+      "warmup_ms": [
+        301,
+        65,
+        78,
+        54
+      ],
+      "measured_ms": [
+        47
+      ],
+      "median_ms": 47,
+      "passed": true
+    },
+    {
+      "repeat": 1,
+      "workload": "zxing",
+      "runtime": "openjdk-c1",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.702,
+      "peak_rss_bytes": 243630080,
+      "warmup_ms": [
+        132,
+        53,
+        62,
+        47
+      ],
+      "measured_ms": [
+        59
+      ],
+      "median_ms": 59,
+      "passed": true
+    },
+    {
+      "repeat": 2,
+      "workload": "avrora",
+      "runtime": "ristretto-jit",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 14.38,
+      "peak_rss_bytes": 779431936,
+      "warmup_ms": [
+        3161,
+        2661,
+        2675,
+        2559
+      ],
+      "measured_ms": [
+        2586
+      ],
+      "median_ms": 2586,
+      "passed": true
+    },
+    {
+      "repeat": 2,
+      "workload": "avrora",
+      "runtime": "openjdk-c2",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 2.128,
+      "peak_rss_bytes": 244592640,
+      "warmup_ms": [
+        539,
+        377,
+        353,
+        364
+      ],
+      "measured_ms": [
+        341
+      ],
+      "median_ms": 341,
+      "passed": true
+    },
+    {
+      "repeat": 2,
+      "workload": "avrora",
+      "runtime": "openjdk-c1",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 2.305,
+      "peak_rss_bytes": 309514240,
+      "warmup_ms": [
+        484,
+        431,
+        415,
+        416
+      ],
+      "measured_ms": [
+        437
+      ],
+      "median_ms": 437,
+      "passed": true
+    },
+    {
+      "repeat": 2,
+      "workload": "batik",
+      "runtime": "ristretto-jit",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 7.34,
+      "peak_rss_bytes": 973422592,
+      "warmup_ms": [
+        2831,
+        585,
+        501,
+        445
+      ],
+      "measured_ms": [
+        414
+      ],
+      "median_ms": 414,
+      "passed": true
+    },
+    {
+      "repeat": 2,
+      "workload": "batik",
+      "runtime": "openjdk-c2",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 1.56,
+      "peak_rss_bytes": 309833728,
+      "warmup_ms": [
+        450,
+        159,
+        123,
+        116
+      ],
+      "measured_ms": [
+        116
+      ],
+      "median_ms": 116,
+      "passed": true
+    },
+    {
+      "repeat": 2,
+      "workload": "batik",
+      "runtime": "openjdk-c1",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 1.695,
+      "peak_rss_bytes": 266850304,
+      "warmup_ms": [
+        334,
+        107,
+        102,
+        100
+      ],
+      "measured_ms": [
+        100
+      ],
+      "median_ms": 100,
+      "passed": true
+    },
+    {
+      "repeat": 2,
+      "workload": "fop",
+      "runtime": "ristretto-jit",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 4.779,
+      "peak_rss_bytes": 953581568,
+      "warmup_ms": [
+        3255,
+        272,
+        222,
+        202
+      ],
+      "measured_ms": [
+        179
+      ],
+      "median_ms": 179,
+      "passed": true
+    },
+    {
+      "repeat": 2,
+      "workload": "fop",
+      "runtime": "openjdk-c2",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.666,
+      "peak_rss_bytes": 190271488,
+      "warmup_ms": [
+        377,
+        43,
+        38,
+        33
+      ],
+      "measured_ms": [
+        31
+      ],
+      "median_ms": 31,
+      "passed": true
+    },
+    {
+      "repeat": 2,
+      "workload": "fop",
+      "runtime": "openjdk-c1",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.621,
+      "peak_rss_bytes": 166809600,
+      "warmup_ms": [
+        327,
+        32,
+        36,
+        28
+      ],
+      "measured_ms": [
+        22
+      ],
+      "median_ms": 22,
+      "passed": true
+    },
+    {
+      "repeat": 2,
+      "workload": "h2",
+      "runtime": "ristretto-jit",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 11.559,
+      "peak_rss_bytes": 1731031040,
+      "warmup_ms": [
+        762,
+        294,
+        245,
+        235
+      ],
+      "measured_ms": [
+        231
+      ],
+      "median_ms": 231,
+      "passed": true
+    },
+    {
+      "repeat": 2,
+      "workload": "h2",
+      "runtime": "openjdk-c2",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 1.959,
+      "peak_rss_bytes": 949276672,
+      "warmup_ms": [
+        112,
+        45,
+        32,
+        22
+      ],
+      "measured_ms": [
+        20
+      ],
+      "median_ms": 20,
+      "passed": true
+    },
+    {
+      "repeat": 2,
+      "workload": "h2",
+      "runtime": "openjdk-c1",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 2.559,
+      "peak_rss_bytes": 804253696,
+      "warmup_ms": [
+        46,
+        30,
+        30,
+        31
+      ],
+      "measured_ms": [
+        33
+      ],
+      "median_ms": 33,
+      "passed": true
+    },
+    {
+      "repeat": 2,
+      "workload": "luindex",
+      "runtime": "ristretto-jit",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 65.221,
+      "peak_rss_bytes": 1058480128,
+      "warmup_ms": [
+        6143,
+        5332,
+        5128,
+        5039
+      ],
+      "measured_ms": [
+        5046
+      ],
+      "median_ms": 5046,
+      "passed": true
+    },
+    {
+      "repeat": 2,
+      "workload": "luindex",
+      "runtime": "openjdk-c2",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 9.97,
+      "peak_rss_bytes": 837808128,
+      "warmup_ms": [
+        519,
+        313,
+        237,
+        274
+      ],
+      "measured_ms": [
+        227
+      ],
+      "median_ms": 227,
+      "passed": true
+    },
+    {
+      "repeat": 2,
+      "workload": "luindex",
+      "runtime": "openjdk-c1",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 17.675,
+      "peak_rss_bytes": 672022528,
+      "warmup_ms": [
+        596,
+        428,
+        390,
+        412
+      ],
+      "measured_ms": [
+        382
+      ],
+      "median_ms": 382,
+      "passed": true
+    },
+    {
+      "repeat": 2,
+      "workload": "lusearch",
+      "runtime": "ristretto-jit",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 51.036,
+      "peak_rss_bytes": 1069240320,
+      "warmup_ms": [
+        9185,
+        9338,
+        9282,
+        9209
+      ],
+      "measured_ms": [
+        9181
+      ],
+      "median_ms": 9181,
+      "passed": true
+    },
+    {
+      "repeat": 2,
+      "workload": "lusearch",
+      "runtime": "openjdk-c2",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 1.348,
+      "peak_rss_bytes": 635650048,
+      "warmup_ms": [
+        171,
+        29,
+        29,
+        23
+      ],
+      "measured_ms": [
+        19
+      ],
+      "median_ms": 19,
+      "passed": true
+    },
+    {
+      "repeat": 2,
+      "workload": "lusearch",
+      "runtime": "openjdk-c1",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 2.112,
+      "peak_rss_bytes": 535130112,
+      "warmup_ms": [
+        169,
+        38,
+        39,
+        36
+      ],
+      "measured_ms": [
+        34
+      ],
+      "median_ms": 34,
+      "passed": true
+    },
+    {
+      "repeat": 2,
+      "workload": "pmd",
+      "runtime": "ristretto-jit",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 4.403,
+      "peak_rss_bytes": 891969536,
+      "warmup_ms": [
+        1900,
+        428,
+        382,
+        419
+      ],
+      "measured_ms": [
+        376
+      ],
+      "median_ms": 376,
+      "passed": true
+    },
+    {
+      "repeat": 2,
+      "workload": "pmd",
+      "runtime": "openjdk-c2",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.492,
+      "peak_rss_bytes": 267730944,
+      "warmup_ms": [
+        151,
+        30,
+        31,
+        37
+      ],
+      "measured_ms": [
+        30
+      ],
+      "median_ms": 30,
+      "passed": true
+    },
+    {
+      "repeat": 2,
+      "workload": "pmd",
+      "runtime": "openjdk-c1",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.449,
+      "peak_rss_bytes": 215420928,
+      "warmup_ms": [
+        127,
+        24,
+        25,
+        27
+      ],
+      "measured_ms": [
+        18
+      ],
+      "median_ms": 18,
+      "passed": true
+    },
+    {
+      "repeat": 2,
+      "workload": "xalan",
+      "runtime": "ristretto-jit",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 5.413,
+      "peak_rss_bytes": 921690112,
+      "warmup_ms": [
+        1725,
+        614,
+        605,
+        592
+      ],
+      "measured_ms": [
+        588
+      ],
+      "median_ms": 588,
+      "passed": true
+    },
+    {
+      "repeat": 2,
+      "workload": "xalan",
+      "runtime": "openjdk-c2",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.394,
+      "peak_rss_bytes": 235429888,
+      "warmup_ms": [
+        71,
+        47,
+        18,
+        20
+      ],
+      "measured_ms": [
+        16
+      ],
+      "median_ms": 16,
+      "passed": true
+    },
+    {
+      "repeat": 2,
+      "workload": "xalan",
+      "runtime": "openjdk-c1",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.398,
+      "peak_rss_bytes": 195792896,
+      "warmup_ms": [
+        66,
+        15,
+        22,
+        28
+      ],
+      "measured_ms": [
+        26
+      ],
+      "median_ms": 26,
+      "passed": true
+    },
+    {
+      "repeat": 2,
+      "workload": "zxing",
+      "runtime": "ristretto-jit",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 3.407,
+      "peak_rss_bytes": 1216364544,
+      "warmup_ms": [
+        1224,
+        225,
+        221,
+        189
+      ],
+      "measured_ms": [
+        192
+      ],
+      "median_ms": 192,
+      "passed": true
+    },
+    {
+      "repeat": 2,
+      "workload": "zxing",
+      "runtime": "openjdk-c2",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.823,
+      "peak_rss_bytes": 295477248,
+      "warmup_ms": [
+        290,
+        93,
+        65,
+        54
+      ],
+      "measured_ms": [
+        43
+      ],
+      "median_ms": 43,
+      "passed": true
+    },
+    {
+      "repeat": 2,
+      "workload": "zxing",
+      "runtime": "openjdk-c1",
+      "java_version": "25",
+      "ok": true,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_seconds": 0.701,
+      "peak_rss_bytes": 243105792,
+      "warmup_ms": [
+        113,
+        53,
+        57,
+        56
+      ],
+      "measured_ms": [
+        59
+      ],
+      "median_ms": 59,
+      "passed": true
+    }
+  ],
+  "groups": [
+    {
+      "workload": "avrora",
+      "runtime": "ristretto-jit",
+      "forks": 3,
+      "steady_median_ms": 2609.0,
+      "steady_mean_ms": 2622.333,
+      "steady_min_ms": 2586.0,
+      "steady_max_ms": 2672.0,
+      "steady_cv": 0.017,
+      "peak_rss_mib": 743.32,
+      "pct_of_baseline": 13.65,
+      "slowdown_vs_baseline": 7.329
+    },
+    {
+      "workload": "avrora",
+      "runtime": "openjdk-c2",
+      "forks": 3,
+      "steady_median_ms": 356.0,
+      "steady_mean_ms": 351.667,
+      "steady_min_ms": 341.0,
+      "steady_max_ms": 358.0,
+      "steady_cv": 0.0264,
+      "peak_rss_mib": 228.61,
+      "pct_of_baseline": 100.0,
+      "slowdown_vs_baseline": 1.0
+    },
+    {
+      "workload": "avrora",
+      "runtime": "openjdk-c1",
+      "forks": 3,
+      "steady_median_ms": 422.0,
+      "steady_mean_ms": 420.333,
+      "steady_min_ms": 402.0,
+      "steady_max_ms": 437.0,
+      "steady_cv": 0.0418,
+      "peak_rss_mib": 295.8,
+      "pct_of_baseline": 84.36,
+      "slowdown_vs_baseline": 1.185
+    },
+    {
+      "workload": "batik",
+      "runtime": "ristretto-jit",
+      "forks": 3,
+      "steady_median_ms": 410.0,
+      "steady_mean_ms": 408.333,
+      "steady_min_ms": 401.0,
+      "steady_max_ms": 414.0,
+      "steady_cv": 0.0163,
+      "peak_rss_mib": 900.17,
+      "pct_of_baseline": 28.29,
+      "slowdown_vs_baseline": 3.534
+    },
+    {
+      "workload": "batik",
+      "runtime": "openjdk-c2",
+      "forks": 3,
+      "steady_median_ms": 116.0,
+      "steady_mean_ms": 108.0,
+      "steady_min_ms": 90.0,
+      "steady_max_ms": 118.0,
+      "steady_cv": 0.1446,
+      "peak_rss_mib": 300.42,
+      "pct_of_baseline": 100.0,
+      "slowdown_vs_baseline": 1.0
+    },
+    {
+      "workload": "batik",
+      "runtime": "openjdk-c1",
+      "forks": 3,
+      "steady_median_ms": 100.0,
+      "steady_mean_ms": 100.0,
+      "steady_min_ms": 100.0,
+      "steady_max_ms": 100.0,
+      "steady_cv": 0.0,
+      "peak_rss_mib": 254.49,
+      "pct_of_baseline": 116.0,
+      "slowdown_vs_baseline": 0.862
+    },
+    {
+      "workload": "fop",
+      "runtime": "ristretto-jit",
+      "forks": 3,
+      "steady_median_ms": 171.0,
+      "steady_mean_ms": 173.333,
+      "steady_min_ms": 170.0,
+      "steady_max_ms": 179.0,
+      "steady_cv": 0.0285,
+      "peak_rss_mib": 909.41,
+      "pct_of_baseline": 18.13,
+      "slowdown_vs_baseline": 5.516
+    },
+    {
+      "workload": "fop",
+      "runtime": "openjdk-c2",
+      "forks": 3,
+      "steady_median_ms": 31.0,
+      "steady_mean_ms": 31.0,
+      "steady_min_ms": 30.0,
+      "steady_max_ms": 32.0,
+      "steady_cv": 0.0323,
+      "peak_rss_mib": 180.76,
+      "pct_of_baseline": 100.0,
+      "slowdown_vs_baseline": 1.0
+    },
+    {
+      "workload": "fop",
+      "runtime": "openjdk-c1",
+      "forks": 3,
+      "steady_median_ms": 22.0,
+      "steady_mean_ms": 21.333,
+      "steady_min_ms": 20.0,
+      "steady_max_ms": 22.0,
+      "steady_cv": 0.0541,
+      "peak_rss_mib": 158.81,
+      "pct_of_baseline": 140.91,
+      "slowdown_vs_baseline": 0.71
+    },
+    {
+      "workload": "h2",
+      "runtime": "ristretto-jit",
+      "forks": 3,
+      "steady_median_ms": 234.0,
+      "steady_mean_ms": 238.0,
+      "steady_min_ms": 231.0,
+      "steady_max_ms": 249.0,
+      "steady_cv": 0.0405,
+      "peak_rss_mib": 1650.84,
+      "pct_of_baseline": 10.26,
+      "slowdown_vs_baseline": 9.75
+    },
+    {
+      "workload": "h2",
+      "runtime": "openjdk-c2",
+      "forks": 3,
+      "steady_median_ms": 24.0,
+      "steady_mean_ms": 26.333,
+      "steady_min_ms": 20.0,
+      "steady_max_ms": 35.0,
+      "steady_cv": 0.295,
+      "peak_rss_mib": 896.29,
+      "pct_of_baseline": 100.0,
+      "slowdown_vs_baseline": 1.0
+    },
+    {
+      "workload": "h2",
+      "runtime": "openjdk-c1",
+      "forks": 3,
+      "steady_median_ms": 32.0,
+      "steady_mean_ms": 31.333,
+      "steady_min_ms": 29.0,
+      "steady_max_ms": 33.0,
+      "steady_cv": 0.0664,
+      "peak_rss_mib": 768.84,
+      "pct_of_baseline": 75.0,
+      "slowdown_vs_baseline": 1.333
+    },
+    {
+      "workload": "luindex",
+      "runtime": "ristretto-jit",
+      "forks": 3,
+      "steady_median_ms": 5046.0,
+      "steady_mean_ms": 5054.333,
+      "steady_min_ms": 5004.0,
+      "steady_max_ms": 5113.0,
+      "steady_cv": 0.0109,
+      "peak_rss_mib": 1009.45,
+      "pct_of_baseline": 4.38,
+      "slowdown_vs_baseline": 22.833
+    },
+    {
+      "workload": "luindex",
+      "runtime": "openjdk-c2",
+      "forks": 3,
+      "steady_median_ms": 221.0,
+      "steady_mean_ms": 221.0,
+      "steady_min_ms": 215.0,
+      "steady_max_ms": 227.0,
+      "steady_cv": 0.0271,
+      "peak_rss_mib": 799.0,
+      "pct_of_baseline": 100.0,
+      "slowdown_vs_baseline": 1.0
+    },
+    {
+      "workload": "luindex",
+      "runtime": "openjdk-c1",
+      "forks": 3,
+      "steady_median_ms": 387.0,
+      "steady_mean_ms": 386.333,
+      "steady_min_ms": 382.0,
+      "steady_max_ms": 390.0,
+      "steady_cv": 0.0105,
+      "peak_rss_mib": 640.36,
+      "pct_of_baseline": 57.11,
+      "slowdown_vs_baseline": 1.751
+    },
+    {
+      "workload": "lusearch",
+      "runtime": "ristretto-jit",
+      "forks": 3,
+      "steady_median_ms": 8877.0,
+      "steady_mean_ms": 8969.667,
+      "steady_min_ms": 8851.0,
+      "steady_max_ms": 9181.0,
+      "steady_cv": 0.0205,
+      "peak_rss_mib": 1002.93,
+      "pct_of_baseline": 0.21,
+      "slowdown_vs_baseline": 467.211
+    },
+    {
+      "workload": "lusearch",
+      "runtime": "openjdk-c2",
+      "forks": 3,
+      "steady_median_ms": 19.0,
+      "steady_mean_ms": 20.0,
+      "steady_min_ms": 19.0,
+      "steady_max_ms": 22.0,
+      "steady_cv": 0.0866,
+      "peak_rss_mib": 602.47,
+      "pct_of_baseline": 100.0,
+      "slowdown_vs_baseline": 1.0
+    },
+    {
+      "workload": "lusearch",
+      "runtime": "openjdk-c1",
+      "forks": 3,
+      "steady_median_ms": 34.0,
+      "steady_mean_ms": 32.667,
+      "steady_min_ms": 30.0,
+      "steady_max_ms": 34.0,
+      "steady_cv": 0.0707,
+      "peak_rss_mib": 510.73,
+      "pct_of_baseline": 55.88,
+      "slowdown_vs_baseline": 1.789
+    },
+    {
+      "workload": "pmd",
+      "runtime": "ristretto-jit",
+      "forks": 3,
+      "steady_median_ms": 376.0,
+      "steady_mean_ms": 349.667,
+      "steady_min_ms": 295.0,
+      "steady_max_ms": 378.0,
+      "steady_cv": 0.1354,
+      "peak_rss_mib": 813.2,
+      "pct_of_baseline": 7.98,
+      "slowdown_vs_baseline": 12.533
+    },
+    {
+      "workload": "pmd",
+      "runtime": "openjdk-c2",
+      "forks": 3,
+      "steady_median_ms": 30.0,
+      "steady_mean_ms": 28.333,
+      "steady_min_ms": 25.0,
+      "steady_max_ms": 30.0,
+      "steady_cv": 0.1019,
+      "peak_rss_mib": 244.12,
+      "pct_of_baseline": 100.0,
+      "slowdown_vs_baseline": 1.0
+    },
+    {
+      "workload": "pmd",
+      "runtime": "openjdk-c1",
+      "forks": 3,
+      "steady_median_ms": 34.0,
+      "steady_mean_ms": 29.667,
+      "steady_min_ms": 18.0,
+      "steady_max_ms": 37.0,
+      "steady_cv": 0.3443,
+      "peak_rss_mib": 205.75,
+      "pct_of_baseline": 88.24,
+      "slowdown_vs_baseline": 1.133
+    },
+    {
+      "workload": "xalan",
+      "runtime": "ristretto-jit",
+      "forks": 3,
+      "steady_median_ms": 576.0,
+      "steady_mean_ms": 577.333,
+      "steady_min_ms": 568.0,
+      "steady_max_ms": 588.0,
+      "steady_cv": 0.0174,
+      "peak_rss_mib": 914.55,
+      "pct_of_baseline": 2.95,
+      "slowdown_vs_baseline": 33.882
+    },
+    {
+      "workload": "xalan",
+      "runtime": "openjdk-c2",
+      "forks": 3,
+      "steady_median_ms": 17.0,
+      "steady_mean_ms": 17.0,
+      "steady_min_ms": 16.0,
+      "steady_max_ms": 18.0,
+      "steady_cv": 0.0588,
+      "peak_rss_mib": 224.52,
+      "pct_of_baseline": 100.0,
+      "slowdown_vs_baseline": 1.0
+    },
+    {
+      "workload": "xalan",
+      "runtime": "openjdk-c1",
+      "forks": 3,
+      "steady_median_ms": 22.0,
+      "steady_mean_ms": 21.667,
+      "steady_min_ms": 17.0,
+      "steady_max_ms": 26.0,
+      "steady_cv": 0.2081,
+      "peak_rss_mib": 186.72,
+      "pct_of_baseline": 77.27,
+      "slowdown_vs_baseline": 1.294
+    },
+    {
+      "workload": "zxing",
+      "runtime": "ristretto-jit",
+      "forks": 3,
+      "steady_median_ms": 189.0,
+      "steady_mean_ms": 186.667,
+      "steady_min_ms": 179.0,
+      "steady_max_ms": 192.0,
+      "steady_cv": 0.0365,
+      "peak_rss_mib": 1190.98,
+      "pct_of_baseline": 24.87,
+      "slowdown_vs_baseline": 4.021
+    },
+    {
+      "workload": "zxing",
+      "runtime": "openjdk-c2",
+      "forks": 3,
+      "steady_median_ms": 47.0,
+      "steady_mean_ms": 46.667,
+      "steady_min_ms": 43.0,
+      "steady_max_ms": 50.0,
+      "steady_cv": 0.0753,
+      "peak_rss_mib": 281.79,
+      "pct_of_baseline": 100.0,
+      "slowdown_vs_baseline": 1.0
+    },
+    {
+      "workload": "zxing",
+      "runtime": "openjdk-c1",
+      "forks": 3,
+      "steady_median_ms": 59.0,
+      "steady_mean_ms": 57.0,
+      "steady_min_ms": 53.0,
+      "steady_max_ms": 59.0,
+      "steady_cv": 0.0608,
+      "peak_rss_mib": 231.84,
+      "pct_of_baseline": 79.66,
+      "slowdown_vs_baseline": 1.255
+    }
+  ],
+  "summary_by_runtime": {
+    "ristretto-jit": {
+      "suite_geomean_pct": 6.97,
+      "min_workload_pct": 0.21,
+      "max_workload_pct": 28.29,
+      "workloads_measured": 9,
+      "workloads_passed": 9,
+      "workloads_total": 9,
+      "median_peak_rss_mib": 914.55
+    },
+    "openjdk-c2": {
+      "suite_geomean_pct": 100.0,
+      "min_workload_pct": 100.0,
+      "max_workload_pct": 100.0,
+      "workloads_measured": 9,
+      "workloads_passed": 9,
+      "workloads_total": 9,
+      "median_peak_rss_mib": 281.79
+    },
+    "openjdk-c1": {
+      "suite_geomean_pct": 82.61,
+      "min_workload_pct": 55.88,
+      "max_workload_pct": 140.91,
+      "workloads_measured": 9,
+      "workloads_passed": 9,
+      "workloads_total": 9,
+      "median_peak_rss_mib": 254.49
+    }
+  }
+}
