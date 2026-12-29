@@ -5,7 +5,7 @@ extern crate libfuzzer_sys;
 use arbitrary::Arbitrary;
 use ristretto_classfile::attributes::{Attribute, Instruction, MaxLocals, MaxStack};
 use ristretto_classfile::{ClassAccessFlags, ClassFile, ConstantPool, Method, MethodAccessFlags};
-use ristretto_jit::fast::{FastCompiler, FastJitContext, FlatHeapAbi, symbols};
+use ristretto_jit::fast::{symbols, FastCompiler, FastJitContext, FlatHeapAbi};
 use std::sync::OnceLock;
 
 const FUZZ_HEAP_ABI: FlatHeapAbi = FlatHeapAbi {
@@ -211,16 +211,32 @@ fn build_bytecode(prog: &IntProgram) -> Vec<Instruction> {
                 ]);
             }
             IntOp::Neg => {
-                code.extend([Instruction::Iload_0, Instruction::Ineg, Instruction::Istore_0]);
+                code.extend([
+                    Instruction::Iload_0,
+                    Instruction::Ineg,
+                    Instruction::Istore_0,
+                ]);
             }
             IntOp::I2b => {
-                code.extend([Instruction::Iload_0, Instruction::I2b, Instruction::Istore_0]);
+                code.extend([
+                    Instruction::Iload_0,
+                    Instruction::I2b,
+                    Instruction::Istore_0,
+                ]);
             }
             IntOp::I2c => {
-                code.extend([Instruction::Iload_0, Instruction::I2c, Instruction::Istore_0]);
+                code.extend([
+                    Instruction::Iload_0,
+                    Instruction::I2c,
+                    Instruction::Istore_0,
+                ]);
             }
             IntOp::I2s => {
-                code.extend([Instruction::Iload_0, Instruction::I2s, Instruction::Istore_0]);
+                code.extend([
+                    Instruction::Iload_0,
+                    Instruction::I2s,
+                    Instruction::Istore_0,
+                ]);
             }
             IntOp::Const(c) => {
                 code.extend([
@@ -242,7 +258,7 @@ fn build_bytecode(prog: &IntProgram) -> Vec<Instruction> {
     }
     code.push(Instruction::Iinc(2, -1));
     code.push(Instruction::Iload_2);
-    code.push(Instruction::Ifge(loop_head_idx));
+    code.push(Instruction::Ifge(i16::try_from(loop_head_idx).unwrap_or(0)));
     code.push(Instruction::Iload_0);
     code.push(Instruction::Ireturn);
     code
@@ -339,6 +355,13 @@ fuzz_target!(|prog: IntProgram| {
         coop_yield_pending: 0,
         bias_mark_pattern: 0,
         class_mirrors: std::ptr::null(),
+        native_mem_occupancy: std::ptr::null(),
+        cached_jni_env: std::ptr::null_mut(),
+        gc_slot_state: std::ptr::null_mut(),
+        gc_slot_shadow_frame_top: std::ptr::null_mut(),
+        gc_slot_tlab_epoch: std::ptr::null(),
+        instance_meta: std::ptr::null(),
+        primary_displays: std::ptr::null(),
     };
 
     let expected = eval_reference_int(&prog);

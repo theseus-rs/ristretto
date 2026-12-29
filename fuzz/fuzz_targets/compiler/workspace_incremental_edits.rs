@@ -3,9 +3,7 @@
 extern crate libfuzzer_sys;
 
 use arbitrary::Arbitrary;
-use ristretto_compiler::{
-    ClassPathIndex, CompilerOptions, SourceVersion, TextRange, Workspace,
-};
+use ristretto_compiler::{ClassPathIndex, CompilerOptions, SourceVersion, TextRange, Workspace};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
@@ -41,7 +39,7 @@ fuzz_target!(|ops: Vec<EditOp>| {
                 ws.set_file("B.java", text);
             }
             EditOp::RemoveB => {
-                ws.remove_file("B.java");
+                ws.remove_file(Path::new("B.java"));
             }
             EditOp::QueryAt(pos) => {
                 let analysis = ws.analysis();

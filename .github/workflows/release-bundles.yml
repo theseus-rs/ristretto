@@ -217,3 +217,11 @@ jobs:
           name: artifacts-bundle-${{ matrix.platform }}
           path: target/ristretto-bundles/*
           if-no-files-found: error
+
+      - name: Upload bundle checksum
+        if: ${{ !inputs.dry_run }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: bundle-checksums-${{ matrix.platform }}
+          path: target/ristretto-bundles/*.sha256
+          if-no-files-found: error

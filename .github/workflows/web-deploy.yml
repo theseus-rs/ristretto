@@ -52,6 +52,7 @@ jobs:
           test -f public/index.html
           test -f public/playground/index.html
           test -f public/jshell/index.html
+          test -f public/desktop/index.html
           test -d public/runtime
       - name: Upload GitHub Pages artifact
         uses: actions/upload-pages-artifact@v4

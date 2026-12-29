@@ -36,20 +36,36 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  plan:
+    name: Select Java matrix
+    if: >-
+      github.event_name != 'pull_request' ||
+      contains(github.event.pull_request.labels.*.name, 'run-perf-suite')
+    runs-on: ubuntu-latest
+    outputs:
+      java: ${{ steps.select.outputs.java }}
+    steps:
+      - id: select
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          JAVA_VERSION: ${{ inputs.java_version }}
+        run: |
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && -n "$JAVA_VERSION" && "$JAVA_VERSION" != "all" ]]; then
+            printf 'java=["%s"]\n' "$JAVA_VERSION" >> "$GITHUB_OUTPUT"
+          else
+            printf 'java=["8","11","17","21","25"]\n' >> "$GITHUB_OUTPUT"
+          fi
+
   end-to-end-perf:
     name: End-to-end benchmarks (Java ${{ matrix.java }})
-    if: >-
-      (github.event_name != 'pull_request' ||
-       contains(github.event.pull_request.labels.*.name, 'run-perf-suite')) &&
-      (github.event_name != 'workflow_dispatch' ||
-       inputs.java_version == 'all' ||
-       inputs.java_version == matrix.java)
+    needs: [ plan ]
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        java: [ '8', '11', '17', '21', '25' ]
+        java: ${{ fromJson(needs.plan.outputs.java) }}
     steps:
       - uses: actions/checkout@v7
 

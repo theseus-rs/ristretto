@@ -163,11 +163,15 @@ pub fn format_source(
         if tok.kind == TokenKind::Eof {
             continue;
         }
-        push_item(
-            tok.range.start as usize,
-            tok.range.end as usize,
-            ItemKind::Token(tok.kind),
-        );
+        let start = tok.range.start as usize;
+        let end = tok.range.end as usize;
+        // Skip error/unknown tokens that consist solely of non-Java Unicode whitespace
+        // (e.g. `\u{000b}`, `\u{00a0}`), which would otherwise be erased by `trim_end()`
+        // in `render_line` while still emitting a separator space before the next token.
+        if text.get(start..end).is_some_and(|s| s.trim().is_empty()) {
+            continue;
+        }
+        push_item(start, end, ItemKind::Token(tok.kind));
     }
     for bucket in &mut per_line {
         bucket.sort_by_key(|item| item.start);
@@ -388,7 +392,17 @@ fn render_line(text: &str, items: &[Item], indent: &str, indent_unit: &str) -> S
 
     for (idx, item) in items.iter().enumerate() {
         let slice = text.get(item.start..item.end).unwrap_or("");
-        if let Some((prev_item, prev_slice)) = prev {
+        let is_multiline = matches!(
+            item.kind,
+            ItemKind::BlockComment | ItemKind::DocComment | ItemKind::Token(TokenKind::TextBlock)
+        ) && slice.contains('\n');
+        let trimmed = slice.trim_end();
+        if !is_multiline && trimmed.is_empty() {
+            continue;
+        }
+        if let Some((prev_item, prev_slice)) = prev
+            && out.len() > indent.len()
+        {
             let next_kind = items.get(idx + 1).map(|i| i.kind);
             if needs_space(
                 prev_prev,
@@ -411,7 +425,7 @@ fn render_line(text: &str, items: &[Item], indent: &str, indent_unit: &str) -> S
             ItemKind::Token(TokenKind::TextBlock) if slice.contains('\n') => {
                 format_text_block(slice, indent, indent_unit, &mut out);
             }
-            _ => out.push_str(slice.trim_end()),
+            _ => out.push_str(trimmed),
         }
 
         if let Some((prev_item, _)) = prev
@@ -853,6 +867,44 @@ mod tests {
         assert!(
             formatted.contains("case Color.RED:"),
             "formatted:\n{formatted}"
+        );
+    }
+
+    #[test]
+    fn test_format_idempotent_with_non_java_whitespace_and_control_chars() {
+        let opts = default_opts();
+        for input in [
+            "\u{000b}\0 \u{fffd}\n",
+            "\u{00a0}\0 \u{fffd}\n",
+            "\u{3000}class A {}\n",
+            "\0 \u{fffd}\n",
+            " \u{000b} \u{00a0}\n",
+        ] {
+            let once = format_source(input, SourceVersion::Java25, &opts);
+            let twice = format_source(&once, SourceVersion::Java25, &opts);
+            assert_eq!(once, twice, "formatter idempotency violated for {input:?}");
+        }
+    }
+
+    #[test]
+    fn covers_formatter_comments_wildcards_tabs_and_text_blocks() {
+        let tab_opts = FormattingOptions {
+            tab_size: 4,
+            insert_spaces: false,
+            trim_trailing_whitespace: Some(true),
+            insert_final_newline: Some(false),
+            trim_final_newlines: Some(false),
+            ..FormattingOptions::default()
+        };
+        let src = "class T {\n/**\n\n * doc\nplain\n*/\nvoid f(List<?> a, List<List<List<String>>> b) {\nString s = \"\"\"\n\n  hi\n  \"\"\";\nboolean z = !+a.hashCode();\n}\n}\n\n";
+        let out = format_source(src, SourceVersion::Java25, &tab_opts);
+        assert!(out.contains("List<?>"));
+        assert!(out.contains("List<List<List<String>>>"));
+        assert!(out.contains(" *"));
+        assert_eq!(format_source("", SourceVersion::Java25, &tab_opts), "");
+        assert_eq!(
+            format_source("   \n", SourceVersion::Java25, &default_opts()),
+            "\n"
         );
     }
 }

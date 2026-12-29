@@ -91,7 +91,11 @@ fuzz_target!(|prog: FuzzProgram| {
         init.emit(&mut src);
         src.push_str(";\n");
     }
-    let _ = writeln!(src, "    {} run(int v0, long v1, boolean v2, Object v3) {{", prog.return_type.as_java());
+    let _ = writeln!(
+        src,
+        "    {} run(int v0, long v1, boolean v2, Object v3) {{",
+        prog.return_type.as_java()
+    );
     for (i, (ty, expr)) in prog.stmts.iter().take(6).enumerate() {
         let _ = write!(src, "        {} l{i} = ", ty.as_java());
         expr.emit(&mut src);
@@ -111,7 +115,7 @@ fuzz_target!(|prog: FuzzProgram| {
         },
         empty_cp(),
     );
-    if let Ok(output) = compiler.compile_sources(&[SourceUnit::new("FuzzGen.java", &src)]) {
+    if let Ok(output) = compiler.compile_sources(&[SourceUnit::new("FuzzGen.java", src.as_str())]) {
         for bytes in output.classes.values() {
             if let Ok(cf) = ClassFile::from_bytes(bytes.as_slice()) {
                 let _ = cf.verify();

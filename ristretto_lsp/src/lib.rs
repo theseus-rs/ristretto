@@ -17,6 +17,8 @@ pub mod position;
 pub mod server;
 
 #[cfg(feature = "cli")]
+pub mod cli;
+#[cfg(feature = "cli")]
 pub mod project;
 #[cfg(feature = "cli")]
 pub mod transport;
