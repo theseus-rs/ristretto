@@ -1136,6 +1136,55 @@ impl EmitCtx<'_> {
         builder.switch_to_block(after_satb);
     }
 
+    /// Emits a TOCTOU-free reference store into `slot_addr`: on the hot path (`*satb_active == 0`),
+    /// invokes `emit_plain_store`; on the cold path (`*satb_active != 0`), performs an atomic
+    /// `Xchg` to capture the exact overwritten reference for the inline SATB barrier without a
+    /// concurrent load/store window.
+    pub(super) fn emit_satb_atomic_or_plain_ref_store(
+        &self,
+        builder: &mut FunctionBuilder<'_>,
+        slot_addr: Value,
+        new_val: Value,
+        emit_plain_store: impl FnOnce(&mut FunctionBuilder<'_>),
+    ) {
+        const _: () = assert!(header_bits::OLD_BIT == (2 << 1));
+        let ptr_type = self.ptr_type;
+        let satb_active_ptr = self.satb_active_ptr.unwrap_or_else(|| {
+            builder.ins().load(
+                ptr_type,
+                MemFlagsData::trusted().with_readonly(true),
+                self.ctx_ptr,
+                self.abi.ctx_satb_active,
+            )
+        });
+        let satb_flag =
+            builder
+                .ins()
+                .atomic_load(types::I8, MemFlagsData::trusted(), satb_active_ptr);
+        let satb_cold = builder.create_block();
+        let plain_store = builder.create_block();
+        let after_store = builder.create_block();
+        builder.set_cold_block(satb_cold);
+        builder
+            .ins()
+            .brif(satb_flag, satb_cold, &[], plain_store, &[]);
+
+        builder.switch_to_block(plain_store);
+        emit_plain_store(builder);
+        builder.ins().jump(after_store, &[]);
+
+        builder.switch_to_block(satb_cold);
+        let old_val = builder.ins().atomic_rmw(
+            ptr_type,
+            MemFlagsData::trusted(),
+            AtomicRmwOp::Xchg,
+            slot_addr,
+            new_val,
+        );
+        self.emit_satb_filter_and_call(builder, satb_flag, old_val, after_store);
+        builder.switch_to_block(after_store);
+    }
+
     /// Filters null and Young-GC old-gen references inline before calling `jit_fast_satb_barrier`.
     fn emit_satb_filter_and_call(
         &self,

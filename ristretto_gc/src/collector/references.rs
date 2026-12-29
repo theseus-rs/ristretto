@@ -116,6 +116,63 @@ impl GarbageCollector {
         }
     }
 
+    /// Atomically compares and exchanges `Reference.referent` at `referent_offset`,
+    /// synchronizing with `execute_ref_process` when concurrent GC is active.
+    ///
+    /// Returns `Ok(old_val)` on swap success. When `shade_witness_on_fail` is `true` and
+    /// concurrent marking is active, a non-null witness observed on mismatch is shaded under
+    /// `reference_lock` (matching [`Self::read_referent_barrier`]).
+    ///
+    /// # Errors
+    /// Returns `Err(actual_val)` containing the observed current referent pointer if the slot did
+    /// not match `expected`.
+    ///
+    /// # Safety
+    /// `ref_obj` must point to a live flat `java.lang.ref.Reference` object in this collector.
+    #[inline]
+    pub unsafe fn compare_exchange_referent_barrier(
+        &self,
+        ref_obj: *mut ObjectHeader,
+        referent_offset: usize,
+        expected: *mut ObjectHeader,
+        new_val: *mut ObjectHeader,
+        shade_witness_on_fail: bool,
+    ) -> std::result::Result<*mut ObjectHeader, *mut ObjectHeader> {
+        // SAFETY: caller guarantees `ref_obj + referent_offset` is a valid aligned pointer field.
+        let slot = unsafe {
+            &*ref_obj
+                .cast::<u8>()
+                .add(referent_offset)
+                .cast::<AtomicPtr<ObjectHeader>>()
+        };
+        let do_cas = |satb_active: bool| {
+            match slot.compare_exchange(expected, new_val, Ordering::SeqCst, Ordering::Acquire) {
+                Ok(old_val) => {
+                    if !new_val.is_null() {
+                        let slot_addr = (ref_obj as usize).saturating_add(referent_offset);
+                        // SAFETY: `ref_obj` is a live managed object in this arena.
+                        unsafe {
+                            self.arena.mark_card_for_addr(ref_obj, slot_addr);
+                        }
+                    }
+                    Ok(old_val)
+                }
+                Err(actual_val) => {
+                    if satb_active && shade_witness_on_fail && !actual_val.is_null() {
+                        self.shade_for_resurrection(actual_val);
+                    }
+                    Err(actual_val)
+                }
+            }
+        };
+        if self.satb_active.load(Ordering::Acquire) != 0 {
+            let _guard = lock(&self.reference_lock);
+            do_cas(true)
+        } else {
+            do_cas(false)
+        }
+    }
+
     /// Acquires `reference_lock` only once `mark_queue` is completely drained while holding
     /// `reference_lock`, eliminating the window where a referent newly shaded via
     /// `GcWeak::upgrade`, `FlatWeak::upgrade_rooted`, or `read_referent_barrier` leaves its

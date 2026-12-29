@@ -467,7 +467,9 @@ pub async fn receive0<T: Thread + 'static>(
     let result_container = parameters.pop()?;
     let fd = parameters.pop_int()?;
     let vm = thread.vm()?;
-    if length > 0 && vm.native_memory().try_read_bytes(address, length).is_none() {
+    if length > 0
+        && !crate::foreign_memory::is_accessible_range(vm.native_memory(), address, length)
+    {
         return Err(InternalError(format!(
             "receive0 native memory range is invalid: address={address}, length={length}"
         )));
@@ -500,7 +502,8 @@ pub async fn receive0<T: Thread + 'static>(
         }
 
         if !packet.data.is_empty() {
-            vm.native_memory().write_bytes(address, &packet.data);
+            let _ =
+                crate::foreign_memory::try_write_bytes(vm.native_memory(), address, &packet.data);
         }
         let socket_address =
             if let Some((bytes, port, scope_id, _)) = parse_sockaddr(&packet.source) {
@@ -617,13 +620,13 @@ pub async fn send0<T: Thread + 'static>(
     let data = if length == 0 {
         Vec::new()
     } else {
-        vm.native_memory()
-            .try_read_bytes(address, length)
-            .ok_or_else(|| {
+        crate::foreign_memory::try_read_bytes(vm.native_memory(), address, length).ok_or_else(
+            || {
                 InternalError(format!(
                     "send0 native memory range is invalid: address={address}, length={length}"
                 ))
-            })?
+            },
+        )?
     };
     let info = socket_info(&vm, fd).await?;
     let target = if matches!(target_address, Value::Object(None)) {

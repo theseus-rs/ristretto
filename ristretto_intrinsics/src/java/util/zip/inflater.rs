@@ -242,13 +242,13 @@ pub fn inflate_buffer_buffer<T: Thread + 'static>(
     let input_bytes = if input_len == 0 {
         Vec::new()
     } else {
-        vm.native_memory().read_bytes(input_addr, input_len)
+        crate::foreign_memory::read_bytes(vm.native_memory(), input_addr, input_len)?
     };
     let (output_buffer, bytes_written, packed) =
         inflate_core(&thread, handle, &input_bytes, output_len)?;
     if bytes_written > 0 {
         let slice = bounds::range_to(&output_buffer, ..bytes_written, "Inflater direct output")?;
-        vm.native_memory().write_bytes(output_addr, slice);
+        crate::foreign_memory::write_bytes(vm.native_memory(), output_addr, slice)?;
     }
     Ok(Some(Value::Long(packed)))
 }
@@ -287,7 +287,7 @@ pub fn inflate_buffer_bytes<T: Thread + 'static>(
     let input_bytes = if input_len == 0 {
         Vec::new()
     } else {
-        vm.native_memory().read_bytes(input_addr, input_len)
+        crate::foreign_memory::read_bytes(vm.native_memory(), input_addr, input_len)?
     };
     let (output_buffer, bytes_written, packed) =
         inflate_core(&thread, handle, &input_bytes, output_len)?;
@@ -337,7 +337,7 @@ pub fn inflate_bytes_buffer<T: Thread + 'static>(
     if bytes_written > 0 {
         let vm = thread.vm()?;
         let slice = bounds::range_to(&output_buffer, ..bytes_written, "Inflater direct output")?;
-        vm.native_memory().write_bytes(output_addr, slice);
+        crate::foreign_memory::write_bytes(vm.native_memory(), output_addr, slice)?;
     }
     Ok(Some(Value::Long(packed)))
 }
@@ -668,7 +668,7 @@ pub fn set_dictionary_buffer<T: Thread + 'static>(
     }
     let vm = thread.vm()?;
     let len = usize::try_from(len)?;
-    let dict_bytes = vm.native_memory().read_bytes(addr, len);
+    let dict_bytes = crate::foreign_memory::read_bytes(vm.native_memory(), addr, len)?;
 
     let state = get_inflater_state(&thread)?;
     let mut guard = state.handles.write();

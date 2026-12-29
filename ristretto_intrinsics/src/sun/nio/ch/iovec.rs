@@ -30,11 +30,9 @@ pub(super) fn parse_iovecs(
         let length_addr = entry_addr
             .checked_add(ptr_size_i64)
             .ok_or_else(|| InternalError("iovec address overflow".to_string()))?;
-        let base_bytes = memory
-            .try_read_bytes(entry_addr, ptr_size)
+        let base_bytes = crate::foreign_memory::try_read_bytes(memory, entry_addr, ptr_size)
             .ok_or_else(|| InternalError("invalid iovec base address".to_string()))?;
-        let len_bytes = memory
-            .try_read_bytes(length_addr, ptr_size)
+        let len_bytes = crate::foreign_memory::try_read_bytes(memory, length_addr, ptr_size)
             .ok_or_else(|| InternalError("invalid iovec length address".to_string()))?;
         let base = match ptr_size {
             8 => i64::from_ne_bytes(

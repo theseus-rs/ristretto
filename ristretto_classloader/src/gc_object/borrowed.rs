@@ -917,19 +917,15 @@ impl<'a> BorrowedObject<'a> {
             .ok_or_else(|| InvalidValueType(format!("Unknown flat type id {tid}")))?;
         let expected_ptr = expected.map_or(std::ptr::null_mut(), |o| o.header);
         let new_ptr = replacement.map_or(std::ptr::null_mut(), |o| o.header);
-        let byte_offset = match desc.kind {
+        let (byte_offset, is_referent) = match desc.kind {
             FlatObjectKind::Instance => {
-                if self
-                    .collector
-                    .types()
-                    .instance_ref_field_check(tid, slot)
-                    .is_none()
-                {
+                let Some(is_referent) = self.collector.types().instance_ref_field_check(tid, slot)
+                else {
                     return Err(InvalidValueType(format!(
                         "Expected reference field at byte offset {slot}"
                     )));
-                }
-                slot
+                };
+                (slot, is_referent)
             }
             FlatObjectKind::ReferenceArray => {
                 let index = slot / ref_size;
@@ -937,21 +933,35 @@ impl<'a> BorrowedObject<'a> {
                 if index >= len {
                     return Err(InvalidValueType("Invalid reference array index".to_owned()));
                 }
-                HEADER_SIZE + index * size_of::<HeapRef>()
+                (HEADER_SIZE + index * size_of::<HeapRef>(), false)
             }
             FlatObjectKind::PrimitiveArray { .. } => {
                 return Err(InvalidValueType("Invalid reference type".to_owned()));
             }
         };
-        // SAFETY: `byte_offset` is a verified pointer-aligned reference slot inside live `self.header`.
-        let atom = unsafe {
-            &*self
-                .header
-                .cast::<u8>()
-                .add(byte_offset)
-                .cast::<AtomicPtr<ObjectHeader>>()
-        };
-        let (witness_ptr, updated) =
+        let (witness_ptr, updated) = if is_referent {
+            // SAFETY: `byte_offset` is `Reference.referent` inside live `self.header`.
+            match unsafe {
+                self.collector.compare_exchange_referent_barrier(
+                    self.header,
+                    byte_offset,
+                    expected_ptr,
+                    new_ptr,
+                    need_witness,
+                )
+            } {
+                Ok(old_ptr) => (old_ptr, true),
+                Err(actual_ptr) => (actual_ptr, false),
+            }
+        } else {
+            // SAFETY: `byte_offset` is a verified pointer-aligned reference slot inside live `self.header`.
+            let atom = unsafe {
+                &*self
+                    .header
+                    .cast::<u8>()
+                    .add(byte_offset)
+                    .cast::<AtomicPtr<ObjectHeader>>()
+            };
             match atom.compare_exchange(expected_ptr, new_ptr, Ordering::SeqCst, Ordering::Acquire)
             {
                 Ok(old_ptr) => {
@@ -966,7 +976,8 @@ impl<'a> BorrowedObject<'a> {
                     (old_ptr, true)
                 }
                 Err(actual_ptr) => (actual_ptr, false),
-            };
+            }
+        };
         let witness = if !need_witness || witness_ptr.is_null() {
             BorrowedReturn::Null
         } else {
@@ -1047,8 +1058,13 @@ impl<'a> BorrowedObject<'a> {
                 .add(byte_offset)
                 .cast::<AtomicPtr<ObjectHeader>>()
         };
-        let old_ptr = if store_ord == Ordering::SeqCst {
-            atom.swap(new_ptr, Ordering::SeqCst)
+        let old_ptr = if store_ord == Ordering::SeqCst || self.collector.satb_is_active() {
+            let swap_ord = if store_ord == Ordering::SeqCst {
+                Ordering::SeqCst
+            } else {
+                Ordering::AcqRel
+            };
+            atom.swap(new_ptr, swap_ord)
         } else {
             let prev = atom.load(Ordering::Relaxed);
             atom.store(new_ptr, store_ord);
@@ -1439,6 +1455,86 @@ mod tests {
             pinned.as_borrowed_return().into_opt_value(&gc),
             Some(Value::Object(Some(_)))
         ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn compare_exchange_ref_borrowed_handles_referent_and_array_satb() -> Result<()> {
+        let gc = GarbageCollector::new();
+        let header_u32 = u32::try_from(HEADER_SIZE).unwrap_or(16);
+        let ref_tid = gc.register_type(ristretto_gc::TypeDescriptor {
+            kind: FlatObjectKind::Instance,
+            instance_size: 24,
+            ref_offsets: Box::new([header_u32]),
+            reference_kind: Some(ristretto_gc::ReferenceKind::Weak),
+            referent_offset: header_u32,
+            klass_token: 0,
+            klass_owner: None,
+        });
+        let leaf_tid = gc.register_type(ristretto_gc::TypeDescriptor {
+            kind: FlatObjectKind::Instance,
+            instance_size: 16,
+            ref_offsets: Box::new([]),
+            reference_kind: None,
+            referent_offset: 0,
+            klass_token: 0,
+            klass_owner: None,
+        });
+        let arr_tid = gc.register_type(ristretto_gc::TypeDescriptor {
+            kind: FlatObjectKind::ReferenceArray,
+            instance_size: header_u32,
+            ref_offsets: Box::new([]),
+            reference_kind: None,
+            referent_offset: 0,
+            klass_token: 0,
+            klass_owner: None,
+        });
+
+        let (ref_hdr, ref_slot) =
+            gc.alloc_flat_zeroed_rooted(24, ref_tid, 0, ristretto_gc::IS_REFERENCE_BIT)?;
+        let ref_obj = GcObject::from_owned_root(&gc, ref_hdr, ref_slot);
+        let (a_hdr, a_slot) = gc.alloc_flat_zeroed_rooted(16, leaf_tid, 0, 0)?;
+        let target_a = GcObject::from_owned_root(&gc, a_hdr, a_slot);
+        let (b_hdr, b_slot) = gc.alloc_flat_zeroed_rooted(16, leaf_tid, 0, 0)?;
+        let target_b = GcObject::from_owned_root(&gc, b_hdr, b_slot);
+
+        let b_ref = BorrowedObject::from_gc_object(&ref_obj);
+        let b_a = BorrowedObject::from_gc_object(&target_a);
+        let b_b = BorrowedObject::from_gc_object(&target_b);
+
+        // CAS on `Reference.referent` succeeds via `compare_exchange_referent_barrier`.
+        let (w1, ok1) =
+            b_ref.compare_exchange_ref_borrowed(HEADER_SIZE, None, Some(b_a), 8, true)?;
+        assert!(ok1);
+        assert!(matches!(w1, BorrowedReturn::Null));
+
+        // Mismatched CAS returns the live referent witness without overwriting it.
+        let (w2, ok2) =
+            b_ref.compare_exchange_ref_borrowed(HEADER_SIZE, None, Some(b_b), 8, true)?;
+        assert!(!ok2);
+        assert_eq!(w2.into_raw_bits(), target_a.header_ptr() as usize as u64);
+
+        // Matching CAS replaces referent cleanly.
+        let (w3, ok3) =
+            b_ref.compare_exchange_ref_borrowed(HEADER_SIZE, Some(b_a), Some(b_b), 8, true)?;
+        assert!(ok3);
+        assert_eq!(w3.into_raw_bits(), target_a.header_ptr() as usize as u64);
+
+        // Reference array ordered write with Release ordering succeeds both with SATB off and on.
+        let (arr_hdr, arr_slot) =
+            gc.alloc_flat_zeroed_rooted(HEADER_SIZE + size_of::<HeapRef>(), arr_tid, 1, 0)?;
+        let arr_obj = GcObject::from_owned_root(&gc, arr_hdr, arr_slot);
+        let b_arr = BorrowedObject::from_gc_object(&arr_obj);
+        assert!(b_arr.write_ref_array_elem_ordered(0, Some(b_a), Ordering::Release));
+        assert!(b_arr.write_ref_array_elem_ordered(0, Some(b_b), Ordering::Release));
+        let Some(read_back) = b_arr.read_ref_array_elem_ordered(0, Ordering::Acquire) else {
+            return Err(InvalidValueType("expected elem 0".to_owned()));
+        };
+        assert_eq!(
+            read_back.into_raw_bits(),
+            target_b.header_ptr() as usize as u64
+        );
 
         Ok(())
     }

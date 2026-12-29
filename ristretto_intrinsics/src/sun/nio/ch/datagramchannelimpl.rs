@@ -101,7 +101,7 @@ fn native_bytes(
     if length == 0 {
         return Ok(Vec::new());
     }
-    memory.try_read_bytes(address, length).ok_or_else(|| {
+    crate::foreign_memory::try_read_bytes(memory, address, length).ok_or_else(|| {
         InternalError(format!(
             "{operation}: invalid native memory range at {address} with length {length}"
         ))
@@ -206,7 +206,7 @@ fn write_sockaddr(
             bytes
         }
     };
-    if memory.try_write_bytes(address, &bytes) {
+    if crate::foreign_memory::try_write_bytes(memory, address, &bytes) {
         Ok(())
     } else {
         Err(InternalError("invalid native sender address".to_string()))
@@ -456,7 +456,7 @@ pub async fn receive_0_0<T: Thread + 'static>(
             )?)?)));
         }
     };
-    if !vm.native_memory().try_write_bytes(address, &data) {
+    if !crate::foreign_memory::try_write_bytes(vm.native_memory(), address, &data) {
         return Err(InternalError("receive0: invalid native buffer".to_string()));
     }
     let (inet_address, socket_address) = inet_socket_address_value(&thread, sender).await?;
@@ -538,7 +538,7 @@ pub async fn receive_0_1<T: Thread + 'static>(
             )?)?)));
         }
     };
-    if !vm.native_memory().try_write_bytes(address, &data) {
+    if !crate::foreign_memory::try_write_bytes(vm.native_memory(), address, &data) {
         return Err(InternalError("receive0: invalid native buffer".to_string()));
     }
     write_sockaddr(vm.native_memory(), sender_addr_ptr, &sender)?;

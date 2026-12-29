@@ -58,7 +58,7 @@ pub fn copy_swap_memory_0<T: Thread + 'static>(
 
     // Read all source bytes into a single buffer.
     let src_buf: Vec<u8> = if src.is_null() {
-        native_mem.read_bytes(src_offset, bytes)
+        crate::foreign_memory::read_bytes(native_mem, src_offset, bytes)?
     } else {
         let src_off = usize::try_from(src_offset)?;
         let src_ref = src.as_reference()?;
@@ -92,7 +92,7 @@ pub fn copy_swap_memory_0<T: Thread + 'static>(
 
     // Write swapped bytes to destination.
     if dest.is_null() {
-        native_mem.write_bytes(dest_offset, &swapped);
+        crate::foreign_memory::write_bytes(native_mem, dest_offset, &swapped)?;
     } else {
         let dest_off = usize::try_from(dest_offset)?;
         let mut dest_ref = dest.as_reference_mut()?;

@@ -1423,6 +1423,29 @@ impl NativeMemory {
         NativeAccessResult::Unmanaged
     }
 
+    /// Classifies `[address, address + len)` against live and freed managed allocations without
+    /// copying bytes.
+    #[must_use]
+    pub fn classify_range(&self, address: i64, len: usize) -> NativeAccessResult<()> {
+        if len == 0 {
+            return NativeAccessResult::Managed(());
+        }
+        if self.is_definitely_unmanaged(address, len) {
+            return NativeAccessResult::Unmanaged;
+        }
+        let guard = self.memory.read();
+        if let Some((&base, buf_lock)) = guard.range(..=address).next_back() {
+            let offset = offset_from_base(address, base);
+            let buf = buf_lock.read();
+            if let Some(end) = offset.checked_add(len)
+                && end <= buf.len()
+            {
+                return NativeAccessResult::Managed(());
+            }
+        }
+        self.classify_miss_locked(&guard, address, len)
+    }
+
     /// Reads a fixed-size `[u8; N]` value with the requested atomic memory [`Ordering`],
     /// atomically distinguishing live managed hits, partially out-of-bounds accesses, freed
     /// managed ranges, and truly unmanaged addresses.

@@ -1043,28 +1043,32 @@ fn emit_unsafe_ref_fast_path(
         }
         UnsafeRefOp::Put { order } => {
             let new_val = i64_to_ptr(builder, ptr_type, raw_args[3]);
-            emit.emit_satb_pre_write_slot(builder, addr);
-            match order {
-                UnsafeMemOrder::Volatile => {
-                    emit_seqcst_store(builder, emit.isa, new_val, addr);
-                }
-                UnsafeMemOrder::Release => {
-                    if emit.isa.name() == "x64" {
+            emit.emit_satb_atomic_or_plain_ref_store(
+                builder,
+                addr,
+                new_val,
+                |builder| match order {
+                    UnsafeMemOrder::Volatile => {
+                        emit_seqcst_store(builder, emit.isa, new_val, addr);
+                    }
+                    UnsafeMemOrder::Release => {
+                        if emit.isa.name() == "x64" {
+                            builder
+                                .ins()
+                                .store(MemFlagsData::trusted(), new_val, addr, 0);
+                        } else {
+                            builder
+                                .ins()
+                                .atomic_store(MemFlagsData::trusted(), new_val, addr);
+                        }
+                    }
+                    UnsafeMemOrder::Plain | UnsafeMemOrder::Opaque | UnsafeMemOrder::Acquire => {
                         builder
                             .ins()
                             .store(MemFlagsData::trusted(), new_val, addr, 0);
-                    } else {
-                        builder
-                            .ins()
-                            .atomic_store(MemFlagsData::trusted(), new_val, addr);
                     }
-                }
-                UnsafeMemOrder::Plain | UnsafeMemOrder::Opaque | UnsafeMemOrder::Acquire => {
-                    builder
-                        .ins()
-                        .store(MemFlagsData::trusted(), new_val, addr, 0);
-                }
-            }
+                },
+            );
             emit.emit_card_mark_only(builder, base_ptr, addr, new_val, false);
             let zero64 = builder.ins().iconst(types::I64, 0);
             builder.ins().jump(done_block, &[BlockArg::Value(zero64)]);
