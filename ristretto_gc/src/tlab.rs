@@ -1621,4 +1621,211 @@ mod tests {
         });
         ctx.flush();
     }
+
+    #[test]
+    #[expect(clippy::too_many_lines)]
+    fn tlab_debug_fast_alloc_guards_safepoint_and_empty_snapshots() {
+        let gc = GarbageCollector::with_config(
+            Configuration::builder()
+                .threads(0)
+                .max_heap_bytes(256 * 1024)
+                .build(),
+        );
+        let ctx = ExecutionContext::new(gc.clone());
+        assert!(format!("{:?}", ctx.inner).contains("ExecutionContextInner"));
+        let _stats = ctx.root_statistics();
+
+        // Empty TLAB snapshot before any refill returns null pointers.
+        ctx.with(|| {
+            ctx.with_tlab(|tlab, _| {
+                assert!(format!("{tlab:?}").contains("Tlab"));
+            });
+            // Temporarily clear slot's TLAB to exercise `None` branches in jit_tlab_sync_in & snapshot.
+            let taken = ctx
+                .inner
+                .slot
+                .tlab
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            let (cur, lim, _mw) = ctx.jit_tlab_sync_in();
+            assert!(cur.is_null() && lim.is_null());
+            assert!(
+                ctx.jit_alloc_flat_slow(
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
+                    32,
+                    crate::header::TYPE_ID_BYTE_ARRAY,
+                    8,
+                    0,
+                )
+                .is_err()
+            );
+            *ctx.inner
+                .slot
+                .tlab
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = taken;
+
+            // jit_try_alloc_los_flat with safepoint_flag != 0 returns None.
+            let los_size = MAX_IMMIX_OBJECT_SIZE + 64;
+            ctx.inner
+                .slot
+                .safepoint_flag
+                .store(crate::handshake::SAFEPOINT_GC_BIT, Ordering::SeqCst);
+            assert!(
+                ctx.jit_try_alloc_los_flat(los_size, crate::header::TYPE_ID_BYTE_ARRAY, 8, 0)
+                    .is_none()
+            );
+            ctx.poll_safepoint_slow();
+            ctx.inner.slot.safepoint_flag.store(0, Ordering::SeqCst);
+
+            // Refill TLAB, then test IS_REFERENCE_BIT LOS fast path and OOM fast path.
+            ctx.with_tlab(|tlab, slot| {
+                tlab.refill(&gc, slot, 64, true).expect("refill");
+                assert!(tlab.alloc_fast(1024 * 1024).is_none());
+            });
+            let ref_tid = gc.types().register(crate::TypeDescriptor {
+                kind: crate::FlatObjectKind::Instance,
+                instance_size: u32::try_from(los_size).expect("u32"),
+                ref_offsets: Box::new([]),
+                reference_kind: Some(crate::ReferenceKind::Weak),
+                referent_offset: 16,
+                klass_token: 44,
+                klass_owner: None,
+            });
+            let maybe_ref =
+                ctx.jit_try_alloc_los_flat(los_size, ref_tid, 0, crate::header::IS_REFERENCE_BIT);
+            assert!(maybe_ref.is_some());
+
+            // Force try_reserve_managed_bytes_once failure -> None.
+            assert!(
+                ctx.jit_try_alloc_los_flat(
+                    1024 * 1024,
+                    crate::header::TYPE_ID_BYTE_ARRAY,
+                    1024 * 1024,
+                    0
+                )
+                .is_none()
+            );
+
+            // Push an SATB entry and flush to hit drain_satb in ExecutionContext::flush & detach.
+            let (h, r) = gc
+                .alloc_flat_zeroed_rooted(32, crate::header::TYPE_ID_BYTE_ARRAY, 8, 0)
+                .expect("alloc");
+            let _ = ctx.inner.slot.push_satb(h);
+            ctx.flush();
+            let _ = ctx.inner.slot.push_satb(h);
+            gc.unroot_flat_header(r, h);
+        });
+
+        // Cross-collector `try_with_current_tlab` returns None when bound to a different collector.
+        let other_gc = GarbageCollector::with_config(Configuration::builder().threads(0).build());
+        ctx.with(|| {
+            assert!(try_with_current_tlab(&other_gc, |_, _| 1usize).is_none());
+            // Contended lock returns None.
+            let _hold = ctx
+                .inner
+                .slot
+                .tlab
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(try_with_current_tlab(&gc, |_, _| 1usize).is_none());
+        });
+
+        // Exercise flush_pending_jit_tlab_for_slot, begin_detach_raw/end_detach_raw with pending JIT TLAB,
+        // detach_while, jit_poll_safepoint (with & without TLAB), and jit_alloc_flat_slow with delta > 0.
+        ctx.with(|| {
+            assert!(current_thread_slot().is_some());
+            let prev_tls = clear_current_context_tls();
+            assert!(current_thread_slot().is_none());
+            assert!(with_current_tlab(&gc, |_, _| 1usize).is_none());
+            restore_current_context_tls(prev_tls);
+
+            assert!(with_current_tlab(&other_gc, |_, _| 1usize).is_none());
+            ctx.with_tlab(|tlab, slot| {
+                tlab.refill(&gc, slot, 64, true).expect("refill2");
+            });
+            let (cur, lim, _mw) = ctx.jit_tlab_sync_in();
+            if (lim as usize).saturating_sub(cur as usize) >= 64 {
+                // SAFETY: `cur + 32` is within active TLAB span.
+                let bumped = unsafe { cur.add(32) };
+                let ((), flushed_via_detach) =
+                    ctx.with_lazy_jit_tlab_flush(bumped, cur, 1, std::ptr::null(), || {
+                        assert!(has_pending_jit_tlab_for(&ctx.inner.slot));
+                        ctx.detach_while(|| {
+                            assert!(current_thread_slot().is_none());
+                        });
+                    });
+                assert!(flushed_via_detach);
+            }
+
+            // flush_pending_jit_tlab_for_slot directly while pending JIT TLAB is active.
+            let (cur2, lim2, _) = ctx.jit_tlab_sync_in();
+            if (lim2 as usize).saturating_sub(cur2 as usize) >= 64 {
+                // SAFETY: `cur2 + 16` is within active TLAB span.
+                let bumped2 = unsafe { cur2.add(16) };
+                let ((), flushed2) =
+                    ctx.with_lazy_jit_tlab_flush(bumped2, cur2, 1, std::ptr::null(), || {
+                        flush_pending_jit_tlab_for_slot(&ctx.inner.slot);
+                    });
+                assert!(flushed2);
+            }
+
+            // jit_poll_safepoint with delta > 0 & alloc_objects > 0, and with TLAB cleared.
+            let (cur3, lim3, _) = ctx.jit_tlab_sync_in();
+            if (lim3 as usize).saturating_sub(cur3 as usize) >= 32 {
+                // SAFETY: `cur3 + 16` is within active TLAB span.
+                let bumped3 = unsafe { cur3.add(16) };
+                let _ = ctx.jit_poll_safepoint(bumped3, cur3, 1, std::ptr::null());
+            }
+            let taken = ctx
+                .inner
+                .slot
+                .tlab
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            let (c_none, l_none, _) = ctx.jit_poll_safepoint(
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            );
+            assert!(c_none.is_null() && l_none.is_null());
+            *ctx.inner
+                .slot
+                .tlab
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = taken;
+
+            // jit_alloc_flat_slow with delta > 0 + IS_REFERENCE_BIT and jit_try_alloc_los_flat <= MAX_IMMIX_OBJECT_SIZE.
+            assert!(
+                ctx.jit_try_alloc_los_flat(64, crate::header::TYPE_ID_BYTE_ARRAY, 16, 0)
+                    .is_none()
+            );
+            let (cur4, lim4, _) = ctx.jit_tlab_sync_in();
+            if (lim4 as usize).saturating_sub(cur4 as usize) >= 32 {
+                // SAFETY: `cur4 + 16` is within active TLAB span.
+                let bumped4 = unsafe { cur4.add(16) };
+                let res = ctx.jit_alloc_flat_slow(
+                    bumped4,
+                    cur4,
+                    1,
+                    std::ptr::null(),
+                    32,
+                    crate::header::TYPE_ID_BYTE_ARRAY,
+                    8,
+                    crate::header::IS_REFERENCE_BIT,
+                );
+                assert!(res.is_ok());
+            }
+            assert!(ctx.allocated_bytes() > 0);
+            let _ = ctx.root_statistics();
+            assert!(!ctx.safepoint_requested());
+            ctx.poll_safepoint_if_needed();
+        });
+    }
 }

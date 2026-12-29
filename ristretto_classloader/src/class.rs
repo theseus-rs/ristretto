@@ -1926,8 +1926,8 @@ mod unloading_tests {
         })
     }
 
-    #[test]
-    fn test_unloadable_class_visit_heap_refs_and_mirror_weak() -> Result<()> {
+    #[tokio::test]
+    async fn test_unloadable_class_visit_heap_refs_and_mirror_weak() -> Result<()> {
         let gc = GarbageCollector::new();
         let custom_loader = ClassLoader::new_custom("unloadable", ClassPath::new(Vec::new()));
         let loader_weak = Arc::downgrade(&custom_loader);
@@ -1993,6 +1993,85 @@ mod unloading_tests {
         child.visit_unloadable_heap_refs(&mut |hdr| visited.push(hdr));
         // Must visit protection_domain, signers, cp patch, parent mirror, interface mirror, nest host mirror.
         assert!(visited.len() >= 6);
+
+        // Also cover array_base_class, custom loader object_header_raw, static ref, and release_heap_roots.
+        let loader_obj = GcObject::try_new_primitive_array(&gc, &BaseType::Byte, 2)?;
+        custom_loader
+            .set_object(Some(Value::Object(Some(loader_obj))))
+            .await;
+        let arr_of_child = custom_loader.array_class(&child, 1).await?;
+        let mut arr_visited = Vec::new();
+        arr_of_child.visit_unloadable_heap_refs(&mut |hdr| arr_visited.push(hdr));
+        assert_ne!(arr_visited.len(), 0);
+
+        let mut static_cf = make_cf("StaticUnload", false)?;
+        let sf_n = static_cf.constant_pool.add_utf8("s")?;
+        let sf_d = static_cf.constant_pool.add_utf8("Ljava/lang/Object;")?;
+        static_cf.fields.push(ristretto_classfile::Field {
+            access_flags: FieldAccessFlags::PUBLIC | FieldAccessFlags::STATIC,
+            name_index: sf_n,
+            descriptor_index: sf_d,
+            field_type: FieldType::Object(JavaString::from("java/lang/Object")),
+            attributes: Vec::new(),
+        });
+        let static_cls = Class::from(Some(Arc::downgrade(&custom_loader)), static_cf)?;
+        let s_val = Value::Object(Some(GcObject::try_new_primitive_array(
+            &gc,
+            &BaseType::Byte,
+            2,
+        )?));
+        static_cls.set_static_value("s", s_val)?;
+        let mut s_visited = Vec::new();
+        static_cls.visit_unloadable_heap_refs(&mut |hdr| s_visited.push(hdr));
+        assert!(s_visited.len() >= 2);
+
+        ristretto_gc::HeapOwner::release_heap_roots(&*child);
+        ristretto_gc::HeapOwner::release_heap_roots(&*static_cls);
+        Ok(())
+    }
+
+    #[test]
+    fn test_class_misc_display_hash_magic_accessor_nest_host_and_dropped_loader() -> Result<()> {
+        use std::collections::hash_map::DefaultHasher;
+
+        let vf = VerificationFailure::new(ErrorClass::VerifyError, "bad bytecode");
+        assert_eq!(format!("{vf}"), "bad bytecode");
+
+        // Dropped class loader returns InternalError on class_loader().
+        let loader = ClassLoader::new("ephemeral", ClassPath::new(Vec::new()));
+        let orphan = Class::from(Some(Arc::downgrade(&loader)), make_cf("OrphanCls", false)?)?;
+        drop(loader);
+        assert!(orphan.class_loader().is_err());
+
+        // Hash, PartialEq (same ptr + different), array_component_type on non-array.
+        let mut h = DefaultHasher::new();
+        orphan.hash(&mut h);
+        assert_eq!(*orphan, *orphan);
+        assert_eq!(orphan.array_component_type(), "");
+
+        // Duplicate set_nest_host fails.
+        let host = Class::from(None, make_cf("NestHostCls", false)?)?;
+        orphan.set_dynamic_nest_host(host.clone())?;
+        assert!(orphan.set_dynamic_nest_host(host).is_err());
+
+        // MagicAccessorImpl caching across linked parent/child hierarchy.
+        let magic = Class::from(None, make_cf("sun/reflect/MagicAccessorImpl", false)?)?;
+        magic.finalize_field_layout()?;
+        let sub1 = Class::from(None, make_cf("MagicSub1", false)?)?;
+        sub1.set_parent(Some(magic))?;
+        sub1.finalize_field_layout()?;
+        let sub2 = Class::from(None, make_cf("MagicSub2", false)?)?;
+        sub2.set_parent(Some(sub1.clone()))?;
+        sub2.finalize_field_layout()?;
+        assert!(sub1.is_magic_accessor());
+        assert!(sub2.is_magic_accessor());
+        assert!(sub2.is_magic_accessor());
+
+        // Non-magic linked class caches `1` (false).
+        let plain = Class::from(None, make_cf("PlainCls", false)?)?;
+        plain.finalize_field_layout()?;
+        assert!(!plain.is_magic_accessor());
+        assert!(!plain.is_magic_accessor());
         Ok(())
     }
 }

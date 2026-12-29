@@ -909,14 +909,13 @@ mod tests {
         let mut obj = Object::new_in_async(&gc, int_class).await?;
         obj.set_value("value", Value::Int(1234))?;
         let val = Value::try_from_object_async(&gc, obj).await?;
-        let Value::Object(Some(flat)) = &val else {
-            panic!("expected flat object");
-        };
-        let cloned = Value::Object(Some(flat.try_clone_async().await?));
-        assert_eq!(cloned.as_i32()?, 1234);
-        assert_eq!(val, cloned);
+        assert!(val.is_object());
+        if let Value::Object(Some(flat)) = &val {
+            let cloned = Value::Object(Some(flat.try_clone_async().await?));
+            assert_eq!(cloned.as_i32()?, 1234);
+            assert_eq!(val, cloned);
+        }
         drop(val);
-        drop(cloned);
         gc.collect_full()?;
         assert_eq!(gc.managed_bytes(), 0);
         Ok(())
@@ -950,13 +949,10 @@ mod tests {
         object_val.hash(&mut hasher);
         array_val.hash(&mut hasher);
 
+        assert!(object_val.is_object() && array_val.is_object());
+        if let (Value::Object(Some(object_handle)), Value::Object(Some(array_handle))) =
+            (&object_val, &array_val)
         {
-            let Value::Object(Some(object_handle)) = &object_val else {
-                panic!("expected flat object");
-            };
-            let Value::Object(Some(array_handle)) = &array_val else {
-                panic!("expected flat array");
-            };
             assert_eq!(object_handle.class_name()?, "java/lang/Integer");
             assert_eq!(array_handle.array_len(), Some(3));
             assert_eq!(
@@ -971,6 +967,95 @@ mod tests {
             weak_gc.upgrade().is_none(),
             "dropping escaped handles must release the collector"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_value_async_instance_opt_object_accessors_display_and_hash() -> Result<()> {
+        use std::collections::hash_map::DefaultHasher;
+
+        let gc = GarbageCollector::new();
+        let obj_class = load_class("java.lang.Object").await?;
+        let val_inst = Value::try_new_instance_async(&gc, &obj_class).await?;
+        assert!(val_inst.is_object());
+
+        let opt_none = Value::new_opt_object(&gc, None);
+        assert!(opt_none.is_null());
+        let opt_some = Value::new_opt_object(&gc, Some(Reference::from(vec![true, false])));
+        assert_eq!(&*opt_some.as_bool_vec_ref()?, &[1i8, 0]);
+        opt_some.as_bool_vec_mut()?[0] = 0;
+        assert_eq!(&*opt_some.as_bool_vec_ref()?, &[0i8, 0]);
+        let byte_arr = Value::new_object(&gc, Reference::from(vec![1i8, 2]));
+        byte_arr.as_bytes_mut()?[0] = 9;
+        assert_eq!(&*byte_arr.as_bytes()?, &[9u8, 2]);
+        assert_eq!(&*byte_arr.as_byte_vec_ref()?, &[9i8, 2]);
+        byte_arr.as_byte_vec_mut()?[1] = 8;
+
+        // Exercise positive typed slice ref/mut accessors for every primitive array kind.
+        let char_arr = Value::new_object(&gc, Reference::from(vec!['a', 'b']));
+        char_arr.as_char_vec_mut()?[0] = u16::from(b'z');
+        assert_eq!(char_arr.as_char_vec_ref()?[0], u16::from(b'z'));
+
+        let short_arr = Value::new_object(&gc, Reference::from(vec![1i16, 2]));
+        short_arr.as_short_vec_mut()?[0] = 7;
+        assert_eq!(short_arr.as_short_vec_ref()?[0], 7);
+
+        let int_arr = Value::new_object(&gc, Reference::from(vec![10i32, 20]));
+        int_arr.as_int_vec_mut()?[0] = 30;
+        assert_eq!(int_arr.as_int_vec_ref()?[0], 30);
+
+        let long_arr = Value::new_object(&gc, Reference::from(vec![100i64, 200]));
+        long_arr.as_long_vec_mut()?[0] = 300;
+        assert_eq!(long_arr.as_long_vec_ref()?[0], 300);
+
+        let float_arr = Value::new_object(&gc, Reference::from(vec![1.0f32, 2.0]));
+        float_arr.as_float_vec_mut()?[0] = 3.0;
+        assert!((float_arr.as_float_vec_ref()?[0] - 3.0).abs() < f32::EPSILON);
+
+        let double_arr = Value::new_object(&gc, Reference::from(vec![4.0f64, 5.0]));
+        double_arr.as_double_vec_mut()?[0] = 6.0;
+        assert!((double_arr.as_double_vec_ref()?[0] - 6.0).abs() < f64::EPSILON);
+
+        assert!(Value::Int(1).as_class_vec_ref().is_err());
+
+        // From<GcObject> and From<Option<GcObject>>
+        let raw_gc_obj = GcObject::try_new_instance(&gc, &obj_class)?;
+        let v_from_obj = Value::from(raw_gc_obj.clone());
+        assert!(v_from_obj.is_object());
+        let v_from_opt = Value::from(Some(raw_gc_obj));
+        assert!(v_from_opt.is_object());
+
+        // Surrogate char error in Value::as_char.
+        assert!(Value::Int(0xD800).as_char().is_err());
+
+        // Display and Hash for Unused and Object(None).
+        assert_eq!(format!("{}", Value::Unused), "unused");
+        assert_eq!(format!("{}", Value::Object(None)), "Object(null)");
+        let mut h = DefaultHasher::new();
+        Value::Unused.hash(&mut h);
+        Value::Object(None).hash(&mut h);
+
+        // Non-object error paths across every typed slice accessor on Value.
+        let non_obj = Value::Int(1);
+        assert!(non_obj.as_bool_vec_ref().is_err());
+        assert!(non_obj.as_bool_vec_mut().is_err());
+        assert!(non_obj.as_byte_vec_ref().is_err());
+        assert!(non_obj.as_byte_vec_mut().is_err());
+        assert!(non_obj.as_char_vec_ref().is_err());
+        assert!(non_obj.as_char_vec_mut().is_err());
+        assert!(non_obj.as_short_vec_ref().is_err());
+        assert!(non_obj.as_short_vec_mut().is_err());
+        assert!(non_obj.as_int_vec_ref().is_err());
+        assert!(non_obj.as_int_vec_mut().is_err());
+        assert!(non_obj.as_long_vec_ref().is_err());
+        assert!(non_obj.as_long_vec_mut().is_err());
+        assert!(non_obj.as_float_vec_ref().is_err());
+        assert!(non_obj.as_float_vec_mut().is_err());
+        assert!(non_obj.as_double_vec_ref().is_err());
+        assert!(non_obj.as_double_vec_mut().is_err());
+        assert!(non_obj.as_class_vec_mut().is_err());
+        assert!(non_obj.as_bytes().is_err());
+        assert!(non_obj.as_bytes_mut().is_err());
         Ok(())
     }
 }

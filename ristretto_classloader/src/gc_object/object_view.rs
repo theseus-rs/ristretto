@@ -1062,3 +1062,348 @@ impl Hash for FlatObjectView<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Class;
+    use ristretto_classfile::{
+        BaseType, ClassAccessFlags, ClassFile, ConstantPool, Field, FieldAccessFlags, FieldType,
+        Version,
+    };
+    use ristretto_gc::GarbageCollector;
+    use std::collections::hash_map::DefaultHasher;
+
+    fn make_class_with_fields(
+        name: &str,
+        version: Version,
+        fields_spec: &[(&str, &str)],
+    ) -> Result<Arc<Class>> {
+        let mut pool = ConstantPool::new();
+        let this_class = pool.add_class(name)?;
+        let mut fields = Vec::with_capacity(fields_spec.len());
+        for &(fname, fdesc) in fields_spec {
+            let name_index = pool.add_utf8(fname)?;
+            let descriptor_index = pool.add_utf8(fdesc)?;
+            fields.push(Field {
+                access_flags: FieldAccessFlags::PUBLIC,
+                name_index,
+                descriptor_index,
+                field_type: FieldType::parse(fdesc)?,
+                attributes: Vec::new(),
+            });
+        }
+        let class = Class::from(
+            None,
+            ClassFile {
+                version,
+                access_flags: ClassAccessFlags::PUBLIC,
+                constant_pool: pool,
+                this_class,
+                fields,
+                ..Default::default()
+            },
+        )?;
+        class.finalize_field_layout()?;
+        Ok(class)
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers all FlatObjectView CAS, equality, hashing, string, and Display paths"
+    )]
+    fn test_object_view_cas_slots_equality_hash_and_display_errors() -> Result<()> {
+        let gc = GarbageCollector::new();
+        let all_fields_cls = make_class_with_fields(
+            "AllFields",
+            Version::Java21 { minor: 0 },
+            &[
+                ("z", "Z"),
+                ("b", "B"),
+                ("c", "C"),
+                ("s", "S"),
+                ("i", "I"),
+                ("j", "J"),
+                ("f", "F"),
+                ("d", "D"),
+                ("r", "Ljava/lang/Object;"),
+            ],
+        )?;
+        let obj1 = GcObject::try_new_instance(&gc, &all_fields_cls)?;
+        let obj2 = GcObject::try_new_instance(&gc, &all_fields_cls)?;
+        let mut v1 = obj1.as_object_view()?;
+        let v2 = obj2.as_object_view()?;
+
+        assert!(!v1.header_ptr().is_null());
+        assert!(v1.ptr_eq(&v1));
+        assert!(!v1.ptr_eq(&v2));
+
+        // Out-of-range slot errors on resolve_field, value_at_slot, set_value_at_slot,
+        // referent_refers_to, and compare_exchange_ref_slot.
+        assert!(v1.resolve_field(&all_fields_cls, 99).is_err());
+        assert!(v1.value_at_slot(99).is_err());
+        assert!(v1.set_value_at_slot(99, Value::Int(0)).is_err());
+        assert!(
+            v1.compare_exchange_ref_slot(99, &Value::Object(None), Value::Object(None))
+                .is_err()
+        );
+
+        // compare_exchange_slot out-of-range expected values for boolean/byte/char/short.
+        let (_, changed_z) = v1.compare_exchange_slot(0, &Value::Int(2), Value::Int(1))?;
+        assert!(!changed_z);
+        let (_, changed_b) = v1.compare_exchange_slot(1, &Value::Int(200), Value::Int(1))?;
+        assert!(!changed_b);
+        let (_, changed_c) = v1.compare_exchange_slot(2, &Value::Int(-1), Value::Int(65))?;
+        assert!(!changed_c);
+        let (_, changed_s) = v1.compare_exchange_slot(3, &Value::Int(40_000), Value::Int(1))?;
+        assert!(!changed_s);
+
+        // compare_exchange_int_slot across Int, Float, Short, Char, Byte, Boolean, and invalid Long/Ref.
+        assert_eq!(v1.compare_exchange_int_slot(4, 0, 42, -1)?, 0);
+        assert_eq!(v1.compare_exchange_int_slot(4, 99, 100, -1)?, 42);
+        assert_eq!(v1.compare_exchange_int_slot(3, 0, 7, -1)?, 0);
+        assert_eq!(v1.compare_exchange_int_slot(2, 0, 65, -1)?, 0);
+        assert_eq!(v1.compare_exchange_int_slot(1, 0, 5, -1)?, 0);
+        assert_eq!(v1.compare_exchange_int_slot(0, 0, 1, -1)?, 0);
+        assert!(v1.compare_exchange_int_slot(5, 0, 1, -1).is_err());
+        assert!(v1.compare_exchange_int_slot(8, 0, 1, -1).is_err());
+
+        // compare_exchange_long_slot across Long, Double, and invalid Int.
+        assert_eq!(v1.compare_exchange_long_slot(5, 0, 999)?, 0);
+        assert_eq!(v1.compare_exchange_long_slot(5, 1, 2)?, 999);
+        assert_eq!(v1.compare_exchange_long_slot(7, 0, 1234)?, 0);
+        assert!(v1.compare_exchange_long_slot(4, 0, 1).is_err());
+
+        // compare_exchange_ref_slot errors (non-ref slot, non-object replacement, non-object expected).
+        assert!(
+            v1.compare_exchange_ref_slot(4, &Value::Object(None), Value::Object(None))
+                .is_err()
+        );
+        assert!(
+            v1.compare_exchange_ref_slot(8, &Value::Object(None), Value::Int(1))
+                .is_err()
+        );
+        let (_, changed_ref) =
+            v1.compare_exchange_ref_slot(8, &Value::Int(1), Value::Object(None))?;
+        assert!(!changed_ref);
+
+        // Equality (same header, cyclic reference, different field value, different class) & Hash.
+        assert_eq!(v1, v1);
+        assert_ne!(v1, v2);
+        let mut h = DefaultHasher::new();
+        v1.hash(&mut h);
+        // Self-cycle equality between two distinct instances pointing at themselves.
+        let cycle_cls = make_class_with_fields(
+            "CycleNode",
+            Version::Java21 { minor: 0 },
+            &[("next", "LCycleNode;")],
+        )?;
+        let c1 = GcObject::try_new_instance(&gc, &cycle_cls)?;
+        let c2 = GcObject::try_new_instance(&gc, &cycle_cls)?;
+        c1.as_object_view()?
+            .set_value("next", Value::Object(Some(c1.clone())))?;
+        c2.as_object_view()?
+            .set_value("next", Value::Object(Some(c2.clone())))?;
+        assert_eq!(c1.as_object_view()?, c2.as_object_view()?);
+        assert_ne!(v1, c1.as_object_view()?);
+
+        // Display error branches for all boxed wrapper classes lacking `value` / `name` fields,
+        // plus invalid char surrogate and Java 8 / Java 21 wrong String backing arrays.
+        for wrapper_name in [
+            "java/lang/Boolean",
+            "java/lang/Character",
+            "java/lang/Byte",
+            "java/lang/Short",
+            "java/lang/Integer",
+            "java/lang/Long",
+            "java/lang/Float",
+            "java/lang/Double",
+            "java/lang/String",
+            "java/lang/Class",
+        ] {
+            let empty_cls =
+                make_class_with_fields(wrapper_name, Version::Java21 { minor: 0 }, &[])?;
+            let inst = GcObject::try_new_instance(&gc, &empty_cls)?;
+            let text = format!("{}", inst.as_object_view()?);
+            assert_ne!(text, "");
+        }
+
+        // java/lang/Class with a `name` field set to non-String triggers inner Class Display error.
+        let bad_class_cls = make_class_with_fields(
+            "java/lang/Class",
+            Version::Java21 { minor: 0 },
+            &[("name", "I")],
+        )?;
+        let bad_class_inst = GcObject::try_new_instance(&gc, &bad_class_cls)?;
+        assert!(format!("{}", bad_class_inst.as_object_view()?).starts_with("Class("));
+
+        // Invalid surrogate in java/lang/Character::as_char.
+        let char_cls = make_class_with_fields(
+            "java/lang/Character",
+            Version::Java21 { minor: 0 },
+            &[("value", "C")],
+        )?;
+        let char_inst = GcObject::try_new_instance(&gc, &char_cls)?;
+        char_inst
+            .as_object_view()?
+            .set_value("value", Value::Int(0xD800))?;
+        assert!(char_inst.as_object_view()?.as_char().is_err());
+
+        // String as_string error branches: non-object value, wrong array on Java 8 & Java 21.
+        let int_arr = GcObject::try_new_primitive_array(&gc, &BaseType::Int, 2)?;
+        for version in [Version::Java8 { minor: 0 }, Version::Java21 { minor: 0 }] {
+            let str_cls = make_class_with_fields(
+                "java/lang/String",
+                version,
+                &[("value", "Ljava/lang/Object;")],
+            )?;
+            let s_inst = GcObject::try_new_instance(&gc, &str_cls)?;
+            // Null value -> Expected an object field value.
+            assert!(s_inst.as_object_view()?.as_string().is_err());
+            // IntArray value -> Expected char/byte array value.
+            s_inst
+                .as_object_view()?
+                .set_value("value", Value::Object(Some(int_arr.clone())))?;
+            assert!(s_inst.as_object_view()?.as_string().is_err());
+        }
+
+        // Non-object target in referent_refers_to returns Ok(false); matching/null/non-ref class paths.
+        let ref_cls = make_class_with_fields(
+            "java/lang/ref/Reference",
+            Version::Java21 { minor: 0 },
+            &[("referent", "Ljava/lang/Object;")],
+        )?;
+        let ref_inst = GcObject::try_new_instance(&gc, &ref_cls)?;
+        let view = ref_inst.as_object_view()?;
+        assert!(!view.referent_refers_to(&Value::Int(1))?);
+        assert!(view.referent_refers_to(&Value::Object(None))?);
+        assert!(view.value_at_slot_ordered(99, Ordering::Relaxed).is_err());
+        assert!(
+            ref_inst
+                .as_object_view()?
+                .set_value_at_slot_ordered(99, Value::Int(1), Ordering::Relaxed)
+                .is_err()
+        );
+        // compare_exchange_ref_slot: OOB, non-object replacement, non-object expected, success & mismatch.
+        assert!(
+            view.compare_exchange_ref_slot(99, &Value::Object(None), Value::Object(None))
+                .is_err()
+        );
+        assert!(
+            view.compare_exchange_ref_slot(0, &Value::Object(None), Value::Int(1))
+                .is_err()
+        );
+        let (_, non_obj_ok) =
+            view.compare_exchange_ref_slot(0, &Value::Int(1), Value::Object(None))?;
+        assert!(!non_obj_ok);
+        let target_obj = GcObject::try_new_instance(&gc, &char_cls)?;
+        let (_, cas_ok) = view.compare_exchange_ref_slot(
+            0,
+            &Value::Object(None),
+            Value::Object(Some(target_obj.clone())),
+        )?;
+        assert!(cas_ok);
+        assert!(view.referent_refers_to(&Value::Object(Some(target_obj.clone())))?);
+        let (_, cas_fail) =
+            view.compare_exchange_ref_slot(0, &Value::Object(None), Value::Object(None))?;
+        assert!(!cas_fail);
+        // Non-ref slot CAS error + non-Reference referent_refers_to error.
+        let char_view = target_obj.as_object_view()?;
+        assert!(char_view.referent_refers_to(&Value::Object(None)).is_err());
+        assert!(
+            char_view
+                .compare_exchange_ref_slot(0, &Value::Object(None), Value::Object(None))
+                .is_err()
+        );
+
+        // Out-of-range Byte/Short unboxing errors (using an Int field named `value`).
+        let bad_byte_cls = make_class_with_fields(
+            "java/lang/Byte",
+            Version::Java21 { minor: 0 },
+            &[("value", "I")],
+        )?;
+        let bad_byte = GcObject::try_new_instance(&gc, &bad_byte_cls)?;
+        bad_byte
+            .as_object_view()?
+            .set_value("value", Value::Int(1000))?;
+        assert!(bad_byte.as_object_view()?.as_i8().is_err());
+        let bad_short_cls = make_class_with_fields(
+            "java/lang/Short",
+            Version::Java21 { minor: 0 },
+            &[("value", "I")],
+        )?;
+        let bad_short = GcObject::try_new_instance(&gc, &bad_short_cls)?;
+        bad_short
+            .as_object_view()?
+            .set_value("value", Value::Int(100_000))?;
+        assert!(bad_short.as_object_view()?.as_i16().is_err());
+
+        // Java 21 UTF-16 odd byte length + invalid UTF-16 + Java 8 CharArray valid/invalid.
+        let str21_cls = make_class_with_fields(
+            "java/lang/String",
+            Version::Java21 { minor: 0 },
+            &[("value", "[B"), ("coder", "B")],
+        )?;
+        let s21 = GcObject::try_new_instance(&gc, &str21_cls)?;
+        let odd_bytes = GcObject::try_from_primitive_slice(
+            &gc,
+            ristretto_gc::TYPE_ID_BYTE_ARRAY,
+            &[1i8, 2, 3],
+        )?;
+        s21.as_object_view()?
+            .set_value("value", Value::Object(Some(odd_bytes)))?;
+        s21.as_object_view()?.set_value("coder", Value::Int(1))?;
+        assert!(s21.as_object_view()?.as_string().is_err());
+        let bad_u16_bytes = 0xD800u16.to_ne_bytes().map(u8::cast_signed);
+        let bad_u16_arr = GcObject::try_from_primitive_slice(
+            &gc,
+            ristretto_gc::TYPE_ID_BYTE_ARRAY,
+            &bad_u16_bytes,
+        )?;
+        s21.as_object_view()?
+            .set_value("value", Value::Object(Some(bad_u16_arr)))?;
+        assert!(s21.as_object_view()?.as_string().is_err());
+
+        let str8_cls = make_class_with_fields(
+            "java/lang/String",
+            Version::Java8 { minor: 0 },
+            &[("value", "[C")],
+        )?;
+        let s8 = GcObject::try_new_instance(&gc, &str8_cls)?;
+        let ok_chars = GcObject::try_from_primitive_slice(
+            &gc,
+            ristretto_gc::TYPE_ID_CHAR_ARRAY,
+            &[u16::from(b'o'), u16::from(b'k')],
+        )?;
+        s8.as_object_view()?
+            .set_value("value", Value::Object(Some(ok_chars)))?;
+        assert_eq!(s8.as_object_view()?.as_string()?, "ok");
+        let bad_chars = GcObject::try_from_primitive_slice(
+            &gc,
+            ristretto_gc::TYPE_ID_CHAR_ARRAY,
+            &[0xD800u16],
+        )?;
+        s8.as_object_view()?
+            .set_value("value", Value::Object(Some(bad_chars)))?;
+        assert!(s8.as_object_view()?.as_string().is_err());
+
+        // equal_with_visited: cyclic self-reference, different class names, different field values.
+        let node_cls = make_class_with_fields(
+            "CycleNode",
+            Version::Java21 { minor: 0 },
+            &[("next", "Ljava/lang/Object;"), ("v", "I")],
+        )?;
+        let n1 = GcObject::try_new_instance(&gc, &node_cls)?;
+        let n2 = GcObject::try_new_instance(&gc, &node_cls)?;
+        n1.as_object_view()?
+            .set_value("next", Value::Object(Some(n1.clone())))?;
+        n2.as_object_view()?
+            .set_value("next", Value::Object(Some(n2.clone())))?;
+        assert_eq!(n1.as_object_view()?, n2.as_object_view()?);
+        n2.as_object_view()?.set_value("v", Value::Int(5))?;
+        assert_ne!(n1.as_object_view()?, n2.as_object_view()?);
+        assert_ne!(n1.as_object_view()?, target_obj.as_object_view()?);
+        Ok(())
+    }
+}

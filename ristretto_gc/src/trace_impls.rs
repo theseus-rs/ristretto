@@ -611,4 +611,109 @@ mod tests {
         assert_eq!(values.clear_step(0, 1), TraceProgress::Complete);
         assert_eq!(values.external_size(), 0);
     }
+
+    #[test]
+    fn trace_metadata_and_methods_cover_all_standard_containers() {
+        let gc = GarbageCollector::new();
+
+        // Primitives, String, Box<str>
+        assert!(!<u32 as Trace>::may_contain_gc_references());
+        assert!(!<u32 as Trace>::needs_clear());
+        assert_eq!(42u32.trace_work(), 1);
+        42u32.trace(&gc);
+        assert!(<String as Trace>::has_bounded_cleanup());
+        assert!(!<String as Trace>::may_contain_gc_references());
+        let s = String::from("hello");
+        assert_eq!(s.trace_work(), 1);
+        s.trace(&gc);
+        let b = "world";
+        assert!(!<&str as Trace>::may_contain_gc_references());
+        assert_eq!(b.trace_work(), 1);
+        b.trace(&gc);
+
+        // Option<T>
+        assert!(<Option<String> as Trace>::has_bounded_cleanup());
+        assert!(!<Option<u32> as Trace>::has_bounded_cleanup());
+        assert!(!<Option<u32> as Trace>::needs_clear());
+        assert!(<Option<Gc<u32>> as Trace>::needs_clear());
+        let opt_none: Option<Gc<u32>> = None;
+        assert!(!opt_none.edges_rooted_before_unroot());
+        assert_eq!(opt_none.trace_work(), 1);
+        let opt_some = Some(Gc::new(&gc, 7u32).into_rooted());
+        assert!(opt_some.edges_rooted_before_unroot());
+        assert_eq!(opt_some.trace_work(), 32);
+
+        // Vec<T>
+        let mut vec_prim: Vec<u32> = vec![1, 2, 3];
+        assert_eq!(vec_prim.trace_work(), 1);
+        vec_prim.trace(&gc);
+        assert_eq!(vec_prim.trace_step(&gc, 0, 2), TraceProgress::Complete);
+        assert_eq!(vec_prim.clear_step(0, 1), TraceProgress::Complete);
+        assert_eq!(vec_prim.len(), 0);
+        let mut vec_refs: Vec<Gc<u32>> = vec![
+            Gc::new(&gc, 1u32).into_rooted(),
+            Gc::new(&gc, 2u32).into_rooted(),
+        ];
+        assert!(vec_refs.edges_rooted_before_unroot());
+        assert_eq!(vec_refs.trace_work(), 32);
+        vec_refs.trace(&gc);
+        assert_eq!(vec_refs.trace_step(&gc, 0, 1), TraceProgress::Continue(1));
+        assert_eq!(vec_refs.trace_step(&gc, 1, 2), TraceProgress::Complete);
+        assert_eq!(vec_refs.clear_step(0, 1), TraceProgress::Continue(0));
+        assert_eq!(vec_refs.clear_step(0, 2), TraceProgress::Complete);
+
+        // Tuples (A, B) and (A, B, C)
+        assert!(!<(u32, u64) as Trace>::needs_clear());
+        assert!(<(u32, Gc<u32>) as Trace>::needs_clear());
+        assert!(!<(u32, u64, bool) as Trace>::needs_clear());
+        assert!(<(u32, Gc<u32>, bool) as Trace>::needs_clear());
+        let mut triple = (1u32, Gc::new(&gc, 9u32).into_rooted(), 2u64);
+        triple.root();
+        let weak_gc = std::sync::Arc::downgrade(&gc);
+        // SAFETY: `weak_gc` and header address belong to a live object in `gc`.
+        let owner =
+            unsafe { crate::TraceOwner::new_unchecked(&weak_gc, triple.1.header_ptr() as usize) };
+        // SAFETY: `owner` is a live object in `gc` used to exercise tuple `unroot`.
+        unsafe {
+            triple.unroot(owner);
+        }
+        triple.root();
+
+        // std::sync::Mutex<T>, std::sync::RwLock<T>, crate::sync::Mutex<T>
+        assert!(<Mutex<String> as Trace>::has_bounded_cleanup());
+        assert!(!<Mutex<u32> as Trace>::needs_clear());
+        assert!(!<Mutex<u32> as Trace>::may_contain_gc_references());
+        let m_prim = Mutex::new(String::from("m"));
+        assert!(m_prim.external_size() >= 1);
+        m_prim.trace(&gc);
+        assert_eq!(m_prim.trace_step(&gc, 0, 1), TraceProgress::Complete);
+        let m_ref = Mutex::new(Gc::new(&gc, 5u32).into_rooted());
+        assert!(<Mutex<Gc<u32>> as Trace>::may_contain_gc_references());
+        assert!(<Mutex<Gc<u32>> as Trace>::needs_clear());
+        m_ref.trace(&gc);
+
+        assert!(<RwLock<String> as Trace>::has_bounded_cleanup());
+        assert!(!<RwLock<u32> as Trace>::needs_clear());
+        assert!(!<RwLock<u32> as Trace>::may_contain_gc_references());
+        let rw_prim = RwLock::new(String::from("rw"));
+        assert!(rw_prim.external_size() >= 2);
+        rw_prim.trace(&gc);
+        assert_eq!(rw_prim.trace_step(&gc, 0, 1), TraceProgress::Complete);
+        let rw_ref = RwLock::new(Gc::new(&gc, 5u32).into_rooted());
+        assert!(<RwLock<Gc<u32>> as Trace>::may_contain_gc_references());
+        rw_ref.trace(&gc);
+
+        assert!(<crate::sync::Mutex<String> as Trace>::has_bounded_cleanup());
+        assert!(!<crate::sync::Mutex<u32> as Trace>::needs_clear());
+        assert!(!<crate::sync::Mutex<u32> as Trace>::may_contain_gc_references());
+        let mut pm_prim = crate::sync::Mutex::new(String::from("p"));
+        assert!(pm_prim.external_size() >= 1);
+        pm_prim.trace(&gc);
+        assert_eq!(pm_prim.trace_step(&gc, 0, 1), TraceProgress::Complete);
+        assert_eq!(pm_prim.clear_step(0, 1), TraceProgress::Complete);
+        let mut pm_ref = crate::sync::Mutex::new(vec![Gc::new(&gc, 8u32).into_rooted()]);
+        assert!(<crate::sync::Mutex<Vec<Gc<u32>>> as Trace>::may_contain_gc_references());
+        pm_ref.trace(&gc);
+        assert_eq!(pm_ref.clear_step(0, 4), TraceProgress::Complete);
+    }
 }

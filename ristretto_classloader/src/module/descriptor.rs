@@ -832,4 +832,39 @@ mod tests {
         assert!(descriptor.opens_package("com/example/dotted", Some("other")));
         assert!(!descriptor.opens_package("single", None));
     }
+
+    #[test]
+    fn test_descriptor_display_automatic_validation_and_parse_errors() {
+        use ristretto_classfile::{ClassFile, ConstantPool};
+
+        let mut desc = ModuleDescriptor::new("com.example.mod".to_string());
+        assert!(!desc.is_automatic());
+        assert_eq!(format!("{desc}"), "module com.example.mod");
+        desc.flags |= ModuleFlags::OPEN;
+        desc.version = Some("1.2.3".to_string());
+        assert_eq!(format!("{desc}"), "open module com.example.mod@1.2.3");
+
+        // validate_module_name invalid char.
+        assert!(validate_module_name("com.ex@mple").is_err());
+
+        // derive_automatic_module_name edge cases: empty stem, trailing dots, all-symbols.
+        assert!(derive_automatic_module_name(".jar").is_err());
+        assert!(derive_automatic_module_name("---.jar").is_err());
+        assert_eq!(
+            derive_automatic_module_name("foo---bar---.jar").expect("derived"),
+            "foo.bar"
+        );
+
+        // from_class_file without Module attribute -> DescriptorParseError.
+        let empty_cf = ClassFile::default();
+        assert!(ModuleDescriptor::from_class_file(&empty_cf).is_err());
+
+        // Constant pool helper error paths: wrong constant kind at index 0/1.
+        let mut cp = ConstantPool::new();
+        let int_idx = cp.add_integer(42).expect("add int");
+        assert!(ModuleDescriptor::get_utf8(&cp, int_idx).is_err());
+        assert!(ModuleDescriptor::get_module_name(&cp, int_idx).is_err());
+        assert!(ModuleDescriptor::get_package_name(&cp, int_idx).is_err());
+        assert!(ModuleDescriptor::get_class_name(&cp, int_idx).is_err());
+    }
 }

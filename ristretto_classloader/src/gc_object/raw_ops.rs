@@ -1045,3 +1045,307 @@ impl RawFieldValue {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Class;
+    use ristretto_classfile::{BaseType, ClassAccessFlags, ClassFile, ConstantPool};
+    use ristretto_gc::GarbageCollector;
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises raw field/array ops, overflow guards, atomics, and fast ref store"
+    )]
+    fn test_raw_ops_overflow_nulls_atomics_and_fast_ref_store() -> Result<()> {
+        let gc = GarbageCollector::new();
+
+        // flat_array_alloc_size overflow guards.
+        assert!(flat_array_alloc_size(usize::MAX, 4).is_err());
+        assert!(flat_array_alloc_size(usize::MAX - 4, 1).is_err());
+
+        // RawFieldValue::from_value rejects Value::Unused.
+        assert!(RawFieldValue::from_value(&Value::Unused).is_err());
+
+        // Null header helpers.
+        // SAFETY: null header is explicitly checked and returns None / Err.
+        unsafe {
+            assert!(flat_header_class_ref(&gc, std::ptr::null_mut()).is_none());
+            assert!(flat_heap_ref_class_name(&gc, HeapRef::NULL).is_err());
+        }
+
+        // AtomicPrimitiveElement for i8 and u8.
+        let mut signed_byte = 12i8;
+        let mut unsigned_byte = 34u8;
+        // SAFETY: stack locals are valid and 1-byte aligned.
+        unsafe {
+            i8::atomic_store_relaxed(&raw mut signed_byte, -5);
+            assert_eq!(i8::atomic_load_relaxed(&raw const signed_byte), -5);
+            u8::atomic_store_relaxed(&raw mut unsigned_byte, 99);
+            assert_eq!(u8::atomic_load_relaxed(&raw const unsigned_byte), 99);
+        }
+
+        // flat_heap_ref_class_name on primitive array and instance.
+        let byte_arr = GcObject::try_new_primitive_array(&gc, &BaseType::Byte, 4)?;
+        let mut cp = ConstantPool::new();
+        let obj_idx = cp.add_class("RawOpObj")?;
+        let obj_cls = Class::from(
+            None,
+            ClassFile {
+                access_flags: ClassAccessFlags::PUBLIC,
+                constant_pool: cp,
+                this_class: obj_idx,
+                ..Default::default()
+            },
+        )?;
+        obj_cls.finalize_field_layout()?;
+        let inst = GcObject::try_new_instance(&gc, &obj_cls)?;
+        // SAFETY: `byte_arr` and `inst` are live rooted objects in `gc`.
+        unsafe {
+            assert_eq!(flat_heap_ref_class_name(&gc, byte_arr.heap_ref())?, "[B");
+            assert_eq!(flat_heap_ref_class_name(&gc, inst.heap_ref())?, "RawOpObj");
+        }
+
+        // fast_ref_array_store rejection & OOB paths.
+        let mut rcp = ConstantPool::new();
+        let r_idx = rcp.add_class("[LRawOpObj;")?;
+        let arr_cls = Class::from(
+            None,
+            ClassFile {
+                constant_pool: rcp,
+                this_class: r_idx,
+                ..Default::default()
+            },
+        )?;
+        let ref_arr = GcObject::try_new_reference_array(&gc, &arr_cls, 2)?;
+        // SAFETY: `byte_arr`, `inst`, and `ref_arr` are live rooted objects in `gc`.
+        unsafe {
+            assert!(matches!(
+                flat_try_write_ref_elem_fast(&gc, byte_arr.heap_ref(), 0, HeapRef::NULL),
+                FastRefStore::SlowPath
+            ));
+            assert!(matches!(
+                flat_try_write_ref_elem_fast(&gc, inst.heap_ref(), 0, HeapRef::NULL),
+                FastRefStore::SlowPath
+            ));
+            assert!(matches!(
+                flat_try_write_ref_elem_fast(&gc, ref_arr.heap_ref(), -1, HeapRef::NULL),
+                FastRefStore::OutOfBounds { .. }
+            ));
+            assert!(matches!(
+                flat_try_write_ref_elem_fast(&gc, ref_arr.heap_ref(), 5, HeapRef::NULL),
+                FastRefStore::OutOfBounds { .. }
+            ));
+        }
+
+        // flat_read_field_raw / flat_write_field_raw with volatile (SeqCst) + incompatible value type.
+        let mut fcp = ConstantPool::new();
+        let f_cls_idx = fcp.add_class("SeqCstObj")?;
+        let field_name_idx = fcp.add_utf8("v")?;
+        let field_desc_idx = fcp.add_utf8("I")?;
+        let f_cls = Class::from(
+            None,
+            ClassFile {
+                access_flags: ClassAccessFlags::PUBLIC,
+                constant_pool: fcp,
+                this_class: f_cls_idx,
+                fields: vec![ristretto_classfile::Field {
+                    access_flags: ristretto_classfile::FieldAccessFlags::PUBLIC,
+                    name_index: field_name_idx,
+                    descriptor_index: field_desc_idx,
+                    field_type: ristretto_classfile::FieldType::parse("I")?,
+                    attributes: Vec::new(),
+                }],
+                ..Default::default()
+            },
+        )?;
+        f_cls.finalize_field_layout()?;
+        let f_inst = GcObject::try_new_instance(&gc, &f_cls)?;
+        let (off, kind) = f_cls.field_byte_offset(0)?;
+        // SAFETY: `f_inst` is rooted and `off` is a valid `Int` field offset.
+        unsafe {
+            flat_write_field_raw(
+                &gc,
+                f_inst.header_ptr(),
+                off,
+                kind,
+                RawFieldValue::Int(77),
+                true,
+                false,
+            )?;
+            let read_back = flat_read_field_raw(&gc, f_inst.header_ptr(), off, kind, true, false);
+            assert!(matches!(read_back, RawFieldValue::Int(77)));
+            assert!(
+                flat_write_field_raw(
+                    &gc,
+                    f_inst.header_ptr(),
+                    off,
+                    kind,
+                    RawFieldValue::Long(1),
+                    false,
+                    false,
+                )
+                .is_err()
+            );
+        }
+
+        // flat_array_alloc_size overflow/limit guards + null header helpers + SeqCst ref elem helpers.
+        assert!(flat_array_alloc_size(MAX_ARRAY_LENGTH + 1, 1).is_err());
+        assert!(flat_array_alloc_size(usize::MAX, 8).is_err());
+        // SAFETY: null pointers are explicitly checked and handled.
+        unsafe {
+            assert!(flat_header_class(&gc, std::ptr::null_mut()).is_none());
+            assert!(flat_header_class_ref(&gc, std::ptr::null_mut()).is_none());
+            assert!(flat_heap_ref_class_name(&gc, HeapRef::NULL).is_err());
+
+            flat_write_ref_elem_ordered(
+                &gc,
+                ref_arr.header_ptr(),
+                0,
+                inst.heap_ref(),
+                Ordering::SeqCst,
+            );
+            assert_eq!(
+                flat_read_ref_elem_ordered(ref_arr.header_ptr(), 0, Ordering::SeqCst),
+                inst.heap_ref()
+            );
+
+            // flat_read_ref_elem_checked: WrongType (prim array, instance), OutOfBounds, Ok.
+            assert!(matches!(
+                flat_read_ref_elem_checked(&gc, byte_arr.heap_ref(), 0),
+                FastArrayAccess::WrongType
+            ));
+            assert!(matches!(
+                flat_read_ref_elem_checked(&gc, inst.heap_ref(), 0),
+                FastArrayAccess::WrongType
+            ));
+            assert!(matches!(
+                flat_read_ref_elem_checked(&gc, ref_arr.heap_ref(), -1),
+                FastArrayAccess::OutOfBounds { .. }
+            ));
+            assert!(matches!(
+                flat_read_ref_elem_checked(&gc, ref_arr.heap_ref(), 5),
+                FastArrayAccess::OutOfBounds { .. }
+            ));
+            assert!(matches!(
+                flat_read_ref_elem_checked(&gc, ref_arr.heap_ref(), 0),
+                FastArrayAccess::Ok(_)
+            ));
+        }
+
+        // flat_try_write_ref_elem_fast: Object[], Object[][], [[I, [[LRawOpObj; (compatible & incompatible).
+        let make_arr_cls = |name: &str, base: Option<Arc<Class>>| -> Result<Arc<Class>> {
+            let mut cp = ConstantPool::new();
+            let idx = cp.add_class(name)?;
+            Class::from_array(
+                None,
+                ClassFile {
+                    constant_pool: cp,
+                    this_class: idx,
+                    ..Default::default()
+                },
+                base,
+            )
+        };
+        let obj_arr_cls = make_arr_cls("[Ljava/lang/Object;", None)?;
+        let obj_2d_cls = make_arr_cls("[[Ljava/lang/Object;", None)?;
+        let int_2d_cls = make_arr_cls("[[I", None)?;
+        let ref_1d_cls = make_arr_cls("[LRawOpObj;", Some(Arc::clone(&f_cls)))?;
+        let ref_2d_cls = make_arr_cls("[[LRawOpObj;", Some(Arc::clone(&f_cls)))?;
+
+        let obj_arr = GcObject::try_new_reference_array(&gc, &obj_arr_cls, 2)?;
+        let obj_2d = GcObject::try_new_reference_array(&gc, &obj_2d_cls, 2)?;
+        let int_2d = GcObject::try_new_reference_array(&gc, &int_2d_cls, 2)?;
+        let ref_1d = GcObject::try_new_reference_array(&gc, &ref_1d_cls, 2)?;
+        let ref_2d = GcObject::try_new_reference_array(&gc, &ref_2d_cls, 2)?;
+        let int_1d = GcObject::try_new_primitive_array(&gc, &BaseType::Int, 2)?;
+
+        // SAFETY: all arrays and elements are live rooted objects in `gc`.
+        unsafe {
+            assert!(matches!(
+                flat_try_write_ref_elem_fast(&gc, obj_arr.heap_ref(), 0, f_inst.heap_ref()),
+                FastRefStore::Stored
+            ));
+            assert!(matches!(
+                flat_try_write_ref_elem_fast(&gc, ref_1d.heap_ref(), 0, f_inst.heap_ref()),
+                FastRefStore::Stored
+            ));
+            assert!(matches!(
+                flat_try_write_ref_elem_fast(&gc, ref_1d.heap_ref(), 0, inst.heap_ref()),
+                FastRefStore::SlowPath
+            ));
+            assert!(matches!(
+                flat_try_write_ref_elem_fast(&gc, obj_2d.heap_ref(), 0, ref_1d.heap_ref()),
+                FastRefStore::Stored
+            ));
+            assert!(matches!(
+                flat_try_write_ref_elem_fast(&gc, obj_2d.heap_ref(), 0, byte_arr.heap_ref()),
+                FastRefStore::SlowPath
+            ));
+            assert!(matches!(
+                flat_try_write_ref_elem_fast(&gc, int_2d.heap_ref(), 0, int_1d.heap_ref()),
+                FastRefStore::Stored
+            ));
+            assert!(matches!(
+                flat_try_write_ref_elem_fast(&gc, int_2d.heap_ref(), 0, byte_arr.heap_ref()),
+                FastRefStore::SlowPath
+            ));
+            assert!(matches!(
+                flat_try_write_ref_elem_fast(&gc, ref_2d.heap_ref(), 0, ref_1d.heap_ref()),
+                FastRefStore::Stored
+            ));
+            assert!(matches!(
+                flat_try_write_ref_elem_fast(&gc, ref_2d.heap_ref(), 0, f_inst.heap_ref()),
+                FastRefStore::SlowPath
+            ));
+        }
+
+        // flat_read_field_ordered / flat_write_field_ordered with `is_referent = true` and SeqCst.
+        let mut ref_cp = ConstantPool::new();
+        let ref_cidx = ref_cp.add_class("java/lang/ref/Reference")?;
+        let rfn = ref_cp.add_utf8("referent")?;
+        let rfd = ref_cp.add_utf8("Ljava/lang/Object;")?;
+        let ref_cls = Class::from(
+            None,
+            ClassFile {
+                access_flags: ClassAccessFlags::PUBLIC,
+                constant_pool: ref_cp,
+                this_class: ref_cidx,
+                fields: vec![ristretto_classfile::Field {
+                    access_flags: ristretto_classfile::FieldAccessFlags::PUBLIC,
+                    name_index: rfn,
+                    descriptor_index: rfd,
+                    field_type: ristretto_classfile::FieldType::parse("Ljava/lang/Object;")?,
+                    attributes: Vec::new(),
+                }],
+                ..Default::default()
+            },
+        )?;
+        ref_cls.finalize_field_layout()?;
+        let ref_inst = GcObject::try_new_instance(&gc, &ref_cls)?;
+        let (r_off, r_kind) = ref_cls.field_byte_offset(0)?;
+        // SAFETY: `ref_inst` is rooted and `r_off` is its referent field.
+        unsafe {
+            flat_write_field_ordered(
+                &gc,
+                ref_inst.header_ptr(),
+                r_off,
+                r_kind,
+                RawFieldValue::Object(f_inst.heap_ref()),
+                Ordering::SeqCst,
+                true,
+            )?;
+            let got = flat_read_field_ordered(
+                &gc,
+                ref_inst.header_ptr(),
+                r_off,
+                r_kind,
+                Ordering::SeqCst,
+                true,
+            );
+            assert!(matches!(got, RawFieldValue::Object(h) if h == f_inst.heap_ref()));
+        }
+        Ok(())
+    }
+}

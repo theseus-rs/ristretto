@@ -560,3 +560,168 @@ pub(crate) fn values_equal_with_visited(
         _ => false,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Class, GcObject};
+    use ristretto_classfile::{BaseType, ClassAccessFlags, ClassFile, ConstantPool};
+    use ristretto_gc::GarbageCollector;
+    use std::collections::hash_map::DefaultHasher;
+
+    #[expect(clippy::too_many_lines)]
+    #[test]
+    fn test_flat_reference_views_debug_display_hash_bytes_and_equality() -> Result<()> {
+        let gc = GarbageCollector::new();
+        let mut cp = ConstantPool::new();
+        let obj_idx = cp.add_class("RefViewObj")?;
+        let obj_cls = Class::from(
+            None,
+            ClassFile {
+                access_flags: ClassAccessFlags::PUBLIC,
+                constant_pool: cp,
+                this_class: obj_idx,
+                ..Default::default()
+            },
+        )?;
+        obj_cls.finalize_field_layout()?;
+
+        let mut rcp = ConstantPool::new();
+        let r_idx = rcp.add_class("[LRefViewObj;")?;
+        let arr_cls = Class::from(
+            None,
+            ClassFile {
+                constant_pool: rcp,
+                this_class: r_idx,
+                ..Default::default()
+            },
+        )?;
+
+        let all_objs = [
+            GcObject::try_new_primitive_array(&gc, &BaseType::Boolean, 2)?,
+            GcObject::try_new_primitive_array(&gc, &BaseType::Byte, 2)?,
+            GcObject::try_new_primitive_array(&gc, &BaseType::Char, 2)?,
+            GcObject::try_new_primitive_array(&gc, &BaseType::Short, 2)?,
+            GcObject::try_new_primitive_array(&gc, &BaseType::Int, 2)?,
+            GcObject::try_new_primitive_array(&gc, &BaseType::Long, 2)?,
+            GcObject::try_new_primitive_array(&gc, &BaseType::Float, 2)?,
+            GcObject::try_new_primitive_array(&gc, &BaseType::Double, 2)?,
+            GcObject::try_new_reference_array(&gc, &arr_cls, 2)?,
+            GcObject::try_new_instance(&gc, &obj_cls)?,
+        ];
+
+        for (idx, obj) in all_objs.iter().enumerate() {
+            let r = obj.as_reference()?;
+            assert!(r.hash_code() != 0);
+            assert_ne!(format!("{r:?}"), "");
+            assert_ne!(format!("{r}"), "");
+            let mut hasher = DefaultHasher::new();
+            r.hash(&mut hasher);
+
+            // Check as_bytes on every variant (Some for 0..8, None for Array/Object).
+            assert_eq!(r.as_bytes().is_some(), idx < 8);
+            assert_eq!(r.as_bool_vec_ref().is_ok(), idx == 0);
+            assert_eq!(r.as_byte_vec_ref().is_ok(), idx == 1);
+            assert_eq!(r.as_char_vec_ref().is_ok(), idx == 2);
+            assert_eq!(r.as_short_vec_ref().is_ok(), idx == 3);
+            assert_eq!(r.as_int_vec_ref().is_ok(), idx == 4);
+            assert_eq!(r.as_long_vec_ref().is_ok(), idx == 5);
+            assert_eq!(r.as_float_vec_ref().is_ok(), idx == 6);
+            assert_eq!(r.as_double_vec_ref().is_ok(), idx == 7);
+
+            // FlatReferenceMut checks.
+            let mut m = obj.as_reference_mut()?;
+            assert_eq!(m.as_bytes_mut().is_some(), idx < 8);
+            assert_eq!(m.as_object_ref().is_ok(), idx == 9);
+            assert_eq!(m.as_object_mut().is_ok(), idx == 9);
+            assert_eq!(m.as_byte_vec_mut().is_ok(), idx == 1);
+            assert_eq!(m.as_float_vec_mut().is_ok(), idx == 6);
+            assert_eq!(m.as_double_vec_mut().is_ok(), idx == 7);
+            if idx != 8 {
+                assert!(m.set_array_element(0, Value::Object(None)).is_err());
+            }
+        }
+
+        let long_int_arr = GcObject::try_new_primitive_array(&gc, &BaseType::Int, 64)?;
+        let displayed = format!("{}", long_int_arr.as_reference()?);
+        assert!(displayed.starts_with("int["));
+
+        // values_equal_with_visited for FlatReference::Array (different len, cyclic self-ref).
+        let a1 = GcObject::try_new_reference_array(&gc, &arr_cls, 1)?;
+        let a2 = GcObject::try_new_reference_array(&gc, &arr_cls, 1)?;
+        let a3 = GcObject::try_new_reference_array(&gc, &arr_cls, 2)?;
+        a1.set_ref_element_at(0, Value::Object(Some(a1.clone())))?;
+        a2.set_ref_element_at(0, Value::Object(Some(a2.clone())))?;
+        let mut visited = AHashSet::new();
+        assert!(values_equal_with_visited(
+            &Value::Object(Some(a1.clone())),
+            &Value::Object(Some(a2)),
+            &mut visited
+        ));
+        visited.clear();
+        assert!(!values_equal_with_visited(
+            &Value::Object(Some(a1.clone())),
+            &Value::Object(Some(a3)),
+            &mut visited
+        ));
+
+        // Exercise values_equal_with_visited for all primitive array variants, objects, and mismatches.
+        for base in [
+            BaseType::Boolean,
+            BaseType::Byte,
+            BaseType::Char,
+            BaseType::Short,
+            BaseType::Int,
+            BaseType::Long,
+            BaseType::Float,
+            BaseType::Double,
+        ] {
+            let p1 = Value::Object(Some(GcObject::try_new_primitive_array(&gc, &base, 2)?));
+            let p2 = Value::Object(Some(GcObject::try_new_primitive_array(&gc, &base, 2)?));
+            visited.clear();
+            assert!(values_equal_with_visited(&p1, &p2, &mut visited));
+        }
+        let o1 = Value::Object(Some(GcObject::try_new_instance(&gc, &obj_cls)?));
+        let o2 = Value::Object(Some(GcObject::try_new_instance(&gc, &obj_cls)?));
+        visited.clear();
+        assert!(values_equal_with_visited(&o1, &o2, &mut visited));
+        visited.clear();
+        assert!(!values_equal_with_visited(
+            &o1,
+            &Value::Object(Some(a1)),
+            &mut visited
+        ));
+        visited.clear();
+        assert!(values_equal_with_visited(
+            &Value::Int(3),
+            &Value::Int(3),
+            &mut visited
+        ));
+        assert!(values_equal_with_visited(
+            &Value::Long(3),
+            &Value::Long(3),
+            &mut visited
+        ));
+        assert!(values_equal_with_visited(
+            &Value::Float(1.0),
+            &Value::Float(1.0),
+            &mut visited
+        ));
+        assert!(values_equal_with_visited(
+            &Value::Double(1.0),
+            &Value::Double(1.0),
+            &mut visited
+        ));
+        assert!(values_equal_with_visited(
+            &Value::Unused,
+            &Value::Unused,
+            &mut visited
+        ));
+        assert!(!values_equal_with_visited(
+            &Value::Int(1),
+            &Value::Long(1),
+            &mut visited
+        ));
+        Ok(())
+    }
+}

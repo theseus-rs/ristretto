@@ -760,4 +760,61 @@ mod tests {
         assert!(class_names.contains(&"fixture/Remote".to_string()));
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_jmod_classes_prefix_and_missing_manifest() -> Result<()> {
+        let mut cp = ConstantPool::new();
+        let this_class = cp.add_class("module-info")?;
+        let module = Attribute::Module {
+            name_index: cp.add_utf8("Module")?,
+            module: Box::new(ristretto_classfile::attributes::ModuleAttribute {
+                module_name_index: cp.add_module("test.jmod")?,
+                flags: ModuleAccessFlags::empty(),
+                version_index: 0,
+                requires: vec![Requires {
+                    index: cp.add_module("java.base")?,
+                    flags: RequiresFlags::MANDATED,
+                    version_index: 0,
+                }],
+                exports: Vec::new(),
+                opens: Vec::new(),
+                uses: Vec::new(),
+                provides: Vec::new(),
+            }),
+        };
+        let mod_cf = ClassFile {
+            version: JAVA_17,
+            constant_pool: cp,
+            access_flags: ClassAccessFlags::MODULE,
+            this_class,
+            attributes: vec![module],
+            ..Default::default()
+        };
+        let mut mod_bytes = Vec::new();
+        mod_cf.to_bytes(&mut mod_bytes)?;
+        let min_bytes = include_bytes!("../../../classes/Minimum.class");
+
+        let cursor = io::Cursor::new(Vec::new());
+        let mut writer = zip::ZipWriter::new(cursor);
+        let opts = SimpleFileOptions::default();
+        writer.start_file("classes/module-info.class", opts)?;
+        writer.write_all(&mod_bytes)?;
+        writer.start_file("classes/Minimum.class", opts)?;
+        writer.write_all(min_bytes)?;
+        let archive_bytes = writer.finish()?.into_inner();
+
+        let jar = Jar::from_bytes("test.jmod", archive_bytes);
+        // No manifest present -> FileNotFound.
+        assert!(matches!(jar.manifest().await, Err(FileNotFound(_))));
+        // Module layout strips/prepends `classes/`.
+        assert_eq!(jar.read_class_bytes("Minimum").await?, min_bytes);
+        assert_eq!(jar.read_class("Minimum").await?.class_name()?, "Minimum");
+        assert_eq!(
+            jar.read_resource("classes/Minimum.class").await?.as_deref(),
+            Some(min_bytes.as_slice())
+        );
+        let names = jar.class_names().await?;
+        assert!(names.contains(&"Minimum".to_string()));
+        Ok(())
+    }
 }

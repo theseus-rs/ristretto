@@ -365,3 +365,247 @@ fn add_stub_method_if_missing(
     });
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ristretto_classfile::attributes::{Annotation, AnnotationValuePair};
+    use ristretto_classfile::{ConstantPool, JAVA_21};
+
+    fn make_class_file(name: &str) -> Result<ClassFile<'static>> {
+        let mut cp = ConstantPool::new();
+        let this_class = cp.add_class(name)?;
+        Ok(ClassFile {
+            version: JAVA_21,
+            constant_pool: cp,
+            access_flags: ClassAccessFlags::PUBLIC,
+            this_class,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn test_jfr_preparation_edge_cases_and_invalid_cp_entries() -> Result<()> {
+        // Non-event class returns default immediately.
+        let mut plain = make_class_file("com/example/Plain")?;
+        let prep = prepare_jfr_class_file(&mut plain, 65, false)?;
+        assert!(!prep.is_event_hierarchy);
+        assert!(!prep.is_event_class);
+        assert!(!prep.is_excluded);
+        assert!(prep.retransform_base_bytes.is_none());
+
+        // strip_event_base_final_flags skips invalid name/descriptor CP entries cleanly.
+        let mut base = make_class_file(JDK_JFR_EVENT)?;
+        let valid_name = base.constant_pool.add_utf8("begin")?;
+        let valid_desc = base.constant_pool.add_utf8("()V")?;
+        base.methods.push(Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::FINAL,
+            name_index: 999,
+            descriptor_index: valid_desc,
+            attributes: Vec::new(),
+        });
+        base.methods.push(Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::FINAL,
+            name_index: valid_name,
+            descriptor_index: 999,
+            attributes: Vec::new(),
+        });
+        base.methods.push(Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::FINAL,
+            name_index: valid_name,
+            descriptor_index: valid_desc,
+            attributes: Vec::new(),
+        });
+        let base_prep = prepare_jfr_class_file(&mut base, 0, false)?;
+        assert!(base_prep.is_event_hierarchy);
+        assert!(
+            !base.methods[2]
+                .access_flags
+                .contains(MethodAccessFlags::FINAL)
+        );
+
+        // User subclass overriding commit()V is marked excluded; invalid CP indices skipped first.
+        let mut user_overridden = make_class_file("com/example/CustomEvent")?;
+        let commit_name = user_overridden.constant_pool.add_utf8("commit")?;
+        let commit_desc = user_overridden.constant_pool.add_utf8("()V")?;
+        user_overridden.methods.push(Method {
+            access_flags: MethodAccessFlags::PUBLIC,
+            name_index: 999,
+            descriptor_index: commit_desc,
+            attributes: Vec::new(),
+        });
+        user_overridden.methods.push(Method {
+            access_flags: MethodAccessFlags::PUBLIC,
+            name_index: commit_name,
+            descriptor_index: 999,
+            attributes: Vec::new(),
+        });
+        user_overridden.methods.push(Method {
+            access_flags: MethodAccessFlags::PUBLIC,
+            name_index: commit_name,
+            descriptor_index: commit_desc,
+            attributes: Vec::new(),
+        });
+        let excluded_prep = prepare_jfr_class_file(&mut user_overridden, 0, true)?;
+        assert!(excluded_prep.is_event_hierarchy);
+        assert!(excluded_prep.is_event_class);
+        assert!(excluded_prep.is_excluded);
+        assert!(excluded_prep.retransform_base_bytes.is_none());
+
+        // Calling prepare_jfr_class_file with java_major_version=0 and existing fields/stub methods
+        // reuses them without duplicating.
+        let mut jdk_ev = make_class_file("jdk/jfr/events/SampleEvent")?;
+        let first = prepare_jfr_class_file(&mut jdk_ev, 0, true)?;
+        assert!(first.is_event_class);
+        assert!(first.retransform_base_bytes.is_some());
+        let field_count = jdk_ev.fields.len();
+        let method_count = jdk_ev.methods.len();
+        let second = prepare_jfr_class_file(&mut jdk_ev, 0, true)?;
+        assert!(second.is_event_class);
+        assert_eq!(jdk_ev.fields.len(), field_count);
+        assert_eq!(jdk_ev.methods.len(), method_count);
+        Ok(())
+    }
+
+    #[expect(clippy::too_many_lines)]
+    #[test]
+    fn test_should_auto_register_event_class_annotations() -> Result<()> {
+        let base_cf = make_class_file(JDK_JFR_EVENT)?;
+        let base_cls = Class::from(None, base_cf)?;
+
+        let make_annotated = |name: &str, reg_value: Option<Option<i32>>| -> Result<Arc<Class>> {
+            let mut cf = make_class_file(name)?;
+            if let Some(opt_val) = reg_value {
+                let rva_name = cf.constant_pool.add_utf8("RuntimeVisibleAnnotations")?;
+                let reg_type = cf.constant_pool.add_utf8("Ljdk/jfr/Registered;")?;
+                let elements = if let Some(v) = opt_val {
+                    let val_name = cf.constant_pool.add_utf8("value")?;
+                    let val_idx = cf.constant_pool.add_integer(v)?;
+                    vec![AnnotationValuePair {
+                        name_index: val_name,
+                        value: AnnotationElement::Boolean {
+                            const_value_index: val_idx,
+                        },
+                    }]
+                } else {
+                    Vec::new()
+                };
+                cf.attributes.push(Attribute::RuntimeVisibleAnnotations {
+                    name_index: rva_name,
+                    annotations: vec![
+                        Annotation {
+                            type_index: 999,
+                            elements: Vec::new(),
+                        },
+                        Annotation {
+                            type_index: reg_type,
+                            elements,
+                        },
+                    ],
+                });
+            }
+            let cls = Class::from(None, cf)?;
+            cls.set_parent(Some(Arc::clone(&base_cls)))?;
+            cls.apply_jfr_preparation(&JfrPreparation {
+                is_event_hierarchy: true,
+                is_event_class: true,
+                is_excluded: false,
+                retransform_base_bytes: None,
+            });
+            Ok(cls)
+        };
+
+        let reg_false = make_annotated("com/example/RegFalse", Some(Some(0)))?;
+        assert!(!should_auto_register_event_class(&reg_false));
+
+        let reg_true = make_annotated("com/example/RegTrue", Some(Some(1)))?;
+        assert!(should_auto_register_event_class(&reg_true));
+
+        let reg_default = make_annotated("com/example/RegDefault", Some(None))?;
+        assert!(should_auto_register_event_class(&reg_default));
+
+        let reg_none = make_annotated("com/example/RegNone", None)?;
+        assert!(should_auto_register_event_class(&reg_none));
+
+        // Inheriting from jdk/internal/event/Event does not auto-register.
+        let internal_base = Class::from(None, make_class_file(JDK_INTERNAL_EVENT)?)?;
+        let internal_sub = Class::from(None, make_class_file("jdk/internal/event/MyEv")?)?;
+        internal_sub.set_parent(Some(internal_base))?;
+        internal_sub.apply_jfr_preparation(&JfrPreparation {
+            is_event_hierarchy: true,
+            is_event_class: true,
+            is_excluded: false,
+            retransform_base_bytes: None,
+        });
+        assert!(!should_auto_register_event_class(&internal_sub));
+
+        // Exercise prepare_jfr_class_file across JDK_JFR_EVENT, JDK_INTERNAL_EVENT, non-subclass,
+        // abstract/interface, user-overridden lifecycle method, Java 8/11/25, and major == 0 fallback.
+        let mut base_jfr = make_class_file(JDK_JFR_EVENT)?;
+        let begin_n = base_jfr.constant_pool.add_utf8("begin")?;
+        let void_d = base_jfr.constant_pool.add_utf8("()V")?;
+        base_jfr.methods.push(Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::FINAL,
+            name_index: begin_n,
+            descriptor_index: void_d,
+            attributes: Vec::new(),
+        });
+        base_jfr.methods.push(Method {
+            access_flags: MethodAccessFlags::PUBLIC,
+            name_index: 999,
+            descriptor_index: 999,
+            attributes: Vec::new(),
+        });
+        let p_base = prepare_jfr_class_file(&mut base_jfr, 69, false)?;
+        assert!(p_base.is_event_hierarchy);
+        assert!(
+            !base_jfr.methods[0]
+                .access_flags
+                .contains(MethodAccessFlags::FINAL)
+        );
+
+        let mut int_ev = make_class_file(JDK_INTERNAL_EVENT)?;
+        assert!(prepare_jfr_class_file(&mut int_ev, 69, false)?.is_event_hierarchy);
+
+        let mut plain = make_class_file("com/example/Plain")?;
+        assert!(!prepare_jfr_class_file(&mut plain, 69, false)?.is_event_hierarchy);
+
+        let mut abs_ev = make_class_file("com/example/AbsEvent")?;
+        abs_ev.access_flags = ClassAccessFlags::PUBLIC | ClassAccessFlags::ABSTRACT;
+        let p_abs = prepare_jfr_class_file(&mut abs_ev, 69, true)?;
+        assert!(p_abs.is_event_hierarchy && !p_abs.is_event_class);
+
+        let mut user_override = make_class_file("com/example/UserEvent")?;
+        let commit_n = user_override.constant_pool.add_utf8("commit")?;
+        let commit_d = user_override.constant_pool.add_utf8("()V")?;
+        user_override.methods.push(Method {
+            access_flags: MethodAccessFlags::STATIC,
+            name_index: commit_n,
+            descriptor_index: commit_d,
+            attributes: Vec::new(),
+        });
+        user_override.methods.push(Method {
+            access_flags: MethodAccessFlags::PUBLIC,
+            name_index: 999,
+            descriptor_index: 999,
+            attributes: Vec::new(),
+        });
+        user_override.methods.push(Method {
+            access_flags: MethodAccessFlags::PUBLIC,
+            name_index: commit_n,
+            descriptor_index: commit_d,
+            attributes: Vec::new(),
+        });
+        let p_excl = prepare_jfr_class_file(&mut user_override, 69, true)?;
+        assert!(p_excl.is_excluded);
+
+        for major in [0u16, JAVA_8.major(), JAVA_17.major(), 69u16] {
+            let mut ev = make_class_file("com/example/ConcreteEvent")?;
+            let prep = prepare_jfr_class_file(&mut ev, major, true)?;
+            assert!(
+                prep.is_event_class && !prep.is_excluded && prep.retransform_base_bytes.is_some()
+            );
+        }
+        Ok(())
+    }
+}

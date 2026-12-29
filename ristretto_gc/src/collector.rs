@@ -303,6 +303,13 @@ struct FlatReferencePtr(*mut ObjectHeader);
 // SAFETY: the registry is mutex-protected and entries are removed before reclamation.
 unsafe impl Send for FlatReferencePtr {}
 
+/// Strict-provenance key for the cold `foreign_slots` side table.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ForeignSlotOwner(*mut ObjectHeader);
+
+// SAFETY: guarded by `Mutex` and pruned before sweep deallocates unreachable owners.
+unsafe impl Send for ForeignSlotOwner {}
+
 /// Callback invoked during GC sweep when a handle-registered object is reclaimed.
 pub type HandleReclaimHook = Arc<dyn Fn(i64) + Send + Sync>;
 
@@ -424,7 +431,7 @@ pub struct GarbageCollector {
     /// Cold flag indicating at least one flat slot currently holds a foreign-collector owner.
     has_foreign_slots: AtomicBool,
     /// Cold side table retaining foreign-collector owners stored in flat slots (`(owner, offset)`).
-    foreign_slots: Mutex<HashMap<(usize, usize), Arc<dyn std::any::Any + Send + Sync>>>,
+    foreign_slots: Mutex<HashMap<(ForeignSlotOwner, usize), Arc<dyn std::any::Any + Send + Sync>>>,
     /// Pending cleared/finalizable reference owners kept strongly rooted until popped.
     pending_refs: Mutex<VecDeque<PendingReference>>,
     /// Async wakers waiting in `wait_for_pending_references`.

@@ -729,4 +729,145 @@ mod tests {
         gc.stop()?;
         Ok(())
     }
+
+    #[test]
+    fn test_reference_variants_display_hash_equality_and_conversions() -> Result<()> {
+        use std::collections::hash_map::DefaultHasher;
+
+        let gc = GarbageCollector::new();
+        let mut cp = ristretto_classfile::ConstantPool::new();
+        let obj_idx = cp.add_class("RefTestObj")?;
+        let obj_cls = Class::from(
+            None,
+            ristretto_classfile::ClassFile {
+                access_flags: ristretto_classfile::ClassAccessFlags::PUBLIC,
+                constant_pool: cp,
+                this_class: obj_idx,
+                ..Default::default()
+            },
+        )?;
+        obj_cls.finalize_field_layout()?;
+        let mut rcp = ristretto_classfile::ConstantPool::new();
+        let arr_idx = rcp.add_class("[LRefTestObj;")?;
+        let arr_cls = Class::from(
+            None,
+            ristretto_classfile::ClassFile {
+                constant_pool: rcp,
+                this_class: arr_idx,
+                ..Default::default()
+            },
+        )?;
+
+        // From<Vec<isize>> and From<Vec<usize>>.
+        assert_eq!(
+            Reference::from(vec![-1isize, 2]).as_long_vec_ref()?,
+            &[-1, 2]
+        );
+        assert_eq!(Reference::from(vec![3usize, 4]).as_long_vec_ref()?, &[3, 4]);
+
+        // Reference::Array and Reference::Object class_name, accessors, Display, Hash, PartialEq.
+        let mut obj_ref = Reference::Object(Object::new(obj_cls)?);
+        assert_eq!(obj_ref.class_name()?, "RefTestObj");
+        assert!(obj_ref.as_object_ref().is_ok());
+        assert!(obj_ref.as_object_mut().is_ok());
+        assert!(format!("{obj_ref}").contains("RefTestObj"));
+        let mut int_ref = Reference::from(vec![1i32; 40]);
+        assert!(int_ref.as_object_mut().is_err());
+        assert!(format!("{int_ref}").starts_with("int["));
+
+        let arr_ref = Reference::try_from((arr_cls.clone(), vec![Value::Object(None)]))?;
+        let arr_ref2 = Reference::try_from((arr_cls.clone(), vec![Value::Object(None)]))?;
+        assert_eq!(arr_ref.class_name()?, "[LRefTestObj;");
+        assert!(arr_ref.as_class_vec_ref().is_ok());
+        assert!(format!("{arr_ref}").contains("[1]"));
+        assert_eq!(arr_ref, arr_ref2);
+        assert_eq!(obj_ref, obj_ref.clone());
+        assert_ne!(arr_ref, obj_ref);
+
+        // Non-object element rejected by TryFrom<(Arc<Class>, Vec<Value>)>.
+        assert!(Reference::try_from((arr_cls.clone(), vec![Value::Int(1)])).is_err());
+
+        // Flat vs Flat, Flat vs Array, and Hash across Flat/Array/Object.
+        let flat_arr = Reference::Flat(GcObject::try_new_reference_array(&gc, &arr_cls, 1)?);
+        let flat_arr2 = Reference::Flat(GcObject::try_new_reference_array(&gc, &arr_cls, 1)?);
+        assert_eq!(flat_arr, flat_arr2);
+        assert_eq!(flat_arr, arr_ref);
+        assert_ne!(flat_arr, obj_ref);
+
+        let mut h = DefaultHasher::new();
+        flat_arr.hash(&mut h);
+        arr_ref.hash(&mut h);
+        obj_ref.hash(&mut h);
+
+        // try_new_array & new_array + flat_eq_staged across all 8 primitive array types.
+        let try_arr =
+            Reference::try_new_array(&gc, &arr_cls, vec![None, Some(Reference::from(vec![1i32]))])?;
+        assert_eq!(try_arr.class_name()?, "[LRefTestObj;");
+        let new_arr = Reference::new_array(&gc, arr_cls, vec![None]);
+        assert_eq!(new_arr.class_name()?, "[LRefTestObj;");
+
+        for staged in [
+            Reference::from(vec![true, false]),
+            Reference::from(vec![1i8, 2]),
+            Reference::from(vec!['a', 'b']),
+            Reference::from(vec![3i16, 4]),
+            Reference::from(vec![5i32, 6]),
+            Reference::from(vec![7i64, 8]),
+            Reference::from(vec![1.5f32, 2.5]),
+            Reference::from(vec![3.5f64, 4.5]),
+        ] {
+            let flat_val = Value::try_new_object(&gc, staged.clone())?;
+            if let Value::Object(Some(flat_obj)) = flat_val {
+                assert_eq!(Reference::Flat(flat_obj), staged);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_reference_into_flat_async_all_variants() -> Result<()> {
+        let gc = GarbageCollector::new();
+        let mut cp = ristretto_classfile::ConstantPool::new();
+        let obj_idx = cp.add_class("AsyncRefObj")?;
+        let obj_cls = Class::from(
+            None,
+            ristretto_classfile::ClassFile {
+                access_flags: ristretto_classfile::ClassAccessFlags::PUBLIC,
+                constant_pool: cp,
+                this_class: obj_idx,
+                ..Default::default()
+            },
+        )?;
+        obj_cls.finalize_field_layout()?;
+        let mut rcp = ristretto_classfile::ConstantPool::new();
+        let arr_idx = rcp.add_class("[LAsyncRefObj;")?;
+        let arr_cls = Class::from(
+            None,
+            ristretto_classfile::ClassFile {
+                constant_pool: rcp,
+                this_class: arr_idx,
+                ..Default::default()
+            },
+        )?;
+
+        let existing =
+            GcObject::try_new_primitive_array(&gc, &ristretto_classfile::BaseType::Byte, 2)?;
+        for r in [
+            Reference::Flat(existing),
+            Reference::from(vec![true]),
+            Reference::from(vec![1i8]),
+            Reference::from(vec!['x']),
+            Reference::from(vec![2i16]),
+            Reference::from(vec![3i32]),
+            Reference::from(vec![4i64]),
+            Reference::from(vec![1.0f32]),
+            Reference::from(vec![2.0f64]),
+            Reference::try_from((arr_cls, vec![Value::Object(None)]))?,
+            Reference::Object(Object::new(obj_cls)?),
+        ] {
+            let flat = r.into_flat_async(&gc).await?;
+            assert_ne!(flat.class_name()?, "");
+        }
+        Ok(())
+    }
 }

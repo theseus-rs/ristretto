@@ -576,3 +576,124 @@ unsafe impl<T: Trace> Trace for RwLock<T> {
         self.get_mut().root();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Gc;
+
+    #[test]
+    fn rwlock_guards_mapping_formatting_and_trace_certification() {
+        let gc = GarbageCollector::new();
+        let lock = RwLock::from((10u32, 20u32));
+        assert!(format!("{lock:?}").contains("RwLock"));
+
+        // Read guard Debug/Display + map + try_map (Some & None) + MappedRwLockReadGuard map/try_map/Debug/Display.
+        {
+            let r = lock.read();
+            assert!(lock.try_write().is_none());
+            assert!(format!("{r:?}").contains("10"));
+            let r = RwLockReadGuard::try_map(r, |_| None::<&u32>).expect_err("expected None");
+            let mapped = RwLockReadGuard::try_map(r, |pair| Some(&pair.0)).expect("mapped");
+            let mapped = MappedRwLockReadGuard::try_map(mapped, |_| None::<&u32>)
+                .expect_err("expected None");
+            let mapped = MappedRwLockReadGuard::try_map(mapped, |v| Some(v)).expect("mapped again");
+            let mapped = MappedRwLockReadGuard::map(mapped, |v| v);
+            assert_eq!(format!("{mapped:?}"), "10");
+            assert_eq!(format!("{mapped}"), "10");
+        }
+        {
+            let r = RwLockReadGuard::map(lock.read(), |pair| &pair.1);
+            assert_eq!(*r, 20);
+        }
+
+        // Write guard Debug/Display, unrooted_mut, map, try_map (Some & None), MappedRwLockWriteGuard map/try_map/Deref/Debug/Display.
+        {
+            let mut w = lock.try_write().expect("uncontended try_write");
+            assert!(lock.try_read().is_none());
+            assert_eq!(lock.external_size(), 0);
+            assert!(lock.heap_owner().is_none());
+            assert!(format!("{w:?}").contains("10"));
+            // SAFETY: primitive tuple has no GC edges.
+            unsafe {
+                w.unrooted_mut().0 = 11;
+            }
+            let w = RwLockWriteGuard::try_map(w, |_| None::<&mut u32>).expect_err("expected None");
+            let mw = RwLockWriteGuard::try_map(w, |pair| Some(&mut pair.0)).expect("mapped write");
+            let mw = MappedRwLockWriteGuard::try_map(mw, |_| None::<&mut u32>)
+                .expect_err("expected None");
+            let mw = MappedRwLockWriteGuard::try_map(mw, |v| Some(v)).expect("mapped write again");
+            let mut mw2 = MappedRwLockWriteGuard::map(mw, |v| v);
+            assert_eq!(*mw2, 11);
+            assert_eq!(format!("{mw2:?}"), "11");
+            assert_eq!(format!("{mw2}"), "11");
+            *mw2 = 12;
+        }
+        {
+            let mut mw = RwLockWriteGuard::map(lock.write(), |pair| &mut pair.1);
+            *mw = 22;
+        }
+
+        // try_map_trace_empty None & Some + certified trace fast paths.
+        {
+            let w = lock.write();
+            // SAFETY: projection is None.
+            let w = (unsafe { RwLockWriteGuard::try_map_trace_empty(w, |_| None::<&mut u32>) })
+                .expect_err("expected None");
+            // SAFETY: `u32` has no managed GC references.
+            let mapped = unsafe { RwLockWriteGuard::try_map_trace_empty(w, |p| Some(&mut p.1)) }
+                .expect("trace empty");
+            // While `mapped` is held, `trace_certified` is true so `trace` and `trace_step` return immediately.
+            lock.trace(&gc);
+            assert_eq!(lock.trace_step(&gc, 0, 1), TraceProgress::Complete);
+            drop(mapped);
+        }
+
+        // try_map_trace_rooted None & Some.
+        {
+            let w = lock.write();
+            // SAFETY: projection is None.
+            let w = (unsafe { RwLockWriteGuard::try_map_trace_rooted(w, |_| None::<&mut u32>) })
+                .expect_err("expected None");
+            // SAFETY: `u32` contains no GC edges.
+            let mapped = unsafe { RwLockWriteGuard::try_map_trace_rooted(w, |p| Some(&mut p.0)) }
+                .expect("trace rooted");
+            assert_eq!(*mapped, 12);
+        }
+
+        // Default, external_size, heap_owner, and root().
+        let mut def_lock: RwLock<String> = RwLock::default();
+        *def_lock.write() = String::from("abc");
+        assert!(def_lock.external_size() >= 3);
+        assert!(def_lock.heap_owner().is_none());
+        def_lock.root();
+
+        // Display on direct RwLockReadGuard and RwLockWriteGuard for a Display type.
+        let num_lock = RwLock::new(77u32);
+        assert_eq!(format!("{}", num_lock.read()), "77");
+        assert_eq!(format!("{}", num_lock.write()), "77");
+        assert_eq!(num_lock.into_inner(), 77);
+
+        // Managed RwLock inside Gc<T> exercises card-marking hook in finish_mutation.
+        let managed = Gc::new(&gc, RwLock::new(vec![Gc::new(&gc, 5u32).into_rooted()]));
+        {
+            let mut w = managed.write();
+            w.push(Gc::new(&gc, 6u32).into_rooted());
+        }
+        assert_eq!(managed.read().len(), 2);
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn poisoned_cell_rwlock_recovers_in_try_read_and_trace_step() {
+        let gc = GarbageCollector::new();
+        let lock = RwLock::new(99u32);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _w = lock.write();
+            std::panic::resume_unwind(Box::new(()));
+        }));
+        assert!(res.is_err());
+        assert_eq!(*lock.try_read().expect("unpoisoned try_read"), 99);
+        assert_eq!(lock.trace_step(&gc, 0, 1), TraceProgress::Complete);
+    }
+}

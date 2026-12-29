@@ -276,4 +276,59 @@ mod tests {
         assert_eq!(live_bindings.loaded_classes().len(), 1);
         Ok(())
     }
+
+    #[test]
+    fn constrained_group_rejoin_and_prune_dead_weak_root() -> Result<()> {
+        let a = LoaderBindings::default();
+        let b = LoaderBindings::default();
+        let name = JavaString::from("Ephemeral");
+        let name_ref = name.as_java_str();
+
+        // Constrain twice to hit the same-root early return in `constrain`, plus both pointer orders.
+        a.constrain(&b, name_ref)?;
+        a.constrain(&b, name_ref)?;
+        let c = LoaderBindings::default();
+        let d = LoaderBindings::default();
+        let name2 = JavaString::from("OrderTest");
+        d.constrain(&c, name2.as_java_str())?;
+        c.constrain(&a, name2.as_java_str())?;
+
+        // Loaded binding with same class pointer hits fast-path read hit, and different class updates weak.
+        let mut pool_s = ConstantPool::new();
+        let idx_s = pool_s.add_class("SimpleLoaded")?;
+        let cls_s = Class::from(
+            None,
+            ClassFile {
+                constant_pool: pool_s,
+                this_class: idx_s,
+                ..Default::default()
+            },
+        )?;
+        c.record(&cls_s)?;
+        c.record(&cls_s)?;
+        assert_eq!(c.loaded_classes().len(), 1);
+        c.prune_unloaded();
+        assert_eq!(c.loaded_classes().len(), 1);
+
+        {
+            let mut pool = ConstantPool::new();
+            let this_class = pool.add_class("Ephemeral")?;
+            let cls = Class::from(
+                None,
+                ClassFile {
+                    constant_pool: pool,
+                    this_class,
+                    ..Default::default()
+                },
+            )?;
+            a.record(&cls)?;
+            // Constrained group has a live class.
+            assert_eq!(b.loaded_classes().len(), 1);
+            // Drop `cls` at end of scope so weak reference strong_count becomes 0.
+        }
+        a.prune_unloaded();
+        assert_eq!(a.loaded_classes().len(), 0);
+        assert_eq!(b.loaded_classes().len(), 0);
+        Ok(())
+    }
 }

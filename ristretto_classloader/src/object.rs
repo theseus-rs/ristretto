@@ -931,4 +931,223 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers detached and flat Object Display, Hash, PartialEq, referent_refers_to, and String/Char errors"
+    )]
+    fn test_object_detached_flat_display_hash_equality_and_java8_string() -> Result<()> {
+        use ristretto_classfile::{
+            BaseType, ClassAccessFlags, ClassFile, ConstantPool, Field, FieldAccessFlags,
+            FieldType, Version,
+        };
+        use std::collections::hash_map::DefaultHasher;
+
+        let make_cls =
+            |name: &str, version: Version, fields: &[(&str, &str)]| -> Result<Arc<Class>> {
+                let mut cp = ConstantPool::new();
+                let this_class = cp.add_class(name)?;
+                let mut fvec = Vec::new();
+                for &(fname, fdesc) in fields {
+                    fvec.push(Field {
+                        access_flags: FieldAccessFlags::PUBLIC,
+                        name_index: cp.add_utf8(fname)?,
+                        descriptor_index: cp.add_utf8(fdesc)?,
+                        field_type: FieldType::parse(fdesc)?,
+                        attributes: Vec::new(),
+                    });
+                }
+                let c = Class::from(
+                    None,
+                    ClassFile {
+                        version,
+                        access_flags: ClassAccessFlags::PUBLIC,
+                        constant_pool: cp,
+                        this_class,
+                        fields: fvec,
+                        ..Default::default()
+                    },
+                )?;
+                c.finalize_field_layout()?;
+                Ok(c)
+            };
+
+        let gc = GarbageCollector::new();
+        let simple_cls = make_cls("SimpleObj", Version::Java21 { minor: 0 }, &[("x", "I")])?;
+        let other_cls = make_cls("OtherObj", Version::Java21 { minor: 0 }, &[("x", "I")])?;
+
+        // Detached set_value, PartialEq, Hash, Display, and wrong-class error.
+        let mut d1 = Object::new(simple_cls.clone())?;
+        let mut d2 = Object::new(simple_cls.clone())?;
+        d1.set_value("x", Value::Int(5))?;
+        d2.set_value("x", Value::Int(5))?;
+        assert_eq!(d1, d2);
+        assert!(d1.as_bool().is_err());
+        assert_ne!(d1, Object::new(other_cls)?);
+
+        // Flat vs Flat PartialEq, ptr_eq fast path, and Hash.
+        let f1 = Object::new_in(&gc, simple_cls.clone())?;
+        let f2 = Object::new_in(&gc, simple_cls)?;
+        assert_eq!(f1, f1);
+        assert_eq!(f1, f2);
+        let mut h = DefaultHasher::new();
+        f1.hash(&mut h);
+        d1.hash(&mut h);
+
+        // referent_refers_to on both Flat and Detached Reference instances.
+        let ref_cls = make_cls(
+            "java/lang/ref/Reference",
+            Version::Java21 { minor: 0 },
+            &[("referent", "Ljava/lang/Object;")],
+        )?;
+        let det_ref = Object::new(ref_cls.clone())?;
+        assert!(det_ref.referent_refers_to(&Value::Object(None))?);
+        assert!(!det_ref.referent_refers_to(&Value::Int(1))?);
+        let flat_ref = Object::new_in(&gc, ref_cls)?;
+        assert!(flat_ref.referent_refers_to(&Value::Object(None))?);
+
+        // Invalid surrogate char error.
+        let char_cls = make_cls(
+            "java/lang/Character",
+            Version::Java21 { minor: 0 },
+            &[("value", "C")],
+        )?;
+        let mut bad_char = Object::new(char_cls)?;
+        bad_char.set_value("value", Value::Int(0xD800))?;
+        assert!(bad_char.as_char().is_err());
+
+        // Java 8 & Java 21 synthetic String (valid CharArray, invalid UTF-16, non-object value, wrong array).
+        let int_arr = Value::Object(Some(GcObject::try_new_primitive_array(
+            &gc,
+            &BaseType::Int,
+            2,
+        )?));
+        let j8_str_cls = make_cls(
+            "java/lang/String",
+            Version::Java8 { minor: 0 },
+            &[("value", "Ljava/lang/Object;")],
+        )?;
+        let mut j8_str = Object::new(j8_str_cls)?;
+        assert!(j8_str.as_string().is_err());
+        j8_str.set_value(
+            "value",
+            test_ref(
+                &gc,
+                Reference::CharArray(vec![u16::from(b'h'), u16::from(b'i')]),
+            ),
+        )?;
+        assert_eq!(j8_str.as_string()?, "hi");
+        assert_eq!(format!("{j8_str}"), "String(\"hi\")");
+        j8_str.set_value("value", test_ref(&gc, Reference::CharArray(vec![0xD800])))?;
+        assert!(j8_str.as_string().is_err());
+        j8_str.set_value("value", int_arr.clone())?;
+        assert!(j8_str.as_string().is_err());
+
+        let j21_str_cls = make_cls(
+            "java/lang/String",
+            Version::Java21 { minor: 0 },
+            &[("value", "Ljava/lang/Object;")],
+        )?;
+        let mut j21_str = Object::new(j21_str_cls)?;
+        j21_str.set_value("value", int_arr)?;
+        assert!(j21_str.as_string().is_err());
+
+        // Display error branches for all boxed wrapper classes + Class with missing/bad name.
+        for wrapper in [
+            "java/lang/Boolean",
+            "java/lang/Character",
+            "java/lang/Byte",
+            "java/lang/Short",
+            "java/lang/Integer",
+            "java/lang/Long",
+            "java/lang/Float",
+            "java/lang/Double",
+            "java/lang/String",
+            "java/lang/Class",
+        ] {
+            let empty_cls = make_cls(wrapper, Version::Java21 { minor: 0 }, &[])?;
+            let inst = Object::new(empty_cls)?;
+            assert_ne!(format!("{inst}"), "");
+        }
+        let bad_class_cls = make_cls(
+            "java/lang/Class",
+            Version::Java21 { minor: 0 },
+            &[("name", "I")],
+        )?;
+        let bad_class_obj = Object::new(bad_class_cls)?;
+        assert!(format!("{bad_class_obj}").starts_with("Class("));
+
+        // Detached referent_refers_to with non-null object match & mismatch, set_value_unchecked,
+        // UTF-16 odd/invalid detached String, Byte/Short out-of-range, Hash & PartialEq (flat vs detached).
+        let det_ref_cls = make_cls(
+            "java/lang/ref/Reference",
+            Version::Java21 { minor: 0 },
+            &[("referent", "Ljava/lang/Object;")],
+        )?;
+        let mut det_ref2 = Object::new(Arc::clone(&det_ref_cls))?;
+        let target_a = Value::Object(Some(GcObject::try_new_primitive_array(
+            &gc,
+            &BaseType::Byte,
+            2,
+        )?));
+        let target_b = Value::Object(Some(GcObject::try_new_primitive_array(
+            &gc,
+            &BaseType::Byte,
+            2,
+        )?));
+        det_ref2.set_value_unchecked("referent", target_a.clone())?;
+        assert!(det_ref2.referent_refers_to(&target_a)?);
+        assert!(!det_ref2.referent_refers_to(&target_b)?);
+
+        let str21_det_cls = make_cls(
+            "java/lang/String",
+            Version::Java21 { minor: 0 },
+            &[("value", "[B"), ("coder", "B")],
+        )?;
+        let mut det_s21 = Object::new(Arc::clone(&str21_det_cls))?;
+        det_s21.set_value(
+            "value",
+            test_ref(&gc, Reference::ByteArray(vec![1i8, 2, 3])),
+        )?;
+        det_s21.set_value("coder", Value::Int(1))?;
+        assert!(det_s21.as_string().is_err());
+        let bad_u16 = 0xD800u16.to_ne_bytes().map(u8::cast_signed).to_vec();
+        det_s21.set_value("value", test_ref(&gc, Reference::ByteArray(bad_u16)))?;
+        assert!(det_s21.as_string().is_err());
+
+        let byte_oob_cls = make_cls(
+            "java/lang/Byte",
+            Version::Java21 { minor: 0 },
+            &[("value", "I")],
+        )?;
+        let mut byte_oob = Object::new(byte_oob_cls)?;
+        byte_oob.set_value("value", Value::Int(999))?;
+        assert!(byte_oob.as_i8().is_err());
+        let short_oob_cls = make_cls(
+            "java/lang/Short",
+            Version::Java21 { minor: 0 },
+            &[("value", "I")],
+        )?;
+        let mut short_oob = Object::new(short_oob_cls)?;
+        short_oob.set_value("value", Value::Int(999_999))?;
+        assert!(short_oob.as_i16().is_err());
+
+        // PartialEq & Hash across flat vs detached, same/different fields, and ptr_eq.
+        let pair_cls = make_cls("PairObj", Version::Java21 { minor: 0 }, &[("a", "I")])?;
+        let mut flat_pair = Object::new_in(&gc, Arc::clone(&pair_cls))?;
+        let mut det_pair = Object::new(Arc::clone(&pair_cls))?;
+        flat_pair.set_value("a", Value::Int(7))?;
+        det_pair.set_value("a", Value::Int(7))?;
+        assert_eq!(flat_pair, det_pair);
+        assert!(!flat_pair.ptr_eq(&det_pair));
+        det_pair.set_value("a", Value::Int(8))?;
+        assert_ne!(flat_pair, det_pair);
+        assert_ne!(flat_pair, bad_class_obj);
+        let mut h = DefaultHasher::new();
+        flat_pair.hash(&mut h);
+        det_pair.hash(&mut h);
+        let _ = format!("{flat_pair:?} {det_pair:?}");
+        Ok(())
+    }
 }

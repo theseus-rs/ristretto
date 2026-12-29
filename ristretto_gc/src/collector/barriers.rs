@@ -756,7 +756,7 @@ impl GarbageCollector {
         foreign_owner: Arc<dyn std::any::Any + Send + Sync>,
     ) {
         let mut guard = lock(&self.foreign_slots);
-        guard.insert((owner as usize, byte_offset), foreign_owner);
+        guard.insert((super::ForeignSlotOwner(owner), byte_offset), foreign_owner);
         self.has_foreign_slots.store(true, Ordering::Release);
     }
 
@@ -768,7 +768,7 @@ impl GarbageCollector {
         }
         let removed = {
             let mut guard = lock(&self.foreign_slots);
-            let removed = guard.remove(&(owner as usize, byte_offset));
+            let removed = guard.remove(&(super::ForeignSlotOwner(owner), byte_offset));
             if guard.is_empty() {
                 self.has_foreign_slots.store(false, Ordering::Release);
             }
@@ -789,7 +789,201 @@ impl GarbageCollector {
             return None;
         }
         lock(&self.foreign_slots)
-            .get(&(owner as usize, byte_offset))
+            .get(&(super::ForeignSlotOwner(owner), byte_offset))
             .cloned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::collector::{MARK_BARRIERS_OPEN, MARK_BARRIERS_SWEEPING};
+    use crate::header::{BIAS_OWNER_MASK, LOCK_MASK, THIN_CONTENDED_BITS, THIN_LOCK_BIT};
+    use crate::{Configuration, FlatObjectKind, TypeDescriptor};
+
+    #[test]
+    #[expect(clippy::too_many_lines)]
+    fn barriers_mirrors_bias_handles_satb_and_sweep_validation_paths() {
+        let gc = GarbageCollector::with_config(
+            Configuration::builder()
+                .threads(0)
+                .promotion_age(1)
+                .diagnostics(true)
+                .build(),
+        );
+        let tid = gc.types().register(TypeDescriptor {
+            kind: FlatObjectKind::Instance,
+            instance_size: u32::try_from(HEADER_SIZE + 8).expect("u32"),
+            ref_offsets: Box::new([]),
+            reference_kind: None,
+            referent_offset: 0,
+            klass_token: 401,
+            klass_owner: None,
+        });
+        let (h1, s1) = gc
+            .alloc_flat_zeroed_rooted(HEADER_SIZE + 8, tid, 0, 0)
+            .expect("h1");
+        let (h2, s2) = gc
+            .alloc_flat_zeroed_rooted(HEADER_SIZE + 8, tid, 0, 0)
+            .expect("h2");
+        let (los_hdr, los_slot) = gc
+            .alloc_flat_zeroed_rooted(
+                24 * 1024,
+                crate::header::TYPE_ID_BYTE_ARRAY,
+                u32::try_from(24 * 1024 - HEADER_SIZE).expect("u32"),
+                0,
+            )
+            .expect("los");
+
+        // `shade_type_mirror_if_unloadable` with distinct mirror and base_mirror while SATB active.
+        gc.types().set_unloadable_mirrors(tid, h1, h2);
+        gc.shade_type_mirror_if_unloadable(tid);
+        gc.satb_active.store(1, Ordering::Release);
+        let prev_mb = gc
+            .active_mark_barriers
+            .swap(MARK_BARRIERS_OPEN, Ordering::AcqRel);
+        let prev_cid = gc.active_cycle_id.swap(1, Ordering::AcqRel);
+        let prev_kind = gc.active_kind.swap(1, Ordering::AcqRel);
+        gc.shade_type_mirror_if_unloadable(tid);
+        gc.write_barrier_off_heap(h1, h2);
+        gc.shade_flat_header(h1);
+        gc.record_satb_old_ref(std::ptr::null_mut());
+        gc.record_satb_old_ref(h1);
+
+        // `satb_record_slow` with cycle_id == 0, old during young, Immix marked, Arena LOS marked.
+        gc.active_cycle_id.store(0, Ordering::Release);
+        gc.satb_record_slow(h1);
+        gc.active_cycle_id.store(1, Ordering::Release);
+        gc.active_kind.store(0, Ordering::Release);
+        // SAFETY: `h1` and `los_hdr` are live headers.
+        unsafe {
+            (&*h1).set_old();
+            gc.satb_record_slow(h1);
+            gc.active_kind.store(1, Ordering::Release);
+            let blk = BlockHeader::from_interior_ptr(h2.cast::<u8>());
+            (&*blk).try_mark_granule((h2 as usize) & BLOCK_MASK);
+            gc.satb_record_slow(h2);
+            if !(&*los_hdr).is_external_los() {
+                let los_blk = BlockHeader::from_interior_ptr(los_hdr.cast::<u8>());
+                (&*los_blk).los_marked_cycle_id.store(1, Ordering::Release);
+            }
+            gc.satb_record_slow(los_hdr);
+        }
+
+        // `record_owner_mutation_with_barrier` (null + active marking with diagnostics) & `mark_owner_card_dirty(null)`.
+        gc.mark_owner_card_dirty(std::ptr::null_mut());
+        gc.record_owner_mutation_with_barrier(std::ptr::null_mut(), true);
+        gc.record_owner_mutation_with_barrier(h1, true);
+
+        // `try_root_live_flat_header` while Marking is open, and while Sweeping (live, dead, stale).
+        let (rooted_m, r_slot_m) = gc
+            .try_root_live_flat_header(h1 as usize)
+            .expect("root during marking");
+        gc.unroot_flat_header(r_slot_m, rooted_m);
+
+        let (h3, s3) = gc
+            .alloc_flat_zeroed_rooted(HEADER_SIZE + 8, tid, 0, 0)
+            .expect("h3");
+        gc.active_mark_barriers
+            .store(MARK_BARRIERS_SWEEPING, Ordering::SeqCst);
+        // Mark `h2`'s block as `BLOCK_STATE_FULL` with `sweep_cycle_id = 1` so `h2` (marked) is
+        // Live and `h3` (unmarked) is Dead during `try_root_live_flat_header`!
+        // SAFETY: `h2` resides inside a valid Immix block.
+        let blk2 = unsafe { BlockHeader::from_interior_ptr(h2.cast::<u8>()) };
+        // SAFETY: `h3` resides inside a valid Immix block.
+        let blk3 = unsafe { BlockHeader::from_interior_ptr(h3.cast::<u8>()) };
+        // SAFETY: `blk2` and `blk3` are valid blocks.
+        let (prev_st2, prev_st3) = unsafe {
+            let s2 = (&*blk2)
+                .state
+                .swap(crate::arena::BLOCK_STATE_FULL, Ordering::AcqRel);
+            let s3 = (&*blk3)
+                .state
+                .swap(crate::arena::BLOCK_STATE_FULL, Ordering::AcqRel);
+            (&*blk2).sweep_cycle_id.store(1, Ordering::Release);
+            (&*blk2).tams_cycle_id.store(0, Ordering::Release);
+            (&*blk3).sweep_cycle_id.store(1, Ordering::Release);
+            (&*blk3).tams_cycle_id.store(0, Ordering::Release);
+            (s2, s3)
+        };
+        let (rooted_s, r_slot_s) = gc
+            .try_root_live_flat_header(h2 as usize)
+            .expect("live during sweep");
+        gc.unroot_flat_header(r_slot_s, rooted_s);
+        assert!(gc.try_root_live_flat_header(h3 as usize).is_none());
+        // Restore block sweep state & barrier state cleanly.
+        // SAFETY: `blk2` and `blk3` are valid blocks.
+        unsafe {
+            (&*blk2).sweep_cycle_id.store(0, Ordering::Release);
+            (&*blk3).sweep_cycle_id.store(0, Ordering::Release);
+            (&*blk2).state.store(prev_st2, Ordering::Release);
+            (&*blk3).state.store(prev_st3, Ordering::Release);
+        }
+        gc.unroot_flat_header(s3, h3);
+        gc.active_mark_barriers.store(prev_mb, Ordering::SeqCst);
+        gc.active_cycle_id.store(prev_cid, Ordering::Release);
+        gc.active_kind.store(prev_kind, Ordering::Release);
+        gc.satb_active.store(0, Ordering::Release);
+        gc.work_pool.clear();
+
+        // `revoke_biased_lock`: unbiased (false), thin-biased (true), contended-biased (true), inflated (false).
+        // SAFETY: `h2` is a live header in `gc`.
+        unsafe {
+            assert!(!gc.revoke_biased_lock(h2));
+            let bias_owner = 1u64 << BIAS_OWNER_MASK.trailing_zeros();
+            (&*h2)
+                .mark_word
+                .store(bias_owner | THIN_LOCK_BIT, Ordering::Release);
+            assert!(gc.revoke_biased_lock(h2));
+            assert_eq!((&*h2).mark_word.load(Ordering::Acquire) & LOCK_MASK, 0);
+            (&*h2)
+                .mark_word
+                .store(bias_owner | THIN_CONTENDED_BITS, Ordering::Release);
+            assert!(gc.revoke_biased_lock(h2));
+            // LOCK_MASK == 2 (inflated) with bias bits -> returns false.
+            (&*h2).mark_word.store(bias_owner | 2, Ordering::Release);
+            assert!(!gc.revoke_biased_lock(h2));
+            (&*h2).mark_word.store(0, Ordering::Release);
+        }
+
+        // `lookup_flat_handle`: 0, Rust Gc handle (rejected), valid flat handle.
+        assert!(gc.lookup_flat_handle(0).is_none());
+        let rust_obj = Gc::with_collector(&gc, 77u64).into_rooted();
+        let rust_handle = rust_obj.as_handle_i64();
+        assert!(gc.lookup_flat_handle(rust_handle).is_none());
+        // SAFETY: `h2` is live.
+        let flat_handle = unsafe { gc.register_flat_handle(h2) };
+        let (lh, ls) = gc.lookup_flat_handle(flat_handle).expect("flat handle");
+        assert_eq!(lh, h2);
+        gc.unroot_flat_header(ls, lh);
+
+        // Null guards & miscellaneous barrier helpers.
+        gc.register_handle(ObjectId::from_i64(1), std::ptr::null_mut());
+        assert!(!gc.is_live_header_with_id(std::ptr::null_mut(), ObjectId::from_i64(1)));
+        let manual_id = gc.add_root(&rust_obj);
+        gc.remove_root_by_id(manual_id);
+        let manual_id2 = gc.add_root(&rust_obj);
+        // SAFETY: `rust_obj` points to a managed payload in `gc`.
+        unsafe {
+            gc.remove_root(&*rust_obj);
+            gc.mark_slot_card_dirty(std::ptr::null_mut(), 0);
+            gc.mark_slot_card_dirty(h2, (h2 as usize) + HEADER_SIZE);
+        }
+        gc.remove_root_by_id(manual_id2);
+        assert!(!gc.is_young_collection());
+        assert!(!gc.is_young_allocation(0));
+        gc.remember(&rust_obj);
+        let _ = gc.arena_address_range();
+        let _ = gc.arena_card_table_bias();
+        let _ = gc.satb_active_flag_ptr();
+        gc.clear_foreign_slot(h2, HEADER_SIZE);
+        gc.set_foreign_slot(h2, HEADER_SIZE, Arc::new(123u32));
+        assert!(gc.get_foreign_slot(h2, HEADER_SIZE).is_some());
+        gc.clear_foreign_slot(h2, HEADER_SIZE);
+        assert!(!gc.has_foreign_slots());
+
+        gc.unroot_flat_header(los_slot, los_hdr);
+        gc.unroot_flat_header(s2, h2);
+        gc.unroot_flat_header(s1, h1);
     }
 }

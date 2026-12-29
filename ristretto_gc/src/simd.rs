@@ -1145,5 +1145,131 @@ mod tests {
             .filter_map(|idx| slots.get(idx).map(|s| s.load(Ordering::Relaxed) as usize))
             .collect();
         assert_eq!(found, expected);
+
+        // All 64 bits set hits `leading_ones == 64` early return.
+        let big_objs = [0u128; 64];
+        let big_base = big_objs.as_ptr();
+        let big_slots: Vec<AtomicPtr<ObjectHeader>> = (0..64usize)
+            .map(|i| {
+                if i % 16 == 0 {
+                    // SAFETY: `i < big_objs.len()` and `u128` has 16-byte alignment.
+                    let ptr = unsafe { big_base.add(i).cast_mut().cast::<ObjectHeader>() };
+                    AtomicPtr::new(ptr)
+                } else {
+                    AtomicPtr::new(std::ptr::null_mut())
+                }
+            })
+            .collect();
+        let mut all64_found = Vec::new();
+        // SAFETY: `big_slots` has 64 valid slots matching all 64 bits of `u64::MAX`.
+        unsafe {
+            scan_instance_ref_bitmap(big_slots.as_ptr(), u64::MAX, |p| {
+                all64_found.push(p as usize);
+            });
+        }
+        assert_eq!(all64_found.len(), 4);
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[test]
+    fn x86_sse2_helpers_match_scalar_reference() {
+        // SSE2 is baseline on all x86_64 CPUs.
+        let patterns: [([u64; 8], [u64; 8]); 3] = [
+            ([0; 8], [0; 8]),
+            ([u64::MAX; 8], [u64::MAX; 8]),
+            (
+                [1, 0, 0xF0F0, 0xAAAA_5555, 0, 1 << 63, 0xFF, 0x1234],
+                [1, 0, 0x00F0, 0x0000_5555, 0, 0, 0xFF, 0x0200],
+            ),
+        ];
+        for (seen, scanned) in patterns {
+            let mut out_sse2 = [0u64; 8];
+            let mut out_scalar = [0u64; 8];
+            // SAFETY: SSE2 is guaranteed on x86_64.
+            let any_sse2 = unsafe { page_bitmap_diff_sse2(&seen, &scanned, &mut out_sse2) };
+            let any_scalar = page_bitmap_diff_scalar(&seen, &scanned, &mut out_scalar);
+            assert_eq!(any_sse2, any_scalar);
+            assert_eq!(out_sse2, out_scalar);
+        }
+
+        for len in [0usize, 1, 15, 16, 17, 32, 47] {
+            let cards: Vec<AtomicU8> = (0..len)
+                .map(|i| {
+                    let dirty = i == 0 || i + 1 == len || i == 15 || i == 16 || i % 11 == 3;
+                    AtomicU8::new(u8::from(!dirty))
+                })
+                .collect();
+            let mut sse2_hits = Vec::new();
+            let mut scalar_hits = Vec::new();
+            // SAFETY: SSE2 is baseline on x86_64 and `cards` has `len` elements.
+            unsafe {
+                visit_dirty_cards_sse2(cards.as_ptr(), len, 1, &mut |idx| sse2_hits.push(idx));
+                visit_dirty_cards_scalar(cards.as_ptr(), len, 1, &mut |idx| scalar_hits.push(idx));
+            }
+            assert_eq!(sse2_hits, scalar_hits, "sse2 dirty card mismatch at {len}");
+        }
+
+        #[cfg(target_pointer_width = "64")]
+        {
+            let fake_objs = [0u128; 10];
+            let base_ptr = fake_objs.as_ptr();
+            let slots: Vec<AtomicPtr<ObjectHeader>> = (0..9usize)
+                .map(|i| {
+                    if matches!(i, 0 | 3 | 4 | 5 | 8) {
+                        // SAFETY: `i < fake_objs.len()` and `u128` has 16-byte alignment.
+                        let ptr = unsafe { base_ptr.add(i).cast_mut().cast::<ObjectHeader>() };
+                        AtomicPtr::new(ptr)
+                    } else {
+                        AtomicPtr::new(std::ptr::null_mut())
+                    }
+                })
+                .collect();
+            for len in [0usize, 1, 2, 3, 4, 5, 8, 9] {
+                let mut sse2_out = Vec::new();
+                let mut scalar_out = Vec::new();
+                // SAFETY: SSE2 is baseline on x86_64 and `len <= slots.len()`.
+                unsafe {
+                    scan_ref_slots_sse2(slots.as_ptr(), len, &mut |p| sse2_out.push(p as usize));
+                    scan_ref_slots_scalar(slots.as_ptr(), len, &mut |p| {
+                        scalar_out.push(p as usize);
+                    });
+                }
+                assert_eq!(sse2_out, scalar_out, "sse2 ref slot mismatch at {len}");
+            }
+        }
+
+        // Sweep bitmaps scalar & AVX2 (with preserve = None and Some).
+        let starts = [0xFFFF_0000_FFFF_0000u64; 64];
+        let marks = [0x00FF_00FF_00FF_00FFu64; 64];
+        let preserve = [0xF000_0000_0000_000Fu64; 64];
+        let mut out_scalar = [0u64; 64];
+        sweep_bitmaps_scalar(&starts, &marks, None, &mut out_scalar);
+
+        // AVX2 variants when supported by host CPU.
+        if std::arch::is_x86_feature_detected!("avx2") {
+            let mut out_avx2 = [0u64; 64];
+            // SAFETY: AVX2 support verified above.
+            unsafe {
+                sweep_bitmaps_avx2(&starts, &marks, None, &mut out_avx2);
+            }
+            assert_eq!(out_avx2, out_scalar);
+            sweep_bitmaps_scalar(&starts, &marks, Some(&preserve), &mut out_scalar);
+            // SAFETY: AVX2 support verified above.
+            unsafe {
+                sweep_bitmaps_avx2(&starts, &marks, Some(&preserve), &mut out_avx2);
+            }
+            assert_eq!(out_avx2, out_scalar);
+            let cards: Vec<AtomicU8> = (0..37usize)
+                .map(|i| AtomicU8::new(u8::from(i != 5 && i != 35)))
+                .collect();
+            let mut avx2_hits = Vec::new();
+            // SAFETY: AVX2 support verified above and `cards.len() == 37`.
+            unsafe {
+                visit_dirty_cards_avx2(cards.as_ptr(), cards.len(), 1, &mut |idx| {
+                    avx2_hits.push(idx);
+                });
+            }
+            assert_eq!(avx2_hits, vec![5, 35]);
+        }
     }
 }

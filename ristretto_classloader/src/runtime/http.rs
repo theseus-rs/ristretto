@@ -637,4 +637,71 @@ mod tests {
         assert_eq!(std::fs::read_dir(temp_dir.path())?.count(), 0);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_http_get_json_header_validation_and_partial_archive_errors()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        // Invalid header name and invalid header value.
+        assert!(matches!(
+            build_header_map(&vec![("bad header".to_string(), "ok".to_string())]),
+            Err(Error::ParseError(_))
+        ));
+        assert!(matches!(
+            build_header_map(&vec![("x-valid".to_string(), "bad\r\nval".to_string())]),
+            Err(Error::ParseError(_))
+        ));
+
+        // create_temp_file(None) and DownloadedArchive::len().
+        let mut tmp = create_temp_file(None)?;
+        std::io::Write::write_all(&mut tmp, b"hello")?;
+        let (file, temp_path) = tmp.into_parts();
+        let archive = DownloadedArchive::from_parts(file, temp_path)?;
+        assert_eq!(archive.len()?, 5);
+
+        // get_json success and invalid JSON error via local TcpListener.
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/meta.json", listener.local_addr()?);
+        let headers = Headers::new();
+        let ok_resp: &[u8] =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"val\":123}";
+        let bad_resp: &[u8] =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n{{{";
+        let responses = [ok_resp, bad_resp];
+        let (res_ok, res_bad, server) = tokio::time::timeout(Duration::from_secs(5), async {
+            let client_fut = async {
+                let first: Result<serde_json::Value> = get_json(&url, &headers, &[]).await;
+                let second: Result<serde_json::Value> = get_json(&url, &headers, &[]).await;
+                (first, second)
+            };
+            let ((first, second), srv) =
+                tokio::join!(client_fut, serve_responses(&listener, &responses));
+            (first, second, srv)
+        })
+        .await?;
+        server?;
+        assert_eq!(res_ok?["val"], 123);
+        assert!(matches!(res_bad, Err(Error::SerdeError(_))));
+
+        // Unexpected 206 Partial Content without an existing partial download.
+        let temp_dir = tempfile::tempdir()?;
+        let unexpected_206 = b"HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\nContent-Range: bytes 0-1/4\r\nConnection: close\r\n\r\nfu";
+        let (result, _) = download_responses(temp_dir.path(), &[unexpected_206]).await?;
+        assert!(matches!(result, Err(Error::RequestError(_))));
+
+        // PartialArchive::finish() rejects incomplete writes (`written != total`).
+        let (std_file, temp_path) = create_temp_file(Some(temp_dir.path()))?.into_parts();
+        let partial = PartialArchive {
+            file: tokio::fs::File::from_std(std_file),
+            path: temp_path,
+            hasher: sha2::Sha256::default(),
+            written: 3,
+            total: Some(10),
+            etag: None,
+        };
+        assert!(matches!(
+            partial.finish().await,
+            Err(Error::RequestError(msg)) if msg.contains("Incomplete")
+        ));
+        Ok(())
+    }
 }

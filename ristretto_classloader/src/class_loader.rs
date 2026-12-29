@@ -1941,4 +1941,162 @@ mod tests {
         assert!(loader.bindings.is_empty());
         Ok(())
     }
+
+    #[expect(clippy::too_many_lines)]
+    #[tokio::test]
+    async fn test_class_loader_edges_parent_major_arrays_object_and_jfr_checks() -> Result<()> {
+        use crate::GcObject;
+        use ristretto_classfile::BaseType;
+        use ristretto_gc::GarbageCollector;
+
+        let gc = GarbageCollector::new();
+        let parent = ClassLoader::new("parent", ClassPath::new(Vec::new()));
+        parent.set_java_class_file_major(65);
+        let child = ClassLoader::new_custom("child", ClassPath::new(Vec::new()));
+        child.set_parent(Some(parent.clone())).await;
+
+        // java_class_file_major traverses up to parent when local is 0, and returns 0 when unset.
+        assert_eq!(child.java_class_file_major().await, 65);
+        let standalone = ClassLoader::new("alone", ClassPath::new(Vec::new()));
+        assert_eq!(standalone.java_class_file_major().await, 0);
+
+        // set_object + weak_object + overwrite barrier + prune_weak_classes.
+        let o1 = Value::Object(Some(GcObject::try_new_primitive_array(
+            &gc,
+            &BaseType::Byte,
+            4,
+        )?));
+        let o2 = Value::Object(Some(GcObject::try_new_primitive_array(
+            &gc,
+            &BaseType::Byte,
+            4,
+        )?));
+        assert!(child.weak_object().is_none());
+        child.set_object(Some(o1)).await;
+        assert!(child.weak_object().is_some());
+        child.set_object(Some(o2)).await;
+        child.set_object(None).await;
+        assert!(child.weak_object().is_none());
+        child.prune_weak_classes_chain();
+
+        // array_class invalid dimensions (0 and 256) and array_component_class on non-array.
+        let mut cp = ConstantPool::new();
+        let idx = cp.add_class("SimpleElem")?;
+        let elem = Class::from(
+            Some(Arc::downgrade(&child)),
+            ClassFile {
+                constant_pool: cp,
+                this_class: idx,
+                ..Default::default()
+            },
+        )?;
+        assert!(child.array_class(&elem, 0).await.is_err());
+        assert!(child.array_class(&elem, 256).await.is_err());
+        assert!(child.array_component_class(&elem).await?.is_none());
+
+        // is_jfr_event_superclass returns false for definitely-not-event and unknown superclasses.
+        assert!(!child.is_jfr_event_superclass("java/lang/Object").await);
+        assert!(
+            !child
+                .is_jfr_event_superclass("com/example/NonExistent")
+                .await
+        );
+
+        // code_source_url ending in '/' returns None from signed jar lookup.
+        assert!(
+            child
+                .signed_jar_path_for_code_source("file:///tmp/dir/")
+                .await
+                .is_none()
+        );
+
+        // Load a class using dotted name normalization (`pkg.DottedDemo` -> `pkg/DottedDemo`) via Memory entry.
+        let mut mcp = ConstantPool::new();
+        let m_idx = mcp.add_class("pkg/DottedDemo")?;
+        let m_cf = ClassFile {
+            constant_pool: mcp,
+            this_class: m_idx,
+            ..Default::default()
+        };
+        let mut bytes = Vec::new();
+        m_cf.to_bytes(&mut bytes)?;
+        let mem = crate::Memory::new("mem-entry");
+        mem.add_class(&bytes).await?;
+        let mem_loader = ClassLoader::new("mem", ClassPath::new(vec![ClassPathEntry::Memory(mem)]));
+        let loaded = mem_loader
+            .load(JavaStr::try_from_str("pkg.DottedDemo")?)
+            .await?;
+        assert_eq!(loaded.name(), "pkg/DottedDemo");
+        // Dotted lookup in find_loaded_or_delegated_sync, find_loaded, and find_loaded_local.
+        let child_of_mem = ClassLoader::new("child-mem", ClassPath::new(Vec::new()));
+        child_of_mem.set_parent(Some(mem_loader.clone())).await;
+        assert!(
+            child_of_mem
+                .find_loaded_or_delegated_sync(JavaStr::try_from_str("pkg.DottedDemo")?)
+                .is_some()
+        );
+        assert!(
+            child_of_mem
+                .find_loaded_or_delegated_sync(JavaStr::try_from_str("[I")?)
+                .is_none()
+        );
+        assert!(
+            mem_loader
+                .find_loaded_local(JavaStr::try_from_str("pkg.DottedDemo")?)
+                .await
+                .is_some()
+        );
+        assert!(
+            child_of_mem
+                .find_loaded(JavaStr::try_from_str("pkg.DottedDemo")?)
+                .await
+                .is_some()
+        );
+
+        // is_jfr_event_superclass chain peeking through class_path & extra_class_path + cycle guard.
+        let make_sub_bytes = |name: &str, sup: &str| -> Result<Vec<u8>> {
+            let mut c = ConstantPool::new();
+            let this_c = c.add_class(name)?;
+            let sup_c = c.add_class(sup)?;
+            let cf = ClassFile {
+                constant_pool: c,
+                this_class: this_c,
+                super_class: sup_c,
+                ..Default::default()
+            };
+            let mut out = Vec::new();
+            cf.to_bytes(&mut out)?;
+            Ok(out)
+        };
+        let jfr_mem = crate::Memory::new("jfr-mem");
+        jfr_mem
+            .add_class(&make_sub_bytes("demo/MidEvent", "jdk/jfr/Event")?)
+            .await?;
+        jfr_mem
+            .add_class(&make_sub_bytes("demo/SubEvent", "demo/MidEvent")?)
+            .await?;
+        jfr_mem
+            .add_class(&make_sub_bytes("demo/SelfCycle", "demo/SelfCycle")?)
+            .await?;
+        let jfr_loader = ClassLoader::new("jfr", ClassPath::new(Vec::new()));
+        jfr_loader.append_class_path_entry(ClassPathEntry::Memory(jfr_mem));
+        assert!(jfr_loader.is_jfr_event_superclass("jdk/jfr/Event").await);
+        assert!(jfr_loader.is_jfr_event_superclass("demo/SubEvent").await);
+        assert!(!jfr_loader.is_jfr_event_superclass("demo/SelfCycle").await);
+
+        // Clone, Display, PartialEq, and read_module_descriptor.
+        let cloned: ClassLoader = (*mem_loader).clone();
+        assert_eq!(cloned, *mem_loader);
+        assert!(format!("{cloned}").contains("mem="));
+        let (java_home, _, sys_loader) = crate::runtime::default_class_loader().await?;
+        let jimage_path = java_home.join("lib").join("modules");
+        if jimage_path.is_file() {
+            let desc = sys_loader
+                .read_module_descriptor(&jimage_path, "java.base")
+                .await
+                .expect("java.base descriptor");
+            assert_eq!(desc.name, "java.base");
+        }
+        Ok(())
+    }
 }

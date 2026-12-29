@@ -945,3 +945,155 @@ impl GarbageCollector {
         }));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Configuration, Gc, GcWeak, ReferenceKind, Trace};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    #[repr(align(64))]
+    struct ExtLeaf([u64; 8]);
+    // SAFETY: `ExtLeaf` contains no GC references.
+    unsafe impl Trace for ExtLeaf {
+        fn may_contain_gc_references() -> bool {
+            false
+        }
+        fn trace(&self, _collector: &GarbageCollector) {}
+    }
+
+    #[repr(align(64))]
+    struct ExtWithRef {
+        child: Option<Gc<u64>>,
+        _pad: [u64; 6],
+    }
+    // SAFETY: `ExtWithRef` traces `child`.
+    unsafe impl Trace for ExtWithRef {
+        fn trace(&self, collector: &GarbageCollector) {
+            self.child.trace(collector);
+        }
+    }
+
+    struct DropTrack {
+        dropped: Arc<AtomicUsize>,
+    }
+    // SAFETY: `DropTrack` contains no GC references.
+    unsafe impl Trace for DropTrack {
+        fn may_contain_gc_references() -> bool {
+            false
+        }
+        fn trace(&self, _collector: &GarbageCollector) {}
+    }
+    impl Drop for DropTrack {
+        fn drop(&mut self) {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    struct FinTrack(Arc<AtomicBool>);
+    // SAFETY: `FinTrack` contains no GC references.
+    unsafe impl Trace for FinTrack {
+        fn may_contain_gc_references() -> bool {
+            false
+        }
+        fn trace(&self, _collector: &GarbageCollector) {}
+    }
+    impl crate::Finalize for FinTrack {
+        fn finalize(&self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn sweep_covers_gen_mixed_drop_entries_ext_los_promotion_weak_old_and_reclaim_hooks() {
+        let gc = GarbageCollector::with_config(
+            Configuration::builder()
+                .threads(0)
+                .promotion_age(1)
+                .full_collection_interval(2)
+                .diagnostics(true)
+                .build(),
+        );
+        let reclaimed_handles = Arc::new(AtomicUsize::new(0));
+        let rh = Arc::clone(&reclaimed_handles);
+        gc.register_handle_reclaim_hook(Arc::new(move |_id| {
+            rh.fetch_add(1, Ordering::Relaxed);
+        }));
+        gc.destroy_dead_header(std::ptr::null_mut());
+
+        let dropped = Arc::new(AtomicUsize::new(0));
+        // Allocate a surviving DropTrack + External LOS (leaf & ref-bearing) + weak target.
+        let survivor_drop = Gc::with_collector(
+            &gc,
+            DropTrack {
+                dropped: Arc::clone(&dropped),
+            },
+        )
+        .into_rooted();
+        let ext_leaf = Gc::with_collector(&gc, ExtLeaf([1; 8])).into_rooted();
+        let ext_ref = Gc::with_collector(
+            &gc,
+            ExtWithRef {
+                child: None,
+                _pad: [0; 6],
+            },
+        )
+        .into_rooted();
+        let weak_target = Gc::with_collector(&gc, 777u64).into_rooted();
+        let weak_handle = GcWeak::new(&weak_target, ReferenceKind::Weak, 0);
+
+        // First Young GC promotes `survivor_drop` (turning its sparse block into `GEN_MIXED`),
+        // promotes `ext_leaf` and `ext_ref`, and updates `weak_handle`'s `target_old` flag.
+        gc.collect_young();
+        while !gc.step() {}
+
+        // Second Young GC sweeps the `GEN_MIXED` block when `prev_young_objs == 0 && live_young_objs == 0`!
+        gc.collect_young();
+        while !gc.step() {}
+
+        // Allocate fresh dead & surviving DropTrack objects into the recycled holes of the `GEN_MIXED`
+        // block plus a registered handle object whose drop triggers `handle_reclaim_hooks`.
+        let temp_handle_obj = Gc::with_collector(&gc, 123u64).into_rooted();
+        let _hid = temp_handle_obj.as_handle_i64();
+        drop(temp_handle_obj);
+        let dead_drop = Gc::with_collector(
+            &gc,
+            DropTrack {
+                dropped: Arc::clone(&dropped),
+            },
+        )
+        .into_rooted();
+        let live_young_drop = Gc::with_collector(
+            &gc,
+            DropTrack {
+                dropped: Arc::clone(&dropped),
+            },
+        )
+        .into_rooted();
+        drop(dead_drop);
+
+        // Young GC sweeps dead young DropEntry while preserving old `survivor_drop` in `GEN_MIXED`,
+        // and promotes `live_young_drop` inside `GEN_MIXED`!
+        gc.collect_young();
+        while !gc.step() {}
+        assert!(dropped.load(Ordering::Relaxed) >= 1);
+        assert!(reclaimed_handles.load(Ordering::Relaxed) >= 1);
+
+        // Now drop old External LOS objects and run Full GC to cover External LOS `old_prev_bytes`/`old_dead_bytes`
+        // and `GEN_MIXED` Full GC sweep + `diagnostics` + `recent_cycles`.
+        drop(ext_leaf);
+        drop(ext_ref);
+        drop(survivor_drop);
+        drop(live_young_drop);
+        drop(weak_target);
+        let finalized = Arc::new(AtomicBool::new(false));
+        let fin_obj = Gc::with_collector_and_finalizer(&gc, FinTrack(Arc::clone(&finalized)));
+        drop(fin_obj);
+
+        gc.collect_full().expect("full gc");
+        assert!(finalized.load(Ordering::Relaxed));
+        assert!(weak_handle.is_cleared());
+        let _ = gc.diagnostics();
+    }
+}

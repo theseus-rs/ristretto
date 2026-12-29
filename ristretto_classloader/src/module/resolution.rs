@@ -1819,4 +1819,83 @@ mod tests {
         assert!(config.opens("mod.a", "com.example.slashed", "mod.b"));
         assert!(!config.opens("mod.a", "single", "mod.b"));
     }
+
+    #[test]
+    fn test_resolver_default_static_requires_and_automatic_exports() -> Result<()> {
+        let resolver = Resolver::default();
+
+        // Automatic module exports all packages it contains.
+        let mut auto_desc = ModuleDescriptor::new("auto.lib".to_string());
+        auto_desc.packages.insert("auto/pkg".to_string());
+        let auto_ref = ModuleReference::automatic(auto_desc, std::path::PathBuf::from("auto.jar"));
+        let mut finder = TestFinder::new();
+        finder.add(ModuleReference::system(ModuleDescriptor::new(
+            "java.base".to_string(),
+        )));
+        finder.add(auto_ref);
+
+        // Service provider module that has a static optional dependency (one present, one missing)
+        // and a regular dependency on a non-existent module tested separately.
+        let mut optional_dep = ModuleDescriptor::new("opt.present".to_string());
+        optional_dep.packages.insert("opt/pkg".to_string());
+        finder.add(ModuleReference::system(optional_dep));
+
+        let mut provider = ModuleDescriptor::new("svc.provider".to_string());
+        provider.packages.insert("svc/impl".to_string());
+        provider.provides.push(Provides {
+            service: "svc/Api".to_string(),
+            implementations: vec!["svc/impl/Impl".to_string()],
+        });
+        provider.requires.push(Requires {
+            name: "opt.present".to_string(),
+            flags: RequiresFlags::STATIC_PHASE,
+            version: None,
+        });
+        provider.requires.push(Requires {
+            name: "opt.missing".to_string(),
+            flags: RequiresFlags::STATIC_PHASE,
+            version: None,
+        });
+        finder.add(ModuleReference::system(provider));
+
+        let mut consumer = ModuleDescriptor::new("app.main".to_string());
+        consumer.packages.insert("app/pkg".to_string());
+        consumer.uses.push("svc/Api".to_string());
+        consumer.requires.push(Requires {
+            name: "auto.lib".to_string(),
+            flags: RequiresFlags::empty(),
+            version: None,
+        });
+        finder.add(ModuleReference::system(consumer));
+
+        let config = resolver.resolve(&["app.main".to_string()], &finder)?;
+        assert!(config.get("svc.provider").is_some());
+        assert!(config.get("opt.present").is_some());
+        assert!(config.get("opt.missing").is_none());
+        assert!(config.reads("svc.provider", "opt.present"));
+        assert!(config.reads("svc.provider", "java.base"));
+        assert!(config.exports("auto.lib", "auto/pkg", "app.main"));
+        assert!(!config.exports("auto.lib", "auto/missing", "app.main"));
+
+        // Service provider with missing non-static requirement triggers ModuleNotFound.
+        let mut bad_provider = ModuleDescriptor::new("bad.provider".to_string());
+        bad_provider.provides.push(Provides {
+            service: "svc/Broken".to_string(),
+            implementations: vec!["bad/Impl".to_string()],
+        });
+        bad_provider.requires.push(Requires {
+            name: "does.not.exist".to_string(),
+            flags: RequiresFlags::empty(),
+            version: None,
+        });
+        let mut bad_consumer = ModuleDescriptor::new("bad.app".to_string());
+        bad_consumer.uses.push("svc/Broken".to_string());
+        finder.add(ModuleReference::system(bad_provider));
+        finder.add(ModuleReference::system(bad_consumer));
+        assert!(matches!(
+            resolver.resolve(&["bad.app".to_string()], &finder),
+            Err(ModuleError::ModuleNotFound(name)) if name == "does.not.exist"
+        ));
+        Ok(())
+    }
 }

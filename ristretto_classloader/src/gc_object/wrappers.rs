@@ -668,4 +668,123 @@ mod unloading_hook_tests {
             }
         }
     }
+
+    #[test]
+    fn test_wrappers_weak_guard_and_flat_object_array_edges() -> Result<()> {
+        use crate::{Class, FlatReference};
+        use ristretto_classfile::{ClassAccessFlags, ClassFile, ConstantPool};
+        use ristretto_gc::GarbageCollector;
+
+        let gc = GarbageCollector::new();
+        let mut cp = ConstantPool::new();
+        let obj_idx = cp.add_class("WrapObj")?;
+        let obj_cls = Class::from(
+            None,
+            ClassFile {
+                access_flags: ClassAccessFlags::PUBLIC,
+                constant_pool: cp,
+                this_class: obj_idx,
+                ..Default::default()
+            },
+        )?;
+        obj_cls.finalize_field_layout()?;
+        let mut rcp = ConstantPool::new();
+        let r_idx = rcp.add_class("[LWrapObj;")?;
+        let arr_cls = Class::from(
+            None,
+            ClassFile {
+                constant_pool: rcp,
+                this_class: r_idx,
+                ..Default::default()
+            },
+        )?;
+
+        let o1 = GcObject::try_new_instance(&gc, &obj_cls)?;
+        let o2 = GcObject::try_new_instance(&gc, &obj_cls)?;
+
+        // GcObjectWeak: same_target, shade_for_satb, write_barrier_overwrite.
+        let w1a = o1.downgrade();
+        let w1b = o1.downgrade();
+        let w2 = o2.downgrade();
+        assert!(w1a.same_target(&w1b));
+        assert!(!w1a.same_target(&w2));
+        w1a.shade_for_satb();
+        w1a.write_barrier_overwrite();
+
+        // ClassHeapValue Strong (non-unloadable) + Unrooted write_barrier_overwrite.
+        let strong_val = ClassHeapValue::from_value(false, Value::Int(42));
+        assert_eq!(strong_val.to_value(), Some(Value::Int(42)));
+        let unrooted_val = ClassHeapValue::from_value(true, Value::Object(Some(o1.clone())));
+        unrooted_val.fire_overwrite_barrier();
+
+        // FlatGuard Display.
+        let arr = GcObject::try_new_reference_array(&gc, &arr_cls, 2)?;
+        let guard = arr.as_reference()?;
+        let flat_guard = FlatGuard(&guard);
+        assert_ne!(format!("{flat_guard}"), "");
+
+        // FlatObjectArray Debug, header_ptr, OOB get/set/compare_exchange, non-object errors, mismatch witness.
+        let FlatReference::Array(ref_arr) = &guard else {
+            panic!("expected reference array");
+        };
+        assert!(format!("{ref_arr:?}").contains("FlatObjectArray"));
+        assert!(!ref_arr.header_ptr().is_null());
+        assert!(ref_arr.get(99).is_none());
+        assert!(ref_arr.set(99, Value::Object(None)).is_err());
+        assert!(ref_arr.set(0, Value::Int(1)).is_err());
+        assert!(
+            ref_arr
+                .compare_exchange(99, &Value::Object(None), Value::Object(None))
+                .is_err()
+        );
+        assert!(
+            ref_arr
+                .compare_exchange(0, &Value::Object(None), Value::Int(1))
+                .is_err()
+        );
+        // Non-object expected returns (current, false).
+        let (_, changed_non_obj) =
+            ref_arr.compare_exchange(0, &Value::Int(1), Value::Object(Some(o1.clone())))?;
+        assert!(!changed_non_obj);
+        // Set o1 at index 0, then fail CAS expecting o2 -> returns witness o1.
+        ref_arr.set(0, Value::Object(Some(o1.clone())))?;
+        let (witness, changed_mismatch) =
+            ref_arr.compare_exchange(0, &Value::Object(Some(o2.clone())), Value::Object(None))?;
+        assert!(!changed_mismatch);
+        assert!(matches!(witness, Value::Object(Some(_))));
+        // Succeed CAS replacing o1 with o2 (triggers write barrier for non-null old_ptr).
+        let (_, changed_ok) = ref_arr.compare_exchange(
+            0,
+            &Value::Object(Some(o1.clone())),
+            Value::Object(Some(o2.clone())),
+        )?;
+        assert!(changed_ok);
+
+        // Foreign-collector element write/read/overwrite-clear + ClassHeapValue::raw_header on Strong object/int + FlatRefArrayWriteGuard drop.
+        let strong_obj_val = ClassHeapValue::from_value(false, Value::Object(Some(o1.clone())));
+        assert_eq!(strong_obj_val.raw_header(), o1.header_ptr());
+        assert!(strong_obj_val.unrooted_header_raw().is_null());
+        assert!(strong_val.raw_header().is_null());
+
+        let foreign_gc = GarbageCollector::new();
+        let foreign_obj = GcObject::try_new_instance(&foreign_gc, &obj_cls)?;
+        ref_arr.set(1, Value::Object(Some(foreign_obj)))?;
+        assert!(gc.has_foreign_slots());
+        let got_foreign = ref_arr.get(1);
+        assert!(matches!(got_foreign, Some(Value::Object(Some(_)))));
+        let elems_vec = ref_arr.to_vec();
+        assert_eq!(elems_vec.len(), 2);
+        ref_arr.set(1, Value::Object(Some(o2)))?;
+        assert!(!gc.has_foreign_slots());
+
+        {
+            let arr_val = Value::Object(Some(arr.clone()));
+            let (_, mut write_guard) = arr_val.as_class_vec_mut()?;
+            assert_eq!(write_guard.len(), 2);
+            write_guard[0] = Value::Object(None);
+            write_guard[1] = Value::Object(Some(o1));
+        }
+        assert!(matches!(ref_arr.get(0), Some(Value::Object(None))));
+        Ok(())
+    }
 }

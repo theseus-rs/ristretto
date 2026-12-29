@@ -1707,4 +1707,178 @@ mod tests {
         // Subsequent call observes the cached ID without invoking the generator again.
         assert_eq!(hdr.get_or_init_id(|| 999), 1);
     }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises HeapRef, TypeTable overflow refs, and Rust descriptors in one test"
+    )]
+    fn heap_ref_type_table_overflow_refs_and_rust_descriptors() {
+        // HeapRef::default and addr
+        let href = HeapRef::default();
+        assert_eq!(href.addr(), 0);
+        assert!(href.is_null());
+
+        // TypeDescriptor::total_alloc_size for PrimitiveArray & ReferenceArray
+        let prim_desc = TypeDescriptor {
+            kind: FlatObjectKind::PrimitiveArray { element_size: 4 },
+            instance_size: 0,
+            ref_offsets: Box::new([]),
+            reference_kind: None,
+            referent_offset: 0,
+            klass_token: 1,
+            klass_owner: None,
+        };
+        assert_eq!(
+            prim_desc.total_alloc_size(5),
+            align_granule(HEADER_SIZE + 20)
+        );
+        let ref_arr_desc = TypeDescriptor {
+            kind: FlatObjectKind::ReferenceArray,
+            instance_size: 0,
+            ref_offsets: Box::new([]),
+            reference_kind: None,
+            referent_offset: 0,
+            klass_token: 2,
+            klass_owner: None,
+        };
+        assert_eq!(
+            ref_arr_desc.total_alloc_size(3),
+            align_granule(HEADER_SIZE + 3 * size_of::<HeapRef>())
+        );
+
+        // TypeTable Default, Debug, with_descriptor, unallocated dir/page lookups
+        let table = TypeTable::default();
+        assert!(format!("{table:?}").contains("TypeTable"));
+        assert!(
+            table
+                .get(u32::try_from(MAX_TYPE_IDS - 1).expect("u32"))
+                .is_none()
+        );
+        assert!(table.get(50_000).is_none());
+
+        // Register an instance with an overflow reference slot beyond word 64 (> 512 bytes past header).
+        let overflow_off = HEADER_SIZE + 70 * size_of::<HeapRef>();
+        let overflow_off_u32 = u32::try_from(overflow_off).expect("u32");
+        let inst_size = u32::try_from(overflow_off + size_of::<HeapRef>() + 8).expect("u32");
+        let id = table.register(TypeDescriptor {
+            kind: FlatObjectKind::Instance,
+            instance_size: inst_size,
+            ref_offsets: Box::new([u32::try_from(HEADER_SIZE).expect("u32"), overflow_off_u32]),
+            reference_kind: Some(ReferenceKind::Weak),
+            referent_offset: overflow_off_u32,
+            klass_token: 99,
+            klass_owner: None,
+        });
+        assert_eq!(table.with_descriptor(id, |d| d.klass_token), Some(99));
+        // Direct bitmap slot + overflow slot check.
+        assert_eq!(table.instance_ref_field_check(id, HEADER_SIZE), Some(false));
+        assert_eq!(table.instance_ref_field_check(id, overflow_off), Some(true));
+        // instance_primitive_payload_size checks: non-instance, OOB, overlapping inline ref, overlapping overflow ref, valid.
+        assert!(
+            table
+                .instance_primitive_payload_size(TYPE_ID_INT_ARRAY, HEADER_SIZE, 4, true)
+                .is_none()
+        );
+        assert!(
+            table
+                .instance_primitive_payload_size(id, 0, 4, true)
+                .is_none()
+        );
+        assert!(
+            table
+                .instance_primitive_payload_size(id, HEADER_SIZE, 4, true)
+                .is_none()
+        );
+        assert!(
+            table
+                .instance_primitive_payload_size(id, overflow_off, 4, true)
+                .is_none()
+        );
+        assert_eq!(
+            table.instance_primitive_payload_size(id, overflow_off + size_of::<HeapRef>(), 4, true),
+            Some(inst_size as usize)
+        );
+        // Non-overlapping primitive inside bitmap range (no overflow check needed).
+        let small_id = table.register(TypeDescriptor {
+            kind: FlatObjectKind::Instance,
+            instance_size: 48,
+            ref_offsets: Box::new([u32::try_from(HEADER_SIZE).expect("u32")]),
+            reference_kind: None,
+            referent_offset: 0,
+            klass_token: 100,
+            klass_owner: None,
+        });
+        assert_eq!(
+            table.instance_primitive_payload_size(
+                small_id,
+                HEADER_SIZE + size_of::<HeapRef>(),
+                4,
+                true
+            ),
+            Some(48)
+        );
+
+        // RustTypeDescriptor Debug, rust_heap_owner, rust_external_size, missing dir/page/slot lookups.
+        let rtid = rust_type_id::<String>(None);
+        // Second call hits fast-path cache in rust_type_id.
+        assert_eq!(rust_type_id::<String>(None), rtid);
+        let rdesc = rust_type_descriptor(rtid).expect("registered rust type");
+        assert!(format!("{rdesc:?}").contains("RustTypeDescriptor"));
+        let sample = String::from("abc");
+        // SAFETY: `sample` is a live `String` matching `rdesc`.
+        unsafe {
+            let ptr = std::ptr::from_ref(&sample).cast::<u8>();
+            assert!((rdesc.heap_owner_fn)(ptr).is_none());
+            assert_eq!((rdesc.external_size_fn)(ptr), sample.capacity());
+        }
+        assert!(rust_type_descriptor(u32::MAX - 1).is_none());
+        assert!(rust_type_descriptor(50_000).is_none());
+        assert!(rust_type_descriptor(rtid + 500).is_none());
+
+        // Exercise TypeTable::unregister across all guards + recycle + fast tables + unloadable mirrors.
+        assert!(!table.unregister(0));
+        assert!(!table.unregister(TYPE_ID_INT_ARRAY));
+        assert!(!table.unregister(u32::try_from(MAX_TYPE_IDS).expect("u32")));
+        assert!(!table.unregister(u32::try_from(TYPE_PAGE_SIZE * TYPE_DIR_SIZE + 5).expect("u32")));
+        assert!(!table.unregister(u32::try_from(TYPE_PAGE_SIZE * 5 + 1).expect("u32")));
+        assert!(!table.unregister(small_id + 50));
+
+        assert!(!table.fast_class_mirrors_ptr().is_null());
+        assert!(!table.fast_instance_meta_ptr().is_null());
+        assert!(!table.fast_primary_displays_ptr().is_null());
+        let mut fake_mirror = ObjectHeader {
+            mark_word: AtomicU64::new(0),
+            type_id: 0,
+            aux: 0,
+        };
+        let mirror_ptr = &raw mut fake_mirror;
+        table.set_fast_class_mirror(small_id, mirror_ptr);
+        table.set_primary_display(small_id, &[1, small_id, 0, 0, 0, 0, 0, 0]);
+        table.set_unloadable_mirrors(small_id, mirror_ptr, mirror_ptr);
+        table.set_unloadable_mirrors(small_id, std::ptr::null_mut(), std::ptr::null_mut());
+        assert!(table.unregister(small_id));
+        assert!(!table.unregister(small_id));
+        // Re-register recycles `small_id`!
+        let recycled_id = table.register(TypeDescriptor {
+            kind: FlatObjectKind::PrimitiveArray { element_size: 2 },
+            instance_size: 16,
+            ref_offsets: Box::new([]),
+            reference_kind: None,
+            referent_offset: 0,
+            klass_token: 101,
+            klass_owner: None,
+        });
+        assert_eq!(recycled_id, small_id);
+        let rarr_id = table.register(TypeDescriptor {
+            kind: FlatObjectKind::ReferenceArray,
+            instance_size: 0,
+            ref_offsets: Box::new([]),
+            reference_kind: None,
+            referent_offset: 0,
+            klass_token: 102,
+            klass_owner: None,
+        });
+        assert!(table.unregister(rarr_id));
+    }
 }

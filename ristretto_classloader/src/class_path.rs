@@ -515,4 +515,51 @@ mod tests {
         );
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_class_path_image_path_code_source_and_bytes_edges() -> Result<()> {
+        let empty_cp = ClassPath::new(Vec::new());
+        assert!(empty_cp.first_image_path().is_none());
+        assert!(
+            empty_cp
+                .signed_jar_path_for_code_source("file:///tmp/dir/")
+                .await
+                .is_none()
+        );
+
+        // Non-existent relative path hits canonicalize() fallback and prepends '/'.
+        let rel_entry = ClassPathEntry::new("nonexistent/relative/classes");
+        let rel_url = ClassPath::code_source_url_for_entry(&rel_entry).expect("rel url");
+        assert!(rel_url.starts_with("file:/nonexistent/relative/classes"));
+
+        #[cfg(feature = "url")]
+        {
+            let http_entry = ClassPathEntry::new("http://example.invalid/app.jar");
+            assert_eq!(
+                ClassPath::code_source_url_for_entry(&http_entry).as_deref(),
+                Some("http://example.invalid/app.jar")
+            );
+        }
+
+        // read_class_bytes_with_code_source (with and without code source).
+        let cargo_manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let classes_jar = cargo_manifest
+            .join("..")
+            .join("classes")
+            .join("classes.jar");
+        let cp = ClassPath::new(vec![ClassPathEntry::new(&classes_jar)]);
+        let (bytes_with, url_with) = cp
+            .read_class_bytes_with_code_source("HelloWorld", true)
+            .await?;
+        assert_ne!(bytes_with.len(), 0);
+        assert!(url_with.is_some());
+        let (bytes_without, url_without) = cp
+            .read_class_bytes_with_code_source("HelloWorld", false)
+            .await?;
+        assert_eq!(bytes_with, bytes_without);
+        assert!(url_without.is_none());
+        let loaded = cp.read_class_with_code_source("HelloWorld", false).await?;
+        assert!(loaded.code_source_url.is_none());
+        Ok(())
+    }
 }

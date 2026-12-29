@@ -580,3 +580,133 @@ impl Arena {
         }
     }
 }
+
+#[cfg(all(test, unix, target_pointer_width = "64", not(miri)))]
+mod tests {
+    use super::*;
+    use crate::arena::{BLOCK_HEADER_SIZE, BLOCK_SIZE, CARD_SIZE};
+
+    #[test]
+    fn cards_cover_contiguous_overflow_slab_and_external_los() {
+        // Reserve 1 contiguous block with slab overflow enabled so block 2 is an overflow slab
+        // and a 2-block LOS allocation becomes an external LOS entry.
+        let arena = Arena::new_with_reserved_bytes(usize::MAX, BLOCK_SIZE).expect("arena");
+
+        let contig_blk = arena.acquire_empty_block(1).expect("contiguous block");
+        let overflow_blk = arena.acquire_empty_block(1).expect("overflow slab block");
+        let (ext_hdr, is_ext, _) = arena
+            .allocate_large(BLOCK_SIZE + 128, 16, BLOCK_SIZE + 128, 1, 1)
+            .expect("external los");
+        assert!(is_ext);
+        // SAFETY: `ext_hdr` is freshly allocated external LOS storage owned by `arena`.
+        unsafe {
+            (*ext_hdr).init(
+                crate::header::EXTERNAL_LOS_BIT | crate::header::LOS_BIT,
+                0,
+                0,
+            );
+        }
+
+        // Null header and empty range early returns.
+        // SAFETY: null header is explicitly handled by returning early.
+        unsafe {
+            arena.mark_card_for_addr(std::ptr::null_mut(), 0);
+            arena.mark_card_range_for_addr(std::ptr::null_mut(), 0, 64);
+            arena.mark_card_range_for_addr(ext_hdr, 64, 64);
+            assert!(!arena.is_card_dirty_for_addr(std::ptr::null_mut(), 0));
+        }
+
+        // Contiguous block: mark_card_for_addr, is_card_dirty_for_addr(slot_addr == 0),
+        // mark_card_index_retained out-of-range, and scan_and_clear_dirty_cards (retain + clear).
+        // SAFETY: `contig_blk` is a live 64 KiB block with space at `BLOCK_HEADER_SIZE`.
+        let contig_obj = unsafe {
+            contig_blk
+                .cast::<u8>()
+                .add(BLOCK_HEADER_SIZE)
+                .cast::<ObjectHeader>()
+        };
+        // SAFETY: `contig_obj` lies inside `contig_blk`.
+        unsafe {
+            arena.mark_card_for_addr(contig_obj, 0);
+            assert!(arena.is_card_dirty_for_addr(contig_obj, 0));
+            arena.mark_card_index_retained(contig_blk, CARDS_PER_BLOCK + 5);
+            arena.mark_card_index_retained(contig_blk, 10);
+
+            let mut visited = Vec::new();
+            arena.scan_and_clear_dirty_cards(contig_blk, 1, |idx| {
+                visited.push(idx);
+                // Keep card 10 dirty, clear others.
+                idx == 10
+            });
+            assert!(visited.contains(&10));
+            assert!(!arena.is_card_dirty_for_addr(contig_obj, 0));
+
+            let mut second_pass = Vec::new();
+            arena.scan_and_clear_dirty_cards(contig_blk, 1, |idx| {
+                second_pass.push(idx);
+                false
+            });
+            assert_eq!(second_pass, vec![10]);
+
+            // Exercise `snapshot_and_clear_dirty_cards` with `CARD_RETAINED` and `include_retained = false/true`.
+            arena.mark_card_index_retained(contig_blk, 11);
+            let mut snap_no_ret = Vec::new();
+            arena.snapshot_and_clear_dirty_cards(contig_blk, 1, false, |idx| snap_no_ret.push(idx));
+            assert_eq!(snap_no_ret.len(), 0);
+            let mut snap_with_ret = Vec::new();
+            arena.snapshot_and_clear_dirty_cards(contig_blk, 1, true, |idx| {
+                snap_with_ret.push(idx);
+            });
+            assert_eq!(snap_with_ret, vec![11]);
+        }
+
+        // Overflow slab block: mark_card_for_addr (slot_addr == 0 and != 0), is_card_dirty_for_addr,
+        // mark_all_cards_dirty, mark_card_index_retained, snapshot_and_clear_dirty_cards, and scan_and_clear_dirty_cards.
+        // SAFETY: `overflow_blk` is a live 64 KiB aligned slab block.
+        let overflow_obj = unsafe {
+            overflow_blk
+                .cast::<u8>()
+                .add(BLOCK_HEADER_SIZE)
+                .cast::<ObjectHeader>()
+        };
+        // SAFETY: `overflow_obj` is valid zeroed memory inside `overflow_blk` (flags == 0 => not external LOS).
+        unsafe {
+            let slot_addr = (overflow_obj as usize) + CARD_SIZE;
+            arena.mark_card_for_addr(overflow_obj, slot_addr);
+            assert!(arena.is_card_dirty_for_addr(overflow_obj, slot_addr));
+            assert!(!arena.is_card_dirty_for_addr(overflow_obj, 0));
+
+            arena.mark_span_cards_dirty(overflow_blk, 1);
+            assert!(arena.is_card_dirty_for_addr(overflow_obj, 0));
+
+            let mut seen = Vec::new();
+            arena.scan_and_clear_dirty_cards(overflow_blk, 1, |idx| {
+                seen.push(idx);
+                idx == 5
+            });
+            assert_eq!(seen.len(), CARDS_PER_BLOCK);
+
+            let mut retained = Vec::new();
+            arena.scan_and_clear_dirty_cards(overflow_blk, 1, |idx| {
+                retained.push(idx);
+                false
+            });
+            assert_eq!(retained, vec![5]);
+
+            arena.mark_card_index_retained(overflow_blk, 7);
+            let mut slab_snap = Vec::new();
+            arena.snapshot_and_clear_dirty_cards(overflow_blk, 1, true, |idx| slab_snap.push(idx));
+            assert_eq!(slab_snap, vec![7]);
+        }
+
+        // External LOS: mark_card_range_for_addr, mark_external_los_card_retained, and is_card_dirty_for_addr.
+        // SAFETY: `ext_hdr` is a live external LOS header in `arena`.
+        unsafe {
+            assert!(!arena.is_card_dirty_for_addr(ext_hdr, 0));
+            arena.mark_external_los_card_retained(ext_hdr);
+            assert!(arena.is_card_dirty_for_addr(ext_hdr, 0));
+            arena.mark_card_range_for_addr(ext_hdr, 0, 128);
+            assert!(arena.is_card_dirty_for_addr(ext_hdr, 0));
+        }
+    }
+}

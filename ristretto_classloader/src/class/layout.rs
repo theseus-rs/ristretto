@@ -1779,7 +1779,6 @@ impl Class {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Error::PoisonedLock;
     use ristretto_classfile::{ClassAccessFlags, ClassFile, ConstantPool};
 
     fn dummy_class(name: &str) -> Result<Arc<Class>> {
@@ -1847,28 +1846,14 @@ mod tests {
             Value::Object(Some(obj1.clone())),
         );
         assert!(!cell.raw_header_for_gc().is_null());
-        assert_eq!(
-            *cell
-                .read()
-                .map_err(|error| PoisonedLock(error.to_string()))?,
-            Value::Object(Some(obj1))
-        );
+        assert_eq!(*cell.read().expect("read"), Value::Object(Some(obj1)));
         {
-            let mut guard = cell
-                .write()
-                .map_err(|error| PoisonedLock(error.to_string()))?;
+            let mut guard = cell.write().expect("write");
             *guard = Value::Object(Some(obj2.clone()));
         }
-        assert_eq!(
-            *cell
-                .read()
-                .map_err(|error| PoisonedLock(error.to_string()))?,
-            Value::Object(Some(obj2))
-        );
+        assert_eq!(*cell.read().expect("read"), Value::Object(Some(obj2)));
         {
-            let mut guard = cell
-                .write()
-                .map_err(|error| PoisonedLock(error.to_string()))?;
+            let mut guard = cell.write().expect("write");
             *guard = Value::Object(None);
         }
         assert!(cell.raw_header_for_gc().is_null());
@@ -1923,14 +1908,25 @@ mod tests {
             StaticFieldStorage::new_unrooted(FlatFieldKind::Reference, Value::Object(Some(tmp_obj)))
         };
         assert_eq!(
-            *ephemeral_cell
-                .read()
-                .map_err(|error| PoisonedLock(error.to_string()))?,
+            *ephemeral_cell.read().expect("read ephemeral"),
             Value::Object(None)
         );
+
+        // Exercise type_table_mirrors with non-null base mirror & non-null loader object + weak hidden non-array.
+        let loader_obj = GcObject::try_new_primitive_array(&gc1, &BaseType::Byte, 2)?;
+        custom_loader
+            .set_object(Some(Value::Object(Some(loader_obj))))
+            .await;
+        assert!(!base_norm.type_table_mirrors().1.is_null());
+        assert!(!arr_norm.type_table_mirrors().1.is_null());
+        let base_mirror = GcObject::try_new_primitive_array(&gc1, &BaseType::Byte, 2)?;
+        base_norm.set_object(Some(Value::Object(Some(base_mirror))))?;
+        assert!(!arr_norm.type_table_mirrors().1.is_null());
+        assert!(base_hidden.type_table_mirrors().1.is_null());
         Ok(())
     }
 
+    #[expect(clippy::unwrap_in_result)]
     #[test]
     fn test_static_field_storage_ordered_and_write_guard() -> Result<()> {
         let gc = GarbageCollector::new();
@@ -1966,18 +1962,11 @@ mod tests {
             cell.store_ordered(initial.clone(), Ordering::SeqCst)?;
 
             {
-                let mut guard = cell
-                    .write()
-                    .map_err(|error| PoisonedLock(error.to_string()))?;
+                let mut guard = cell.write().expect("write");
                 assert_eq!(*guard, initial);
                 *guard = updated.clone();
             }
-            assert_eq!(
-                *cell
-                    .read()
-                    .map_err(|error| PoisonedLock(error.to_string()))?,
-                updated
-            );
+            assert_eq!(*cell.read().expect("read"), updated);
         }
 
         let obj1 = GcObject::try_new_primitive_array(&gc, &BaseType::Byte, 4)?;
@@ -1997,9 +1986,7 @@ mod tests {
             Value::Object(Some(obj1))
         );
         {
-            let mut guard = ref_cell
-                .write()
-                .map_err(|error| PoisonedLock(error.to_string()))?;
+            let mut guard = ref_cell.write().expect("write ref");
             *guard = Value::Object(Some(obj2.clone()));
         }
         assert_eq!(
@@ -2251,6 +2238,144 @@ mod tests {
         let class = Class::from(None, cf)?;
         assert!(!class.declares_finalizer());
         assert!(!class.instance_layout()?.has_finalizer);
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises layout metadata, Cloneable hierarchy, and poisoned static storage guards"
+    )]
+    fn test_layout_helpers_cloneable_static_cas_errors_and_poison_guards() -> Result<()> {
+        use ristretto_classfile::{ClassAccessFlags, ClassFile, ConstantPool};
+
+        // decode_static_primitive(Reference, 0) -> Object(None).
+        assert_eq!(
+            decode_static_primitive(FlatFieldKind::Reference, 0),
+            Value::Object(None)
+        );
+
+        // StaticFieldStorage error paths & unrooted None==None CAS.
+        let ref_storage =
+            StaticFieldStorage::new_unrooted(FlatFieldKind::Reference, Value::Object(None));
+        assert!(ref_storage.compare_exchange_int_masked(0, 1, -1).is_err());
+        let (_, changed_none) =
+            ref_storage.compare_exchange(&Value::Object(None), Value::Object(None))?;
+        assert!(changed_none);
+
+        // Poisoned StaticFieldStorage read/write guard recovery (primitive + unrooted ref + strong ref).
+        #[cfg(panic = "unwind")]
+        {
+            for storage in [
+                StaticFieldStorage::new(FlatFieldKind::Int, Value::Int(7)),
+                StaticFieldStorage::new_unrooted(FlatFieldKind::Reference, Value::Object(None)),
+                StaticFieldStorage::new(FlatFieldKind::Reference, Value::Object(None)),
+            ] {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _w = storage.write().expect("lock");
+                    std::panic::resume_unwind(Box::new(()));
+                }));
+                assert!(res.is_err());
+                // Primitives bypass the RwLock on `read()`; Reference acquires the poisoned RwLock.
+                match storage.read() {
+                    Ok(g) => {
+                        let _val = &*g;
+                    }
+                    Err(e) => {
+                        let _val = &*e.into_inner();
+                    }
+                }
+                let write_err = storage.write().expect_err("poisoned write");
+                drop(write_err.into_inner());
+                let _ = storage.load_ordered(Ordering::Acquire);
+                let _ = storage.store_ordered(Value::Int(1), Ordering::Release);
+            }
+        }
+
+        // Class layout metadata helpers: instance_size, is_reference_class, referent_byte_offset,
+        // field_byte_offset OOB, Cloneable interface & sub-interface, interface fast checks.
+        let mut cp_cloneable = ConstantPool::new();
+        let c_idx = cp_cloneable.add_class("java/lang/Cloneable")?;
+        let cloneable = Class::from(
+            None,
+            ClassFile {
+                access_flags: ClassAccessFlags::PUBLIC
+                    | ClassAccessFlags::INTERFACE
+                    | ClassAccessFlags::ABSTRACT,
+                constant_pool: cp_cloneable,
+                this_class: c_idx,
+                ..Default::default()
+            },
+        )?;
+        assert!(cloneable.implements_cloneable_interface());
+        assert_eq!(cloneable.is_cloneable_fast(), None);
+        assert_eq!(cloneable.has_finalizer_fast(), None);
+        cloneable.finalize_field_layout()?;
+
+        let mut cp_sub_iface = ConstantPool::new();
+        let si_idx = cp_sub_iface.add_class("SubCloneable")?;
+        let si_parent_iface = cp_sub_iface.add_class("java/lang/Cloneable")?;
+        let sub_iface = Class::from(
+            None,
+            ClassFile {
+                access_flags: ClassAccessFlags::PUBLIC
+                    | ClassAccessFlags::INTERFACE
+                    | ClassAccessFlags::ABSTRACT,
+                constant_pool: cp_sub_iface,
+                this_class: si_idx,
+                interfaces: vec![si_parent_iface],
+                ..Default::default()
+            },
+        )?;
+        sub_iface.set_interfaces(vec![cloneable])?;
+        sub_iface.finalize_field_layout()?;
+
+        // Class implementing sub_iface + many extra secondary interfaces (overflows inline slots).
+        let mut cp_impl = ConstantPool::new();
+        let impl_idx = cp_impl.add_class("CloneableImpl")?;
+        let mut impl_iface_indices = vec![cp_impl.add_class("SubCloneable")?];
+        let mut extra_ifaces = vec![sub_iface];
+        for i in 0..8 {
+            let iface_name = format!("ExtraIface{i}");
+            impl_iface_indices.push(cp_impl.add_class(&iface_name)?);
+            let mut icp = ConstantPool::new();
+            let idx = icp.add_class(&iface_name)?;
+            let extra = Class::from(
+                None,
+                ClassFile {
+                    access_flags: ClassAccessFlags::PUBLIC
+                        | ClassAccessFlags::INTERFACE
+                        | ClassAccessFlags::ABSTRACT,
+                    constant_pool: icp,
+                    this_class: idx,
+                    ..Default::default()
+                },
+            )?;
+            extra.finalize_field_layout()?;
+            extra_ifaces.push(extra);
+        }
+        let impl_cls = Class::from(
+            None,
+            ClassFile {
+                access_flags: ClassAccessFlags::PUBLIC,
+                constant_pool: cp_impl,
+                this_class: impl_idx,
+                interfaces: impl_iface_indices,
+                ..Default::default()
+            },
+        )?;
+        impl_cls.set_interfaces(extra_ifaces)?;
+        // Query before and after finalize_field_layout to exercise both cache miss and cache hit paths.
+        assert!(impl_cls.instance_size()? >= HEADER_SIZE);
+        assert!(!impl_cls.is_reference_class()?);
+        assert_eq!(impl_cls.referent_byte_offset()?, None);
+        impl_cls.finalize_field_layout()?;
+        assert!(impl_cls.instance_size()? >= HEADER_SIZE);
+        assert!(!impl_cls.is_reference_class()?);
+        assert_eq!(impl_cls.referent_byte_offset()?, None);
+        assert!(impl_cls.field_byte_offset(99).is_err());
+        assert_eq!(impl_cls.is_cloneable_fast(), Some(true));
+        assert_eq!(impl_cls.has_finalizer_fast(), Some(false));
         Ok(())
     }
 }

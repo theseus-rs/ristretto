@@ -1008,17 +1008,17 @@ mod tests {
     async fn test_new() -> Result<()> {
         let (java_home, _java_version, _class_loader) = default_class_loader().await?;
         let image_path = java_home.join("lib").join("modules");
-        if image_path.exists() {
-            let image = Image::new(&image_path)?;
-            assert_eq!(image.name(), image_path.as_os_str());
-            let cached_image = Image::new(&image_path)?;
-            assert!(Arc::ptr_eq(&image.image, &cached_image.image));
-            assert!(Arc::ptr_eq(
-                &image.package_index,
-                &cached_image.package_index
-            ));
-            assert!(Arc::ptr_eq(&image.classes, &cached_image.classes));
-        }
+        assert!(image_path.exists());
+        let image = Image::new(&image_path)?;
+        assert_eq!(image.name(), image_path.as_os_str());
+        let cached_image = Image::new(&image_path)?;
+        assert_eq!(image, cached_image);
+        assert!(Arc::ptr_eq(&image.image, &cached_image.image));
+        assert!(Arc::ptr_eq(
+            &image.package_index,
+            &cached_image.package_index
+        ));
+        assert!(Arc::ptr_eq(&image.classes, &cached_image.classes));
         Ok(())
     }
 
@@ -1026,14 +1026,13 @@ mod tests {
     async fn test_read_class() -> Result<()> {
         let (java_home, _java_version, _class_loader) = default_class_loader().await?;
         let image_path = java_home.join("lib").join("modules");
-        if image_path.exists() {
-            let image = Image::new(&image_path)?;
-            let class_file = image.read_class("java/lang/Object").await?;
-            assert_eq!("java/lang/Object", class_file.class_name()?);
-            assert!(image.classes.contains_key("java/lang/Object"));
-            let cached_class_file = image.read_class("java/lang/Object").await?;
-            assert_eq!(class_file, cached_class_file);
-        }
+        assert!(image_path.exists());
+        let image = Image::new(&image_path)?;
+        let class_file = image.read_class("java/lang/Object").await?;
+        assert_eq!("java/lang/Object", class_file.class_name()?);
+        assert!(image.classes.contains_key("java/lang/Object"));
+        let cached_class_file = image.read_class("java/lang/Object").await?;
+        assert_eq!(class_file, cached_class_file);
         Ok(())
     }
 
@@ -1041,11 +1040,10 @@ mod tests {
     async fn test_class_names() -> Result<()> {
         let (java_home, _java_version, _class_loader) = default_class_loader().await?;
         let image_path = java_home.join("lib").join("modules");
-        if image_path.exists() {
-            let image = Image::new(&image_path)?;
-            let class_names = image.class_names().await?;
-            assert!(class_names.contains(&"java/lang/Object".to_string()));
-        }
+        assert!(image_path.exists());
+        let image = Image::new(&image_path)?;
+        let class_names = image.class_names().await?;
+        assert!(class_names.contains(&"java/lang/Object".to_string()));
         Ok(())
     }
 
@@ -1053,11 +1051,10 @@ mod tests {
     async fn test_read_inner_class() -> Result<()> {
         let (java_home, _java_version, _class_loader) = default_class_loader().await?;
         let image_path = java_home.join("lib").join("modules");
-        if image_path.exists() {
-            let image = Image::new(&image_path)?;
-            let class_file = image.read_class("java/io/ObjectInputFilter$Config").await?;
-            assert_eq!("java/io/ObjectInputFilter$Config", class_file.class_name()?);
-        }
+        assert!(image_path.exists());
+        let image = Image::new(&image_path)?;
+        let class_file = image.read_class("java/io/ObjectInputFilter$Config").await?;
+        assert_eq!("java/io/ObjectInputFilter$Config", class_file.class_name()?);
         Ok(())
     }
 
@@ -1065,27 +1062,26 @@ mod tests {
     async fn test_read_resource() -> Result<()> {
         let (java_home, _java_version, _class_loader) = default_class_loader().await?;
         let image_path = java_home.join("lib").join("modules");
-        if image_path.exists() {
-            let image = Image::new(&image_path)?;
-            assert!(
-                image
-                    .read_resource(Some("java.base"), "/java/lang/Object.class")
-                    .await?
-                    .is_some()
-            );
-            assert!(
-                image
-                    .read_resource(Some("java.base"), "missing.resource")
-                    .await?
-                    .is_none()
-            );
-            assert!(
-                image
-                    .read_resource(None, "java/lang/Object.class")
-                    .await?
-                    .is_none()
-            );
-        }
+        assert!(image_path.exists());
+        let image = Image::new(&image_path)?;
+        assert!(
+            image
+                .read_resource(Some("java.base"), "/java/lang/Object.class")
+                .await?
+                .is_some()
+        );
+        assert!(
+            image
+                .read_resource(Some("java.base"), "missing.resource")
+                .await?
+                .is_none()
+        );
+        assert!(
+            image
+                .read_resource(None, "java/lang/Object.class")
+                .await?
+                .is_none()
+        );
         Ok(())
     }
 
@@ -1093,9 +1089,7 @@ mod tests {
     async fn test_cds_preload_export_and_blob_read() -> Result<()> {
         let (java_home, _java_version, _class_loader) = default_class_loader().await?;
         let image_path = java_home.join("lib").join("modules");
-        if !image_path.exists() {
-            return Ok(());
-        }
+        assert!(image_path.exists());
 
         let (modules, packages) = Image::export_cds_index(&image_path)?;
         assert_ne!(modules.len(), 0);
@@ -1411,6 +1405,34 @@ mod tests {
         );
 
         Image::clear_cache_for_path(&synthetic_path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_image_error_paths_and_empty_package_lookup() -> Result<()> {
+        let missing = PathBuf::from("/nonexistent/ristretto_test/lib/modules");
+        assert!(Image::new(&missing).is_err());
+        assert!(Image::shared_jimage(&missing).is_err());
+
+        // Real image: empty package returns None, second shared_jimage call hits OnceLock cache.
+        let (java_home, _version, _loader) = default_class_loader().await?;
+        let real_path = java_home.join("lib").join("modules");
+        assert!(real_path.exists());
+        let real_img = Image::new(&real_path)?;
+        assert!(
+            real_img
+                .module_name_for_class("TopLevelNoPackage")
+                .is_none()
+        );
+        let _ = Image::shared_jimage(&real_path)?;
+        let _ = Image::shared_jimage(&real_path)?;
+        assert!(
+            real_img
+                .read_class_bytes("no/such/ClassName")
+                .await
+                .is_err()
+        );
+        assert!(real_img.read_class("no/such/ClassName").await.is_err());
         Ok(())
     }
 }

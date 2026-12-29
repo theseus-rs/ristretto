@@ -1909,3 +1909,255 @@ impl GarbageCollector {
         }
     }
 }
+
+#[cfg(test)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercises LOS/external-LOS card scanning, chunk work, class-unloading hooks, and barrier states"
+)]
+mod tests {
+    use super::*;
+    use crate::cell::RwLock;
+    use crate::{Configuration, Gc, Trace, TypeDescriptor};
+    use std::sync::atomic::AtomicBool;
+
+    struct LargeRustHolder {
+        _pad: [u64; 2200],
+        child: RwLock<Option<Gc<u64>>>,
+    }
+
+    // SAFETY: `LargeRustHolder` traces its only GC field `child`.
+    unsafe impl Trace for LargeRustHolder {
+        fn trace(&self, collector: &GarbageCollector) {
+            self.child.trace(collector);
+        }
+    }
+
+    #[repr(align(64))]
+    struct ExtAlignedHolder {
+        _pad: [u64; 8],
+        child: RwLock<Option<Gc<u64>>>,
+    }
+
+    // SAFETY: `ExtAlignedHolder` traces its only GC field `child`.
+    unsafe impl Trace for ExtAlignedHolder {
+        fn trace(&self, collector: &GarbageCollector) {
+            self.child.trace(collector);
+        }
+    }
+
+    struct TestUnloadingHook {
+        target: AtomicPtr<ObjectHeader>,
+        fired: AtomicBool,
+    }
+
+    impl super::super::ClassUnloadingHook for TestUnloadingHook {
+        fn trace_all_for_young(&self, visit: &mut dyn FnMut(*mut ObjectHeader)) {
+            let ptr = self.target.load(Ordering::Acquire);
+            if !ptr.is_null() {
+                visit(ptr);
+            }
+        }
+
+        fn trace_marked_full(
+            &self,
+            _cycle_id: u64,
+            _is_live: &dyn Fn(*mut ObjectHeader) -> bool,
+            visit: &mut dyn FnMut(*mut ObjectHeader),
+        ) -> bool {
+            if !self.fired.swap(true, Ordering::AcqRel) {
+                let ptr = self.target.load(Ordering::Acquire);
+                if !ptr.is_null() {
+                    visit(ptr);
+                    return true;
+                }
+            }
+            false
+        }
+
+        fn on_full_mark_complete(
+            &self,
+            _cycle_id: u64,
+            _is_live: &dyn Fn(*mut ObjectHeader) -> bool,
+        ) {
+        }
+
+        fn on_full_sweep_complete(&self, _collector: &GarbageCollector) {}
+    }
+
+    #[test]
+    fn marking_los_ext_los_dirty_cards_ref_slices_hooks_and_barrier_states() {
+        let gc = GarbageCollector::with_config(
+            Configuration::builder()
+                .threads(0)
+                .incremental_step_size(16)
+                .build(),
+        );
+
+        let rarr_tid = gc.types().register(TypeDescriptor {
+            kind: FlatObjectKind::ReferenceArray,
+            instance_size: 0,
+            ref_offsets: Box::new([]),
+            reference_kind: None,
+            referent_offset: 0,
+            klass_token: 301,
+            klass_owner: None,
+        });
+        let big_inst_size = crate::arena::MAX_IMMIX_OBJECT_SIZE + 128;
+        let big_inst_tid = gc.types().register(TypeDescriptor {
+            kind: FlatObjectKind::Instance,
+            instance_size: u32::try_from(big_inst_size).expect("u32"),
+            ref_offsets: Box::new([u32::try_from(HEADER_SIZE).expect("u32")]),
+            reference_kind: None,
+            referent_offset: 0,
+            klass_token: 302,
+            klass_owner: None,
+        });
+
+        // 1. Arena LOS ReferenceArray (> 16 KiB & > REF_ARRAY_SLICE_CHUNK), Arena LOS flat Instance,
+        //    Arena LOS Rust object, and External LOS over-aligned Rust object.
+        let los_elems = 3072u32;
+        let (los_rarr, los_rarr_slot) = gc
+            .alloc_flat_zeroed_rooted(
+                HEADER_SIZE + (los_elems as usize) * 8,
+                rarr_tid,
+                los_elems,
+                0,
+            )
+            .expect("los rarr");
+        let (los_inst, los_inst_slot) = gc
+            .alloc_flat_zeroed_rooted(big_inst_size, big_inst_tid, 0, 0)
+            .expect("los inst");
+        let rust_los = Gc::with_collector(
+            &gc,
+            LargeRustHolder {
+                _pad: [0; 2200],
+                child: RwLock::new(None),
+            },
+        );
+        let ext_los = Gc::with_collector(
+            &gc,
+            ExtAlignedHolder {
+                _pad: [0; 8],
+                child: RwLock::new(None),
+            },
+        );
+
+        // Promote all 4 LOS objects into OLD via Young GC cycles.
+        for _ in 0..4 {
+            gc.collect_young();
+            while !gc.step() {}
+        }
+
+        // Allocate fresh YOUNG children and write them into all 4 OLD LOS containers with barriers.
+        let (y1, y1_slot) = gc
+            .alloc_flat_zeroed_rooted(HEADER_SIZE + 16, crate::header::TYPE_ID_BYTE_ARRAY, 16, 0)
+            .expect("y1");
+        let (y2, y2_slot) = gc
+            .alloc_flat_zeroed_rooted(HEADER_SIZE + 16, crate::header::TYPE_ID_BYTE_ARRAY, 16, 0)
+            .expect("y2");
+        let y3 = Gc::with_collector(&gc, 33u64).into_rooted();
+        let y4 = Gc::with_collector(&gc, 44u64).into_rooted();
+
+        // SAFETY: `los_rarr` and `los_inst` are live rooted LOS headers.
+        unsafe {
+            let r_slot = ObjectHeader::payload_ptr(los_rarr).cast::<AtomicPtr<ObjectHeader>>();
+            (&*r_slot).store(y1, Ordering::Release);
+            gc.write_barrier_ref(
+                HeapRef(los_rarr),
+                (los_rarr as usize) + HEADER_SIZE,
+                HeapRef::NULL,
+            );
+
+            let i_slot = los_inst
+                .cast::<u8>()
+                .add(HEADER_SIZE)
+                .cast::<AtomicPtr<ObjectHeader>>();
+            (&*i_slot).store(y2, Ordering::Release);
+            gc.write_barrier_ref(
+                HeapRef(los_inst),
+                (los_inst as usize) + HEADER_SIZE,
+                HeapRef::NULL,
+            );
+        }
+        *rust_los.child.write() = Some(Gc::from_header_edge(
+            std::sync::Arc::downgrade(&gc),
+            y3.header_ptr(),
+        ));
+        rust_los.write_barrier(&gc);
+        *ext_los.child.write() = Some(Gc::from_header_edge(
+            std::sync::Arc::downgrade(&gc),
+            y4.header_ptr(),
+        ));
+        ext_los.write_barrier(&gc);
+
+        // Drop direct roots to y1..y4 so ONLY the OLD LOS dirty cards keep them alive during Young GC!
+        gc.unroot_flat_header(y1_slot, y1);
+        gc.unroot_flat_header(y2_slot, y2);
+        drop(y3);
+        drop(y4);
+
+        // Register a ClassUnloadingHook pointing at a hidden target and exercise BOTH Young & Full GCs.
+        let (hook_target, hook_slot) = gc
+            .alloc_flat_zeroed_rooted(HEADER_SIZE + 16, crate::header::TYPE_ID_BYTE_ARRAY, 16, 0)
+            .expect("hook target");
+        let hook = std::sync::Arc::new(TestUnloadingHook {
+            target: AtomicPtr::new(hook_target),
+            fired: AtomicBool::new(false),
+        });
+        gc.register_class_unloading_hook(hook.clone());
+        gc.unroot_flat_header(hook_slot, hook_target);
+
+        // Young GC scans all 4 dirty LOS / External LOS cards and calls `visit_class_unloading_young_roots`.
+        gc.collect_young();
+        while !gc.step() {}
+        assert_eq!(rust_los.child.read().as_deref().copied(), Some(33));
+        assert_eq!(ext_los.child.read().as_deref().copied(), Some(44));
+
+        // Incremental step while holding a write guard exercises `TraceProgress::Busy` deferral
+        // without blocking; then release guard and run Full GC for `RefArraySlice` & fixpoint hook.
+        {
+            let _busy_guard = rust_los.child.write();
+            gc.collect_young();
+            let _ = gc.step();
+        }
+        gc.collect_full().expect("full gc");
+        assert!(hook.fired.load(Ordering::Acquire));
+
+        // Exercise `begin_mark_barrier_or_sweep_state` in Idle, Marking, and Sweeping states.
+        assert!(matches!(
+            gc.begin_mark_barrier_or_sweep_state(),
+            BarrierState::Idle
+        ));
+        let prev = gc
+            .active_mark_barriers
+            .swap(MARK_BARRIERS_OPEN, Ordering::AcqRel);
+        assert!(matches!(
+            gc.begin_mark_barrier_or_sweep_state(),
+            BarrierState::Marking(_)
+        ));
+        gc.active_mark_barriers
+            .store(MARK_BARRIERS_SWEEPING, Ordering::Release);
+        assert!(matches!(
+            gc.begin_mark_barrier_or_sweep_state(),
+            BarrierState::Sweeping { .. }
+        ));
+        gc.active_mark_barriers.store(prev, Ordering::Release);
+
+        // Also directly exercise `scan_dirty_ext_los_into` for a flat External LOS object.
+        let mut chunks = Vec::new();
+        let mut marked = 0usize;
+        gc.scan_dirty_ext_los_into(
+            los_inst,
+            gc.current_cycle_id(),
+            None,
+            &mut chunks,
+            &mut marked,
+        );
+
+        drop(rust_los);
+        drop(ext_los);
+        gc.unroot_flat_header(los_inst_slot, los_inst);
+        gc.unroot_flat_header(los_rarr_slot, los_rarr);
+    }
+}

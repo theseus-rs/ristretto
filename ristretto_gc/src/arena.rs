@@ -1551,3 +1551,197 @@ fn coalesce_free_span(free_spans: &mut BTreeMap<usize, usize>, mut start: usize,
     }
     free_spans.insert(start, len);
 }
+
+#[cfg(all(test, unix, target_pointer_width = "64", not(miri)))]
+mod tests {
+    use super::*;
+    use crate::header::{EXTERNAL_LOS_BIT, LOS_BIT};
+
+    #[test]
+    #[expect(clippy::too_many_lines, reason = "exercises all arena storage tiers")]
+    fn arena_overflow_slabs_trim_decommit_and_validation_paths() {
+        // 1) mmap overflow guard.
+        assert!(mmap_aligned_arena(usize::MAX).is_err());
+
+        // 2) Arena with slab overflow disabled: second block returns OutOfMemory.
+        let strict = Arena::new_with_reserved_bytes(BLOCK_SIZE / 2, BLOCK_SIZE).expect("strict");
+        assert_eq!(strict.max_heap_bytes(), BLOCK_SIZE / 2);
+        assert!(format!("{strict:?}").contains("Arena"));
+        let b0 = strict.acquire_empty_block(1).expect("first block");
+        assert!(strict.acquire_empty_block(1).is_err());
+        strict.reclaim_empty_blocks(&[b0], false);
+
+        // 3) Overflow slab allocation, caching, reuse, and deallocation past MAX_CACHED_FREE_SLABS (64).
+        let overflow = Arena::new_with_reserved_bytes(usize::MAX, BLOCK_SIZE).expect("overflow");
+        let _contig = overflow.acquire_empty_block(1).expect("contig");
+        let mut slabs = Vec::new();
+        for _ in 0..68 {
+            slabs.push(overflow.acquire_empty_block(1).expect("overflow slab"));
+        }
+        // Validate active header checks on overflow slab and invalid pointers.
+        assert!(!overflow.is_active_header(std::ptr::null_mut()));
+        assert!(!overflow.is_active_header(std::ptr::without_provenance_mut(3)));
+        let first_slab = slabs.first().copied().expect("first slab");
+        // SAFETY: `first_slab` is a live block; offset inside header fails validation, valid start passes.
+        unsafe {
+            let hdr_inside_block_hdr = first_slab.cast::<u8>().add(16).cast::<ObjectHeader>();
+            assert!(!overflow.is_active_header(hdr_inside_block_hdr));
+            assert!(
+                overflow
+                    .with_validated_header(hdr_inside_block_hdr as usize, |_| Some(()))
+                    .is_none()
+            );
+
+            let valid_off = BLOCK_HEADER_SIZE;
+            let obj_ptr = first_slab
+                .cast::<u8>()
+                .add(valid_off)
+                .cast::<ObjectHeader>();
+            // Before marking object start, validation returns None.
+            assert!(!overflow.is_active_header(obj_ptr));
+            assert!(
+                overflow
+                    .with_validated_header(obj_ptr as usize, |_| Some(()))
+                    .is_none()
+            );
+            (&*first_slab).set_object_start(valid_off);
+            assert!(overflow.is_active_header(obj_ptr));
+            assert!(
+                overflow
+                    .with_validated_header(obj_ptr as usize, |_| Some(42usize))
+                    .is_some()
+            );
+            (&*first_slab).clear_object_start(valid_off);
+        }
+        // Release all overflow slabs with decommit enabled -> caches 64 and deallocs excess.
+        overflow.reclaim_empty_blocks(&slabs, true);
+        // Re-acquiring reuses a cached free slab block.
+        let reused = overflow.acquire_empty_block(2).expect("reused slab");
+        overflow.reclaim_empty_blocks(&[reused], false);
+
+        // 4) coalesce_index_runs with empty and non-contiguous inputs.
+        let mut empty_runs: Vec<usize> = Vec::new();
+        assert_eq!(Arena::coalesce_index_runs(&mut empty_runs), Vec::new());
+        let mut discontig = vec![5, 1, 2, 3, 7, 8];
+        assert_eq!(
+            Arena::coalesce_index_runs(&mut discontig),
+            vec![(1, 3), (5, 1), (7, 2)]
+        );
+
+        // 5) Recyclable pool helpers + full block discarded by pop_recyclable_matching.
+        let rec_arena =
+            Arena::new_with_reserved_bytes(4 * BLOCK_SIZE, 4 * BLOCK_SIZE).expect("rec");
+        assert_eq!(rec_arena.recyclable_young_blocks(), 0);
+        let full_blk = rec_arena.acquire_empty_block(1).expect("blk");
+        // Mark every usable line occupied so `next_free_hole` returns None.
+        // SAFETY: `full_blk` is exclusively owned by this test.
+        unsafe {
+            let hdr = &*full_blk;
+            for line in FIRST_USABLE_LINE..LINES_PER_BLOCK {
+                hdr.mark_lines(line * LINE_SIZE, 16);
+            }
+            hdr.publish_swept_lines();
+        }
+        rec_arena.push_recyclable_blocks(&[full_blk]);
+        assert_eq!(rec_arena.recyclable_young_blocks(), 1);
+        assert!(rec_arena.acquire_recyclable_block().is_none());
+        assert_eq!(rec_arena.recyclable_young_blocks(), 0);
+
+        // 6) trim_idle_blocks_to_target and decommit_dirty_free_spans with `should_decommit_excess == true`.
+        //    `max_heap_bytes = 2 MiB` => `keep_bytes = 4 MiB` (64 blocks); reserving 8 MiB (128 blocks)
+        //    and initializing 76 blocks ensures `initialized_blocks * BLOCK_SIZE > keep_bytes`.
+        let trim_arena =
+            Arena::new_with_reserved_bytes(2 * 1024 * 1024, 8 * 1024 * 1024).expect("trim");
+        let mut blocks = Vec::new();
+        for _ in 0..76 {
+            blocks.push(trim_arena.acquire_empty_block(1).expect("block"));
+        }
+        // Check uninitialized contiguous address returns false in is_active_header.
+        let (base, end) = trim_arena.address_range();
+        assert!(end > base);
+        let uninit_addr = base + 100 * BLOCK_SIZE + BLOCK_HEADER_SIZE;
+        assert!(!trim_arena.is_active_header(std::ptr::with_exposed_provenance_mut(uninit_addr)));
+
+        // Reclaim first 12 blocks with `decommit_excess = true` -> exercises `to_decommit` in `reclaim_empty_blocks`.
+        let (first_batch, rest_batch) = blocks.split_at(12);
+        trim_arena.reclaim_empty_blocks(first_batch, true);
+        // Reclaim remaining 64 blocks with `decommit_excess = false` -> populates `free_singles`.
+        trim_arena.reclaim_empty_blocks(rest_batch, false);
+        // Move several singles into `free_singles_zeroed` and seed `free_spans_dirty` so
+        // `trim_idle_blocks_to_target(0)` exercises BOTH single trimming and dirty-span batch decommit.
+        {
+            let mut state = trim_arena
+                .contiguous
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for _ in 0..10 {
+                if let Some(idx) = state.free_singles.pop() {
+                    state.free_singles_zeroed.push(idx);
+                }
+            }
+            state.free_spans_dirty = true;
+        }
+        let trimmed = trim_arena.trim_idle_blocks_to_target(0);
+        assert!(trimmed > 0);
+        // Exercise `decommit_dirty_free_spans()` directly including `extract_free_spans_batch`.
+        {
+            let mut state = trim_arena
+                .contiguous
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.free_spans_dirty = true;
+        }
+        trim_arena.decommit_dirty_free_spans();
+
+        // Exercise `push_old_recyclable_blocks`, `acquire_old_recyclable_block`, and `clear_all_recyclable_pools`.
+        let old_b1 = trim_arena.acquire_empty_block(2).expect("old b1");
+        let old_b2 = trim_arena.acquire_empty_block(2).expect("old b2");
+        trim_arena.push_old_recyclable_blocks(&[]);
+        trim_arena.push_old_recyclable_blocks(&[old_b1, old_b2]);
+        assert!(trim_arena.recyclable_old_blocks() >= 2);
+        let popped_old = trim_arena.acquire_old_recyclable_block().expect("pop old");
+        trim_arena.clear_recyclable_pool();
+        trim_arena.clear_all_recyclable_pools();
+        assert!(trim_arena.acquire_old_recyclable_block().is_none());
+        trim_arena.reclaim_empty_blocks(&[popped_old, old_b1], false);
+
+        // Exercise `is_active_header` / `with_validated_header` on Arena LOS (`BLOCK_STATE_LARGE`) & External LOS.
+        let (arena_los_hdr, is_ext_los, _) = trim_arena
+            .allocate_large(BLOCK_SIZE + 64, 16, BLOCK_SIZE + 64, 2, 2)
+            .expect("arena los");
+        assert!(!is_ext_los);
+        assert!(trim_arena.is_active_header(arena_los_hdr));
+        assert!(
+            trim_arena
+                .with_validated_header(arena_los_hdr as usize, |v| Some(v.header()))
+                .is_some()
+        );
+        // Header offset != BLOCK_HEADER_SIZE inside BLOCK_STATE_LARGE fails validation.
+        // SAFETY: offset + 16 lies inside the live 2-block Arena LOS span.
+        let bad_los_hdr = unsafe { arena_los_hdr.cast::<u8>().add(16).cast::<ObjectHeader>() };
+        assert!(!trim_arena.is_active_header(bad_los_hdr));
+        assert!(
+            trim_arena
+                .with_validated_header(bad_los_hdr as usize, |v| Some(v.header()))
+                .is_none()
+        );
+
+        // 7) Drop with live external LOS allocation exercises `Drop` cleanup & `with_validated_header(ExternalLos)`.
+        let ext_arena = Arena::new_with_reserved_bytes(usize::MAX, BLOCK_SIZE).expect("ext");
+        let (ext_hdr, is_ext, _) = ext_arena
+            .allocate_large(BLOCK_SIZE + 64, 16, BLOCK_SIZE + 64, 1, 1)
+            .expect("ext los");
+        assert!(is_ext);
+        assert!(ext_arena.is_active_header(ext_hdr));
+        assert!(
+            ext_arena
+                .with_validated_header(ext_hdr as usize, |v| Some(v.header()))
+                .is_some()
+        );
+        // SAFETY: `ext_hdr` is valid freshly allocated external LOS storage.
+        unsafe {
+            (*ext_hdr).init(EXTERNAL_LOS_BIT | LOS_BIT, 0, 0);
+        }
+        drop(ext_arena);
+    }
+}

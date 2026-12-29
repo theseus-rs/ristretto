@@ -139,10 +139,25 @@ mod tests {
 
     #[test]
     fn test_automatic_module_reference() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
         let descriptor = ModuleDescriptor::new("automatic.module".to_string());
         let reference = ModuleReference::automatic(descriptor, PathBuf::from("test.jar"));
         assert_eq!(reference.name(), "automatic.module");
         assert!(!reference.is_system());
         assert!(reference.is_automatic());
+
+        // Display (with & without location), PartialEq, and Hash.
+        assert!(format!("{reference}").contains("test.jar"));
+        let sys = ModuleReference::system(ModuleDescriptor::new("sys.mod".to_string()));
+        assert_eq!(format!("{sys}"), "module sys.mod");
+        assert_eq!(reference, reference.clone());
+        assert_ne!(reference, sys);
+        let mut h1 = DefaultHasher::new();
+        let mut h2 = DefaultHasher::new();
+        reference.hash(&mut h1);
+        reference.clone().hash(&mut h2);
+        assert_eq!(h1.finish(), h2.finish());
     }
 }
