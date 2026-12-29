@@ -50,7 +50,7 @@ runner = "macos-26"
 runner = "macos-26-intel"
 
 [dist.github-custom-runners.aarch64-unknown-linux-gnu]
-runner = "ubuntu-26.04-arm"
+runner = "ubuntu-24.04-arm"
 
 [dist.github-custom-runners.x86_64-unknown-linux-gnu]
 runner = "ubuntu-latest"

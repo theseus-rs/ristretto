@@ -30,7 +30,7 @@ TOOLS: tuple[ToolSpec, ...] = (
     ToolSpec("ristretto_appletviewer", "appletviewer", has_cli=True, has_audio_gui=True, has_tls=True),
     ToolSpec("ristretto_jar", "jar", has_cli=True),
     ToolSpec("ristretto_jarsigner", "jarsigner", has_cli=True, has_tls=True),
-    ToolSpec("ristretto_java", "java", has_audio_gui=True, has_tls=True),
+    ToolSpec("ristretto_java", "java", has_audio_gui=True, has_tls=True, extra_features=("mimalloc",)),
     ToolSpec(
         "ristretto_javac",
         "javac",

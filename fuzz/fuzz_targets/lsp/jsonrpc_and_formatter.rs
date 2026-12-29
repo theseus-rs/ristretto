@@ -4,7 +4,7 @@ extern crate libfuzzer_sys;
 
 use lsp_types::FormattingOptions;
 use ristretto_compiler::{ClassPathIndex, CompilerOptions, SourceVersion};
-use ristretto_lsp::{LspConfig, LspServer, PositionEncoding, formatter};
+use ristretto_lsp::{formatter, LspConfig, LspServer, PositionEncoding};
 use std::sync::{Arc, OnceLock};
 
 fn empty_cp() -> Arc<ClassPathIndex> {
@@ -42,11 +42,15 @@ fuzz_target!(|data: &[u8]| {
         insert_spaces: true,
         ..FormattingOptions::default()
     };
-    let once = formatter::format_document(&text, SourceVersion::Java25, &opts, PositionEncoding::Utf16);
+    let once =
+        formatter::format_document(&text, SourceVersion::Java25, &opts, PositionEncoding::Utf16);
     let f1 = once
         .first()
         .map_or_else(|| text.into_owned(), |e| e.new_text.clone());
-    let twice = formatter::format_document(&f1, SourceVersion::Java25, &opts, PositionEncoding::Utf16);
-    let f2 = twice.first().map_or_else(|| f1.clone(), |e| e.new_text.clone());
+    let twice =
+        formatter::format_document(&f1, SourceVersion::Java25, &opts, PositionEncoding::Utf16);
+    let f2 = twice
+        .first()
+        .map_or_else(|| f1.clone(), |e| e.new_text.clone());
     assert_eq!(f1, f2, "formatter idempotency violated");
 });

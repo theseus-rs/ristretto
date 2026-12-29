@@ -235,7 +235,7 @@ jobs:
       - name: Fetch bundle checksums
         uses: actions/download-artifact@v8
         with:
-          pattern: artifacts-bundle-*
+          pattern: bundle-checksums-*
           path: target/ristretto-bundles
           merge-multiple: true
       - name: Render installers and Homebrew tap formula

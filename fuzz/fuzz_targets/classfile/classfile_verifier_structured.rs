@@ -4,7 +4,7 @@ extern crate libfuzzer_sys;
 
 use arbitrary::Arbitrary;
 use ristretto_classfile::attributes::{Attribute, ExceptionTableEntry, Instruction};
-use ristretto_classfile::verifiers::bytecode::{VerifierConfig, verify_class};
+use ristretto_classfile::verifiers::bytecode::{verify_class, VerifierConfig};
 use ristretto_classfile::verifiers::context::{MemberAccess, VerificationContext};
 use ristretto_classfile::verifiers::error::Result as VerifyResult;
 use ristretto_classfile::{
@@ -103,8 +103,12 @@ fuzz_target!(|input: StructuredClass| {
             OpChoice::Swap => Instruction::Swap,
             OpChoice::Ireturn => Instruction::Ireturn,
             OpChoice::Return => Instruction::Return,
-            OpChoice::Goto(target) => Instruction::Goto(u16::from(target) % op_count),
-            OpChoice::Ifeq(target) => Instruction::Ifeq(u16::from(target) % op_count),
+            OpChoice::Goto(target) => {
+                Instruction::Goto(i16::try_from(u16::from(target) % op_count).unwrap_or(0))
+            }
+            OpChoice::Ifeq(target) => {
+                Instruction::Ifeq(i16::try_from(u16::from(target) % op_count).unwrap_or(0))
+            }
             OpChoice::Athrow => Instruction::Athrow,
         };
         code.push(inst);

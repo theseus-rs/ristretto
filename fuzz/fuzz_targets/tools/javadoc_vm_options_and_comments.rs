@@ -31,6 +31,6 @@ fuzz_target!(|data: &[u8]| {
             },
             empty_cp(),
         );
-        let _ = compiler.compile_sources(&[SourceUnit::new("DocFuzz.java", &source)]);
+        let _ = compiler.compile_sources(&[SourceUnit::new("DocFuzz.java", source.as_str())]);
     }
 });

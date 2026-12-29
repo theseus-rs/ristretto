@@ -39,22 +39,77 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  plan:
+    name: Plan external suite matrix
+    runs-on: ubuntu-latest
+    outputs:
+      java: ${{ steps.select.outputs.java }}
+      jcstress_matrix: ${{ steps.select.outputs.jcstress_matrix }}
+      app_matrix: ${{ steps.select.outputs.app_matrix }}
+      run_jcstress: ${{ steps.select.outputs.run_jcstress }}
+      run_jsr166: ${{ steps.select.outputs.run_jsr166 }}
+      run_oss_runtime: ${{ steps.select.outputs.run_oss_runtime }}
+      run_app_benchmarks: ${{ steps.select.outputs.run_app_benchmarks }}
+    steps:
+      - id: select
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SUITE: ${{ inputs.suite }}
+          JAVA_VERSION: ${{ inputs.java_version }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+
+          event = os.environ.get("EVENT_NAME", "")
+          suite = os.environ.get("SUITE", "all") if event == "workflow_dispatch" else "all"
+          java_in = os.environ.get("JAVA_VERSION", "all") if event == "workflow_dispatch" else "all"
+
+          javas = ["8", "11", "17", "21", "25"] if java_in in ("", "all") else [java_in]
+          jcstress_platforms = [
+              {"platform": "linux-x64", "os": "ubuntu-latest"},
+              {"platform": "linux-arm64", "os": "ubuntu-24.04-arm"},
+          ]
+          jcstress_include = [
+              {"java": j, **p}
+              for j in javas
+              for p in jcstress_platforms
+          ]
+
+          all_app_suites = ["dacapo", "renaissance", "gc-extended", "jmh"]
+          if suite in ("", "all"):
+              selected_app_suites = all_app_suites
+          elif suite in all_app_suites:
+              selected_app_suites = [suite]
+          else:
+              selected_app_suites = []
+
+          # DaCapo 23.11 Chopin and Renaissance 0.16 require JDK 11+.
+          app_include = [
+              {"suite": s, "java": j}
+              for s in selected_app_suites
+              for j in javas
+              if not (s in ("dacapo", "renaissance") and j == "8")
+          ]
+
+          print(f"java={json.dumps(javas)}")
+          print(f"jcstress_matrix={json.dumps({'include': jcstress_include})}")
+          print(f"app_matrix={json.dumps({'include': app_include})}")
+          print(f"run_jcstress={'true' if suite in ('', 'all', 'jcstress') else 'false'}")
+          print(f"run_jsr166={'true' if suite in ('', 'all', 'jsr166') else 'false'}")
+          print(f"run_oss_runtime={'true' if suite in ('', 'all', 'oss-runtime') else 'false'}")
+          print(f"run_app_benchmarks={'true' if app_include else 'false'}")
+          PY
+
   jcstress:
     name: jcstress Java ${{ matrix.java }} (${{ matrix.platform }})
-    if: >-
-      (github.event_name != 'workflow_dispatch' || inputs.suite == 'all' || inputs.suite == 'jcstress') &&
-      (github.event_name != 'workflow_dispatch' || inputs.java_version == 'all' || inputs.java_version == matrix.java)
+    needs: [ plan ]
+    if: ${{ needs.plan.outputs.run_jcstress == 'true' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
-      matrix:
-        java: [ '8', '11', '17', '21', '25' ]
-        include:
-          - platform: linux-x64
-            os: ubuntu-latest
-          - platform: linux-arm64
-            os: ubuntu-24.04-arm
+      matrix: ${{ fromJson(needs.plan.outputs.jcstress_matrix) }}
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install --no-self-update
@@ -96,15 +151,14 @@ jobs:
 
   jsr166-tck:
     name: JSR-166 concurrency TCK (Java ${{ matrix.java }})
-    if: >-
-      (github.event_name != 'workflow_dispatch' || inputs.suite == 'all' || inputs.suite == 'jsr166') &&
-      (github.event_name != 'workflow_dispatch' || inputs.java_version == 'all' || inputs.java_version == matrix.java)
+    needs: [ plan ]
+    if: ${{ needs.plan.outputs.run_jsr166 == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        java: [ '8', '11', '17', '21', '25' ]
+        java: ${{ fromJson(needs.plan.outputs.java) }}
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install --no-self-update
@@ -136,15 +190,14 @@ jobs:
 
   oss-runtime:
     name: OSS Maven suites on Ristretto JVM (Java ${{ matrix.java }})
-    if: >-
-      (github.event_name != 'workflow_dispatch' || inputs.suite == 'all' || inputs.suite == 'oss-runtime') &&
-      (github.event_name != 'workflow_dispatch' || inputs.java_version == 'all' || inputs.java_version == matrix.java)
+    needs: [ plan ]
+    if: ${{ needs.plan.outputs.run_oss_runtime == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        java: [ '8', '11', '17', '21', '25' ]
+        java: ${{ fromJson(needs.plan.outputs.java) }}
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install --no-self-update
@@ -176,22 +229,13 @@ jobs:
 
   app-benchmarks:
     name: Application & subsystem suites (${{ matrix.suite }} Java ${{ matrix.java }})
-    if: >-
-      (github.event_name != 'workflow_dispatch' || inputs.suite == 'all' || inputs.suite == matrix.suite) &&
-      (github.event_name != 'workflow_dispatch' || inputs.java_version == 'all' || inputs.java_version == matrix.java)
+    needs: [ plan ]
+    if: ${{ needs.plan.outputs.run_app_benchmarks == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
       fail-fast: false
-      matrix:
-        suite: [ dacapo, renaissance, gc-extended, jmh ]
-        java: [ '8', '11', '17', '21', '25' ]
-        exclude:
-          # DaCapo 23.11 Chopin and Renaissance 0.16 require JDK 11+.
-          - suite: dacapo
-            java: '8'
-          - suite: renaissance
-            java: '8'
+      matrix: ${{ fromJson(needs.plan.outputs.app_matrix) }}
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install --no-self-update
@@ -214,7 +258,7 @@ jobs:
             --java-version "${{ matrix.java }}" \
             --ristretto-java target/release/java \
             --runtimes ristretto-jit openjdk-c2 \
-            --workloads avrora fop luindex lusearch pmd sunflow zxing \
+            --workloads avrora batik fop h2 luindex lusearch pmd xalan zxing \
             --size small --iterations 3 --repeats 1 \
             --out-json target/external/dacapo-java${{ matrix.java }}.json \
             --out-bmf target/external/dacapo-java${{ matrix.java }}-bmf.json \
@@ -228,7 +272,7 @@ jobs:
             --java-version "${{ matrix.java }}" \
             --ristretto-java target/release/java \
             --runtimes ristretto-jit openjdk-c2 \
-            --workloads fj-kmeans future-genetic mnemonics par-mnemonics scrabble \
+            --workloads fj-kmeans future-genetic mnemonics par-mnemonics scala-kmeans scala-doku dotty \
             --repetitions 4 --repeats 1 \
             --out-json target/external/renaissance-java${{ matrix.java }}.json \
             --out-bmf target/external/renaissance-java${{ matrix.java }}-bmf.json \

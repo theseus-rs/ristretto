@@ -13,7 +13,7 @@
 **An embeddable, memory-safe [Java Virtual Machine](https://docs.oracle.com/javase/specs/jvms/se25/html/)
 and JDK toolchain (`appletviewer`, `java`, `javac`, `javadoc`, `javap`, `javaws`, `jar`, `jarsigner`,
 `jdb`, `jdeprscan`, `jdeps`, `jfr`, `jimage`, `jlink`, `jmod`, `jnativescan`, `jshell`, `keytool`,
-`serialver`) written in Rust**—supporting **Java 8, 11, 17, 21, and 25**, **headful AWT, Swing,
+`ristretto-lsp`, `serialver`) written in Rust**—supporting **Java 8, 11, 17, 21, and 25**, **headful AWT, Swing,
 Java2D, Applets, and JNLP**, a **zero-STW generational Immix garbage collector**, a **Cranelift
 fast-path JIT**, and **client-side WebAssembly (`wasm32-wasip3`)** execution.
 
@@ -45,7 +45,7 @@ fast-path JIT**, and **client-side WebAssembly (`wasm32-wasip3`)** execution.
 | **In-Process Rust / Tokio Embedding**            | Native (`ristretto_vm` crate) + full JNI   | Via C JNI                             | Via C JNI / Native Image  | No                         |
 | **Client-Side Browser / WASI (`wasm32-wasip3`)** | Yes (Java, Kotlin, Groovy, Scala, Clojure) | No                                    | Experimental (Web Image)  | Yes (browser)              |
 | **GC Pause Model**                               | Zero-STW generational Immix                | Serial, Parallel, G1, ZGC, Shenandoah | HotSpot GCs / Serial (NI) | Browser JS GC              |
-| **Mature Ecosystem & Peak C2 Throughput**        | Growing (1,667 conformance tests)          | Industry standard                     | Industry standard         | Broad browser Java         |
+| **Mature Ecosystem & Peak C2 Throughput**        | Growing (1,957 conformance tests)          | Industry standard                     | Industry standard         | Broad browser Java         |
 
 ## Performance Highlights
 
@@ -124,11 +124,12 @@ The complete Ristretto JDK toolchain (all 20 CLI tools) can be installed with a 
 ### Homebrew (macOS / Linux)
 
 ```shell
-brew install ristretto
+brew install theseus-rs/tap/ristretto
 ```
 
-*(Or from the prebuilt tap: `brew install theseus-rs/tap/ristretto`. On macOS, `ristretto` is
-keg-only to avoid shadowing `/usr/bin/java`; prepend `$(brew --prefix ristretto)/bin` to `PATH`.)*
+*(Once published to Homebrew Core, `brew install ristretto` will also be available. On macOS,
+`ristretto` is keg-only to avoid shadowing `/usr/bin/java`; prepend
+`$(brew --prefix ristretto)/bin` to `PATH`.)*
 
 ### Linux / macOS
 

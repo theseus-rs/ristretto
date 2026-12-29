@@ -73,6 +73,7 @@ class PackageBundleTests(unittest.TestCase):
         features_idx = cmd.index("--features")
         features = set(cmd[features_idx + 1].split(","))
         self.assertIn("ristretto_java/tls-rustls-ring", features)
+        self.assertIn("ristretto_java/mimalloc", features)
         self.assertNotIn("ristretto_java/audio", features)
         self.assertNotIn("ristretto_java/gui", features)
         self.assertIn("ristretto_javac/ristretto", features)
@@ -90,7 +91,7 @@ class PackageBundleTests(unittest.TestCase):
                 self.assertIn(f"{package}/audio", features)
                 self.assertNotIn(f"{package}/gui", features)
             args = pkg.java_verify_args(target=target, audio_gui=True, tls="ring")
-            self.assertEqual(args[-1], "audio,tls-rustls-ring")
+            self.assertEqual(args[-1], "audio,mimalloc,tls-rustls-ring")
 
     def test_cross_audio_target_keeps_audio_gui_with_ring(self) -> None:
         cmd = pkg.build_command(

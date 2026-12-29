@@ -37,7 +37,7 @@ Benchmarked on a 64 MiB bounded heap against all six reclaiming OpenJDK 25 HotSp
 and across 19 standard compute and OOP workloads from Are We Fast Yet and NIST SciMark 2.0
 ([standard benchmark report](https://github.com/theseus-rs/ristretto/blob/main/benchmarks/standard/PERFORMANCE.md)).
 
-Verified by **1,667 specification-anchored differential conformance cases** across **75 suites**
+Verified by **1,957 specification-anchored differential conformance cases** across **86 suites**
 (JVMS Chapters 1–7 & JIT, JLS, Core SE APIs, Standard Modules / JPMS, JNI, and JDK CLI Tools)
 comparing both interpreter and JIT against OpenJDK 8, 11, 17, 21, and 25
 ([conformance suite](https://github.com/theseus-rs/ristretto/blob/main/docs/conformance/README.md)).
@@ -46,7 +46,7 @@ comparing both interpreter and JIT against OpenJDK 8, 11, 17, 21, and 25
 
 Install the entire Ristretto JDK toolchain (all 20 CLI tools) at once:
 
-- **Homebrew (macOS / Linux):** `brew install ristretto` (or `brew install theseus-rs/tap/ristretto`)
+- **Homebrew (macOS / Linux):** `brew install theseus-rs/tap/ristretto` (or `brew install ristretto` once published to Homebrew Core)
 - **Linux / macOS shell installer:** `curl --proto '=https' --tlsv1.2 -LsSf https://github.com/theseus-rs/ristretto/releases/latest/download/ristretto-installer.sh | sh`
 - **Windows PowerShell installer:** `irm https://github.com/theseus-rs/ristretto/releases/latest/download/ristretto-installer.ps1 | iex`
 

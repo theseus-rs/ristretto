@@ -23,7 +23,12 @@ fuzz_target!(|data: &[u8]| {
         let sf = SourceFile::new(FileId(0), "Fuzz.java", text.as_ref());
         let classic = render_classic(bag.items(), std::slice::from_ref(&sf));
         let annotated = render_annotated(bag.items(), &[sf], false);
-        debug_assert!(!classic.contains("<error>"));
-        debug_assert!(!annotated.contains("<error>"));
+        for diag in bag.items() {
+            debug_assert!(!diag.message.contains("<error>"));
+        }
+        if !text.contains("<error>") {
+            debug_assert!(!classic.contains("<error>"));
+            debug_assert!(!annotated.contains("<error>"));
+        }
     }
 });

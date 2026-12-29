@@ -6,7 +6,7 @@
     "artifacts": {
       "package_managers": {
         "preferred": {
-          "homebrew": "brew install ristretto",
+          "homebrew": "brew install theseus-rs/tap/ristretto",
           "cargo": "cargo install ristretto_jfr",
           "binstall": "cargo binstall ristretto_jfr"
         }
