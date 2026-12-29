@@ -1253,4 +1253,66 @@ mod tests {
         assert!(!rendered.contains("README.txt"));
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_bootstrap_offline_error_and_extraction_edges() -> Result<()> {
+        use std::io::Write;
+
+        // home_class_loader errors when release file lacks JAVA_VERSION.
+        let bad_home = TempDir::new()?;
+        std::fs::write(bad_home.path().join("release"), "IMPLEMENTOR=\"Test\"\n")?;
+        assert!(home_class_loader(bad_home.path()).await.is_err());
+
+        // is_complete_installation when jmods exists as a file (not directory).
+        let file_jmods = TempDir::new()?;
+        std::fs::write(file_jmods.path().join("jmods"), b"not-a-dir")?;
+        assert!(!is_complete_installation(
+            "21.0.1",
+            "linux",
+            file_jmods.path()
+        )?);
+
+        // extract_archive error when file name has no extension.
+        let out_dir = TempDir::new()?;
+        let mut tmp_no_ext = tempfile::NamedTempFile::new_in(out_dir.path())?;
+        tmp_no_ext.write_all(b"dummy")?;
+        let (f, p) = tmp_no_ext.into_parts();
+        let archive = DownloadedArchive::from_parts(f, p)?;
+        assert!(matches!(
+            extract_archive("25.0.5", "jdk_no_ext", archive, out_dir.path()).await,
+            Err(Error::ArchiveError(msg)) if msg.contains("No extension")
+        ));
+
+        // extract_archive error when archive contains no top-level directory.
+        let cursor = io::Cursor::new(Vec::new());
+        let mut zip = zip::ZipWriter::new(cursor);
+        zip.start_file("lonely.txt", zip::write::SimpleFileOptions::default())?;
+        zip.write_all(b"hi")?;
+        let flat_zip = zip.finish()?.into_inner();
+        let mut tmp_flat = tempfile::NamedTempFile::new_in(out_dir.path())?;
+        tmp_flat.write_all(&flat_zip)?;
+        let (f, p) = tmp_flat.into_parts();
+        let flat_archive = DownloadedArchive::from_parts(f, p)?;
+        assert!(matches!(
+            extract_archive("25.0.5", "flat.zip", flat_archive, out_dir.path()).await,
+            Err(Error::ArchiveError(msg)) if msg.contains("No directory")
+        ));
+
+        // extract_archive tolerates rename failure when target installation_dir already exists.
+        let existing_install = out_dir.path().join("25.0.5.1.2");
+        std::fs::create_dir_all(&existing_install)?;
+        std::fs::write(existing_install.join("existing.txt"), b"keep")?;
+        let mut tmp_dup = tempfile::NamedTempFile::new_in(out_dir.path())?;
+        tmp_dup.write_all(&build_zip_fixture()?)?;
+        let (f, p) = tmp_dup.into_parts();
+        let dup_archive = DownloadedArchive::from_parts(f, p)?;
+        let installed =
+            extract_archive("25.0.5.1.2", "jdk.zip", dup_archive, out_dir.path()).await?;
+        assert_eq!(installed, existing_install);
+        assert!(installed.join("existing.txt").exists());
+
+        // resolve_cached_java_home miss (unknown version).
+        assert!(resolve_cached_java_home("999.0.0").is_none());
+        Ok(())
+    }
 }

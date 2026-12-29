@@ -771,3 +771,170 @@ impl<T: fmt::Display> fmt::Display for Gc<T> {
         (**self).fmt(f)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FinVal(u32);
+    // SAFETY: `FinVal` contains no GC pointers.
+    unsafe impl Trace for FinVal {
+        fn trace(&self, _collector: &GarbageCollector) {}
+    }
+    impl Finalize for FinVal {
+        fn finalize(&self) {}
+    }
+
+    #[test]
+    fn gc_pointer_conversions_traits_unrooted_and_edge_cloning() {
+        let gc = GarbageCollector::new();
+        let a = Gc::new(&gc, 10u32).into_rooted();
+        let b = Gc::new(&gc, 20u32).into_rooted();
+
+        // Debug on OwnedRoot (via Owner::Root).
+        if let Owner::Root(root) = &a.owner {
+            assert!(format!("{root:?}").contains("OwnedRoot"));
+        }
+
+        // Null header id helper.
+        assert_eq!(
+            Gc::<u32>::read_or_init_header_id(std::ptr::null_mut()),
+            ObjectId::from_i64(0)
+        );
+
+        // Traits: PartialOrd, Ord, Debug, Display, AsRef, edges_rooted_before_unroot, write_barrier.
+        assert_eq!(a.partial_cmp(&b), Some(Ordering::Less));
+        assert_eq!(b.cmp(&a), Ordering::Greater);
+        assert_eq!(format!("{a:?}"), "10");
+        assert_eq!(format!("{b}"), "20");
+        assert_eq!(*a.as_ref(), 10);
+        assert!(a.edges_rooted_before_unroot());
+        a.write_barrier(&gc);
+
+        // Error paths on null handles / raw pointers / addresses.
+        assert!(Gc::<u32>::from_handle_rooted(&gc, 0).is_err());
+        // SAFETY: null pointer returns InvalidPointer error.
+        assert!(unsafe { Gc::<u32>::from_raw(std::ptr::null()) }.is_err());
+        // SAFETY: zero i64 returns InvalidPointer error.
+        assert!(unsafe { Gc::<u32>::from_raw_i64(0) }.is_err());
+        assert!(Gc::<u32>::from_raw_rooted(&gc, 0).is_err());
+
+        // as_handle_i64 + from_handle_rooted round-trip.
+        let handle = a.as_handle_i64();
+        let recovered = Gc::<u32>::from_handle_rooted(&gc, handle).expect("handle recovery");
+        assert_eq!(*recovered, 10);
+
+        // Raw Weak::new() edge via from_raw: clone, try_rooted_clone, get_mut_unchecked.
+        // SAFETY: `a` remains rooted and live while `raw_edge` is inspected.
+        let mut raw_edge = unsafe { Gc::from_raw(a.as_ptr()) }.expect("from_raw");
+        let cloned_edge = raw_edge.clone();
+        assert_eq!(*cloned_edge, 10);
+        let try_cloned = raw_edge.try_rooted_clone().expect("try_rooted_clone");
+        assert_eq!(*try_cloned, 10);
+        // SAFETY: exclusive mutation of a copy primitive in a single-threaded test.
+        unsafe {
+            *raw_edge.get_mut_unchecked() = 15;
+        }
+        assert_eq!(*a, 15);
+
+        // new_unrooted and with_collector_unrooted + as_root.
+        // SAFETY: single-threaded test with no collection before rooting via `as_root`.
+        let unrooted1 = unsafe { Gc::new_unrooted(&gc, 111u32) };
+        let rooted1 = unrooted1.as_root(&gc).expect("as_root 1").into_rooted();
+        assert_eq!(*rooted1, 111);
+        // SAFETY: single-threaded test with no collection before rooting via `as_root`.
+        let unrooted2 = unsafe { Gc::with_collector_unrooted(&gc, 222u32) };
+        let rooted2 = unrooted2.as_root(&gc).expect("as_root 2").into_rooted();
+        assert_eq!(*rooted2, 222);
+
+        // Guard whose inner Gc was replaced via DerefMut hits `with_registration` replacement branch.
+        let mut g_guard = Gc::new(&gc, 300u32);
+        *g_guard = unrooted1;
+        let replaced_rooted = g_guard.into_rooted();
+        assert_eq!(*replaced_rooted, 111);
+
+        // Exercise wrong-collector `as_root`, wrong-type `from_handle_rooted`/`from_raw_rooted`,
+        // `write_barrier`, `with_collector_and_finalizer`, `with_collector_and_finalizer_unrooted`,
+        // and `try_rooted_clone` on an expired edge + dropped collector edge.
+        let other_gc =
+            GarbageCollector::with_config(crate::Configuration::builder().threads(0).build());
+        assert!(a.as_root(&other_gc).is_err());
+        assert!(Gc::<u64>::from_handle_rooted(&gc, handle).is_err());
+        assert!(Gc::<u64>::from_raw_rooted(&gc, a.as_ptr_i64()).is_err());
+        assert!(Gc::<u32>::from_raw_rooted(&gc, 0x1000).is_err());
+        a.write_barrier(&gc);
+
+        let fin1 = Gc::with_collector_and_finalizer(&gc, FinVal(1));
+        assert_eq!(fin1.0, 1);
+        // SAFETY: immediately rooted via `as_root` in single-threaded test.
+        let fin2_unrooted = unsafe { Gc::with_collector_and_finalizer_unrooted(&gc, FinVal(2)) };
+        let fin2 = fin2_unrooted.as_root(&gc).expect("root fin2");
+        assert_eq!(fin2.0, 2);
+
+        // Edge whose target object is collected fails `try_rooted_clone` and `as_root`.
+        let mut doomed = Gc::new(&gc, 999u32).into_rooted();
+        // SAFETY: intentionally creating a dangling edge to test rejection after collection.
+        unsafe {
+            doomed.unroot();
+        }
+        gc.collect_full().expect("reclaim doomed");
+        assert!(doomed.try_rooted_clone().is_err());
+        assert!(doomed.as_root(&gc).is_err());
+
+        // Edge whose collector has been dropped fails `try_rooted_clone`.
+        let dropped_edge = {
+            let tmp_gc =
+                GarbageCollector::with_config(crate::Configuration::builder().threads(0).build());
+            let mut tmp_val = Gc::new(&tmp_gc, 77u32).into_rooted();
+            // SAFETY: testing dropped-collector detection on unrooted edge.
+            unsafe {
+                tmp_val.unroot();
+            }
+            tmp_val
+        };
+        assert!(dropped_edge.try_rooted_clone().is_err());
+    }
+
+    #[test]
+    fn gc_try_new_async_recovers_after_oom_via_async_collection() {
+        let config = crate::Configuration::builder()
+            .threads(0)
+            .allocation_threshold(usize::MAX)
+            .max_heap_bytes(256 * 1024)
+            .build();
+        let gc = GarbageCollector::with_config(config);
+        // Fill the heap with uncollected garbage (threads=0, threshold=MAX) so the initial
+        // `allocate_rust_guard_once` hits `Err(OutOfMemory)` and falls through to `make_room_async`.
+        let mut garbage = Vec::new();
+        for _ in 0..8 {
+            if let Ok(g) = Gc::try_new(&gc, vec![0u8; 48 * 1024]) {
+                garbage.push(g);
+            }
+        }
+        drop(garbage);
+
+        // Simple noop-waker poll loop for `Gc::try_new_async` (no tokio dev-dep needed).
+        let mut fut = std::pin::pin!(Gc::try_new_async(&gc, vec![7u8; 64 * 1024]));
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let guard = loop {
+            match fut.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(res) => break res.expect("async alloc"),
+                std::task::Poll::Pending => {
+                    std::thread::yield_now();
+                }
+            }
+        };
+        assert_eq!(guard.len(), 64 * 1024);
+
+        // Single allocation exceeding max_heap_bytes returns Err(OutOfMemory) after async recovery.
+        let mut oom_fut = std::pin::pin!(Gc::try_new_async(&gc, vec![0u8; 512 * 1024]));
+        let oom_res = loop {
+            match oom_fut.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(res) => break res,
+                std::task::Poll::Pending => std::thread::yield_now(),
+            }
+        };
+        assert!(oom_res.is_err());
+    }
+}

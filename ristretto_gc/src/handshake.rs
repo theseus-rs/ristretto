@@ -1267,3 +1267,140 @@ impl HandshakeCoordinator {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    fn bump_counter(ctx: *mut ()) {
+        // SAFETY: `ctx` points to a live `AtomicUsize` on the test stack.
+        let counter = unsafe { &*ctx.cast::<AtomicUsize>() };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn reentrant_safepoint(ctx: *mut ()) {
+        bump_counter(ctx);
+        // Re-entering `run_safepoint_hooks` while already inside a hook is a no-op.
+        run_safepoint_hooks();
+    }
+
+    #[test]
+    fn safepoint_hooks_debug_overflow_suspend_reentrancy_and_detach() {
+        let sp_count = AtomicUsize::new(0);
+        let detach_count = AtomicUsize::new(0);
+        let sp_ptr = std::ptr::from_ref(&sp_count).cast_mut().cast::<()>();
+        let detach_ptr = std::ptr::from_ref(&detach_count).cast_mut().cast::<()>();
+
+        // Push 10 hooks (> stack_buf capacity of 8) to exercise `heap_buf` overflow path.
+        let mut guards = Vec::new();
+        for i in 0..10 {
+            let on_sp = if i == 0 {
+                reentrant_safepoint
+            } else {
+                bump_counter
+            };
+            // SAFETY: `sp_count` and `detach_count` outlive all guards in `guards`.
+            guards.push(unsafe { SafepointHookGuard::push(on_sp, bump_counter, sp_ptr) });
+        }
+        assert!(format!("{:?}", guards.first().expect("g0")).contains("SafepointHookGuard"));
+
+        run_safepoint_hooks();
+        assert_eq!(sp_count.load(Ordering::Relaxed), 10);
+
+        // Push a detach hook and trigger `run_detach_hooks`.
+        // SAFETY: `detach_count` outlives `detach_guard`.
+        let detach_guard =
+            unsafe { SafepointHookGuard::push(bump_counter, bump_counter, detach_ptr) };
+        let suspend = SafepointHookGuard::suspend();
+        assert!(format!("{suspend:?}").contains("SafepointHookSuspendGuard"));
+        // Drop `detach_guard` while suspended (`SAFEPOINT_HOOK_BASE > len` clamping path).
+        drop(detach_guard);
+        drop(suspend);
+
+        // SAFETY: `detach_count` outlives `d_guard`.
+        let d_guard = unsafe { SafepointHookGuard::push(bump_counter, bump_counter, detach_ptr) };
+        run_detach_hooks();
+        assert!(detach_count.load(Ordering::Relaxed) >= 1);
+        drop(d_guard);
+        drop(guards);
+    }
+
+    #[test]
+    fn coordinator_default_satb_ack_and_cross_coordinator_detach() {
+        let coord1 = HandshakeCoordinator::default();
+        let coord2 = HandshakeCoordinator::new();
+        assert_eq!(coord1.current_epoch(), 0);
+        assert_eq!(coord1.attached_mutators(), 0);
+
+        let slot = coord1.register();
+        assert!(format!("{slot:?}").contains("MutatorSlot"));
+        assert_eq!(coord1.attached_mutators(), 0);
+
+        // push_satb null + filling to SATB_BUFFER_CAP + drain_satb.
+        assert!(!slot.push_satb(std::ptr::null_mut()));
+        let fake_obj = ObjectHeader {
+            mark_word: AtomicU64::new(0),
+            type_id: 1,
+            aux: 0,
+        };
+        let fake_ptr = std::ptr::from_ref(&fake_obj).cast_mut();
+        let mut hit_cap = false;
+        for _ in 0..SATB_BUFFER_CAP {
+            if slot.push_satb(fake_ptr) {
+                hit_cap = true;
+            }
+        }
+        assert!(hit_cap);
+        let mut drained = 0usize;
+        slot.drain_satb(|_| drained += 1);
+        assert_eq!(drained, SATB_BUFFER_CAP);
+
+        // Execute handshake on coord1 with diagnostics=true across both self_slot (attached) and detached peer!
+        let ack_seen = AtomicUsize::new(0);
+        let mut ack_sink = |_: *mut ObjectHeader| {
+            ack_seen.fetch_add(1, Ordering::Relaxed);
+        };
+        let peer_slot = coord1.register();
+        let _ = peer_slot.push_satb(fake_ptr);
+        let _ = slot.push_satb(fake_ptr);
+        {
+            let token = slot.attach();
+            assert_eq!(coord1.attached_mutators(), 1);
+            let _ = coord1.execute_handshake(Some(&slot), 0, true, &mut ack_sink);
+            assert!(ack_seen.load(Ordering::Relaxed) >= 2);
+            let val = coord2.detach_current_mutator_while(|| 42usize);
+            assert_eq!(val, 42);
+            slot.detach(token);
+        }
+
+        // acknowledge_self & acknowledge_self_with_epoch: both `< target_epoch` and already-acked `>= target_epoch`.
+        let _ = slot.push_satb(fake_ptr);
+        slot.safepoint_flag
+            .store(SAFEPOINT_GC_BIT, Ordering::SeqCst);
+        slot.acknowledge_self(2, &mut ack_sink);
+        assert_eq!(slot.acked_epoch.load(Ordering::Acquire), 2);
+        assert_eq!(ack_seen.load(Ordering::Relaxed), 3);
+        slot.safepoint_flag
+            .store(SAFEPOINT_GC_BIT, Ordering::SeqCst);
+        slot.acknowledge_self(2, &mut ack_sink);
+        assert_eq!(slot.safepoint_flag.load(Ordering::Acquire), 0);
+
+        let epoch_src = AtomicU64::new(3);
+        let _ = slot.push_satb(fake_ptr);
+        slot.safepoint_flag
+            .store(SAFEPOINT_GC_BIT, Ordering::SeqCst);
+        slot.acknowledge_self_with_epoch(&epoch_src, &mut ack_sink);
+        assert_eq!(slot.acked_epoch.load(Ordering::Acquire), 3);
+        assert_eq!(ack_seen.load(Ordering::Relaxed), 4);
+        slot.acknowledge_self_with_epoch(&epoch_src, &mut ack_sink);
+
+        // suspend_state_only / resume_state_only when detached (saved == 0) and when attached.
+        assert_eq!(slot.suspend_state_only(), 0);
+        slot.resume_state_only(0);
+
+        peer_slot.retired.store(true, Ordering::Release);
+        slot.retired.store(true, Ordering::Release);
+        assert_eq!(coord1.attached_mutators(), 0);
+    }
+}

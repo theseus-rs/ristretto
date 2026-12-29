@@ -1346,3 +1346,68 @@ impl Drop for DetachSlot<'_> {
         self.0.detach(self.1);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Configuration, Gc};
+
+    #[test]
+    fn make_room_and_pacing_recovery_paths() {
+        // 1. Unbounded collector returns Ok(()) immediately from make_room & make_room_async.
+        let unbounded = GarbageCollector::with_config(
+            Configuration::builder()
+                .threads(0)
+                .allocation_threshold(usize::MAX)
+                .build(),
+        );
+        assert!(unbounded.make_room(1024).is_ok());
+        assert!(unbounded.prepare_tlab_refill(1024, true).is_ok());
+        unbounded.record_allocation(512);
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let mut fut = std::pin::pin!(unbounded.make_room_async(1024));
+        assert!(matches!(
+            fut.as_mut().poll(&mut cx),
+            std::task::Poll::Ready(Ok(()))
+        ));
+
+        // 2. Bounded collector: size > limit returns OutOfMemory, recovery after dead garbage succeeds,
+        //    recovery with live pinned data fails with OutOfMemory.
+        let bounded = GarbageCollector::with_config(
+            Configuration::builder()
+                .threads(0)
+                .allocation_threshold(64 * 1024)
+                .max_heap_bytes(256 * 1024)
+                .diagnostics(true)
+                .build(),
+        );
+        assert!(bounded.make_room(512 * 1024).is_err());
+
+        let mut pinned = Vec::new();
+        for _ in 0..5 {
+            if let Ok(g) = Gc::try_new(&bounded, vec![0u8; 40 * 1024]) {
+                pinned.push(g);
+            }
+        }
+        // Heap nearly full with live objects -> make_room and make_room_async both fail with OOM.
+        assert!(bounded.make_room(200 * 1024).is_err());
+        let mut oom_async = std::pin::pin!(bounded.make_room_async(200 * 1024));
+        let oom_res = loop {
+            match oom_async.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(res) => break res,
+                std::task::Poll::Pending => std::thread::yield_now(),
+            }
+        };
+        assert!(oom_res.is_err());
+
+        // Drop live objects -> make_room_recovery frees space and succeeds!
+        drop(pinned);
+        assert!(bounded.make_room(180 * 1024).is_ok());
+
+        // Trigger proactive occupancy/debt pacing & mutator assist in `prepare_tlab_refill`.
+        bounded.allocation_debt.store(128 * 1024, Ordering::Relaxed);
+        assert!(bounded.prepare_tlab_refill(128 * 1024, false).is_ok());
+        bounded.check_pacing_trigger(256 * 1024);
+    }
+}

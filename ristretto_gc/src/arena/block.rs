@@ -990,37 +990,87 @@ mod tests {
     use super::*;
     use crate::arena::BLOCK_STATE_FULL;
 
-    fn test_block() -> Box<BlockHeader> {
-        let mut blk = Box::new(BlockHeader {
-            block_index: 0,
-            span_blocks: 1,
-            state: AtomicU8::new(BLOCK_STATE_FULL),
-            generation: AtomicU8::new(GEN_YOUNG),
-            age: AtomicU8::new(0),
-            has_drop_objects: AtomicBool::new(false),
-            has_ref_objects: AtomicBool::new(false),
-            page_queued: AtomicU8::new(0),
-            sweep_cycle_id: AtomicU64::new(0),
-            los_marked_cycle_id: AtomicU64::new(0),
-            tams_cycle_id: AtomicU64::new(0),
-            dirty_payload_end: AtomicU32::new(0),
-            object_count: AtomicU32::new(0),
-            charged_bytes: AtomicUsize::new(0),
-            cycle_live_objects: AtomicU32::new(0),
-            old_live_objects: AtomicU32::new(0),
-            cycle_live_bytes: AtomicUsize::new(0),
-            old_charged_bytes: AtomicUsize::new(0),
-            drop_list: AtomicPtr::new(std::ptr::null_mut()),
-            prev_line_bitmap: std::array::from_fn(|_| AtomicU64::new(0)),
-            curr_line_bitmap: std::array::from_fn(|_| AtomicU64::new(0)),
-            old_line_bitmap: std::array::from_fn(|_| AtomicU64::new(0)),
-            cards: std::array::from_fn(|_| AtomicU8::new(CARD_CLEAN)),
-            obj_start_bitmap: AlignedGranuleBitmap(std::array::from_fn(|_| AtomicU64::new(0))),
-            mark_bitmap: AlignedGranuleBitmap(std::array::from_fn(|_| AtomicU64::new(0))),
-            scanned_bitmap: AlignedGranuleBitmap(std::array::from_fn(|_| AtomicU64::new(0))),
-        });
-        blk.init(0, 1, BLOCK_STATE_FULL);
-        blk
+    struct TestBlock {
+        ptr: *mut BlockHeader,
+    }
+
+    impl TestBlock {
+        const LAYOUT: std::alloc::Layout =
+            match std::alloc::Layout::from_size_align(BLOCK_SIZE, align_of::<BlockHeader>()) {
+                Ok(layout) => layout,
+                Err(_) => panic!("invalid block layout"),
+            };
+
+        fn as_ptr(&self) -> *mut BlockHeader {
+            self.ptr
+        }
+    }
+
+    impl std::ops::Deref for TestBlock {
+        type Target = BlockHeader;
+
+        fn deref(&self) -> &Self::Target {
+            // SAFETY: `self.ptr` points to an initialized `BlockHeader` inside a `BLOCK_SIZE` buffer.
+            unsafe { &*self.ptr }
+        }
+    }
+
+    impl std::ops::DerefMut for TestBlock {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            // SAFETY: `self` has exclusive access to `self.ptr`.
+            unsafe { &mut *self.ptr }
+        }
+    }
+
+    impl Drop for TestBlock {
+        fn drop(&mut self) {
+            // SAFETY: `self.ptr` was allocated with `Self::LAYOUT` and initialized as `BlockHeader`.
+            unsafe {
+                std::ptr::drop_in_place(self.ptr);
+                std::alloc::dealloc(self.ptr.cast::<u8>(), Self::LAYOUT);
+            }
+        }
+    }
+
+    fn test_block() -> TestBlock {
+        // SAFETY: `TestBlock::LAYOUT` has non-zero size (`BLOCK_SIZE`) and proper alignment for
+        // `BlockHeader`, so allocating a full block backs pointer offsets up to `BLOCK_SIZE`.
+        let raw = unsafe { std::alloc::alloc_zeroed(TestBlock::LAYOUT) };
+        assert!(!raw.is_null(), "failed to allocate test block");
+        let ptr = raw.cast::<BlockHeader>();
+        // SAFETY: `ptr` is valid, properly aligned, and exclusively owned.
+        unsafe {
+            ptr.write(BlockHeader {
+                block_index: 0,
+                span_blocks: 1,
+                state: AtomicU8::new(BLOCK_STATE_FULL),
+                generation: AtomicU8::new(GEN_YOUNG),
+                age: AtomicU8::new(0),
+                has_drop_objects: AtomicBool::new(false),
+                has_ref_objects: AtomicBool::new(false),
+                page_queued: AtomicU8::new(0),
+                sweep_cycle_id: AtomicU64::new(0),
+                los_marked_cycle_id: AtomicU64::new(0),
+                tams_cycle_id: AtomicU64::new(0),
+                dirty_payload_end: AtomicU32::new(0),
+                object_count: AtomicU32::new(0),
+                charged_bytes: AtomicUsize::new(0),
+                cycle_live_objects: AtomicU32::new(0),
+                old_live_objects: AtomicU32::new(0),
+                cycle_live_bytes: AtomicUsize::new(0),
+                old_charged_bytes: AtomicUsize::new(0),
+                drop_list: AtomicPtr::new(std::ptr::null_mut()),
+                prev_line_bitmap: std::array::from_fn(|_| AtomicU64::new(0)),
+                curr_line_bitmap: std::array::from_fn(|_| AtomicU64::new(0)),
+                old_line_bitmap: std::array::from_fn(|_| AtomicU64::new(0)),
+                cards: std::array::from_fn(|_| AtomicU8::new(CARD_CLEAN)),
+                obj_start_bitmap: AlignedGranuleBitmap(std::array::from_fn(|_| AtomicU64::new(0))),
+                mark_bitmap: AlignedGranuleBitmap(std::array::from_fn(|_| AtomicU64::new(0))),
+                scanned_bitmap: AlignedGranuleBitmap(std::array::from_fn(|_| AtomicU64::new(0))),
+            });
+            (*ptr).init(0, 1, BLOCK_STATE_FULL);
+        }
+        TestBlock { ptr }
     }
 
     #[test]
@@ -1060,5 +1110,73 @@ mod tests {
             blk.find_free_hole_at_least(FIRST_USABLE_LINE, 512),
             Some((FIRST_USABLE_LINE + 2, LINES_PER_BLOCK))
         );
+    }
+
+    #[test]
+    fn block_header_debug_bitmaps_and_bounds_checks() {
+        let mut blk = test_block();
+        let debug = format!("{:?}", *blk);
+        assert!(debug.contains("BlockHeader"));
+
+        // Exercise DerefMut on AlignedGranuleBitmap.
+        if let Some(slot) = blk.mark_bitmap.get_mut(0) {
+            slot.store(0, Ordering::Relaxed);
+        }
+
+        // set_object_start + clear_object_start
+        blk.set_object_start(BLOCK_HEADER_SIZE);
+        assert!(blk.is_object_start(BLOCK_HEADER_SIZE));
+        blk.clear_object_start(BLOCK_HEADER_SIZE);
+        assert!(!blk.is_object_start(BLOCK_HEADER_SIZE));
+
+        // mark_lines boundary checks (size == 0 and offset >= BLOCK_SIZE)
+        blk.mark_lines(BLOCK_HEADER_SIZE, 0);
+        blk.mark_lines(BLOCK_SIZE, 32);
+
+        // is_granule_marked out-of-bounds
+        assert!(!blk.is_granule_marked(BLOCK_SIZE + 64));
+
+        // is_old_line out-of-bounds
+        assert!(!blk.is_old_line(0));
+        assert!(!blk.is_old_line(LINES_PER_BLOCK));
+
+        // claim_unscanned_word: empty, hit, already scanned, out-of-bounds
+        assert_eq!(blk.claim_unscanned_word(0, 0), 0);
+        assert_eq!(blk.claim_unscanned_word(99, 0), 0);
+        assert!(blk.try_mark_granule(BLOCK_HEADER_SIZE));
+        let word_idx = (BLOCK_HEADER_SIZE >> crate::header::GRANULE_SHIFT) / 64;
+        let page_idx = word_idx / MARK_WORDS_PER_PAGE;
+        let word_in_page = word_idx % MARK_WORDS_PER_PAGE;
+        let claimed = blk.claim_unscanned_word(page_idx, word_in_page);
+        assert_ne!(claimed, 0);
+        assert_eq!(blk.claim_unscanned_word(page_idx, word_in_page), 0);
+
+        // claim_unscanned_word_from_diff: diff == 0 and out-of-bounds page_idx
+        assert_eq!(
+            blk.claim_unscanned_word_from_diff(page_idx, word_in_page, 0),
+            0
+        );
+        assert_eq!(blk.claim_unscanned_word_from_diff(99, 0, 1), 0);
+
+        // visit_objects_in_card: out-of-range card_idx does nothing; in-range visits preceding & in-card objects.
+        let count = AtomicUsize::new(0);
+        let mut visit = |_: *mut ObjectHeader| {
+            count.fetch_add(1, Ordering::Relaxed);
+        };
+        // Place objects in card 4 (lower half of word 2, offset 2048), card 5 (upper half of word 2, offset 2560),
+        // and card 7 (upper half of word 3, offset 3584) so card 5 exercises lower-half prev_obj and card 7
+        // exercises earlier-word prev_obj + upper-half object!
+        blk.set_object_start(BLOCK_HEADER_SIZE); // card 4
+        blk.set_object_start(BLOCK_HEADER_SIZE + 512); // card 5
+        blk.set_object_start(BLOCK_HEADER_SIZE + 1536); // card 7
+        // SAFETY: `blk` is backed by a full `BLOCK_SIZE` allocation with an initialized `BlockHeader`.
+        unsafe {
+            BlockHeader::visit_objects_in_card(blk.as_ptr(), CARDS_PER_BLOCK, &mut visit);
+            assert_eq!(count.load(Ordering::Relaxed), 0);
+            BlockHeader::visit_objects_in_card(blk.as_ptr(), 5, &mut visit);
+            assert_eq!(count.load(Ordering::Relaxed), 2);
+            BlockHeader::visit_objects_in_card(blk.as_ptr(), 7, &mut visit);
+            assert_eq!(count.load(Ordering::Relaxed), 4);
+        }
     }
 }

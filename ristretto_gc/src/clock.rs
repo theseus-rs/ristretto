@@ -108,5 +108,6 @@ mod tests {
         assert!(monotonic_resolution_ns().is_some_and(|ns| ns > 0));
         #[cfg(any(not(target_os = "linux"), miri))]
         assert_eq!(monotonic_resolution_ns(), None);
+        assert_ne!(monotonic_clock_name(), "");
     }
 }

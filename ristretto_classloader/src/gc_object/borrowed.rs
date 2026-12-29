@@ -1538,4 +1538,266 @@ mod tests {
 
         Ok(())
     }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises borrowed object primitive array, unsafe access, and reference edge cases"
+    )]
+    fn test_borrowed_object_primitive_array_unsafe_and_ref_edges() -> Result<()> {
+        use ristretto_classfile::{ClassAccessFlags, Field, FieldAccessFlags, FieldType};
+
+        let gc = GarbageCollector::new();
+        let mut cp = ConstantPool::new();
+        let cls_idx = cp.add_class("BorrowedEdgeCls")?;
+        let i_name = cp.add_utf8("i")?;
+        let i_desc = cp.add_utf8("I")?;
+        let r_name = cp.add_utf8("r")?;
+        let r_desc = cp.add_utf8("Ljava/lang/Object;")?;
+        let cls = Class::from(
+            None,
+            ClassFile {
+                access_flags: ClassAccessFlags::PUBLIC,
+                constant_pool: cp,
+                this_class: cls_idx,
+                fields: vec![
+                    Field {
+                        access_flags: FieldAccessFlags::PUBLIC,
+                        name_index: i_name,
+                        descriptor_index: i_desc,
+                        field_type: FieldType::parse("I")?,
+                        attributes: Vec::new(),
+                    },
+                    Field {
+                        access_flags: FieldAccessFlags::PUBLIC,
+                        name_index: r_name,
+                        descriptor_index: r_desc,
+                        field_type: FieldType::parse("Ljava/lang/Object;")?,
+                        attributes: Vec::new(),
+                    },
+                ],
+                ..Default::default()
+            },
+        )?;
+        cls.finalize_field_layout()?;
+        let mut rcp = ConstantPool::new();
+        let r_idx = rcp.add_class("[LBorrowedEdgeCls;")?;
+        let arr_cls = Class::from(
+            None,
+            ClassFile {
+                constant_pool: rcp,
+                this_class: r_idx,
+                ..Default::default()
+            },
+        )?;
+
+        let byte_arr = GcObject::try_new_primitive_array(&gc, &BaseType::Byte, 8)?;
+        let inst = GcObject::try_new_instance(&gc, &cls)?;
+        let ref_arr = GcObject::try_new_reference_array(&gc, &arr_cls, 2)?;
+
+        let b_prim = BorrowedObject::from_gc_object(&byte_arr);
+        let b_inst = BorrowedObject::from_gc_object(&inst);
+        let b_rarr = BorrowedObject::from_gc_object(&ref_arr);
+
+        // is_monitor_biased on fresh object is false.
+        assert!(!b_inst.is_monitor_biased());
+
+        // Primitive array fast guards: as_object_view Err, compare_exchange_bytes Some,
+        // compare_exchange_ref_borrowed Err, read/write_ref_array_elem_ordered None/false, mirror_class_ref_fast None.
+        assert!(b_prim.as_object_view().is_err());
+        assert_eq!(
+            b_prim.compare_exchange_bytes(0, [0, 0], [1, 2])?,
+            Some([0, 0])
+        );
+        assert!(
+            b_prim
+                .compare_exchange_ref_borrowed(0, None, None, 8, false)
+                .is_err()
+        );
+        assert!(
+            b_prim
+                .read_ref_array_elem_ordered(0, Ordering::Relaxed)
+                .is_none()
+        );
+        assert!(!b_prim.write_ref_array_elem_ordered(0, None, Ordering::Relaxed));
+        assert!(b_prim.mirror_class_ref_fast().is_none());
+
+        // Reference array: OOB get/set, Relaxed ordering, compare_exchange_bytes -> Ok(None),
+        // compare_exchange_ref_borrowed OOB -> Err.
+        assert!(
+            b_rarr
+                .read_ref_array_elem_ordered(99, Ordering::Relaxed)
+                .is_none()
+        );
+        assert!(!b_rarr.write_ref_array_elem_ordered(99, None, Ordering::Relaxed));
+        assert!(b_rarr.write_ref_array_elem_ordered(0, Some(b_inst), Ordering::Relaxed));
+        assert!(
+            b_rarr
+                .read_ref_array_elem_ordered(0, Ordering::Relaxed)
+                .is_some()
+        );
+        assert_eq!(b_rarr.compare_exchange_bytes(0, [0, 0], [1, 1])?, None);
+        assert!(
+            b_rarr
+                .compare_exchange_ref_borrowed(99 * 8, None, None, 8, false)
+                .is_err()
+        );
+
+        // Instance: as_object_view Ok, OOB unsafe byte reads/writes/CAS errors, SeqCst ref store.
+        assert!(b_inst.as_object_view().is_ok());
+        assert!(
+            b_inst
+                .read_instance_primitive_bytes_ordered::<4>(999, Ordering::Relaxed, false)
+                .is_err()
+        );
+        assert!(
+            b_inst
+                .write_instance_primitive_bytes_ordered(999, [0u8; 4], Ordering::Relaxed, false)
+                .is_err()
+        );
+        assert!(b_inst.compare_exchange_bytes(999, [0, 0], [1, 1]).is_err());
+
+        let (ref_off, _) = cls.field_byte_offset(1)?;
+        b_inst.write_instance_ref_ordered(ref_off as usize, Some(b_inst), Ordering::SeqCst)?;
+        let got = b_inst.read_instance_ref_ordered(ref_off as usize, Ordering::SeqCst)?;
+        assert!(matches!(got, BorrowedReturn::Object(_)));
+        // Relaxed ref read/write + non-ref offset errors + valid primitive instance byte read/write/CAS.
+        let (prim_off, _) = cls.field_byte_offset(0)?;
+        assert!(
+            b_inst
+                .read_instance_ref_ordered(prim_off as usize, Ordering::Relaxed)
+                .is_err()
+        );
+        assert!(
+            b_inst
+                .write_instance_ref_ordered(prim_off as usize, None, Ordering::Relaxed)
+                .is_err()
+        );
+        b_inst.write_instance_primitive_bytes_ordered(
+            prim_off as usize,
+            42i32.to_ne_bytes(),
+            Ordering::Relaxed,
+            false,
+        )?;
+        assert_eq!(
+            b_inst.read_instance_primitive_bytes_ordered::<4>(
+                prim_off as usize,
+                Ordering::Relaxed,
+                false
+            )?,
+            42i32.to_ne_bytes()
+        );
+        assert_eq!(
+            b_inst.compare_exchange_bytes(
+                prim_off as usize,
+                42i32.to_ne_bytes(),
+                99i32.to_ne_bytes()
+            )?,
+            Some(42i32.to_ne_bytes())
+        );
+
+        // compare_exchange_ref_borrowed: instance non-ref Err, instance hit/miss (witness true/false), ref array hit/miss.
+        assert!(
+            b_inst
+                .compare_exchange_ref_borrowed(prim_off as usize, None, None, 8, true)
+                .is_err()
+        );
+        let (w_hit, ok_hit) =
+            b_inst.compare_exchange_ref_borrowed(ref_off as usize, Some(b_inst), None, 8, true)?;
+        assert!(ok_hit && matches!(w_hit, BorrowedReturn::Object(_)));
+        let (w_miss, ok_miss) =
+            b_inst.compare_exchange_ref_borrowed(ref_off as usize, Some(b_inst), None, 8, false)?;
+        assert!(!ok_miss && matches!(w_miss, BorrowedReturn::Null));
+        let (_, r_hit) = b_rarr.compare_exchange_ref_borrowed(0, Some(b_inst), None, 8, true)?;
+        assert!(r_hit);
+        let (_, r_miss) = b_rarr.compare_exchange_ref_borrowed(0, Some(b_inst), None, 8, false)?;
+        assert!(!r_miss);
+
+        // class_ref_fast, has_finalizer_fast, field_i64_fast, try_clone_fast, arraycopy_to.
+        assert!(b_prim.class_ref_fast().is_none());
+        assert!(b_inst.class_ref_fast().is_some());
+        assert_eq!(b_prim.has_finalizer_fast(), Some(false));
+        assert_eq!(b_inst.has_finalizer_fast(), Some(false));
+        assert!(b_prim.field_i64_fast("x").is_none());
+        assert!(b_inst.field_i64_fast("x").is_none());
+        assert!(b_inst.try_clone_fast(false).is_none());
+        assert!(b_prim.try_clone_fast(false).is_some());
+
+        let byte_arr2 = GcObject::try_new_primitive_array(&gc, &BaseType::Byte, 8)?;
+        let int_arr = GcObject::try_new_primitive_array(&gc, &BaseType::Int, 4)?;
+        let b_prim2 = BorrowedObject::from_gc_object(&byte_arr2);
+        let b_int_arr = BorrowedObject::from_gc_object(&int_arr);
+        assert!(b_prim.arraycopy_to(10, b_prim2, 0, 1).is_err());
+        assert!(b_prim.arraycopy_to(0, b_prim2, 10, 1).is_err());
+        assert!(b_prim.arraycopy_to(0, b_int_arr, 0, 1).is_err());
+        assert!(b_inst.arraycopy_to(0, b_inst, 0, 0).is_err());
+        b_prim.arraycopy_to(0, b_prim2, 0, 4)?;
+        b_rarr.arraycopy_to(0, b_rarr, 1, 1)?;
+
+        // try_read_referent_fast & try_referent_refers_to_fast + referent read/write_instance_ref_ordered.
+        assert!(b_prim.try_read_referent_fast().is_none());
+        assert!(b_inst.try_read_referent_fast().is_none());
+        assert!(b_prim.try_referent_refers_to_fast(None).is_none());
+        let mut ref_cp = ConstantPool::new();
+        let ref_cidx = ref_cp.add_class("java/lang/ref/Reference")?;
+        let rfn = ref_cp.add_utf8("referent")?;
+        let rfd = ref_cp.add_utf8("Ljava/lang/Object;")?;
+        let ref_cls = Class::from(
+            None,
+            ClassFile {
+                access_flags: ClassAccessFlags::PUBLIC,
+                constant_pool: ref_cp,
+                this_class: ref_cidx,
+                fields: vec![Field {
+                    access_flags: FieldAccessFlags::PUBLIC,
+                    name_index: rfn,
+                    descriptor_index: rfd,
+                    field_type: FieldType::parse("Ljava/lang/Object;")?,
+                    attributes: Vec::new(),
+                }],
+                ..Default::default()
+            },
+        )?;
+        ref_cls.finalize_field_layout()?;
+        let ref_obj = GcObject::try_new_instance(&gc, &ref_cls)?;
+        let b_ref = BorrowedObject::from_gc_object(&ref_obj);
+        let (r_off, _) = ref_cls.field_byte_offset(0)?;
+        assert!(matches!(
+            b_ref.try_read_referent_fast(),
+            Some(BorrowedReturn::Null)
+        ));
+        assert_eq!(b_ref.try_referent_refers_to_fast(None), Some(true));
+        b_ref.write_instance_ref_ordered(r_off as usize, Some(b_inst), Ordering::SeqCst)?;
+        assert!(matches!(
+            b_ref.try_read_referent_fast(),
+            Some(BorrowedReturn::Object(_))
+        ));
+        assert!(matches!(
+            b_ref.read_instance_ref_ordered(r_off as usize, Ordering::SeqCst)?,
+            BorrowedReturn::Object(_)
+        ));
+        assert_eq!(b_ref.try_referent_refers_to_fast(Some(b_inst)), Some(true));
+
+        // as_reference and as_reference_mut across ALL 8 primitive array types + ref array + instance.
+        for base in [
+            BaseType::Boolean,
+            BaseType::Byte,
+            BaseType::Char,
+            BaseType::Short,
+            BaseType::Int,
+            BaseType::Long,
+            BaseType::Float,
+            BaseType::Double,
+        ] {
+            let a = GcObject::try_new_primitive_array(&gc, &base, 2)?;
+            let b = BorrowedObject::from_gc_object(&a);
+            assert!(b.as_reference().is_ok());
+            assert!(b.as_reference_mut().is_ok());
+        }
+        assert!(b_inst.as_reference().is_ok());
+        assert!(b_inst.as_reference_mut().is_ok());
+        assert!(b_rarr.as_reference().is_ok());
+        assert!(b_rarr.as_reference_mut().is_ok());
+        Ok(())
+    }
 }

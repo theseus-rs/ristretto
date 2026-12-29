@@ -899,3 +899,136 @@ impl Class {
         Ok(false)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::GcObject;
+    use ristretto_classfile::{
+        BaseType, ClassAccessFlags, ClassFile, ConstantPool, Field, FieldAccessFlags, FieldType,
+        Method as ClassFileMethod, MethodAccessFlags,
+    };
+    use ristretto_gc::GarbageCollector;
+
+    #[test]
+    #[expect(clippy::too_many_lines)]
+    fn test_members_redefined_varhandle_volatile_statics_and_cp_patches() -> Result<()> {
+        let gc = GarbageCollector::new();
+        let mut cp = ConstantPool::new();
+        let this_class = cp.add_class("java/lang/invoke/VarHandle")?;
+        let fname = cp.add_utf8("v")?;
+        let fdesc = cp.add_utf8("I")?;
+        let set_name = cp.add_utf8("set")?;
+        let set_desc = cp.add_utf8("([Ljava/lang/Object;)V")?;
+        let cf = ClassFile {
+            access_flags: ClassAccessFlags::PUBLIC,
+            constant_pool: cp,
+            this_class,
+            fields: vec![Field {
+                access_flags: FieldAccessFlags::PUBLIC
+                    | FieldAccessFlags::STATIC
+                    | FieldAccessFlags::VOLATILE,
+                name_index: fname,
+                descriptor_index: fdesc,
+                field_type: FieldType::parse("I")?,
+                attributes: Vec::new(),
+            }],
+            methods: vec![ClassFileMethod {
+                access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::NATIVE,
+                name_index: set_name,
+                descriptor_index: set_desc,
+                attributes: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        let cls = Class::from(None, cf.clone())?;
+
+        // Field / static lookup error paths & volatile static access.
+        assert!(cls.static_storage(99).is_err());
+        assert!(cls.static_value(99).is_err());
+        assert!(cls.set_static_value(99, Value::Int(1)).is_err());
+        assert!(cls.static_value("missing").is_err());
+        cls.set_static_value("v", Value::Int(55))?;
+        assert_eq!(cls.static_value("v")?, Value::Int(55));
+
+        // Signature-polymorphic VarHandle lookup: wrong return type returns None, void returns Some.
+        assert!(cls.method("set", "(I)I").is_none());
+        assert!(cls.method("set", "(I)V").is_some());
+
+        // Apply redefinition and exercise redefined payload paths for try_for_each_method, method_at, and VarHandle lookup.
+        assert_eq!(cls.apply_redefinition(cf, None)?, 1);
+        let mut count = 0usize;
+        cls.try_for_each_method(|_| -> Result<()> {
+            count += 1;
+            Ok(())
+        })?;
+        assert_eq!(count, 1);
+        assert!(cls.method_at(0).is_some());
+        assert!(cls.method("set", "(I)I").is_none());
+        assert!(cls.method("set", "(I)V").is_some());
+
+        // Constant pool patches: empty when None, install patches, overwrite fires barrier, clear.
+        assert_eq!(cls.constant_pool_patch(1)?, None);
+        cls.set_constant_pool_patches(AHashMap::default())?;
+        let obj1 = Value::Object(Some(GcObject::try_new_primitive_array(
+            &gc,
+            &BaseType::Byte,
+            2,
+        )?));
+        let obj2 = Value::Object(Some(GcObject::try_new_primitive_array(
+            &gc,
+            &BaseType::Byte,
+            2,
+        )?));
+        let mut p1 = AHashMap::default();
+        p1.insert(1, obj1.clone());
+        cls.set_constant_pool_patches(p1)?;
+        assert!(cls.constant_pool_patch(1)?.is_some());
+        let mut p2 = AHashMap::default();
+        p2.insert(1, obj2.clone());
+        cls.set_constant_pool_patches(p2)?;
+        cls.set_constant_pool_patches(AHashMap::default())?;
+
+        // set_object_if_absent & set_object overwrite barrier.
+        let installed = cls.set_object_if_absent(obj1.clone())?;
+        assert!(installed.is_object());
+        let existing = cls.set_object_if_absent(obj2.clone())?;
+        assert!(existing.is_object());
+        cls.set_object(Some(obj2))?;
+        cls.set_protection_domain(Some(obj1.clone()))?;
+        cls.set_protection_domain(None)?;
+        cls.set_signers(Some(obj1))?;
+        cls.set_signers(None)?;
+
+        // Declared static accessors (present & missing), inherited static lookup from parent,
+        // and set_static_value_unchecked.
+        assert_eq!(cls.declared_static_value("v")?, Value::Int(55));
+        assert!(cls.declared_static_value("missing").is_err());
+        cls.set_declared_static_value("v", Value::Int(77))?;
+        assert!(
+            cls.set_declared_static_value("missing", Value::Int(1))
+                .is_err()
+        );
+        cls.set_static_value_unchecked("v", Value::Int(88))?;
+        assert_eq!(cls.static_value("v")?, Value::Int(88));
+        assert!(!cls.has_final_instance_fields());
+
+        let mut sub_cp = ConstantPool::new();
+        let sub_this = sub_cp.add_class("SubMembers")?;
+        let sub_cls = Class::from(
+            None,
+            ClassFile {
+                access_flags: ClassAccessFlags::PUBLIC,
+                constant_pool: sub_cp,
+                this_class: sub_this,
+                ..Default::default()
+            },
+        )?;
+        sub_cls.set_parent(Some(cls))?;
+        assert_eq!(sub_cls.static_field("v")?.name(), "v");
+        assert!(sub_cls.static_field("missing").is_err());
+        assert_eq!(sub_cls.static_value("v")?, Value::Int(88));
+        assert!(sub_cls.static_value("missing").is_err());
+        Ok(())
+    }
+}

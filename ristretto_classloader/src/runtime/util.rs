@@ -903,4 +903,14 @@ mod tests {
             assert_eq!(arch, "x64", "Intel Mac must map to x64");
         }
     }
+
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+    #[test]
+    fn test_github_api_headers_and_version_number_overflow() {
+        let headers = github_api_headers();
+        assert!(headers.iter().any(|(k, _)| k == "user-agent"));
+        assert!(headers.iter().any(|(k, _)| k == GITHUB_API_VERSION_HEADER));
+        // Overflowing numeric component in checked_mul(10) falls back to 0 without panicking.
+        assert_eq!(parse_major_version("99999"), 0);
+    }
 }

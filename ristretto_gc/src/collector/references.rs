@@ -528,7 +528,7 @@ impl GarbageCollector {
             {
                 let mut guard = lock(&self.foreign_slots);
                 guard.retain(|&(owner, _), val| {
-                    if self.is_live_for_cycle(owner as *mut ObjectHeader, kind, cycle_id) {
+                    if self.is_live_for_cycle(owner.0, kind, cycle_id) {
                         true
                     } else {
                         dropped_foreign.push(Arc::clone(val));
@@ -633,5 +633,195 @@ impl GarbageCollector {
         let rooted = Gc::from_live_header_rooted(self, pending.owner);
         self.remove_global_root_with_satb(pending.root_slot, pending.owner);
         Ok(Some(rooted))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Configuration, FlatObjectKind, GcWeak, TypeDescriptor};
+    use std::sync::atomic::AtomicPtr;
+    use std::task::{RawWaker, RawWakerVTable, Waker};
+
+    fn noop_waker() -> Waker {
+        const VTABLE: RawWakerVTable =
+            RawWakerVTable::new(|data| RawWaker::new(data, &VTABLE), |_| {}, |_| {}, |_| {});
+        // SAFETY: no-op vtable never dereferences the null data pointer.
+        unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+    }
+
+    #[test]
+    #[expect(clippy::too_many_lines)]
+    fn ref_process_covers_flat_and_rust_soft_weak_final_phantom_and_pending_apis() {
+        let gc = GarbageCollector::with_config(
+            Configuration::builder()
+                .threads(0)
+                .promotion_age(1)
+                .diagnostics(true)
+                .build(),
+        );
+        assert!(!gc.has_pending_references());
+        assert!(gc.take_pending_flat_reference().is_none());
+        assert!(gc.take_pending_reference::<u64>().expect("none").is_none());
+
+        let register_flat_ref_type = |kind: ReferenceKind, token: usize| {
+            gc.types().register(TypeDescriptor {
+                kind: FlatObjectKind::Instance,
+                instance_size: u32::try_from(HEADER_SIZE + 8).expect("u32"),
+                ref_offsets: Box::new([]),
+                reference_kind: Some(kind),
+                referent_offset: u32::try_from(HEADER_SIZE).expect("u32"),
+                klass_token: token,
+                klass_owner: None,
+            })
+        };
+        let soft_tid = register_flat_ref_type(ReferenceKind::Soft, 301);
+        let weak_tid = register_flat_ref_type(ReferenceKind::Weak, 302);
+        let final_tid = register_flat_ref_type(ReferenceKind::Final, 303);
+        let phantom_tid = register_flat_ref_type(ReferenceKind::Phantom, 304);
+        let phantom_ret_tid = register_flat_ref_type(ReferenceKind::PhantomRetained, 305);
+
+        gc.register_flat_reference(std::ptr::null_mut());
+        let alloc_ref_with_target = |tid: u32, with_target: bool| {
+            let (ref_hdr, ref_slot) = gc
+                .alloc_flat_zeroed_rooted(HEADER_SIZE + 8, tid, 0, 0)
+                .expect("alloc ref");
+            gc.register_flat_reference(ref_hdr);
+            if with_target {
+                let (tgt, tgt_slot) = gc
+                    .alloc_flat_zeroed_rooted(
+                        HEADER_SIZE + 16,
+                        crate::header::TYPE_ID_BYTE_ARRAY,
+                        16,
+                        0,
+                    )
+                    .expect("alloc target");
+                // SAFETY: `ref_hdr` has a referent slot at `HEADER_SIZE`.
+                unsafe {
+                    let slot = ref_hdr
+                        .cast::<u8>()
+                        .add(HEADER_SIZE)
+                        .cast::<AtomicPtr<ObjectHeader>>();
+                    (&*slot).store(tgt, Ordering::Release);
+                }
+                gc.unroot_flat_header(tgt_slot, tgt);
+            }
+            (ref_hdr, ref_slot)
+        };
+
+        // Promote `old_target` to OLD first so young-GC skips `w_old` while clearing fresh young targets below.
+        let owner_u64 = Gc::with_collector(&gc, 100u64).into_rooted();
+        let owner_u32 = Gc::with_collector(&gc, 200u32).into_rooted();
+        let old_target = Gc::with_collector(&gc, 300u64).into_rooted();
+        gc.collect_young();
+        while !gc.step() {}
+        gc.collect_young();
+        while !gc.step() {}
+
+        let (r_soft, s_soft) = alloc_ref_with_target(soft_tid, true);
+        let (r_weak_null, s_weak_null) = alloc_ref_with_target(weak_tid, false);
+        let (r_final, s_final) = alloc_ref_with_target(final_tid, true);
+        let (r_final_null, s_final_null) = alloc_ref_with_target(final_tid, false);
+        let (r_phantom, s_phantom) = alloc_ref_with_target(phantom_tid, true);
+        let (r_phantom_null, s_phantom_null) = alloc_ref_with_target(phantom_tid, false);
+        let (r_phantom_ret, s_phantom_ret) = alloc_ref_with_target(phantom_ret_tid, true);
+
+        let dead_final_target = Gc::with_collector(&gc, 400u64).into_rooted();
+        let dead_ph_ret_target = Gc::with_collector(&gc, 500u64).into_rooted();
+
+        let w_old = GcWeak::new(&old_target, ReferenceKind::Weak, 0);
+        let w_cleared = GcWeak::new(&old_target, ReferenceKind::Weak, 0);
+        w_cleared.clear();
+        let w_final = GcWeak::new(
+            &dead_final_target,
+            ReferenceKind::Final,
+            owner_u64.as_ptr() as usize,
+        );
+        let w_ph_ret = GcWeak::new(
+            &dead_ph_ret_target,
+            ReferenceKind::PhantomRetained,
+            owner_u32.as_ptr() as usize,
+        );
+        drop(dead_final_target);
+        drop(dead_ph_ret_target);
+
+        // Poll `wait_for_pending_references` once while empty to register a waker in `pending_wakers`.
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut fut = std::pin::pin!(gc.wait_for_pending_references());
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
+
+        // Young GC clears Soft/Weak/Phantom, marks Final & PhantomRetained referents, and wakes pending_wakers!
+        gc.collect_young();
+        while !gc.step() {}
+        assert!(gc.has_pending_references());
+        assert!(fut.as_mut().poll(&mut cx).is_ready());
+        // Calling wait_for_pending_references when already ready returns Ready immediately.
+        let mut fut_ready = std::pin::pin!(gc.wait_for_pending_references());
+        assert!(fut_ready.as_mut().poll(&mut cx).is_ready());
+
+        // Drain pending queue: exercise `take_pending_flat_reference`, `take_pending_reference` Ok(Some) & Err mismatch.
+        let mut flat_count = 0usize;
+        let mut saw_rust_ok = false;
+        let mut saw_rust_mismatch = false;
+        while gc.has_pending_references() {
+            let Some((hdr, slot)) = gc.take_pending_flat_reference() else {
+                break;
+            };
+            // SAFETY: `slot` keeps `hdr` live.
+            let is_rust = unsafe { (&*hdr).is_rust_gc() };
+            if is_rust {
+                // Re-insert so we can exercise `take_pending_reference` on both match and mismatch!
+                let re_slot = gc.insert_global_root(hdr);
+                lock(&gc.pending_refs).push_front(PendingReference {
+                    owner: hdr,
+                    root_slot: re_slot,
+                });
+                gc.unroot_flat_header(slot, hdr);
+                if saw_rust_mismatch {
+                    let res = gc.take_pending_reference::<u32>();
+                    if res.is_ok() {
+                        saw_rust_ok = true;
+                    } else {
+                        // Owner was u64; re-test matched type on next item or count mismatch.
+                        saw_rust_mismatch = true;
+                    }
+                } else {
+                    assert!(gc.take_pending_reference::<String>().is_err());
+                    saw_rust_mismatch = true;
+                }
+            } else {
+                flat_count += 1;
+                gc.unroot_flat_header(slot, hdr);
+            }
+        }
+        assert!(flat_count >= 4);
+        assert!(saw_rust_mismatch);
+        let _ = (saw_rust_ok, w_old, w_cleared, w_final, w_ph_ret);
+
+        // Also cover `take_pending_reference::<u64>` Ok(Some) directly via a fresh weak owner.
+        let owner_ok = Gc::with_collector(&gc, 999u64).into_rooted();
+        let target_ok = Gc::with_collector(&gc, 111u64).into_rooted();
+        let w_ok = GcWeak::new(&target_ok, ReferenceKind::Weak, owner_ok.as_ptr() as usize);
+        drop(target_ok);
+        gc.collect_full().expect("full gc");
+        let recovered = gc
+            .take_pending_reference::<u64>()
+            .expect("ok")
+            .expect("some u64 owner");
+        assert_eq!(*recovered, 999);
+        drop(w_ok);
+        drop(owner_ok);
+        drop(owner_u64);
+        drop(owner_u32);
+        drop(old_target);
+
+        gc.unroot_flat_header(s_soft, r_soft);
+        gc.unroot_flat_header(s_weak_null, r_weak_null);
+        gc.unroot_flat_header(s_final, r_final);
+        gc.unroot_flat_header(s_final_null, r_final_null);
+        gc.unroot_flat_header(s_phantom, r_phantom);
+        gc.unroot_flat_header(s_phantom_null, r_phantom_null);
+        gc.unroot_flat_header(s_phantom_ret, r_phantom_ret);
     }
 }

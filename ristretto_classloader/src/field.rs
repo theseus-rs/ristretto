@@ -718,6 +718,33 @@ mod tests {
         );
         let missing = JavaString::from("absent");
         assert_eq!(missing.as_java_str().get_field(&fields), None);
+
+        // Array field with ConstantValue attribute returns Value::Unused.
+        let mut arr_cp = ConstantPool::new();
+        let arr_name = arr_cp.add_utf8("arr")?;
+        let arr_desc = arr_cp.add_utf8("[I")?;
+        let cv_name = arr_cp.add_utf8("ConstantValue")?;
+        let cv_val = arr_cp.add_integer(1)?;
+        let arr_raw = ristretto_classfile::Field {
+            access_flags: FieldAccessFlags::PUBLIC | FieldAccessFlags::STATIC,
+            name_index: arr_name,
+            descriptor_index: arr_desc,
+            field_type: FieldType::parse("[I")?,
+            attributes: vec![Attribute::ConstantValue {
+                name_index: cv_name,
+                constant_value_index: cv_val,
+            }],
+        };
+        let arr_class_file = Arc::new(ClassFile {
+            constant_pool: arr_cp,
+            fields: vec![arr_raw.clone()],
+            ..Default::default()
+        });
+        let arr_field = Field::from(&arr_class_file, 0, &arr_raw)?;
+        assert_eq!(
+            arr_field.default_static_value(&arr_class_file.constant_pool)?,
+            Value::Unused
+        );
         Ok(())
     }
 }

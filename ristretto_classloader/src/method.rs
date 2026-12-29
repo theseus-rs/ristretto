@@ -827,4 +827,59 @@ mod tests {
         assert!(format!("{cloned:?}").contains("FastCodeCache(false)"));
         Ok(())
     }
+
+    #[test]
+    fn test_method_clone_with_caches_next_offset_display_and_abstract_tables() -> Result<()> {
+        let mut cp = ConstantPool::default();
+        let code_index = cp.add_utf8("Code")?;
+        let name_index = cp.add_utf8("compute")?;
+        let desc_index = cp.add_utf8("(I)Ljava/lang/String;")?;
+        let abs_name = cp.add_utf8("absMethod")?;
+        let abs_desc = cp.add_utf8("()V")?;
+        let class_file = Arc::new(ClassFile {
+            constant_pool: cp,
+            methods: vec![
+                ristretto_classfile::Method {
+                    access_flags: MethodAccessFlags::PUBLIC,
+                    name_index,
+                    descriptor_index: desc_index,
+                    attributes: vec![Attribute::Code {
+                        name_index: code_index,
+                        max_stack: 2,
+                        max_locals: 2,
+                        code: vec![Instruction::Aconst_null, Instruction::Areturn],
+                        exception_table: vec![],
+                        attributes: vec![],
+                    }],
+                },
+                ristretto_classfile::Method {
+                    access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::ABSTRACT,
+                    name_index: abs_name,
+                    descriptor_index: abs_desc,
+                    attributes: vec![],
+                },
+            ],
+            ..Default::default()
+        });
+
+        // Out-of-bounds method index returns InternalError.
+        assert!(Method::from_shared(&class_file, 99, false).is_err());
+
+        let m = Method::from_shared(&class_file, 0, false)?;
+        // Populate both `parsed_descriptor` and `code_tables` before cloning.
+        assert_eq!(m.parameters().len(), 1);
+        assert!(m.return_type().is_some());
+        assert_eq!(m.next_offset(0), Some(1));
+        assert_eq!(m.next_offset(99), None);
+        assert!(format!("{m}").contains("compute"));
+        assert!(format!("{m:?}").contains("FastCodeCache"));
+        let m_clone = m.clone();
+        assert_eq!(m, m_clone);
+
+        // Abstract method (no Code attribute) returns empty line_numbers and exception_table.
+        let abs_m = Method::from_shared(&class_file, 1, false)?;
+        assert_eq!(abs_m.line_numbers(), &[] as &[LineNumber]);
+        assert_eq!(abs_m.exception_table(), &[] as &[ExceptionTableEntry]);
+        Ok(())
+    }
 }

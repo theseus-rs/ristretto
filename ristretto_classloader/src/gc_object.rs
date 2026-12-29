@@ -2189,14 +2189,20 @@ mod tests {
         assert!(restored.as_bytes_mut().is_err());
         assert!(restored.primitive_array_raw_bytes().is_err());
 
-        // try_from_primitive_iter_async error branches (invalid type_id + width mismatch).
+        // try_from_primitive_iter_async: valid + error branches (invalid type_id + width mismatch).
+        let zero_u8 = |_: usize| -> Result<u8> { Ok(0) };
+        let zero_u64 = |_: usize| -> Result<u64> { Ok(0) };
+        let _ok_u8 =
+            GcObject::try_from_primitive_iter_async(&gc, TYPE_ID_BYTE_ARRAY, 1, zero_u8).await?;
+        let _ok_u64 =
+            GcObject::try_from_primitive_iter_async(&gc, TYPE_ID_LONG_ARRAY, 1, zero_u64).await?;
         assert!(
-            GcObject::try_from_primitive_iter_async::<u8>(&gc, 999, 1, |_| Ok(0))
+            GcObject::try_from_primitive_iter_async::<u8>(&gc, 999, 1, zero_u8)
                 .await
                 .is_err()
         );
         assert!(
-            GcObject::try_from_primitive_iter_async::<u64>(&gc, TYPE_ID_BYTE_ARRAY, 1, |_| Ok(0))
+            GcObject::try_from_primitive_iter_async::<u64>(&gc, TYPE_ID_BYTE_ARRAY, 1, zero_u64)
                 .await
                 .is_err()
         );
@@ -2617,6 +2623,423 @@ mod tests {
         let buckets: Vec<Value> = table.try_into()?;
         let node0 = buckets.first().expect("bucket 0").as_object_ref()?;
         assert_eq!(node0.value("hash")?.as_i32()?, 0);
+        Ok(())
+    }
+
+    fn make_synthetic_fields_class(
+        name: &str,
+        fields: &[(&str, &str)],
+        object_class: &Arc<Class>,
+    ) -> Result<Arc<Class>> {
+        let mut cp = ristretto_classfile::ConstantPool::new();
+        let this_class = cp.add_class(name)?;
+        let mut cf_fields = Vec::new();
+        for &(fname, fdesc) in fields {
+            let name_index = cp.add_utf8(fname)?;
+            let descriptor_index = cp.add_utf8(fdesc)?;
+            let field_type = ristretto_classfile::FieldType::parse(fdesc)?;
+            cf_fields.push(ristretto_classfile::Field {
+                access_flags: ristretto_classfile::FieldAccessFlags::PUBLIC,
+                name_index,
+                descriptor_index,
+                field_type,
+                attributes: Vec::new(),
+            });
+        }
+        let cls = Class::from(
+            None,
+            ristretto_classfile::ClassFile {
+                constant_pool: cp,
+                this_class,
+                fields: cf_fields,
+                ..Default::default()
+            },
+        )?;
+        cls.set_parent(Some(Arc::clone(object_class)))?;
+        cls.finalize_field_layout()?;
+        Ok(cls)
+    }
+
+    #[tokio::test]
+    async fn test_gc_object_layout_token_and_spec_validation_errors() -> Result<()> {
+        let (_home, _version, class_loader) = default_class_loader().await?;
+        let gc = GarbageCollector::new();
+
+        let object_cls = class_loader
+            .load(ristretto_classfile::JavaStr::try_from_str(
+                "java/lang/Object",
+            )?)
+            .await?;
+        let int_cls = class_loader
+            .load(ristretto_classfile::JavaStr::try_from_str("int")?)
+            .await?;
+        let int_arr_cls = class_loader
+            .load(ristretto_classfile::JavaStr::try_from_str("[I")?)
+            .await?;
+        let weak_ref_cls = class_loader
+            .load(ristretto_classfile::JavaStr::try_from_str(
+                "java/lang/ref/WeakReference",
+            )?)
+            .await?;
+        link_loaded_class(&class_loader, &weak_ref_cls).await?;
+
+        // RefArrayLayoutToken rejects non-reference arrays and instance classes.
+        assert!(RefArrayLayoutToken::for_class(&gc, &int_arr_cls).is_err());
+        assert!(RefArrayLayoutToken::for_class(&gc, &object_cls).is_err());
+
+        // FieldLayoutToken rejects primitive, array, and missing fields.
+        assert!(FieldLayoutToken::for_class(&gc, &int_cls, "x").is_err());
+        assert!(FieldLayoutToken::for_class(&gc, &int_arr_cls, "x").is_err());
+        assert!(FieldLayoutToken::for_class(&gc, &object_cls, "noSuchField").is_err());
+
+        // InstanceLayoutToken + FieldLayoutToken::all_for_class on a Reference subclass.
+        let ref_inst = InstanceLayoutToken::for_class(&gc, &weak_ref_cls)?;
+        assert_ne!(ref_inst.extra_flags, 0);
+        let referent_tokens = FieldLayoutToken::all_for_class(&gc, &weak_ref_cls, "referent");
+        assert_eq!(referent_tokens.len(), 1);
+        assert!(referent_tokens[0].is_referent);
+        assert_eq!(FieldLayoutToken::all_for_class(&gc, &int_cls, "x").len(), 0);
+
+        // StringLayoutSpec failure paths.
+        assert!(StringLayoutSpec::for_class(&gc, &weak_ref_cls, true, false).is_none());
+        let bad_val = make_synthetic_fields_class("BadStrVal", &[("value", "I")], &object_cls)?;
+        assert!(StringLayoutSpec::for_class(&gc, &bad_val, false, false).is_none());
+        let bad_hash = make_synthetic_fields_class(
+            "BadStrHash",
+            &[("value", "[B"), ("hash", "J")],
+            &object_cls,
+        )?;
+        assert!(StringLayoutSpec::for_class(&gc, &bad_hash, false, false).is_none());
+        let bad_coder = make_synthetic_fields_class(
+            "BadStrCoder",
+            &[("value", "[B"), ("hash", "I"), ("coder", "J")],
+            &object_cls,
+        )?;
+        assert!(StringLayoutSpec::for_class(&gc, &bad_coder, true, false).is_none());
+        let missing_hiz = make_synthetic_fields_class(
+            "MissingHiz",
+            &[("value", "[B"), ("hash", "I"), ("coder", "B")],
+            &object_cls,
+        )?;
+        assert!(StringLayoutSpec::for_class(&gc, &missing_hiz, true, true).is_none());
+
+        // TlabHashMapSpec failure paths: Reference class and wrong field kind.
+        let node_cls = class_loader
+            .load(ristretto_classfile::JavaStr::try_from_str(
+                "java/util/HashMap$Node",
+            )?)
+            .await?;
+        let node_arr = class_loader
+            .load(ristretto_classfile::JavaStr::try_from_str(
+                "[Ljava/util/HashMap$Node;",
+            )?)
+            .await?;
+        link_loaded_class(&class_loader, &node_cls).await?;
+        assert!(TlabHashMapSpec::for_classes(&gc, &weak_ref_cls, &node_cls, &node_arr).is_err());
+        let bad_map = make_synthetic_fields_class("BadMap", &[("loadFactor", "I")], &object_cls)?;
+        assert!(TlabHashMapSpec::for_classes(&gc, &bad_map, &node_cls, &node_arr).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises all TLAB guard rejections and fallback formatting in one fixture"
+    )]
+    async fn test_gc_object_tlab_guards_and_unknown_type_display_fallback() -> Result<()> {
+        let (_home, _version, class_loader) = default_class_loader().await?;
+        let gc = GarbageCollector::new();
+        let other_gc = GarbageCollector::new();
+
+        let object_cls = class_loader
+            .load(ristretto_classfile::JavaStr::try_from_str(
+                "java/lang/Object",
+            )?)
+            .await?;
+        let obj_arr_cls = class_loader
+            .load(ristretto_classfile::JavaStr::try_from_str(
+                "[Ljava/lang/Object;",
+            )?)
+            .await?;
+        let map_cls = class_loader
+            .load(ristretto_classfile::JavaStr::try_from_str(
+                "java/util/HashMap",
+            )?)
+            .await?;
+        let node_cls = class_loader
+            .load(ristretto_classfile::JavaStr::try_from_str(
+                "java/util/HashMap$Node",
+            )?)
+            .await?;
+        let node_arr_cls = class_loader
+            .load(ristretto_classfile::JavaStr::try_from_str(
+                "[Ljava/util/HashMap$Node;",
+            )?)
+            .await?;
+        let set_cls = class_loader
+            .load(ristretto_classfile::JavaStr::try_from_str(
+                "java/util/HashSet",
+            )?)
+            .await?;
+        link_loaded_class(&class_loader, &map_cls).await?;
+        link_loaded_class(&class_loader, &node_cls).await?;
+        link_loaded_class(&class_loader, &set_cls).await?;
+
+        let java8_str_cls = make_synthetic_fields_class(
+            "FakeJava8String",
+            &[("value", "[C"), ("hash", "I")],
+            &object_cls,
+        )?;
+        let str_spec = StringLayoutSpec::for_class(&gc, &java8_str_cls, false, false)
+            .expect("non-compact string spec");
+        let arr_token = RefArrayLayoutToken::for_class(&gc, &obj_arr_cls)?;
+        let map_spec = TlabHashMapSpec::for_classes(&gc, &map_cls, &node_cls, &node_arr_cls)?;
+        let set_inst = InstanceLayoutToken::for_class(&gc, &set_cls)?;
+        let set_map_field = FieldLayoutToken::for_class(&gc, &set_cls, "map")?;
+        let foreign_obj = GcObject::try_new_instance(&other_gc, &object_cls)?;
+        let local_obj = GcObject::try_new_instance(&gc, &object_cls)?;
+
+        // try_new_string_tlab guards: wrong collector, wrong element type, coder without field, oversize.
+        assert!(GcObject::try_new_string_tlab(&other_gc, &str_spec, None, &[0u16]).is_none());
+        assert!(GcObject::try_new_string_tlab(&gc, &str_spec, None, &[0u8]).is_none());
+        assert!(GcObject::try_new_string_tlab(&gc, &str_spec, Some(1), &[0u16]).is_none());
+        let huge_chars = vec![0u16; ristretto_gc::arena::MAX_IMMIX_OBJECT_SIZE];
+        assert!(GcObject::try_new_string_tlab(&gc, &str_spec, None, &huge_chars).is_none());
+
+        // try_new_ref_array_tlab guards: wrong collector, non-object, oversize, null element.
+        assert!(GcObject::try_new_ref_array_tlab(&other_gc, &arr_token, &[]).is_none());
+        assert!(GcObject::try_new_ref_array_tlab(&gc, &arr_token, &[Value::Int(1)]).is_none());
+        let huge_vals = vec![Value::Object(None); ristretto_gc::arena::MAX_IMMIX_OBJECT_SIZE];
+        assert!(GcObject::try_new_ref_array_tlab(&gc, &arr_token, &huge_vals).is_none());
+
+        // try_new_hash_map_tlab guards: wrong collector, non-object entry, oversized table.
+        assert!(GcObject::try_new_hash_map_tlab(&other_gc, &map_spec, &[]).is_none());
+        assert!(
+            GcObject::try_new_hash_map_tlab(
+                &gc,
+                &map_spec,
+                &[(0, Value::Int(1), Value::Object(None))]
+            )
+            .is_none()
+        );
+        let huge_entries = vec![(0, Value::Object(None), Value::Object(None)); 4096];
+        assert!(GcObject::try_new_hash_map_tlab(&gc, &map_spec, &huge_entries).is_none());
+
+        // try_new_hash_set_tlab guards: wrong collector, non-object present, foreign present,
+        // non-object key, and valid null-key entry.
+        assert!(
+            GcObject::try_new_hash_set_tlab(
+                &other_gc,
+                &map_spec,
+                &set_inst,
+                &set_map_field,
+                &Value::Object(None),
+                &[],
+            )
+            .is_none()
+        );
+        assert!(
+            GcObject::try_new_hash_set_tlab(
+                &gc,
+                &map_spec,
+                &set_inst,
+                &set_map_field,
+                &Value::Int(5),
+                &[],
+            )
+            .is_none()
+        );
+        assert!(
+            GcObject::try_new_hash_set_tlab(
+                &gc,
+                &map_spec,
+                &set_inst,
+                &set_map_field,
+                &Value::Object(Some(foreign_obj)),
+                &[],
+            )
+            .is_none()
+        );
+        assert!(
+            GcObject::try_new_hash_set_tlab(
+                &gc,
+                &map_spec,
+                &set_inst,
+                &set_map_field,
+                &Value::Object(Some(local_obj.clone())),
+                &[(1, Value::Int(7))],
+            )
+            .is_none()
+        );
+
+        let ctx = gc.register_context();
+        ctx.with(|| -> Result<()> {
+            let _ = GcObject::try_new_instance(&gc, &object_cls)?;
+            let arr = GcObject::try_new_ref_array_tlab(
+                &gc,
+                &arr_token,
+                &[Value::Object(None), Value::Object(Some(local_obj.clone()))],
+            )
+            .expect("tlab ref array with null");
+            assert_eq!(arr.array_len(), Some(2));
+            let set = GcObject::try_new_hash_set_tlab(
+                &gc,
+                &map_spec,
+                &set_inst,
+                &set_map_field,
+                &Value::Object(Some(local_obj.clone())),
+                &[(42, Value::Object(None))],
+            )
+            .expect("tlab hash set with null key");
+            assert_eq!(set.class_name()?, "java/util/HashSet");
+            Ok(())
+        })?;
+
+        // Unknown type_id triggers Debug/Display/class_name fallback paths.
+        let temp_gc = GarbageCollector::new();
+        let raw_href = temp_gc
+            .alloc_flat_zeroed(size_of::<ObjectHeader>(), 999_999, 0, 0)
+            .expect("alloc raw flat header");
+        let unknown = GcObject::from_live_header_rooted(&temp_gc, raw_href.0);
+        assert!(format!("{unknown:?}").starts_with("GcObject(0x"));
+        assert!(format!("{unknown}").starts_with("Object(0x"));
+        assert!(unknown.class_name().is_err());
+        drop(unknown);
+        Ok(())
+    }
+
+    #[expect(clippy::too_many_lines)]
+    #[tokio::test]
+    async fn test_ref_array_yield_monitor_headers_and_handles() -> Result<()> {
+        use ristretto_classfile::{ClassFile, ConstantPool};
+        use ristretto_gc::header::{
+            BIAS_OWNER_SHIFT, INFLATED_LOCK_BIT, LOCK_MASK, THIN_CONTENDED_BITS, THIN_LOCK_BIT,
+        };
+        use std::sync::atomic::Ordering;
+
+        let gc = GarbageCollector::new();
+        let other_gc = GarbageCollector::new();
+        let mut cp = ConstantPool::new();
+        let arr_idx = cp.add_class("[Ljava/lang/Object;")?;
+        let arr_cls = Class::from(
+            None,
+            ClassFile {
+                constant_pool: cp,
+                this_class: arr_idx,
+                ..Default::default()
+            },
+        )?;
+        let token = RefArrayLayoutToken::for_class(&gc, &arr_cls)?;
+        // Mismatched collector error.
+        assert!(
+            GcObject::try_new_reference_array_with_layout_async(&other_gc, &token, 4)
+                .await
+                .is_err()
+        );
+        // Large allocation (>= 64 KiB) exercises cooperative yield loop in poll_fn.
+        let big_arr =
+            GcObject::try_new_reference_array_with_layout_async(&gc, &token, 9000).await?;
+        assert_eq!(big_arr.array_len(), Some(9000));
+
+        // try_from_reference_values / try_from_reference_values_async (valid + invalid element).
+        assert!(GcObject::try_from_reference_values(&gc, &arr_cls, &[Value::Int(1)]).is_err());
+        assert!(
+            GcObject::try_from_reference_values_async(&gc, &arr_cls, &[Value::Int(1)])
+                .await
+                .is_err()
+        );
+        let built =
+            GcObject::try_from_reference_values_async(&gc, &arr_cls, &[Value::Object(None)])
+                .await?;
+        assert_eq!(built.array_len(), Some(1));
+
+        // Handle round-trip, belongs_to, set_mirror_target_type_id.
+        let handle = built.as_handle_i64();
+        let looked_up = GcObject::from_handle_rooted(&gc, handle).expect("handle lookup");
+        assert!(looked_up.ptr_eq(&built));
+        assert!(built.belongs_to(&gc));
+        assert!(!built.belongs_to(&other_gc));
+        built.set_mirror_target_type_id(123);
+
+        // Monitor header state transitions: unlocked -> inflated -> deflated -> thin -> contended -> biased -> revoked.
+        let mut ocp = ConstantPool::new();
+        let oidx = ocp.add_class("MonObj")?;
+        let ocls = Class::from(
+            None,
+            ClassFile {
+                constant_pool: ocp,
+                this_class: oidx,
+                ..Default::default()
+            },
+        )?;
+        ocls.finalize_field_layout()?;
+        let mon = GcObject::try_new_instance(&gc, &ocls)?;
+        assert!(mon.try_inflate_monitor_sync());
+        assert!(mon.try_inflate_monitor_sync());
+        mon.try_deflate_monitor_sync();
+
+        // Thin-locked (unbiased) -> try_inflate marks contended and returns false.
+        // SAFETY: `mon` keeps header live and rooted.
+        unsafe {
+            let mw = &(*mon.header_ptr()).mark_word;
+            let cur = mw.load(Ordering::Relaxed);
+            mw.store((cur & !LOCK_MASK) | THIN_LOCK_BIT, Ordering::Release);
+        }
+        assert!(!mon.try_inflate_monitor_sync());
+        // Already THIN_CONTENDED_BITS -> returns false.
+        // SAFETY: `mon` keeps header live and rooted.
+        unsafe {
+            assert_eq!(
+                (*mon.header_ptr()).mark_word.load(Ordering::Acquire) & LOCK_MASK,
+                THIN_CONTENDED_BITS
+            );
+        }
+        assert!(!mon.try_inflate_monitor_sync());
+
+        // Biased header -> clear_monitor_bias & revoke path.
+        // SAFETY: `mon` keeps header live and rooted.
+        unsafe {
+            let mw = &(*mon.header_ptr()).mark_word;
+            let cur = mw.load(Ordering::Relaxed);
+            mw.store(
+                (cur & !LOCK_MASK) | THIN_LOCK_BIT | (1u64 << BIAS_OWNER_SHIFT),
+                Ordering::Release,
+            );
+        }
+        assert!(mon.is_monitor_biased());
+        mon.clear_monitor_bias();
+        assert!(!mon.is_monitor_biased());
+
+        // mark_monitor_inflated transitions back to INFLATED_LOCK_BIT.
+        mon.mark_monitor_inflated();
+        // SAFETY: `mon` keeps header live and rooted.
+        unsafe {
+            assert_eq!(
+                (*mon.header_ptr()).mark_word.load(Ordering::Acquire) & LOCK_MASK,
+                INFLATED_LOCK_BIT
+            );
+        }
+        mon.try_deflate_monitor_sync();
+
+        // Async inflation spins while thin-locked and succeeds once cleared.
+        // SAFETY: `mon` keeps header live and rooted.
+        unsafe {
+            let mw = &(*mon.header_ptr()).mark_word;
+            let cur = mw.load(Ordering::Relaxed);
+            mw.store((cur & !LOCK_MASK) | THIN_LOCK_BIT, Ordering::Release);
+        }
+        let mon_bg = mon.clone();
+        let releaser = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            // SAFETY: `mon_bg` keeps header live and rooted.
+            unsafe {
+                let mw = &(*mon_bg.header_ptr()).mark_word;
+                let cur = mw.load(Ordering::Relaxed);
+                mw.store(cur & !LOCK_MASK, Ordering::Release);
+            }
+        });
+        mon.inflate_monitor_async().await;
+        releaser.await.expect("releaser");
         Ok(())
     }
 }

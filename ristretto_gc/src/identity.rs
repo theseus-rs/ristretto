@@ -122,9 +122,9 @@ mod tests {
 
     #[cfg(not(target_family = "wasm"))]
     #[test]
-    fn concurrent_refills_produce_unique_ids() -> Result<()> {
+    fn concurrent_refills_produce_unique_ids() {
         let counter = AtomicU64::new(1);
-        let mut ids = std::thread::scope(|scope| -> Result<Vec<ObjectId>> {
+        let mut ids = std::thread::scope(|scope| {
             let handles: Vec<_> = std::iter::repeat_with(|| {
                 let counter = &counter;
                 scope.spawn(move || {
@@ -132,24 +132,20 @@ mod tests {
                     std::iter::repeat_with(|| range.take(counter))
                         .take(129)
                         .collect::<Result<Vec<_>>>()
+                        .expect("range take")
                 })
             })
             .take(4)
             .collect();
             let mut ids = Vec::new();
             for handle in handles {
-                ids.extend(
-                    handle
-                        .join()
-                        .map_err(|_| Error::SyncError("identity worker panicked".into()))??,
-                );
+                ids.extend(handle.join().expect("identity worker panicked"));
             }
-            Ok(ids)
-        })?;
+            ids
+        });
         ids.sort_unstable();
         assert_eq!(ids.len(), 4 * 129);
         assert!(ids.windows(2).all(|pair| pair.first() != pair.get(1)));
         assert!(ids.iter().all(|id| id.0 > 0 && id.0 < u64::MAX));
-        Ok(())
     }
 }

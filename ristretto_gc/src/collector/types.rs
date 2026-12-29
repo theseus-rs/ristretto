@@ -243,3 +243,32 @@ pub unsafe trait Trace {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MinimalTrace(u32);
+
+    // SAFETY: contains no GC references; exercises all default `Trace` trait methods.
+    unsafe impl Trace for MinimalTrace {
+        fn trace(&self, _collector: &GarbageCollector) {}
+    }
+
+    #[test]
+    fn default_trace_methods_return_expected_defaults() {
+        let mut val = MinimalTrace(7);
+        assert!(MinimalTrace::may_contain_gc_references());
+        assert!(val.needs_write_barrier());
+        assert!(!val.can_skip_unroot_after_write());
+        assert!(!val.edges_rooted_before_unroot());
+        assert_eq!(val.trace_work(), 32);
+        assert!(MinimalTrace::needs_clear());
+        assert!(!MinimalTrace::has_bounded_cleanup());
+        assert!(MinimalTrace::has_bounded_drop());
+        assert_eq!(val.clear_step(0, 10), TraceProgress::Complete);
+        assert_eq!(val.external_size(), 0);
+        assert_eq!(MinimalTrace::slice_external_size(&[MinimalTrace(1)]), 0);
+        assert!(val.heap_owner().is_none());
+    }
+}

@@ -328,4 +328,25 @@ mod tests {
         assert!(class_names.contains(&"fixture/Remote".to_string()));
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_read_class_bytes_and_image_dispatch() -> Result<()> {
+        let bytes = include_bytes!("../../../classes/Minimum.class");
+        let memory = Memory::new("mem-bytes");
+        memory.add_class(bytes).await?;
+        let mem_entry = ClassPathEntry::Memory(memory);
+        assert_eq!(mem_entry.read_class_bytes("Minimum").await?, bytes);
+        assert!(mem_entry.read_class_bytes("Missing").await.is_err());
+
+        let (java_home, _version, _loader) = crate::runtime::default_class_loader().await?;
+        let image_path = java_home.join("lib").join("modules");
+        if image_path.exists() {
+            let image_entry = ClassPathEntry::Image(Image::new(image_path)?);
+            let obj_bytes = image_entry.read_class_bytes("java/lang/Object").await?;
+            assert_ne!(obj_bytes.len(), 0);
+            let obj_cf = image_entry.read_class("java/lang/Object").await?;
+            assert_eq!(obj_cf.class_name()?, "java/lang/Object");
+        }
+        Ok(())
+    }
 }

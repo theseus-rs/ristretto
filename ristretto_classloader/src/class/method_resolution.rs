@@ -2081,4 +2081,305 @@ mod tests {
         assert!(Arc::ptr_eq(&selected_pkg.method, &live_pkg));
         Ok(())
     }
+
+    #[expect(clippy::too_many_lines)]
+    #[test]
+    fn test_interface_missing_final_hierarchy_transitive_override_and_array_constraints()
+    -> Result<(), MethodResolutionError> {
+        use ristretto_classfile::ClassAccessFlags;
+
+        let object = class_with_descriptors("java/lang/Object", None, None, false, &[])?;
+
+        // 1. resolve_interface_method returns NoSuchMethod when absent.
+        let iface = class_with_descriptors("pkg/EmptyIface", Some(&object), None, true, &[])?;
+        assert!(matches!(
+            iface.resolve_interface_method("missing", "()V"),
+            Err(MethodResolutionError::NoSuchMethod(_))
+        ));
+
+        // 2. validate_hierarchy rejects inheriting from a final class and implementing a non-interface.
+        let mut final_cp = ConstantPool::new();
+        let final_idx = final_cp
+            .add_class("pkg/FinalBase")
+            .map_err(crate::Error::from)?;
+        let final_base = Class::from(
+            None,
+            ClassFile {
+                access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::FINAL,
+                constant_pool: final_cp,
+                this_class: final_idx,
+                ..Default::default()
+            },
+        )?;
+        final_base.set_parent(Some(object.clone()))?;
+        let sub_of_final =
+            class_with_descriptors("pkg/SubFinal", Some(&final_base), None, false, &[])?;
+        assert!(matches!(
+            sub_of_final.validate_hierarchy(),
+            Err(MethodResolutionError::IncompatibleClassChange(_))
+        ));
+
+        let bad_impl = class_with_descriptors("pkg/BadImpl", Some(&object), None, false, &[])?;
+        bad_impl.set_interfaces(vec![object.clone()])?;
+        assert!(matches!(
+            bad_impl.validate_hierarchy(),
+            Err(MethodResolutionError::IncompatibleClassChange(_))
+        ));
+
+        // 3. Overriding a final method fails enforce_overriding_loading_constraints / validate_final_overrides.
+        let base_final_m = class_with_descriptors(
+            "pkg/BaseFinalMethod",
+            Some(&object),
+            None,
+            false,
+            &[
+                (
+                    "locked",
+                    "()V",
+                    MethodAccessFlags::PUBLIC | MethodAccessFlags::FINAL,
+                ),
+                ("secret", "()V", MethodAccessFlags::PRIVATE),
+            ],
+        )?;
+        let overrides_final = class_with_descriptors(
+            "pkg/OverridesFinal",
+            Some(&base_final_m),
+            None,
+            false,
+            &[("locked", "()V", MethodAccessFlags::PUBLIC)],
+        )?;
+        assert!(matches!(
+            overrides_final.validate_hierarchy(),
+            Err(MethodResolutionError::IncompatibleClassChange(_))
+        ));
+        // Overriding a private method is NOT an override (`can_override` returns Ok(false)).
+        let hides_private = class_with_descriptors(
+            "pkg/HidesPrivate",
+            Some(&base_final_m),
+            None,
+            false,
+            &[("secret", "()V", MethodAccessFlags::PUBLIC)],
+        )?;
+        hides_private.validate_hierarchy()?;
+
+        // 4. Transitive override across packages (`p1/A` pkg-private -> `p1/B` public -> `p2/C` public)
+        //    plus multi-dimensional array descriptor parameter `([[LToken;)V`.
+        let loader_a = ClassLoader::new("loader-a", ClassPath::new(Vec::new()));
+        let loader_b = ClassLoader::new("loader-b", ClassPath::new(Vec::new()));
+        let a_cls = class_with_descriptors(
+            "p1/TransA",
+            Some(&object),
+            Some(&loader_a),
+            false,
+            &[("act", "([[LToken;)V", MethodAccessFlags::empty())],
+        )?;
+        let b_cls = class_with_descriptors(
+            "p1/TransB",
+            Some(&a_cls),
+            Some(&loader_a),
+            false,
+            &[("act", "([[LToken;)V", MethodAccessFlags::PUBLIC)],
+        )?;
+        let c_cls = class_with_descriptors(
+            "p2/TransC",
+            Some(&b_cls),
+            Some(&loader_b),
+            false,
+            &[("act", "([[LToken;)V", MethodAccessFlags::PUBLIC)],
+        )?;
+        // Should exercise `is_transitively_overridden` and array stripping in `constrain_method_loaders`.
+        c_cls.enforce_overriding_loading_constraints()?;
+
+        // 5. Exercise resolve_interface_method, select_method, select_special_method,
+        //    same_runtime_package, validate_hierarchy (sealed + interface parent + linked bloom),
+        //    constrain_field_type, and enforce_overriding_loading_constraints (all branches).
+        let obj_with_to_string = class_with_descriptors(
+            "java/lang/Object",
+            None,
+            Some(&loader_a),
+            false,
+            &[
+                (
+                    "toString",
+                    "()Ljava/lang/String;",
+                    MethodAccessFlags::PUBLIC,
+                ),
+                (
+                    "finalOp",
+                    "()V",
+                    MethodAccessFlags::PUBLIC | MethodAccessFlags::FINAL,
+                ),
+            ],
+        )?;
+        obj_with_to_string.finalize_field_layout()?;
+        let iface_super = class_with_descriptors(
+            "p1/ISuper",
+            Some(&obj_with_to_string),
+            Some(&loader_a),
+            true,
+            &[
+                ("defM", "()V", MethodAccessFlags::PUBLIC),
+                (
+                    "absM",
+                    "()V",
+                    MethodAccessFlags::PUBLIC | MethodAccessFlags::ABSTRACT,
+                ),
+                (
+                    "statM",
+                    "()V",
+                    MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                ),
+            ],
+        )?;
+        let iface_sub = class_with_descriptors(
+            "p1/ISub",
+            Some(&obj_with_to_string),
+            Some(&loader_b),
+            true,
+            &[(
+                "toString",
+                "()Ljava/lang/String;",
+                MethodAccessFlags::PUBLIC,
+            )],
+        )?;
+        iface_sub.set_interfaces(vec![iface_super.clone()])?;
+
+        // resolve_interface_method: direct, Object method, superinterface, NoSuchMethod.
+        assert_eq!(
+            iface_sub
+                .resolve_interface_method("toString", "()Ljava/lang/String;")?
+                .declaring_class
+                .name(),
+            "p1/ISub"
+        );
+        assert_eq!(
+            iface_super
+                .resolve_interface_method("toString", "()Ljava/lang/String;")?
+                .declaring_class
+                .name(),
+            "java/lang/Object"
+        );
+        assert_eq!(
+            iface_sub
+                .resolve_interface_method("defM", "()V")?
+                .declaring_class
+                .name(),
+            "p1/ISuper"
+        );
+        assert!(matches!(
+            iface_sub.resolve_interface_method("missing", "()V"),
+            Err(MethodResolutionError::NoSuchMethod(_))
+        ));
+
+        // select_method & select_special_method: static, private, interface default, abstract, ACC_SUPER.
+        let stat_resolved = iface_super.resolve_interface_method("statM", "()V")?;
+        assert!(matches!(
+            iface_super.select_method(&stat_resolved),
+            Err(MethodResolutionError::IncompatibleClassChange(_))
+        ));
+        assert!(matches!(
+            iface_super.select_special_method(&iface_super, &stat_resolved),
+            Err(MethodResolutionError::IncompatibleClassChange(_))
+        ));
+        let def_resolved = iface_super.resolve_interface_method("defM", "()V")?;
+        let abs_resolved = iface_super.resolve_interface_method("absM", "()V")?;
+        let impl_c = class_with_descriptors(
+            "p2/ImplC",
+            Some(&obj_with_to_string),
+            Some(&loader_b),
+            false,
+            &[
+                ("<init>", "()V", MethodAccessFlags::PUBLIC),
+                ("privM", "()V", MethodAccessFlags::PRIVATE),
+            ],
+        )?;
+        impl_c.set_interfaces(vec![iface_sub.clone()])?;
+        assert_eq!(
+            impl_c.select_method(&def_resolved)?.declaring_class.name(),
+            "p1/ISuper"
+        );
+        assert!(matches!(
+            impl_c.select_concrete_method(&abs_resolved),
+            Err(MethodResolutionError::AbstractMethod(_))
+        ));
+        let priv_resolved = impl_c.resolve_method("privM", "()V")?;
+        assert_eq!(
+            impl_c.select_method(&priv_resolved)?.declaring_class.name(),
+            "p2/ImplC"
+        );
+        let init_resolved = impl_c.resolve_method("<init>", "()V")?;
+        assert_eq!(
+            impl_c
+                .select_special_method(&impl_c, &init_resolved)?
+                .declaring_class
+                .name(),
+            "p2/ImplC"
+        );
+        assert_eq!(
+            impl_c
+                .select_special_method(&impl_c, &def_resolved)?
+                .declaring_class
+                .name(),
+            "p1/ISuper"
+        );
+        assert!(matches!(
+            impl_c.select_special_method(&impl_c, &abs_resolved),
+            Err(MethodResolutionError::AbstractMethod(_))
+        ));
+
+        // ACC_SUPER: caller extends impl_c extends obj_with_to_string; calling Object.toString starts at impl_c.
+        let child_c = class_with_descriptors(
+            "p2/ChildC",
+            Some(&impl_c),
+            Some(&loader_b),
+            false,
+            &[("finalOp", "()V", MethodAccessFlags::PUBLIC)],
+        )?;
+        let ts_resolved = obj_with_to_string.resolve_method("toString", "()Ljava/lang/String;")?;
+        assert_eq!(
+            obj_with_to_string
+                .select_special_method(&child_c, &ts_resolved)?
+                .declaring_class
+                .name(),
+            "java/lang/Object"
+        );
+
+        // validate_hierarchy: interface with non-Object parent, linked parent bloom final override.
+        let bad_iface = class_with_descriptors("p1/BadIface", Some(&impl_c), None, true, &[])?;
+        assert!(matches!(
+            bad_iface.validate_hierarchy(),
+            Err(MethodResolutionError::IncompatibleClassChange(_))
+        ));
+        assert!(matches!(
+            child_c.validate_hierarchy(),
+            Err(MethodResolutionError::IncompatibleClassChange(_))
+        ));
+
+        // enforce_overriding_loading_constraints: homogeneous fast path, interface overriding Object,
+        // inherited superclass method & default interface method for superinterface.
+        obj_with_to_string.enforce_overriding_loading_constraints()?;
+        let same_loader_sub = class_with_descriptors(
+            "p1/SameLoaderSub",
+            Some(&obj_with_to_string),
+            Some(&loader_a),
+            false,
+            &[],
+        )?;
+        same_loader_sub.enforce_overriding_loading_constraints()?;
+        iface_sub.enforce_overriding_loading_constraints()?;
+        impl_c.enforce_overriding_loading_constraints()?;
+
+        // constrain_field_type with array descriptor across distinct loaders.
+        let arr_ft = FieldType::Array(Box::new(FieldType::Object(
+            ristretto_classfile::JavaString::from("p1/Tok"),
+        )));
+        obj_with_to_string.constrain_field_type(&impl_c, &arr_ft)?;
+        obj_with_to_string.constrain_field_type(&same_loader_sub, &arr_ft)?;
+
+        // same_runtime_package: same pkg same loader, same pkg diff loader, diff pkg.
+        assert!(a_cls.same_runtime_package(&b_cls)?);
+        assert!(!iface_super.same_runtime_package(&iface_sub)?);
+        assert!(!a_cls.same_runtime_package(&c_cls)?);
+        Ok(())
+    }
 }

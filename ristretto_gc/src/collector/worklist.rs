@@ -656,4 +656,69 @@ mod tests {
         assert_eq!(consumed.load(Ordering::Relaxed), total_pages);
         assert!(pool.is_all_empty());
     }
+
+    #[test]
+    fn worklist_edge_cases_ring_overflow_stealing_and_slot_exhaustion() {
+        let ring = PageFifoRing::new();
+        let mut empty_dst = [];
+        assert_eq!(ring.steal_oldest_half(&mut empty_dst, 0), 0);
+
+        let pool = MarkWorkPool::new();
+        // Null page push is ignored; empty chunks/pages/prepend are ignored.
+        pool.push_global_page(PageRef::NULL);
+        pool.push_global_pages(&[]);
+        pool.push_global_pages(&[PageRef::NULL]);
+        pool.push_global_chunks(Vec::new());
+        pool.prepend_global_chunks(Vec::new());
+        assert!(pool.is_all_empty());
+        assert_eq!(pool.pop_worker_page(MAX_WORKER_SLOTS + 5), None);
+
+        // Exhaust all worker slots to hit `free == 0 => None`.
+        let mut guards = Vec::new();
+        while let Some(g) = pool.claim_worker_slot() {
+            guards.push(g);
+        }
+        assert!(pool.claim_worker_slot().is_none());
+        let first_idx = guards.first().expect("slot 0").index();
+        let second_idx = guards.get(1).expect("slot 1").index();
+
+        // Out-of-range worker slot falls back to global queue.
+        let p0 = PageRef::new(std::ptr::without_provenance_mut::<BlockHeader>(1 << 16), 0);
+        pool.push_worker_page(MAX_WORKER_SLOTS + 5, p0);
+        assert_eq!(pool.pop_any_page(), Some(p0));
+
+        // Overflow worker 0's ring (> RING_CAP) to exercise spill to global queue.
+        for i in 1..=(RING_CAP + 4) {
+            let blk = std::ptr::without_provenance_mut::<BlockHeader>(i << 16);
+            pool.push_worker_page(first_idx, PageRef::new(blk, i & 7));
+        }
+
+        // Worker 1 pops from global batch (populated by overflow spill).
+        assert!(pool.pop_worker_page(second_idx).is_some());
+        // Drain global pages completely, then let worker 1 steal directly from worker 0's ring.
+        while pool.pop_any_page().is_some() {}
+        // Refill worker 0's local ring only (no global pages) so worker 1 steals from peer.
+        for i in 1..=8usize {
+            let blk = std::ptr::without_provenance_mut::<BlockHeader>(i << 16);
+            pool.push_worker_page(first_idx, PageRef::new(blk, i & 7));
+        }
+        assert!(pool.pop_worker_page(second_idx).is_some());
+
+        // Push a chunk + prepend a chunk and drain remaining pages via pop_any_page.
+        let chunk = ChunkWork::Object(std::ptr::null_mut());
+        pool.push_global_chunks(vec![chunk]);
+        pool.prepend_global_chunks(vec![ChunkWork::Object(std::ptr::null_mut())]);
+        let mut chunks = Vec::new();
+        assert_eq!(pool.pop_global_chunks(&mut chunks, 4), 2);
+        while pool.pop_any_page().is_some() {}
+        assert!(pool.is_all_empty());
+        // Release slot 0 while keeping slot 1 so stealing with `peer_active == false` (`min_leave == 0`) runs.
+        let g0 = guards.remove(0);
+        let idx0 = g0.index();
+        drop(g0);
+        let p_steal = PageRef::new(std::ptr::without_provenance_mut::<BlockHeader>(2 << 16), 1);
+        pool.push_worker_page(idx0, p_steal);
+        assert_eq!(pool.pop_worker_page(second_idx), Some(p_steal));
+        drop(guards);
+    }
 }

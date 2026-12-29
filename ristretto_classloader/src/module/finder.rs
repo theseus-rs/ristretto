@@ -699,7 +699,7 @@ mod tests {
     async fn test_read_system_module_descriptor() -> Result<()> {
         let (java_home, _java_version, _class_loader) = crate::runtime::default_class_loader()
             .await
-            .map_err(|error| ModuleError::IoError(error.to_string()))?;
+            .expect("default loader");
         let jimage_path = java_home.join("lib").join("modules");
         let descriptor_cache = Arc::new(ModuleDescriptorCache::default());
         let descriptor = Arc::clone(&descriptor_cache)
@@ -719,6 +719,11 @@ mod tests {
             .read_descriptor(&jimage_path, "java.base")
             .await?;
         assert_eq!(descriptor, cached_descriptor);
+        // Exercise `is_default_system_module` across java.base, jdk.incubator, exported, and non-exported modules.
+        assert!(descriptor_cache.is_default_system_module(&jimage_path, "java.base"));
+        assert!(!descriptor_cache.is_default_system_module(&jimage_path, "jdk.incubator.vector"));
+        assert!(descriptor_cache.is_default_system_module(&jimage_path, "java.logging"));
+        let _ = descriptor_cache.is_default_system_module(&jimage_path, "nonexistent.mod");
         Ok(())
     }
 
@@ -727,7 +732,7 @@ mod tests {
     async fn test_system_module_finder() -> Result<()> {
         let (java_home, _java_version, _class_loader) = crate::runtime::default_class_loader()
             .await
-            .map_err(|error| ModuleError::IoError(error.to_string()))?;
+            .expect("default loader");
         let finder = SystemModuleFinder::new(&java_home.join("lib").join("modules")).await?;
         let java_base = finder.find("java.base").expect("java.base module");
         assert!(java_base.descriptor().packages.contains("java/lang"));
@@ -778,6 +783,26 @@ mod tests {
             .unwrap();
         let direct_module = root.join("exploded");
         write_test_module(&direct_module, "direct.module");
+        std::fs::create_dir_all(direct_module.join("com/example/sub"))?;
+        std::fs::write(direct_module.join("com/example/sub/Helper.class"), b"")?;
+        std::fs::create_dir_all(direct_module.join(".hidden"))?;
+        // Valid modular JAR with `module-info.class` and packaged `.class` entry.
+        let modular_jar = root.join("modular.jar");
+        {
+            use std::io::Write;
+            let mod_bytes = std::fs::read(direct_module.join("module-info.class"))?;
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(&modular_jar)?);
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("module-info.class", opts).expect("start");
+            zip.write_all(&mod_bytes)?;
+            zip.start_file("org/demo/App.class", opts).expect("start");
+            zip.write_all(b"")?;
+            zip.finish().expect("finish");
+        }
+        let mod_jar_ref =
+            ModulePathFinder::read_module(&modular_jar)?.expect("modular jar reference");
+        assert_eq!(mod_jar_ref.name(), "direct.module");
+        assert!(mod_jar_ref.descriptor().packages.contains("org/demo"));
         let modules_directory = root.join("modules");
         let child_module = modules_directory.join("child");
         write_test_module(&child_module, "child.module");
@@ -897,5 +922,64 @@ mod tests {
         let chain = ModuleFinderChain::new();
         assert!(chain.find("java.base").is_none());
         assert_eq!(chain.find_all(), [] as [ModuleReference; 0]);
+
+        let default_chain = ModuleFinderChain::default();
+        assert!(format!("{default_chain:?}").contains("ModuleFinderChain"));
+
+        let mut map = HashMap::new();
+        map.insert(
+            "m.one".to_string(),
+            ModuleReference::system(ModuleDescriptor::new("m.one".to_string())),
+        );
+        let sys_finder = SystemModuleFinder::with_modules(map);
+        let populated = ModuleFinderChain::with_finders(vec![Box::new(sys_finder)]);
+        assert!(populated.find("m.one").is_some());
+        assert_eq!(populated.find_all().len(), 1);
+
+        // is_package_path & is_package_segment edge cases.
+        assert!(is_package_path("com/example/$pkg_1"));
+        assert!(!is_package_path(""));
+        assert!(!is_package_path("com//example"));
+        assert!(!is_package_path("1bad/pkg"));
+        assert!(!is_package_path("com/bad-pkg"));
+
+        // Nonexistent jimage error paths.
+        let missing = Path::new("/nonexistent/path/to/modules");
+        assert!(SystemModuleFinder::new_sync(missing).is_err());
+        let empty_cfg = resolve_default_system_configuration_sync(missing);
+        assert!(empty_cfg.is_empty());
+
+        // ModuleDescriptorCache error paths on missing jimage.
+        let cache = ModuleDescriptorCache::default();
+        assert!(
+            cache
+                .read_descriptor_from_jimage(missing, "java.base")
+                .is_err()
+        );
+
+        // ModulePathFinder corrupt JAR and invalid module-info.class inside a JAR.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let corrupt_jar = tmp.path().join("corrupt.jar");
+        std::fs::write(&corrupt_jar, b"not-a-zip").expect("write corrupt jar");
+        assert!(ModulePathFinder::read_module(&corrupt_jar).is_err());
+        assert!(
+            ModulePathFinder::read_module(&tmp.path().join("absent.jar"))
+                .is_ok_and(|m| m.is_none())
+        );
+
+        let bad_mod_jar = tmp.path().join("badmod.jar");
+        {
+            use std::io::Write;
+            let file = std::fs::File::create(&bad_mod_jar).expect("create jar");
+            let mut zip = zip::ZipWriter::new(file);
+            zip.start_file(
+                "module-info.class",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .expect("start entry");
+            zip.write_all(b"invalid class bytes").expect("write entry");
+            zip.finish().expect("finish zip");
+        }
+        assert!(ModulePathFinder::read_module(&bad_mod_jar).is_err());
     }
 }

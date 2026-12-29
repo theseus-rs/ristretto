@@ -264,5 +264,33 @@ mod tests {
         assert_eq!(snap.count, 2);
         assert_eq!(snap.max_ns, 0);
         assert_eq!(snap.p99_ns, 0);
+        hist.record_duration(Some(Duration::from_nanos(120)));
+        assert_eq!(hist.snapshot().count, 3);
+        assert_eq!(hist.snapshot().max_ns, 120);
+    }
+
+    #[test]
+    fn overflow_bucket_and_empty_buckets_snapshot_paths() {
+        // Overflow bucket upper bound returns max_ns directly.
+        let hist = LatencyHistogram::new();
+        hist.record_ns(100_000_000_000);
+        let snap = hist.snapshot();
+        assert_eq!(snap.count, 1);
+        assert_eq!(snap.max_ns, 100_000_000_000);
+        assert_eq!(snap.p99_ns, 100_000_000_000);
+
+        // Simulate concurrent snapshot where `timed_count` incremented before bucket slot update.
+        let racing = LatencyHistogram::new();
+        racing.count.store(1, Ordering::Relaxed);
+        racing.timed_count.store(1, Ordering::Relaxed);
+        racing.total_ns.store(500, Ordering::Relaxed);
+        racing.min_ns.store(500, Ordering::Relaxed);
+        racing.max_ns.store(500, Ordering::Relaxed);
+        let snap = racing.snapshot();
+        assert_eq!(snap.count, 1);
+        assert_eq!(snap.total_ns, 500);
+        assert_eq!(snap.min_ns, 500);
+        assert_eq!(snap.p50_ns, 500);
+        assert_eq!(snap.p9999_ns, 500);
     }
 }

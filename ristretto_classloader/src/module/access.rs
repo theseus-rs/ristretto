@@ -1040,4 +1040,76 @@ mod tests {
             AccessCheckResult::NotOpened
         );
     }
+
+    #[test]
+    fn test_access_automatic_open_unnamed_qualified_and_allowed_to_error() {
+        use crate::module::{ModuleFlags, ModuleReference};
+        use std::path::PathBuf;
+
+        // Automatic module with one package.
+        let mut auto_desc = ModuleDescriptor::new("auto.mod".to_string());
+        auto_desc.packages.insert("auto/pkg".to_string());
+        let auto_ref = ModuleReference::automatic(auto_desc, PathBuf::from("auto.jar"));
+        let auto_mod = ResolvedModule::new(auto_ref);
+
+        // Open module with one package.
+        let mut open_desc = ModuleDescriptor::new("open.mod".to_string());
+        open_desc.flags |= ModuleFlags::OPEN;
+        open_desc.packages.insert("open/pkg".to_string());
+        let open_mod = create_resolved_module(open_desc, vec![]);
+
+        // Named module exporting and opening specifically to UNNAMED_MODULE.
+        let mut qual_desc = ModuleDescriptor::new("qual.mod".to_string());
+        qual_desc.packages.insert("qual/pkg".to_string());
+        qual_desc.exports.push(Exports {
+            package: "qual/pkg".to_string(),
+            targets: Some(vec![UNNAMED_MODULE.to_string()]),
+        });
+        qual_desc.opens.push(Opens {
+            package: "qual/pkg".to_string(),
+            targets: Some(vec![UNNAMED_MODULE.to_string()]),
+        });
+        let qual_mod = create_resolved_module(qual_desc, vec![]);
+
+        let config = create_test_config(vec![auto_mod, open_mod, qual_mod]);
+        let checker = AccessCheck::new(&config);
+
+        // Automatic module exports & opens all its packages to unnamed, denies unknown packages.
+        assert_eq!(
+            checker.check_access(UNNAMED_MODULE, "auto.mod", "auto/pkg"),
+            AccessCheckResult::Allowed
+        );
+        assert_eq!(
+            checker.check_access(UNNAMED_MODULE, "auto.mod", "auto/missing"),
+            AccessCheckResult::NotExported
+        );
+        assert_eq!(
+            checker.check_reflection_access(UNNAMED_MODULE, "auto.mod", "auto/pkg"),
+            AccessCheckResult::Allowed
+        );
+        assert_eq!(
+            checker.check_reflection_access(UNNAMED_MODULE, "auto.mod", "auto/missing"),
+            AccessCheckResult::NotOpened
+        );
+
+        // Open module allows reflection from unnamed on its packages.
+        assert_eq!(
+            checker.check_reflection_access(UNNAMED_MODULE, "open.mod", "open/pkg"),
+            AccessCheckResult::Allowed
+        );
+
+        // Qualified export/open targeting UNNAMED_MODULE.
+        assert_eq!(
+            checker.check_access(UNNAMED_MODULE, "qual.mod", "qual/pkg"),
+            AccessCheckResult::Allowed
+        );
+        assert_eq!(
+            checker.check_reflection_access(UNNAMED_MODULE, "qual.mod", "qual/pkg"),
+            AccessCheckResult::Allowed
+        );
+
+        // AccessCheck::to_error on Allowed returns InternalError.
+        let err = checker.to_error(AccessCheckResult::Allowed, "a", "b", "p");
+        assert!(matches!(err, ModuleError::InternalError(_)));
+    }
 }

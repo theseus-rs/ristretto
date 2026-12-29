@@ -592,4 +592,132 @@ mod tests {
         gc1.unroot_flat_header(r2, h2);
         gc2.unroot_flat_header(r3, h3);
     }
+
+    #[test]
+    #[expect(clippy::too_many_lines)]
+    fn test_gc_weak_trace_debug_owner_fallback_and_type_mismatch() {
+        let gc = GarbageCollector::new();
+        let target = Gc::new(&gc, 123u32);
+        let weak = GcWeak::new(&target, ReferenceKind::Weak, 0);
+        assert!(format!("{:?}", weak.slot).contains("WeakSlot"));
+        assert!(!<GcWeak<u32> as Trace>::may_contain_gc_references());
+        assert!(!weak.needs_write_barrier());
+        weak.trace(&gc);
+        assert!(weak.upgrade().is_some());
+
+        // set_owner with an address outside the arena falls back to payload-to-header arithmetic
+        // (uses exposed provenance, so skipped under Miri strict provenance); also exercise the
+        // arena-backed owner path everywhere.
+        let owner = Gc::new(&gc, 999u32);
+        weak.set_owner(owner.as_ptr() as usize);
+        weak.set_owner(0);
+        #[cfg(not(miri))]
+        {
+            let fake = [0u128; 2];
+            let payload_addr = (fake.as_ptr() as usize) + crate::HEADER_SIZE;
+            let weak_fallback = GcWeak::new(&target, ReferenceKind::Weak, payload_addr);
+            assert!(weak_fallback.refers_to(&target));
+            weak_fallback.set_owner(0);
+            weak.set_owner(payload_addr);
+            weak.set_owner(0);
+        }
+
+        // Cover `GcWeak::clear`, `FlatWeak::clear`, `FlatWeak::same_target`, and
+        // `FlatWeak::write_barrier_overwrite` when the owning collector has been dropped.
+        let dead_gc =
+            GarbageCollector::with_config(crate::Configuration::builder().threads(0).build());
+        let dead_target = Gc::new(&dead_gc, 55u32).into_rooted();
+        let dead_weak = GcWeak::new(&dead_target, ReferenceKind::Weak, 0);
+        // SAFETY: null target is explicitly allowed by `FlatWeak::new`.
+        let dead_flat_a = unsafe {
+            FlatWeak::new(
+                Arc::downgrade(&dead_gc),
+                std::ptr::null_mut(),
+                ReferenceKind::Weak,
+            )
+        };
+        // SAFETY: null target is explicitly allowed by `FlatWeak::new`.
+        let dead_flat_b = unsafe {
+            FlatWeak::new(
+                Arc::downgrade(&dead_gc),
+                std::ptr::null_mut(),
+                ReferenceKind::Weak,
+            )
+        };
+        drop(dead_target);
+        drop(dead_gc);
+        assert!(dead_weak.upgrade().is_none());
+        dead_weak.clear();
+        assert!(dead_weak.is_cleared());
+        dead_flat_a.write_barrier_overwrite();
+        assert!(dead_flat_a.same_target(&dead_flat_b));
+        dead_flat_a.clear();
+        // SAFETY: null target is explicitly allowed by `FlatWeak::new`.
+        let live_flat_null = unsafe {
+            FlatWeak::new(
+                Arc::downgrade(&gc),
+                std::ptr::null_mut(),
+                ReferenceKind::Weak,
+            )
+        };
+        assert!(live_flat_null.same_target(&dead_flat_a));
+        assert!(dead_flat_a.same_target(&live_flat_null));
+        assert!(live_flat_null.refers_to(std::ptr::null_mut()));
+
+        // GcWeak<u64> pointing at a u32 header returns None on type mismatch, and null header returns None.
+        let wrong_type: GcWeak<u64> = GcWeak {
+            collector: Arc::downgrade(&gc),
+            slot: Arc::clone(&weak.slot),
+            marker: PhantomData,
+        };
+        assert!(wrong_type.upgrade().is_none());
+
+        let null_slot = Arc::new(WeakSlot {
+            target: AtomicPtr::new(std::ptr::null_mut()),
+            owner: AtomicPtr::new(std::ptr::null_mut()),
+            kind: ReferenceKind::Weak,
+            cleared: AtomicBool::new(false),
+            enqueued: AtomicBool::new(false),
+            target_old: AtomicBool::new(false),
+        });
+        let null_weak: GcWeak<u32> = GcWeak {
+            collector: Arc::downgrade(&gc),
+            slot: Arc::clone(&null_slot),
+            marker: PhantomData,
+        };
+        assert!(null_weak.upgrade().is_none());
+
+        // FlatWeak with cleared==false and null target hits null guard in upgrade_rooted.
+        let flat_null = FlatWeak {
+            collector: Arc::downgrade(&gc),
+            slot: null_slot,
+        };
+        assert!(flat_null.upgrade_rooted().is_none());
+
+        // FlatWeak::shade_for_satb during active SATB: live and cleared paths.
+        let tid = gc.register_type(crate::TypeDescriptor {
+            kind: crate::FlatObjectKind::Instance,
+            instance_size: 32,
+            ref_offsets: Box::new([]),
+            reference_kind: None,
+            referent_offset: 0,
+            klass_token: 0,
+            klass_owner: None,
+        });
+        let (h, r) = gc.alloc_flat_zeroed_rooted(32, tid, 0, 0).expect("alloc");
+        // SAFETY: `h` is live and rooted in `gc`.
+        let fw = unsafe { FlatWeak::new(Arc::downgrade(&gc), h, ReferenceKind::Weak) };
+        gc.request_collection(crate::CollectionKind::Full);
+        while !gc.satb_is_active() {
+            if gc.step() {
+                break;
+            }
+        }
+        fw.shade_for_satb();
+        fw.write_barrier_overwrite();
+        fw.clear();
+        fw.shade_for_satb();
+        gc.collect_full().expect("finish cycle");
+        gc.unroot_flat_header(r, h);
+    }
 }

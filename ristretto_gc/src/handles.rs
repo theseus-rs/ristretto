@@ -1308,4 +1308,118 @@ mod tests {
         }
         assert_eq!(table.active_count(), 0);
     }
+
+    #[test]
+    fn handles_shadow_frame_null_slots_and_invalid_chunk_bounds() {
+        #[cfg(not(target_family = "wasm"))]
+        struct SendHeader(*mut ObjectHeader);
+        // SAFETY: `ptr` points to a live header owned by this test until after the thread joins.
+        #[cfg(not(target_family = "wasm"))]
+        unsafe impl Send for SendHeader {}
+
+        // ShadowFrame with null and non-null slots.
+        let mut hdr = header();
+        let ptr = &raw mut hdr;
+        let mut slots = [HeapRef::NULL, HeapRef(ptr)];
+        let frame = ShadowFrame {
+            prev: std::ptr::null(),
+            count: slots.len(),
+            slots: slots.as_mut_ptr(),
+        };
+        let mut visited = Vec::new();
+        // SAFETY: `frame` and `slots` are valid stack allocations.
+        unsafe {
+            ShadowFrame::visit_chain(&raw const frame, |p| visited.push(p));
+        }
+        assert_eq!(visited, vec![ptr]);
+
+        // GlobalRoots bounds and remove_by_header paths.
+        let table = Arc::new(GlobalRoots::default());
+        assert_eq!(table.peek(GlobalRootSlot(0)), None);
+        assert_eq!(table.remove(GlobalRootSlot(0)), None);
+        // Out-of-bounds shard and unallocated chunk return 0.
+        let mut visit_count = 0usize;
+        let mut count_fn = |_: *mut ObjectHeader| {
+            visit_count += 1;
+        };
+        assert_eq!(table.visit_chunk(GLOBAL_SHARDS + 1, 0, &mut count_fn), 0);
+        assert_eq!(
+            table.visit_chunk(0, MAX_GLOBAL_CHUNKS + 1, &mut count_fn),
+            0
+        );
+        assert_eq!(table.visit_chunk(0, 5, &mut count_fn), 0);
+
+        let slot = table.insert(ptr);
+        let (shard_idx, _) = slot.decode().expect("decoded slot");
+        assert!(table.visit_chunk(shard_idx, 0, &mut count_fn) >= 1);
+        assert!(visit_count >= 1);
+        let mut dirty_seen = 0usize;
+        table.visit_dirty_chunks(|_| dirty_seen += 1);
+        assert!(dirty_seen >= 1);
+        let mut all_seen = 0usize;
+        table.visit_all(|_| all_seen += 1);
+        assert!(all_seen >= 1);
+        let chunks_young = table.snapshot_chunks_for_root_scan(false);
+        assert_ne!(chunks_young.len(), 0);
+        let chunks_full = table.snapshot_chunks_for_root_scan(true);
+        assert_ne!(chunks_full.len(), 0);
+        assert!(!table.remove_by_header(std::ptr::null_mut()));
+        assert!(table.remove_by_header(ptr));
+        assert!(!table.remove_by_header(ptr));
+        assert_eq!(table.remove(slot), None);
+
+        // Overflow `LOCAL_ROOT_CACHE_CAP` so `recycle_slot` pushes overflow slots back to shard free list.
+        let overflow_slots: Vec<GlobalRootSlot> = std::iter::repeat_with(|| table.insert(ptr))
+            .take(LOCAL_ROOT_CACHE_CAP + 8)
+            .collect();
+        for s in overflow_slots {
+            assert_eq!(table.remove(s), Some(ptr));
+        }
+
+        // Rebind thread root cache to a second GlobalRoots (exercises `flush_to_owner` with live owner)
+        // and drop the second table while bound on a worker thread (exercises `owner.upgrade() == None`).
+        let table2 = Arc::new(GlobalRoots::new());
+        let s_t2 = table2.insert(ptr);
+        assert_eq!(table2.remove(s_t2), Some(ptr));
+
+        // Spawn a short-lived thread inserting/removing roots so thread-exit drops LocalRootCache
+        // and exercises `retire_thread_counter` & free slot return.
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let t_table = Arc::clone(&table);
+            let send_ptr = SendHeader(ptr);
+            std::thread::spawn(move || {
+                let send_ptr = send_ptr;
+                let p = send_ptr.0;
+                let s1 = t_table.insert(p);
+                assert_eq!(t_table.remove(s1), Some(p));
+                let s2 = t_table.insert(p);
+                assert_eq!(t_table.remove(s2), Some(p));
+                // Also bind to a temporary table that is dropped before thread exit.
+                let temp = GlobalRoots::new();
+                let st = temp.insert(p);
+                assert_eq!(temp.remove(st), Some(p));
+                drop(temp);
+            })
+            .join()
+            .expect("worker thread");
+            assert!(table.statistics().slot_reuses >= 1);
+        }
+
+        // Exercise HandleStorage multi-chunk allocation, get(), & rewind() across chunk boundary.
+        let storage = HandleStorage::new();
+        let mark = storage.mark();
+        for _ in 0..(HANDLE_CHUNK_SLOTS + 8) {
+            storage.push(HeapRef(ptr));
+        }
+        assert_eq!(storage.get(HANDLE_CHUNK_SLOTS + 2), HeapRef(ptr));
+        let mut h_count = 0usize;
+        storage.visit_roots(|_| h_count += 1);
+        assert_eq!(h_count, HANDLE_CHUNK_SLOTS + 8);
+        storage.rewind(mark);
+        storage.rewind(mark + 5);
+        let mut h_after = 0usize;
+        storage.visit_roots(|_| h_after += 1);
+        assert_eq!(h_after, 0);
+    }
 }

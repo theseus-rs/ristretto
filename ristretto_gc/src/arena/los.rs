@@ -889,3 +889,144 @@ impl Arena {
         }
     }
 }
+
+#[cfg(all(test, unix, target_pointer_width = "64", not(miri)))]
+mod tests {
+    use super::*;
+    use crate::arena::{BLOCK_SIZE, CARD_DIRTY, GEN_OLD, GEN_YOUNG};
+
+    #[test]
+    fn los_allocation_coalescing_sweep_and_external_checks() {
+        // Reserve 6 blocks: allocate 4 single blocks, release them to free_singles/free_singles_zeroed,
+        // then allocate a 4-block LOS span forcing coalescing of free_singles into free_spans.
+        let arena = Arena::new_with_reserved_bytes(6 * BLOCK_SIZE, 6 * BLOCK_SIZE).expect("arena");
+
+        // Overflow size error check.
+        assert!(arena.allocate_large(usize::MAX, 16, 64, 1, 1).is_err());
+
+        let mut singles = Vec::new();
+        for _ in 0..4 {
+            singles.push(arena.acquire_empty_block(1).expect("single"));
+        }
+        arena.reclaim_empty_blocks(&singles, false);
+        // Move one single to free_singles_zeroed so both caches are exercised during coalescing.
+        {
+            let mut state = arena
+                .contiguous
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(idx) = state.free_singles.pop() {
+                state.free_singles_zeroed.push(idx);
+            }
+            // Temporarily remove the remaining untouched tail span so allocation MUST coalesce singles.
+            state.free_spans.clear();
+        }
+        let (los_hdr, is_ext, _) = arena
+            .allocate_large(3 * BLOCK_SIZE, 16, 3 * BLOCK_SIZE, 1, 1)
+            .expect("coalesced multi-block los");
+        assert!(!is_ext);
+        assert!(!los_hdr.is_null());
+
+        // Mark a card dirty on the LOS block so sweep clears it and test promotion with has_ref_objects.
+        // SAFETY: `los_hdr` lies inside a live Arena LOS span.
+        unsafe {
+            arena.mark_card_for_addr(los_hdr, 0);
+            let blk = BlockHeader::from_interior_ptr(los_hdr.cast::<u8>());
+            (&*blk).has_ref_objects.store(true, Ordering::Release);
+            (&*blk).age.store(3, Ordering::Release);
+            (&*blk).los_marked_cycle_id.store(2, Ordering::Release);
+            (&*los_hdr).mark_word.store(LOS_BIT, Ordering::Release);
+        }
+
+        let types = crate::header::TypeTable::new();
+        // Young sweep promotes the marked LOS span and marks its cards dirty because has_ref_objects is true.
+        let res1 = arena.sweep_arena_los_spans(false, 2, 1, &types);
+        assert_eq!(res1.swept_objects, 0);
+        assert_eq!(res1.promoted_objects, 1);
+
+        // Full sweep with unmarked cycle 3 reclaims the LOS span.
+        let res2 = arena.sweep_arena_los_spans(true, 3, 1, &types);
+        assert_eq!(res2.swept_objects, 1);
+
+        // Empty deferred sweep early return, then actual deferred reclaim.
+        arena.reclaim_deferred_los_spans(&[], false);
+        arena.reclaim_deferred_los_spans(&res2.deferred_destroy, true);
+
+        // External LOS TAMS & unknown header checks.
+        let ext_arena = Arena::new_with_reserved_bytes(usize::MAX, BLOCK_SIZE).expect("ext");
+        let (ext_hdr, is_ext2, _) = ext_arena
+            .allocate_large(BLOCK_SIZE + 256, 16, BLOCK_SIZE + 256, 5, 5)
+            .expect("ext los");
+        assert!(is_ext2);
+        // TAMS cycle_id <= entry.tams_cycle_id returns false (newborn).
+        assert!(!ext_arena.try_mark_external_los(ext_hdr, 5));
+        assert!(ext_arena.try_mark_external_los(ext_hdr, 6));
+        assert!(!ext_arena.try_mark_external_los(std::ptr::null_mut(), 6));
+        assert!(ext_arena.is_external_los_live(ext_hdr, 6));
+        assert!(!ext_arena.is_external_los_live(std::ptr::null_mut(), 6));
+
+        // Exercise selective card-tracked pre-zeroing (`prezero_reclaimed_los_block`),
+        // full-sweep `do_decommit = true`, and `reclaim_deferred_los_spans` with `do_decommit = true`.
+        let decommit_arena =
+            Arena::new_with_reserved_bytes(2 * 1024 * 1024, 8 * 1024 * 1024).expect("decommit");
+        let mut init_blocks = Vec::new();
+        for _ in 0..70 {
+            init_blocks.push(decommit_arena.acquire_empty_block(1).expect("init blk"));
+        }
+        decommit_arena.reclaim_empty_blocks(&init_blocks, false);
+
+        // 1-block young ReferenceArray LOS -> selective card prezero path on young sweep (`do_decommit = false`).
+        let rarr_types = crate::header::TypeTable::new();
+        let rarr_tid = rarr_types.register(crate::TypeDescriptor {
+            kind: crate::FlatObjectKind::ReferenceArray,
+            instance_size: 0,
+            ref_offsets: Box::new([]),
+            reference_kind: None,
+            referent_offset: 0,
+            klass_token: 99,
+            klass_owner: None,
+        });
+        let (rarr_los, is_ext_r, _) = decommit_arena
+            .allocate_large(20 * 1024, 16, 20 * 1024, 1, 1)
+            .expect("1-block ref array los");
+        assert!(!is_ext_r);
+        // SAFETY: `rarr_los` is a live 1-block Arena LOS header.
+        unsafe {
+            (*rarr_los).init(LOS_BIT, rarr_tid, 2048);
+            decommit_arena.mark_card_for_addr(rarr_los, 0);
+            decommit_arena.mark_card_for_addr(rarr_los, 4096);
+            let blk = BlockHeader::from_interior_ptr(rarr_los.cast::<u8>());
+            (&*blk)
+                .dirty_payload_end
+                .store(DIRTY_WAS_FULLY_ZEROED | 4096, Ordering::Release);
+        }
+        let r_res = decommit_arena.sweep_arena_los_spans(false, 2, 2, &rarr_types);
+        assert_eq!(r_res.swept_objects, 1);
+
+        // Deferred-destroy (`HAS_DROP_BIT`) + multi-block LOS reclaimed under `is_full = true`
+        // (`do_decommit = true` since `initialized_blocks >= 70 > 64`).
+        let (drop_los, is_ext_d, _) = decommit_arena
+            .allocate_large(20 * 1024, 16, 20 * 1024, 1, 1)
+            .expect("drop los");
+        assert!(!is_ext_d);
+        // SAFETY: `drop_los` is a live 1-block Arena LOS header.
+        unsafe {
+            (*drop_los).init(LOS_BIT | crate::header::HAS_DROP_BIT, rarr_tid, 10);
+        }
+        let (multi_los, is_ext_m, _) = decommit_arena
+            .allocate_large(2 * BLOCK_SIZE, 16, 2 * BLOCK_SIZE, 1, 1)
+            .expect("multi los");
+        assert!(!is_ext_m);
+        // SAFETY: `multi_los` is a live 2-block Arena LOS header.
+        unsafe {
+            (*multi_los).init(LOS_BIT, rarr_tid, 10);
+        }
+        let full_res = decommit_arena.sweep_arena_los_spans(true, 3, 2, &rarr_types);
+        assert_eq!(full_res.swept_objects, 2);
+        assert_eq!(full_res.deferred_destroy.len(), 1);
+        decommit_arena.reclaim_deferred_los_spans(&full_res.deferred_destroy, true);
+
+        // Silence unused imports when cfg differs.
+        let _ = (CARD_DIRTY, GEN_OLD, GEN_YOUNG);
+    }
+}

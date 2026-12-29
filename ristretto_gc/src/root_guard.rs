@@ -134,3 +134,30 @@ impl<T: Trace + std::fmt::Display> std::fmt::Display for GcRootGuard<T> {
         self.root.fmt(f)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::hash_map::DefaultHasher;
+
+    #[test]
+    fn root_guard_ordering_hashing_and_formatting_delegate_to_value() {
+        let gc = GarbageCollector::new();
+        let a = Gc::new(&gc, 10u32);
+        let b = Gc::new(&gc, 20u32);
+        let a2 = Gc::new(&gc, 10u32);
+
+        assert_eq!(a, a2);
+        assert_ne!(a, b);
+        assert_eq!(a.partial_cmp(&b), Some(std::cmp::Ordering::Less));
+        assert_eq!(b.cmp(&a), std::cmp::Ordering::Greater);
+        assert_eq!(format!("{a:?}"), "10");
+        assert_eq!(format!("{b}"), "20");
+
+        let mut h1 = DefaultHasher::new();
+        let mut h2 = DefaultHasher::new();
+        a.hash(&mut h1);
+        a2.hash(&mut h2);
+        assert_eq!(h1.finish(), h2.finish());
+    }
+}

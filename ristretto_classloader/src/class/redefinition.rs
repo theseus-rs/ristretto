@@ -412,3 +412,243 @@ impl Class {
         Ok(next_version)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ristretto_classfile::{
+        ConstantPool, Field, FieldAccessFlags, FieldType, Method as ClassFileMethod,
+        MethodAccessFlags,
+    };
+
+    fn make_cf(
+        name: &str,
+        super_name: Option<&str>,
+        ifaces: &[&str],
+        flags: ClassAccessFlags,
+        field_spec: Option<(&str, &str)>,
+        methods_spec: &[(&str, &str)],
+    ) -> Result<ClassFile<'static>> {
+        let mut cp = ConstantPool::new();
+        let this_class = cp.add_class(name)?;
+        let super_class = if let Some(s) = super_name {
+            cp.add_class(s)?
+        } else {
+            0
+        };
+        let mut interfaces = Vec::new();
+        for &iface in ifaces {
+            interfaces.push(cp.add_class(iface)?);
+        }
+        let mut fields = Vec::new();
+        if let Some((fname, fdesc)) = field_spec {
+            fields.push(Field {
+                access_flags: FieldAccessFlags::PUBLIC,
+                name_index: cp.add_utf8(fname)?,
+                descriptor_index: cp.add_utf8(fdesc)?,
+                field_type: FieldType::parse(fdesc)?,
+                attributes: Vec::new(),
+            });
+        }
+        let mut methods = Vec::new();
+        for &(mname, mdesc) in methods_spec {
+            methods.push(ClassFileMethod {
+                access_flags: MethodAccessFlags::PUBLIC,
+                name_index: cp.add_utf8(mname)?,
+                descriptor_index: cp.add_utf8(mdesc)?,
+                attributes: Vec::new(),
+            });
+        }
+        Ok(ClassFile {
+            access_flags: flags,
+            constant_pool: cp,
+            this_class,
+            super_class,
+            interfaces,
+            fields,
+            methods,
+            ..Default::default()
+        })
+    }
+
+    #[expect(clippy::too_many_lines)]
+    #[test]
+    fn test_validate_redefinition_rejects_all_incompatible_schema_changes() -> Result<()> {
+        let base_cf = make_cf(
+            "RedefBase",
+            Some("java/lang/Object"),
+            &["java/io/Serializable"],
+            ClassAccessFlags::PUBLIC,
+            Some(("f", "I")),
+            &[("foo", "()V")],
+        )?;
+        let cls = Class::from(None, base_cf.clone())?;
+        // current_class_file before any redefinition returns base Arc clone.
+        assert_eq!(cls.current_class_file().class_name()?, "RedefBase");
+
+        // 1. Class name changed.
+        let diff_name = make_cf(
+            "OtherName",
+            Some("java/lang/Object"),
+            &["java/io/Serializable"],
+            ClassAccessFlags::PUBLIC,
+            Some(("f", "I")),
+            &[("foo", "()V")],
+        )?;
+        assert!(cls.validate_redefinition(&diff_name).is_err());
+
+        // 2. Class modifiers changed.
+        let diff_mods = make_cf(
+            "RedefBase",
+            Some("java/lang/Object"),
+            &["java/io/Serializable"],
+            ClassAccessFlags::PUBLIC | ClassAccessFlags::FINAL,
+            Some(("f", "I")),
+            &[("foo", "()V")],
+        )?;
+        assert!(cls.validate_redefinition(&diff_mods).is_err());
+
+        // 3. Superclass changed.
+        let diff_super = make_cf(
+            "RedefBase",
+            Some("java/lang/Number"),
+            &["java/io/Serializable"],
+            ClassAccessFlags::PUBLIC,
+            Some(("f", "I")),
+            &[("foo", "()V")],
+        )?;
+        assert!(cls.validate_redefinition(&diff_super).is_err());
+
+        // 4. Interfaces changed.
+        let diff_ifaces = make_cf(
+            "RedefBase",
+            Some("java/lang/Object"),
+            &["java/lang/Cloneable"],
+            ClassAccessFlags::PUBLIC,
+            Some(("f", "I")),
+            &[("foo", "()V")],
+        )?;
+        assert!(cls.validate_redefinition(&diff_ifaces).is_err());
+
+        // 5. Field schema changed (descriptor).
+        let diff_field = make_cf(
+            "RedefBase",
+            Some("java/lang/Object"),
+            &["java/io/Serializable"],
+            ClassAccessFlags::PUBLIC,
+            Some(("f", "J")),
+            &[("foo", "()V")],
+        )?;
+        assert!(cls.validate_redefinition(&diff_field).is_err());
+
+        // 6. Method deleted / renamed.
+        let diff_method = make_cf(
+            "RedefBase",
+            Some("java/lang/Object"),
+            &["java/io/Serializable"],
+            ClassAccessFlags::PUBLIC,
+            Some(("f", "I")),
+            &[("bar", "()V")],
+        )?;
+        assert!(cls.validate_redefinition(&diff_method).is_err());
+
+        // 7. Invalid constant-pool index error paths across class, superclass, interfaces, fields,
+        //    methods, and NestHost / NestMembers / PermittedSubclasses / Record attributes.
+        let mut bad_name = base_cf.clone();
+        bad_name.this_class = 999;
+        assert!(cls.validate_redefinition(&bad_name).is_err());
+
+        let mut bad_super = base_cf.clone();
+        bad_super.super_class = 999;
+        assert!(cls.validate_redefinition(&bad_super).is_err());
+
+        let mut bad_iface = base_cf.clone();
+        bad_iface.interfaces = vec![999];
+        assert!(cls.validate_redefinition(&bad_iface).is_err());
+
+        let mut bad_field_name = base_cf.clone();
+        bad_field_name.fields[0].name_index = 999;
+        assert!(cls.validate_redefinition(&bad_field_name).is_err());
+
+        let mut bad_field_desc = base_cf.clone();
+        bad_field_desc.fields[0].descriptor_index = 999;
+        assert!(cls.validate_redefinition(&bad_field_desc).is_err());
+
+        let mut bad_method_name = base_cf.clone();
+        bad_method_name.methods[0].name_index = 999;
+        assert!(cls.validate_redefinition(&bad_method_name).is_err());
+
+        let mut bad_method_desc = base_cf.clone();
+        bad_method_desc.methods[0].descriptor_index = 999;
+        assert!(cls.validate_redefinition(&bad_method_desc).is_err());
+
+        let mut bad_nh = base_cf.clone();
+        bad_nh.attributes.push(Attribute::NestHost {
+            name_index: 1,
+            host_class_index: 999,
+        });
+        assert!(cls.validate_redefinition(&bad_nh).is_err());
+
+        let mut bad_members = base_cf.clone();
+        bad_members.attributes.push(Attribute::NestMembers {
+            name_index: 1,
+            class_indexes: vec![999],
+        });
+        assert!(cls.validate_redefinition(&bad_members).is_err());
+
+        let mut bad_ps = base_cf.clone();
+        bad_ps.attributes.push(Attribute::PermittedSubclasses {
+            name_index: 1,
+            class_indexes: vec![999],
+        });
+        assert!(cls.validate_redefinition(&bad_ps).is_err());
+
+        let mut bad_rec_n = base_cf.clone();
+        bad_rec_n.attributes.push(Attribute::Record {
+            name_index: 1,
+            records: vec![ristretto_classfile::attributes::Record {
+                name_index: 999,
+                descriptor_index: 1,
+                attributes: Vec::new(),
+            }],
+        });
+        assert!(cls.validate_redefinition(&bad_rec_n).is_err());
+
+        let mut bad_rec_d = base_cf.clone();
+        let ok_n = bad_rec_d.constant_pool.add_utf8("x")?;
+        bad_rec_d.attributes.push(Attribute::Record {
+            name_index: 1,
+            records: vec![ristretto_classfile::attributes::Record {
+                name_index: ok_n,
+                descriptor_index: 999,
+                attributes: Vec::new(),
+            }],
+        });
+        assert!(cls.validate_redefinition(&bad_rec_d).is_err());
+
+        // Method count added/deleted & modifier mismatch.
+        let added_method = make_cf(
+            "RedefBase",
+            Some("java/lang/Object"),
+            &["java/io/Serializable"],
+            ClassAccessFlags::PUBLIC,
+            Some(("f", "I")),
+            &[("foo", "()V"), ("extra", "()V")],
+        )?;
+        assert!(cls.validate_redefinition(&added_method).is_err());
+        let deleted_method = make_cf(
+            "RedefBase",
+            Some("java/lang/Object"),
+            &["java/io/Serializable"],
+            ClassAccessFlags::PUBLIC,
+            Some(("f", "I")),
+            &[],
+        )?;
+        assert!(cls.validate_redefinition(&deleted_method).is_err());
+        let mut changed_method_mod = base_cf;
+        changed_method_mod.methods[0].access_flags = MethodAccessFlags::PRIVATE;
+        assert!(cls.validate_redefinition(&changed_method_mod).is_err());
+
+        Ok(())
+    }
+}

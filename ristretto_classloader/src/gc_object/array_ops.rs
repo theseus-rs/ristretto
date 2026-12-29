@@ -242,36 +242,45 @@ pub unsafe fn flat_arraycopy_ref_raw(
     }
 }
 
-/// Lock-free hardware atomic byte-range CAS on a contiguous flat payload (`[0, byte_len)`).
+/// Non-generic slice implementation of hardware atomic byte-range CAS on a contiguous flat payload.
 ///
 /// # Safety
-/// `header` must be a live rooted flat object header whose payload starting at `base` spans at
-/// least `byte_len` bytes, and `[start, start + N)` (when in bounds) must not overlap GC
-/// reference slots.
-pub(super) unsafe fn compare_exchange_payload_bytes<const N: usize>(
+/// - `header` must be a live rooted flat object header whose payload starting at `base` spans at
+///   least `byte_len` bytes, and `[start, start + out.len())` (when in bounds) must not overlap GC
+///   reference slots.
+/// - `expected.len() == out.len()` and `replacement.len() == out.len()`.
+#[expect(
+    clippy::indexing_slicing,
+    clippy::missing_asserts_for_indexing,
+    reason = "match arm `n` guarantees slice length is exactly 1, 2, 4, or 8"
+)]
+unsafe fn compare_exchange_payload_bytes_slice(
     header: *mut ObjectHeader,
     base: *mut u8,
     start: usize,
     byte_len: usize,
-    expected: [u8; N],
-    replacement: [u8; N],
-) -> [u8; N] {
-    if start.saturating_add(N) <= byte_len && N.is_power_of_two() && start.is_multiple_of(N) {
-        // SAFETY: `start + N <= byte_len` and naturally aligned inside 16-byte-aligned payload.
+    expected: &[u8],
+    replacement: &[u8],
+    out: &mut [u8],
+) {
+    let n = out.len();
+    if start.saturating_add(n) <= byte_len && n.is_power_of_two() && start.is_multiple_of(n) {
+        // SAFETY: `start + n <= byte_len` and naturally aligned inside 16-byte-aligned payload.
         let ptr = unsafe { base.add(start) };
-        let mut old = [0u8; N];
-        match N {
+        match n {
             1 => {
                 // SAFETY: 1-byte aligned inside payload.
                 let atom = unsafe { &*ptr.cast::<AtomicU8>() };
-                let exp = expected[0];
-                let rep = replacement[0];
-                let prev = match atom.compare_exchange(exp, rep, Ordering::SeqCst, Ordering::SeqCst)
-                {
+                let prev = match atom.compare_exchange(
+                    expected[0],
+                    replacement[0],
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
                     Ok(v) | Err(v) => v,
                 };
-                old[0] = prev;
-                return old;
+                out[0] = prev;
+                return;
             }
             2 => {
                 // SAFETY: 2-byte aligned inside payload.
@@ -282,10 +291,8 @@ pub(super) unsafe fn compare_exchange_payload_bytes<const N: usize>(
                 {
                     Ok(v) | Err(v) => v,
                 };
-                let bytes = prev.to_ne_bytes();
-                old[0] = bytes[0];
-                old[1] = bytes[1];
-                return old;
+                out.copy_from_slice(&prev.to_ne_bytes());
+                return;
             }
             4 => {
                 // SAFETY: 4-byte aligned inside payload.
@@ -301,9 +308,8 @@ pub(super) unsafe fn compare_exchange_payload_bytes<const N: usize>(
                 {
                     Ok(v) | Err(v) => v,
                 };
-                let bytes = prev.to_ne_bytes();
-                old[..4].copy_from_slice(&bytes);
-                return old;
+                out.copy_from_slice(&prev.to_ne_bytes());
+                return;
             }
             8 => {
                 // SAFETY: 8-byte aligned inside payload.
@@ -332,21 +338,19 @@ pub(super) unsafe fn compare_exchange_payload_bytes<const N: usize>(
                 {
                     Ok(v) | Err(v) => v,
                 };
-                let bytes = prev.to_ne_bytes();
-                old[..8].copy_from_slice(&bytes);
-                return old;
+                out.copy_from_slice(&prev.to_ne_bytes());
+                return;
             }
             _ => {}
         }
     }
     let _guard = primitive_array_stripe_lock(header);
-    let count = N.min(byte_len - start);
-    let mut old = [0u8; N];
-    for (i, slot) in old.iter_mut().enumerate().take(count) {
+    let count = n.min(byte_len - start);
+    for (i, slot) in out.iter_mut().enumerate().take(count) {
         // SAFETY: `start + i < byte_len` inside live rooted payload.
         *slot = unsafe { (&*base.add(start + i).cast::<AtomicU8>()).load(Ordering::SeqCst) };
     }
-    if old == expected {
+    if out == expected {
         for (i, &byte) in replacement.iter().enumerate().take(count) {
             // SAFETY: `start + i < byte_len` inside live rooted payload.
             unsafe {
@@ -354,24 +358,58 @@ pub(super) unsafe fn compare_exchange_payload_bytes<const N: usize>(
             }
         }
     }
+}
+
+/// Lock-free hardware atomic byte-range CAS on a contiguous flat payload (`[0, byte_len)`).
+///
+/// # Safety
+/// `header` must be a live rooted flat object header whose payload starting at `base` spans at
+/// least `byte_len` bytes, and `[start, start + N)` (when in bounds) must not overlap GC
+/// reference slots.
+#[inline]
+pub(super) unsafe fn compare_exchange_payload_bytes<const N: usize>(
+    header: *mut ObjectHeader,
+    base: *mut u8,
+    start: usize,
+    byte_len: usize,
+    expected: [u8; N],
+    replacement: [u8; N],
+) -> [u8; N] {
+    let mut old = [0u8; N];
+    // SAFETY: caller upholds header/base/byte_len invariants and all slices have length `N`.
+    unsafe {
+        compare_exchange_payload_bytes_slice(
+            header,
+            base,
+            start,
+            byte_len,
+            &expected,
+            &replacement,
+            &mut old,
+        );
+    }
     old
 }
 
-/// Lock-free hardware atomic byte-range CAS on a live flat primitive array header.
-pub(super) fn compare_exchange_bytes_raw<const N: usize>(
-    header: *mut ObjectHeader,
-    start: usize,
-    expected: [u8; N],
-    replacement: [u8; N],
-) -> Result<Option<[u8; N]>> {
+fn primitive_array_byte_len_raw(header: *mut ObjectHeader) -> Option<usize> {
     // SAFETY: caller guarantees `header` is a live rooted flat object header.
     let type_id = unsafe { (&*header).type_id };
-    let Some(elem_size) = primitive_array_element_size(type_id) else {
-        return Ok(None);
-    };
+    let elem_size = primitive_array_element_size(type_id)?;
     // SAFETY: verified primitive array header (`aux` is immutable array length).
     let array_len = unsafe { (&*header).aux as usize };
-    let byte_len = array_len.saturating_mul(elem_size);
+    Some(array_len.saturating_mul(elem_size))
+}
+
+fn compare_exchange_bytes_raw_slice(
+    header: *mut ObjectHeader,
+    start: usize,
+    expected: &[u8],
+    replacement: &[u8],
+    out: &mut [u8],
+) -> Result<bool> {
+    let Some(byte_len) = primitive_array_byte_len_raw(header) else {
+        return Ok(false);
+    };
     if start >= byte_len {
         return Err(InvalidValueType(
             "Unsafe atomic access outside array".to_owned(),
@@ -379,9 +417,96 @@ pub(super) fn compare_exchange_bytes_raw<const N: usize>(
     }
     let base = ObjectHeader::payload_ptr(header);
     // SAFETY: `start < byte_len` inside live rooted primitive array payload.
-    Ok(Some(unsafe {
-        compare_exchange_payload_bytes(header, base, start, byte_len, expected, replacement)
-    }))
+    unsafe {
+        compare_exchange_payload_bytes_slice(
+            header,
+            base,
+            start,
+            byte_len,
+            expected,
+            replacement,
+            out,
+        );
+    }
+    Ok(true)
+}
+
+/// Lock-free hardware atomic byte-range CAS on a live flat primitive array header.
+#[inline]
+pub(super) fn compare_exchange_bytes_raw<const N: usize>(
+    header: *mut ObjectHeader,
+    start: usize,
+    expected: [u8; N],
+    replacement: [u8; N],
+) -> Result<Option<[u8; N]>> {
+    let mut old = [0u8; N];
+    if compare_exchange_bytes_raw_slice(header, start, &expected, &replacement, &mut old)? {
+        Ok(Some(old))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Non-generic slice implementation of atomic ordered reads inside a flat payload.
+///
+/// # Safety
+/// `header` must be a live rooted flat object header whose payload starting at `base` spans at
+/// least `byte_len` bytes, and `start < byte_len`.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "match arm `n` guarantees slice length is exactly 1, 2, 4, or 8"
+)]
+unsafe fn read_payload_bytes_ordered_slice(
+    header: *mut ObjectHeader,
+    base: *mut u8,
+    start: usize,
+    byte_len: usize,
+    ordering: Ordering,
+    atomic_unaligned: bool,
+    out: &mut [u8],
+) {
+    let n = out.len();
+    let load_ord = match ordering {
+        Ordering::SeqCst => Ordering::SeqCst,
+        Ordering::Acquire | Ordering::AcqRel => Ordering::Acquire,
+        _ => Ordering::Relaxed,
+    };
+    if start.saturating_add(n) <= byte_len && n.is_power_of_two() && start.is_multiple_of(n) {
+        // SAFETY: `start + n <= byte_len` and naturally aligned inside 16-byte-aligned payload.
+        let ptr = unsafe { base.add(start) };
+        match n {
+            1 => {
+                // SAFETY: 1-byte aligned inside live rooted payload.
+                out[0] = unsafe { (&*ptr.cast::<AtomicU8>()).load(load_ord) };
+                return;
+            }
+            2 => {
+                // SAFETY: 2-byte aligned inside live rooted payload.
+                let val = unsafe { (&*ptr.cast::<AtomicU16>()).load(load_ord) };
+                out.copy_from_slice(&val.to_ne_bytes());
+                return;
+            }
+            4 => {
+                // SAFETY: 4-byte aligned inside live rooted payload.
+                let val = unsafe { (&*ptr.cast::<AtomicU32>()).load(load_ord) };
+                out.copy_from_slice(&val.to_ne_bytes());
+                return;
+            }
+            8 => {
+                // SAFETY: 8-byte aligned inside live rooted payload.
+                let val = unsafe { (&*ptr.cast::<AtomicU64>()).load(load_ord) };
+                out.copy_from_slice(&val.to_ne_bytes());
+                return;
+            }
+            _ => {}
+        }
+    }
+    let _guard = atomic_unaligned.then(|| primitive_array_stripe_lock(header));
+    let count = n.min(byte_len - start);
+    for (i, slot) in out.iter_mut().enumerate().take(count) {
+        // SAFETY: `start + i < byte_len` inside live rooted payload.
+        *slot = unsafe { (&*base.add(start + i).cast::<AtomicU8>()).load(load_ord) };
+    }
 }
 
 /// Atomically reads `N` bytes starting at byte offset `start` inside a flat payload (`[0, byte_len)`).
@@ -389,6 +514,7 @@ pub(super) fn compare_exchange_bytes_raw<const N: usize>(
 /// # Safety
 /// `header` must be a live rooted flat object header whose payload starting at `base` spans at
 /// least `byte_len` bytes, and `start < byte_len`.
+#[inline]
 pub(super) unsafe fn read_payload_bytes_ordered<const N: usize>(
     header: *mut ObjectHeader,
     base: *mut u8,
@@ -397,67 +523,32 @@ pub(super) unsafe fn read_payload_bytes_ordered<const N: usize>(
     ordering: Ordering,
     atomic_unaligned: bool,
 ) -> [u8; N] {
-    let load_ord = match ordering {
-        Ordering::SeqCst => Ordering::SeqCst,
-        Ordering::Acquire | Ordering::AcqRel => Ordering::Acquire,
-        _ => Ordering::Relaxed,
-    };
-    if start.saturating_add(N) <= byte_len && N.is_power_of_two() && start.is_multiple_of(N) {
-        // SAFETY: `start + N <= byte_len` and naturally aligned inside 16-byte-aligned payload.
-        let ptr = unsafe { base.add(start) };
-        let mut out = [0u8; N];
-        match N {
-            1 => {
-                // SAFETY: 1-byte aligned inside live rooted payload.
-                out[0] = unsafe { (&*ptr.cast::<AtomicU8>()).load(load_ord) };
-                return out;
-            }
-            2 => {
-                // SAFETY: 2-byte aligned inside live rooted payload.
-                let val = unsafe { (&*ptr.cast::<AtomicU16>()).load(load_ord) };
-                out[..2].copy_from_slice(&val.to_ne_bytes());
-                return out;
-            }
-            4 => {
-                // SAFETY: 4-byte aligned inside live rooted payload.
-                let val = unsafe { (&*ptr.cast::<AtomicU32>()).load(load_ord) };
-                out[..4].copy_from_slice(&val.to_ne_bytes());
-                return out;
-            }
-            8 => {
-                // SAFETY: 8-byte aligned inside live rooted payload.
-                let val = unsafe { (&*ptr.cast::<AtomicU64>()).load(load_ord) };
-                out[..8].copy_from_slice(&val.to_ne_bytes());
-                return out;
-            }
-            _ => {}
-        }
-    }
-    let _guard = atomic_unaligned.then(|| primitive_array_stripe_lock(header));
-    let count = N.min(byte_len - start);
     let mut out = [0u8; N];
-    for (i, slot) in out.iter_mut().enumerate().take(count) {
-        // SAFETY: `start + i < byte_len` inside live rooted payload.
-        *slot = unsafe { (&*base.add(start + i).cast::<AtomicU8>()).load(load_ord) };
+    // SAFETY: caller upholds header/base/byte_len/start invariants.
+    unsafe {
+        read_payload_bytes_ordered_slice(
+            header,
+            base,
+            start,
+            byte_len,
+            ordering,
+            atomic_unaligned,
+            &mut out,
+        );
     }
     out
 }
 
-/// Atomically reads `N` bytes starting at byte offset `start` of a live flat primitive array.
-pub(super) fn read_primitive_bytes_ordered_raw<const N: usize>(
+fn read_primitive_bytes_ordered_raw_slice(
     header: *mut ObjectHeader,
     start: usize,
     ordering: Ordering,
     atomic_unaligned: bool,
-) -> Result<Option<[u8; N]>> {
-    // SAFETY: caller guarantees `header` is a live rooted flat object header.
-    let type_id = unsafe { (&*header).type_id };
-    let Some(elem_size) = primitive_array_element_size(type_id) else {
-        return Ok(None);
+    out: &mut [u8],
+) -> Result<bool> {
+    let Some(byte_len) = primitive_array_byte_len_raw(header) else {
+        return Ok(false);
     };
-    // SAFETY: verified primitive array header (`aux` is immutable array length).
-    let array_len = unsafe { (&*header).aux as usize };
-    let byte_len = array_len.saturating_mul(elem_size);
     if start >= byte_len {
         return Err(InvalidValueType(
             "Unsafe primitive array read outside bounds".to_owned(),
@@ -465,35 +556,67 @@ pub(super) fn read_primitive_bytes_ordered_raw<const N: usize>(
     }
     let base = ObjectHeader::payload_ptr(header);
     // SAFETY: `start < byte_len` inside live rooted primitive array payload.
-    Ok(Some(unsafe {
-        read_payload_bytes_ordered(header, base, start, byte_len, ordering, atomic_unaligned)
-    }))
+    unsafe {
+        read_payload_bytes_ordered_slice(
+            header,
+            base,
+            start,
+            byte_len,
+            ordering,
+            atomic_unaligned,
+            out,
+        );
+    }
+    Ok(true)
 }
 
-/// Atomically writes `N` bytes starting at byte offset `start` inside a flat payload (`[0, byte_len)`).
+/// Atomically reads `N` bytes starting at byte offset `start` of a live flat primitive array.
+#[inline]
+pub(super) fn read_primitive_bytes_ordered_raw<const N: usize>(
+    header: *mut ObjectHeader,
+    start: usize,
+    ordering: Ordering,
+    atomic_unaligned: bool,
+) -> Result<Option<[u8; N]>> {
+    let mut out = [0u8; N];
+    if read_primitive_bytes_ordered_raw_slice(header, start, ordering, atomic_unaligned, &mut out)?
+    {
+        Ok(Some(out))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Non-generic slice implementation of atomic ordered writes inside a flat payload.
 ///
 /// # Safety
 /// `header` must be a live rooted flat object header whose payload starting at `base` spans at
-/// least `byte_len` bytes, `start + N <= byte_len`, and `[start, start + N)` must not overlap
-/// GC reference slots.
-pub(super) unsafe fn write_payload_bytes_ordered<const N: usize>(
+/// least `byte_len` bytes, `start + bytes.len() <= byte_len`, and `[start, start + bytes.len())`
+/// must not overlap GC reference slots.
+#[expect(
+    clippy::indexing_slicing,
+    clippy::missing_asserts_for_indexing,
+    reason = "match arm `n` guarantees slice length is exactly 1, 2, 4, or 8"
+)]
+unsafe fn write_payload_bytes_ordered_slice(
     header: *mut ObjectHeader,
     base: *mut u8,
     start: usize,
     byte_len: usize,
-    bytes: [u8; N],
+    bytes: &[u8],
     ordering: Ordering,
     atomic_unaligned: bool,
 ) {
+    let n = bytes.len();
     let store_ord = match ordering {
         Ordering::SeqCst => Ordering::SeqCst,
         Ordering::Release | Ordering::AcqRel => Ordering::Release,
         _ => Ordering::Relaxed,
     };
-    if N.is_power_of_two() && start.is_multiple_of(N) && start.saturating_add(N) <= byte_len {
-        // SAFETY: `start + N <= byte_len` and naturally aligned inside 16-byte-aligned payload.
+    if n.is_power_of_two() && start.is_multiple_of(n) && start.saturating_add(n) <= byte_len {
+        // SAFETY: `start + n <= byte_len` and naturally aligned inside 16-byte-aligned payload.
         let ptr = unsafe { base.add(start) };
-        match N {
+        match n {
             1 => {
                 // SAFETY: 1-byte aligned inside live rooted payload.
                 unsafe {
@@ -539,31 +662,58 @@ pub(super) unsafe fn write_payload_bytes_ordered<const N: usize>(
     }
 }
 
-/// Atomically writes `N` bytes starting at byte offset `start` of a live flat primitive array.
-pub(super) fn write_primitive_bytes_ordered_raw<const N: usize>(
+/// Atomically writes `N` bytes starting at byte offset `start` inside a flat payload (`[0, byte_len)`).
+///
+/// # Safety
+/// `header` must be a live rooted flat object header whose payload starting at `base` spans at
+/// least `byte_len` bytes, `start + N <= byte_len`, and `[start, start + N)` must not overlap
+/// GC reference slots.
+#[inline]
+pub(super) unsafe fn write_payload_bytes_ordered<const N: usize>(
     header: *mut ObjectHeader,
+    base: *mut u8,
     start: usize,
+    byte_len: usize,
     bytes: [u8; N],
     ordering: Ordering,
     atomic_unaligned: bool,
+) {
+    // SAFETY: caller upholds header/base/byte_len/start invariants.
+    unsafe {
+        write_payload_bytes_ordered_slice(
+            header,
+            base,
+            start,
+            byte_len,
+            &bytes,
+            ordering,
+            atomic_unaligned,
+        );
+    }
+}
+
+fn write_primitive_bytes_ordered_raw_slice(
+    header: *mut ObjectHeader,
+    start: usize,
+    bytes: &[u8],
+    ordering: Ordering,
+    atomic_unaligned: bool,
 ) -> Result<Option<()>> {
-    // SAFETY: caller guarantees `header` is a live rooted flat object header.
-    let type_id = unsafe { (&*header).type_id };
-    let Some(elem_size) = primitive_array_element_size(type_id) else {
+    let Some(byte_len) = primitive_array_byte_len_raw(header) else {
         return Ok(None);
     };
-    // SAFETY: verified primitive array header (`aux` is immutable array length).
-    let array_len = unsafe { (&*header).aux as usize };
-    let byte_len = array_len.saturating_mul(elem_size);
-    if start.checked_add(N).is_none_or(|end| end > byte_len) {
+    if start
+        .checked_add(bytes.len())
+        .is_none_or(|end| end > byte_len)
+    {
         return Err(InvalidValueType(
             "Unsafe primitive array write outside bounds".to_owned(),
         ));
     }
     let base = ObjectHeader::payload_ptr(header);
-    // SAFETY: `start + N <= byte_len` inside live rooted primitive array payload.
+    // SAFETY: `start + bytes.len() <= byte_len` inside live rooted primitive array payload.
     unsafe {
-        write_payload_bytes_ordered(
+        write_payload_bytes_ordered_slice(
             header,
             base,
             start,
@@ -574,6 +724,18 @@ pub(super) fn write_primitive_bytes_ordered_raw<const N: usize>(
         );
     }
     Ok(Some(()))
+}
+
+/// Atomically writes `N` bytes starting at byte offset `start` of a live flat primitive array.
+#[inline]
+pub(super) fn write_primitive_bytes_ordered_raw<const N: usize>(
+    header: *mut ObjectHeader,
+    start: usize,
+    bytes: [u8; N],
+    ordering: Ordering,
+    atomic_unaligned: bool,
+) -> Result<Option<()>> {
+    write_primitive_bytes_ordered_raw_slice(header, start, &bytes, ordering, atomic_unaligned)
 }
 
 impl GcObject {
@@ -1404,6 +1566,269 @@ mod tests {
             arr.write_primitive_bytes_ordered(12, [0u8; 8], Ordering::Relaxed, false)
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises all primitive array width transfers, arraycopy, and CAS edge cases"
+    )]
+    fn test_array_ops_width_transfers_arraycopy_and_cas_edges() -> Result<()> {
+        let gc = GarbageCollector::new();
+
+        // 2-byte, 4-byte, 8-byte atomic_read_primitive_bytes & atomic_write_primitive_bytes.
+        for (base_ty, count, width) in [
+            (BaseType::Short, 4usize, 2usize),
+            (BaseType::Int, 4usize, 4usize),
+            (BaseType::Long, 3usize, 8usize),
+        ] {
+            let arr = GcObject::try_new_primitive_array(&gc, &base_ty, count)?;
+            let src_bytes: Vec<u8> = (0..(count * width))
+                .map(|i| u8::try_from((i * 7 + 3) & 0xFF).unwrap_or(0))
+                .collect();
+            let mut dst_bytes = vec![0u8; count * width];
+            // SAFETY: `src_bytes` and `dst_bytes` are valid disjoint buffers of `count * width` bytes.
+            unsafe {
+                arr.atomic_write_primitive_bytes(0, src_bytes.as_ptr(), src_bytes.len(), false)?;
+                arr.atomic_read_primitive_bytes(0, dst_bytes.as_mut_ptr(), dst_bytes.len())?;
+            }
+            assert_eq!(src_bytes, dst_bytes);
+        }
+
+        // Aligned 2-byte compare_exchange_bytes_raw (`AtomicU16` path) on short array.
+        let s_arr = GcObject::try_new_primitive_array(&gc, &BaseType::Short, 4)?;
+        s_arr.write_primitive_bytes_ordered(2, [0x11, 0x22], Ordering::SeqCst, false)?;
+        assert_eq!(
+            s_arr.compare_exchange_bytes(2, [0x11, 0x22], [0x33, 0x44])?,
+            Some([0x11, 0x22])
+        );
+        assert_eq!(
+            s_arr.compare_exchange_bytes(2, [0x11, 0x22], [0x55, 0x66])?,
+            Some([0x33, 0x44])
+        );
+
+        // Non-primitive-array returns Ok(None) for read/write/cas raw byte operations.
+        let mut cp = ConstantPool::new();
+        let obj_cls_idx = cp.add_class("SimpleObj")?;
+        let obj_cls = Class::from(
+            None,
+            ClassFile {
+                access_flags: ClassAccessFlags::PUBLIC,
+                constant_pool: cp,
+                this_class: obj_cls_idx,
+                ..Default::default()
+            },
+        )?;
+        obj_cls.finalize_field_layout()?;
+        let inst = GcObject::try_new_instance(&gc, &obj_cls)?;
+        assert_eq!(
+            inst.read_primitive_bytes_ordered::<4>(0, Ordering::Relaxed, false)?,
+            None
+        );
+        assert!(
+            inst.write_primitive_bytes_ordered(0, [1, 2, 3, 4], Ordering::Relaxed, false)?
+                .is_none()
+        );
+        assert_eq!(inst.compare_exchange_bytes(0, [0, 0], [1, 1])?, None);
+
+        // Non-array errors on array_get_ordered, array_set_ordered, array_compare_exchange.
+        assert!(inst.array_get_ordered(0, Ordering::Acquire).is_err());
+        assert!(
+            inst.array_set_ordered(0, Value::Int(0), Ordering::Release)
+                .is_err()
+        );
+        assert!(
+            inst.array_compare_exchange(0, &Value::Int(0), Value::Int(1))
+                .is_err()
+        );
+
+        // arraycopy_to edge cases: length == 0, self same-pos, OOB src/dst, mismatched types, non-arrays.
+        let byte_arr = GcObject::try_new_primitive_array(&gc, &BaseType::Byte, 4)?;
+        let int_arr = GcObject::try_new_primitive_array(&gc, &BaseType::Int, 4)?;
+        byte_arr.arraycopy_to(0, &byte_arr, 0, 0)?;
+        byte_arr.arraycopy_to(1, &byte_arr, 1, 2)?;
+        assert!(byte_arr.arraycopy_to(3, &byte_arr, 0, 2).is_err());
+        assert!(byte_arr.arraycopy_to(0, &byte_arr, 3, 2).is_err());
+        assert!(byte_arr.arraycopy_to(0, &int_arr, 0, 2).is_err());
+        assert!(inst.arraycopy_to(0, &inst, 0, 1).is_err());
+
+        // Reference arraycopy zero-length/same-pos + non-object element error + foreign slot read.
+        let mut rcp = ConstantPool::new();
+        let r_cls_idx = rcp.add_class("[LSimpleObj;")?;
+        let r_cls = Class::from(
+            None,
+            ClassFile {
+                constant_pool: rcp,
+                this_class: r_cls_idx,
+                ..Default::default()
+            },
+        )?;
+        let ref_arr = GcObject::try_new_reference_array(&gc, &r_cls, 3)?;
+        ref_arr.arraycopy_to(0, &ref_arr, 0, 0)?;
+        ref_arr.arraycopy_to(1, &ref_arr, 1, 1)?;
+        assert!(
+            ref_arr
+                .array_set_ordered(0, Value::Int(5), Ordering::Release)
+                .is_err()
+        );
+        let other_gc = GarbageCollector::new();
+        let foreign_obj = GcObject::try_new_instance(&other_gc, &obj_cls)?;
+        ref_arr.set_ref_element_at(1, Value::Object(Some(foreign_obj)))?;
+        assert!(matches!(
+            ref_arr.array_get_ordered(1, Ordering::Acquire)?,
+            Value::Object(Some(_))
+        ));
+
+        // array_compare_exchange out-of-range expected values for boolean/byte/char/short arrays.
+        let bool_arr = GcObject::try_new_primitive_array(&gc, &BaseType::Boolean, 1)?;
+        assert!(
+            !bool_arr
+                .array_compare_exchange(0, &Value::Int(2), Value::Int(1))?
+                .1
+        );
+        assert!(
+            !byte_arr
+                .array_compare_exchange(0, &Value::Int(200), Value::Int(1))?
+                .1
+        );
+        let char_arr = GcObject::try_new_primitive_array(&gc, &BaseType::Char, 1)?;
+        assert!(
+            !char_arr
+                .array_compare_exchange(0, &Value::Int(-1), Value::Int(65))?
+                .1
+        );
+        assert!(
+            !s_arr
+                .array_compare_exchange(0, &Value::Int(40_000), Value::Int(1))?
+                .1
+        );
+
+        // Exercise all atomic byte sizes (1/2/4/8/3 + unaligned + OOB), boolean normalization,
+        // and all primitive array_get_ordered / array_set_ordered / array_compare_exchange types.
+        let long_arr = GcObject::try_new_primitive_array(&gc, &BaseType::Long, 2)?;
+        for ord in [Ordering::Relaxed, Ordering::Release, Ordering::SeqCst] {
+            long_arr.write_primitive_bytes_ordered(0, [1u8], ord, false)?;
+            long_arr.write_primitive_bytes_ordered(2, [2u8, 3], ord, false)?;
+            long_arr.write_primitive_bytes_ordered(4, [4u8, 5, 6, 7], ord, false)?;
+            long_arr.write_primitive_bytes_ordered(8, [8u8; 8], ord, false)?;
+            long_arr.write_primitive_bytes_ordered(1, [9u8, 10, 11], ord, true)?;
+        }
+        for ord in [Ordering::Relaxed, Ordering::Acquire, Ordering::SeqCst] {
+            assert!(
+                long_arr
+                    .read_primitive_bytes_ordered::<1>(0, ord, false)?
+                    .is_some()
+            );
+            assert!(
+                long_arr
+                    .read_primitive_bytes_ordered::<2>(2, ord, false)?
+                    .is_some()
+            );
+            assert!(
+                long_arr
+                    .read_primitive_bytes_ordered::<4>(4, ord, false)?
+                    .is_some()
+            );
+            assert!(
+                long_arr
+                    .read_primitive_bytes_ordered::<8>(8, ord, false)?
+                    .is_some()
+            );
+            assert!(
+                long_arr
+                    .read_primitive_bytes_ordered::<3>(1, ord, true)?
+                    .is_some()
+            );
+        }
+        assert!(
+            long_arr
+                .read_primitive_bytes_ordered::<1>(16, Ordering::Relaxed, false)
+                .is_err()
+        );
+        assert!(
+            long_arr
+                .write_primitive_bytes_ordered(16, [0u8], Ordering::Relaxed, false)
+                .is_err()
+        );
+        assert!(long_arr.compare_exchange_bytes(16, [0u8], [1u8]).is_err());
+        assert!(long_arr.compare_exchange_bytes(0, [1u8], [2u8])?.is_some());
+        assert!(
+            long_arr
+                .compare_exchange_bytes(4, [4u8, 5, 6, 7], [7, 6, 5, 4])?
+                .is_some()
+        );
+        assert!(
+            long_arr
+                .compare_exchange_bytes(8, [8u8; 8], [1u8; 8])?
+                .is_some()
+        );
+        assert!(
+            long_arr
+                .compare_exchange_bytes(1, [9u8, 10, 11], [11, 10, 9])?
+                .is_some()
+        );
+
+        // atomic_read/write error paths + zero-len + normalize_boolean.
+        let mut scratch = [0u8; 4];
+        // SAFETY: `scratch` is valid and disjoint from heap arrays.
+        unsafe {
+            assert!(
+                inst.atomic_read_primitive_bytes(0, scratch.as_mut_ptr(), 4)
+                    .is_err()
+            );
+            assert!(
+                inst.atomic_write_primitive_bytes(0, scratch.as_ptr(), 4, false)
+                    .is_err()
+            );
+            assert!(
+                s_arr
+                    .atomic_read_primitive_bytes(usize::MAX, scratch.as_mut_ptr(), 2)
+                    .is_err()
+            );
+            assert!(
+                s_arr
+                    .atomic_write_primitive_bytes(usize::MAX, scratch.as_ptr(), 2, false)
+                    .is_err()
+            );
+            assert!(
+                s_arr
+                    .atomic_read_primitive_bytes(1, scratch.as_mut_ptr(), 2)
+                    .is_err()
+            );
+            assert!(
+                s_arr
+                    .atomic_write_primitive_bytes(1, scratch.as_ptr(), 2, false)
+                    .is_err()
+            );
+            s_arr.atomic_read_primitive_bytes(0, scratch.as_mut_ptr(), 0)?;
+            s_arr.atomic_write_primitive_bytes(0, scratch.as_ptr(), 0, false)?;
+            let raw_bools = [0u8, 42u8];
+            let bool2 = GcObject::try_new_primitive_array(&gc, &BaseType::Boolean, 2)?;
+            bool2.atomic_write_primitive_bytes(0, raw_bools.as_ptr(), 2, true)?;
+            assert_eq!(
+                bool2.array_get_ordered(1, Ordering::Acquire)?,
+                Value::Int(1)
+            );
+        }
+
+        // array_get_ordered / array_set_ordered / array_compare_exchange OOB + SeqCst ref load + backward copy.
+        assert!(bool_arr.array_get_ordered(5, Ordering::Acquire).is_err());
+        assert!(
+            bool_arr
+                .array_set_ordered(5, Value::Int(1), Ordering::Release)
+                .is_err()
+        );
+        assert!(
+            bool_arr
+                .array_compare_exchange(5, &Value::Int(0), Value::Int(1))
+                .is_err()
+        );
+        assert!(matches!(
+            ref_arr.array_get_ordered(1, Ordering::SeqCst)?,
+            Value::Object(Some(_))
+        ));
+        ref_arr.arraycopy_to(0, &ref_arr, 1, 2)?;
         Ok(())
     }
 }

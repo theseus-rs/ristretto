@@ -450,5 +450,8 @@ mod tests {
         let next = ring.drain_new();
         assert_eq!(next.len(), 1);
         assert_eq!(next.first().map(|s| s.cycle_id), Some(71));
+
+        let default_ring = CycleSummaryRing::default();
+        assert_eq!(default_ring.snapshot().len(), 0);
     }
 }

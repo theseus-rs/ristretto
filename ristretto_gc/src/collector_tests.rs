@@ -1143,3 +1143,732 @@ fn collector_status_cloning_and_bias_revocation_edge_paths() {
     gc.unroot_flat_header(empty_clone_slot, empty_clone);
     gc.unroot_flat_header(empty_slot, empty_hdr);
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercises collector barrier and guard paths"
+)]
+fn collector_debug_context_ptrs_null_guards_and_barriers() {
+    use crate::header::{HEADER_SIZE, IS_REFERENCE_BIT};
+    use crate::{FlatObjectKind, HeapRef};
+
+    let gc = GarbageCollector::with_config(
+        Configuration::builder()
+            .threads(0)
+            .diagnostics(true)
+            .full_collection_interval(1)
+            .build(),
+    );
+    assert!(format!("{gc:?}").contains("GarbageCollector"));
+    {
+        let cycle = lock(&gc.cycle);
+        assert!(format!("{cycle:?}").contains("CycleState"));
+    }
+
+    // Raw context pointer round-trips.
+    let ctx_ptr = gc.as_context_ptr();
+    // SAFETY: `ctx_ptr` points directly to `gc`.
+    let from_raw = unsafe { GarbageCollector::from_raw_ptr(ctx_ptr) };
+    assert!(std::ptr::eq(from_raw, Arc::as_ptr(&gc)));
+    let holder: [*const GarbageCollector; 1] = [Arc::as_ptr(&gc)];
+    // SAFETY: `holder` starts with a valid `*const GarbageCollector`.
+    let from_ctx = unsafe { GarbageCollector::from_context_struct_ptr(holder.as_ptr().cast()) };
+    assert!(std::ptr::eq(from_ctx, Arc::as_ptr(&gc)));
+
+    // record_allocation, collect_old, request_collection, is_young_collection.
+    gc.record_allocation(128);
+    assert!(!gc.is_young_collection());
+    gc.collect_old();
+    gc.collect_full().expect("collect full");
+    // Run two young collections with full_collection_interval = 1 to exercise FullInterval trigger.
+    gc.collect_young();
+    gc.collect_young();
+
+    // Null guards across barriers, marking, and sweep.
+    assert!(!gc.is_young_allocation(0));
+    assert!(gc.lookup_flat_handle(0).is_none());
+    assert!(!GarbageCollector::is_live_for_cycle_non_external(
+        std::ptr::null_mut(),
+        CollectionKind::Full,
+        1
+    ));
+    assert!(!gc.is_live_for_cycle(std::ptr::null_mut(), CollectionKind::Full, 1));
+    gc.mark_header(std::ptr::null_mut(), CollectionKind::Full, 1);
+    gc.enqueue_mark_root(std::ptr::null_mut());
+    gc.enqueue_mark_root_if_marking(std::ptr::null_mut());
+    gc.mark_header_if_same_heap(std::ptr::null_mut(), &std::ptr::null());
+    gc.enqueue_trace_children_if_active(std::ptr::null_mut());
+    gc.destroy_dead_header(std::ptr::null_mut());
+    gc.write_barrier_off_heap(std::ptr::null_mut(), std::ptr::null_mut());
+    gc.mark_owner_card_dirty(std::ptr::null_mut());
+    // SAFETY: null owner is explicitly handled as a no-op.
+    unsafe {
+        gc.mark_slot_card_dirty(std::ptr::null_mut(), 0);
+    }
+    gc.write_barrier_ref(HeapRef::NULL, 0, HeapRef::NULL);
+
+    // remember, remove_root_by_id, remove_root.
+    let obj = Gc::new(&gc, 123u32).into_rooted();
+    gc.remember(&obj);
+    let root_id = gc.add_root(&obj);
+    gc.remove_root_by_id(root_id);
+    // SAFETY: `&*obj` points to a managed `Gc<u32>` payload in `gc`.
+    unsafe {
+        gc.remove_root(&*obj);
+    }
+
+    // Fast alloc rejection paths (`IS_REFERENCE_BIT`, oversized `> MAX_IMMIX_OBJECT_SIZE`).
+    let inst_tid = gc.types().register(TypeDescriptor {
+        kind: FlatObjectKind::Instance,
+        instance_size: u32::try_from(HEADER_SIZE + size_of::<*mut ObjectHeader>()).expect("u32"),
+        ref_offsets: Box::new([u32::try_from(HEADER_SIZE).expect("u32")]),
+        reference_kind: None,
+        referent_offset: 0,
+        klass_token: 201,
+        klass_owner: None,
+    });
+    assert!(
+        gc.try_alloc_flat_fast_unrooted(32, inst_tid, 0, IS_REFERENCE_BIT)
+            .is_none()
+    );
+    assert!(
+        gc.try_alloc_flat_fast_unrooted(crate::arena::MAX_IMMIX_OBJECT_SIZE + 64, inst_tid, 0, 0)
+            .is_none()
+    );
+
+    // Unloadable type mirror shading while SATB is active.
+    let (mirror_a, slot_a) = gc
+        .alloc_flat_zeroed_rooted(32, inst_tid, 0, 0)
+        .expect("mirror a");
+    let (mirror_b, slot_b) = gc
+        .alloc_flat_zeroed_rooted(32, inst_tid, 0, 0)
+        .expect("mirror b");
+    gc.types()
+        .set_unloadable_mirrors(inst_tid, mirror_a, mirror_b);
+    gc.request_collection(CollectionKind::Full);
+    while !gc.satb_is_active() {
+        if gc.step() {
+            break;
+        }
+    }
+    gc.shade_type_mirror_if_unloadable(inst_tid);
+    // Clone a ref-containing instance during active marking to hit `mark_card_range_for_addr` + `enqueue_trace_children_if_active`.
+    // SAFETY: `mirror_a` is rooted.
+    let (cloned, cloned_slot) =
+        unsafe { gc.alloc_flat_clone_try_fast(HeapRef(mirror_a)) }.expect("clone during mark");
+    // Exercise `is_young_collection` during a Young cycle too.
+    gc.collect_full().expect("finish full");
+
+    // Exercise `is_young_collection` during a Young cycle (on a collector without full_collection_interval=1).
+    let young_gc = GarbageCollector::with_config(Configuration::builder().threads(0).build());
+    let _live = Gc::new(&young_gc, 7u32);
+    young_gc.request_collection(CollectionKind::Young);
+    let mut saw_young = false;
+    while !young_gc.step() {
+        if young_gc.is_young_collection() {
+            saw_young = true;
+        }
+    }
+    assert!(saw_young);
+
+    gc.unroot_flat_header(cloned_slot, cloned);
+    gc.unroot_flat_header(slot_b, mirror_b);
+    gc.unroot_flat_header(slot_a, mirror_a);
+
+    // Worker panicked guards on collect_full and step.
+    gc.worker_panicked.store(true, Ordering::Release);
+    assert!(gc.collect_full().is_err());
+    assert!(gc.step());
+    gc.worker_panicked.store(false, Ordering::Release);
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercises incremental marking, LOS card scanning, and reference processing"
+)]
+fn collector_incremental_rust_marking_los_cards_and_reference_paths() {
+    use crate::header::{HEADER_SIZE, IS_REFERENCE_BIT};
+    use crate::{ClassUnloadingHook, FlatObjectKind, GcWeak, ReferenceKind, Trace, TraceProgress};
+    use std::sync::atomic::{AtomicPtr, AtomicUsize};
+
+    // Custom Trace type that yields `Continue` then `Busy` then `Complete` to exercise
+    // every branch in `drain_mark_queue` and `trace_rust_work_step`.
+    struct SteppedTrace {
+        child: Gc<u32>,
+        phase: AtomicUsize,
+    }
+    // SAFETY: traces `self.child` before returning `TraceProgress::Complete`.
+    unsafe impl Trace for SteppedTrace {
+        fn trace(&self, collector: &GarbageCollector) {
+            self.child.trace(collector);
+        }
+        fn trace_step(
+            &self,
+            collector: &GarbageCollector,
+            offset: usize,
+            _budget: usize,
+        ) -> TraceProgress {
+            let p = self.phase.fetch_add(1, Ordering::Relaxed);
+            if p == 0 && offset == 0 {
+                TraceProgress::Continue(1)
+            } else if p == 1 {
+                TraceProgress::Busy
+            } else {
+                self.child.trace(collector);
+                TraceProgress::Complete
+            }
+        }
+    }
+
+    // ClassUnloadingHook that discovers an object on the first pass.
+    struct DiscoveryHook {
+        discovered: AtomicPtr<ObjectHeader>,
+    }
+    impl ClassUnloadingHook for DiscoveryHook {
+        fn trace_all_for_young(&self, visit: &mut dyn FnMut(*mut ObjectHeader)) {
+            let ptr = self.discovered.load(Ordering::Acquire);
+            if !ptr.is_null() {
+                visit(ptr);
+            }
+        }
+        fn trace_marked_full(
+            &self,
+            _cycle_id: u64,
+            _is_live: &dyn Fn(*mut ObjectHeader) -> bool,
+            visit: &mut dyn FnMut(*mut ObjectHeader),
+        ) -> bool {
+            let ptr = self.discovered.swap(std::ptr::null_mut(), Ordering::AcqRel);
+            if ptr.is_null() {
+                false
+            } else {
+                visit(ptr);
+                true
+            }
+        }
+        fn on_full_sweep_complete(&self, _collector: &GarbageCollector) {}
+    }
+
+    let gc = GarbageCollector::with_config(
+        Configuration::builder()
+            .threads(0)
+            .incremental_step_size(1)
+            .build(),
+    );
+
+    let child = Gc::new(&gc, 555u32).into_rooted();
+    let stepped = Gc::new(
+        &gc,
+        SteppedTrace {
+            child: child.rooted_clone(),
+            phase: AtomicUsize::new(0),
+        },
+    );
+    let hook_target = Gc::new(&gc, 777u32);
+    let hook = Arc::new(DiscoveryHook {
+        discovered: AtomicPtr::new(hook_target.header_ptr()),
+    });
+    gc.register_class_unloading_hook(hook);
+
+    // Also allocate a large flat reference array (Arena LOS) and promote it to OLD,
+    // then store a YOUNG flat object inside it and run Young GC to exercise OLD LOS card scanning!
+    let ref_arr_tid = gc.types().register(TypeDescriptor {
+        kind: FlatObjectKind::ReferenceArray,
+        instance_size: u32::try_from(HEADER_SIZE).expect("u32"),
+        ref_offsets: Box::new([]),
+        reference_kind: None,
+        referent_offset: 0,
+        klass_token: 301,
+        klass_owner: None,
+    });
+    let los_elems = (crate::arena::MAX_IMMIX_OBJECT_SIZE / size_of::<*mut ObjectHeader>()) + 64;
+    let los_bytes = HEADER_SIZE + los_elems * size_of::<*mut ObjectHeader>();
+    let (los_arr, los_slot) = gc
+        .alloc_flat_zeroed_rooted(
+            los_bytes,
+            ref_arr_tid,
+            u32::try_from(los_elems).expect("u32"),
+            0,
+        )
+        .expect("los ref array");
+
+    // Promote `los_arr` and `stepped` to OLD via full GC + repeated young GCs.
+    gc.collect_full().expect("full 1");
+    for _ in 0..4 {
+        gc.collect_young();
+    }
+
+    // Allocate a young child and write it into the OLD LOS array with the write barrier.
+    let (young_elem, young_slot) = gc
+        .alloc_flat_zeroed_rooted(32, crate::header::TYPE_ID_BYTE_ARRAY, 8, 0)
+        .expect("young elem");
+    // SAFETY: `los_arr` is rooted with `los_elems` reference slots.
+    unsafe {
+        let slot_ptr = ObjectHeader::payload_ptr(los_arr).cast::<AtomicPtr<ObjectHeader>>();
+        (&*slot_ptr).store(young_elem, Ordering::Release);
+        gc.write_barrier_ref(
+            crate::HeapRef(los_arr),
+            slot_ptr as usize,
+            crate::HeapRef::NULL,
+        );
+    }
+    // Unroot `young_elem` so it survives ONLY via the OLD Arena LOS card scan!
+    gc.unroot_flat_header(young_slot, young_elem);
+    gc.collect_young();
+    assert!(gc.arena().is_active_header(young_elem));
+
+    // Also test PhantomRetained weak reference + take_pending_reference empty & type mismatch!
+    assert!(gc.take_pending_reference::<u32>().expect("empty").is_none());
+    let phantom_owner = Gc::new(&gc, 99u32);
+    let phantom_target = Gc::new(&gc, 88u64);
+    let _phantom_weak = GcWeak::new(
+        &phantom_target,
+        ReferenceKind::PhantomRetained,
+        phantom_owner.as_ptr() as usize,
+    );
+    drop(phantom_target);
+    gc.collect_full().expect("phantom retained enqueue");
+    assert!(gc.has_pending_references());
+    // Polling with wrong type returns Err(InvalidPointer) and cleans up the pending entry.
+    assert!(gc.take_pending_reference::<String>().is_err());
+
+    // Flat reference with null referent + target_old skipped during Young GC.
+    let weak_flat_tid = gc.types().register(TypeDescriptor {
+        kind: FlatObjectKind::Instance,
+        instance_size: u32::try_from(HEADER_SIZE + size_of::<*mut ObjectHeader>()).expect("u32"),
+        ref_offsets: Box::new([u32::try_from(HEADER_SIZE).expect("u32")]),
+        reference_kind: Some(ReferenceKind::Weak),
+        referent_offset: u32::try_from(HEADER_SIZE).expect("u32"),
+        klass_token: 302,
+        klass_owner: None,
+    });
+    let (null_ref_obj, null_ref_slot) = gc
+        .alloc_flat_zeroed_rooted(
+            HEADER_SIZE + size_of::<*mut ObjectHeader>(),
+            weak_flat_tid,
+            0,
+            IS_REFERENCE_BIT,
+        )
+        .expect("flat ref with null referent");
+    let old_weak = GcWeak::new(&phantom_owner, ReferenceKind::Weak, 0);
+    gc.collect_young();
+    assert!(old_weak.upgrade().is_some());
+
+    // Foreign slot empty fast-path & pruning on GC.
+    assert!(gc.get_foreign_slot(std::ptr::null_mut(), 0).is_none());
+    gc.clear_foreign_slot(std::ptr::null_mut(), 0);
+    let (tmp_hdr, tmp_slot) = gc
+        .alloc_flat_zeroed_rooted(32, crate::header::TYPE_ID_BYTE_ARRAY, 8, 0)
+        .expect("tmp");
+    gc.set_foreign_slot(tmp_hdr, 1, Arc::new(42u32));
+    assert!(gc.get_foreign_slot(tmp_hdr, 1).is_some());
+    gc.unroot_flat_header(tmp_slot, tmp_hdr);
+    gc.collect_full().expect("prune dead foreign slot");
+    assert!(gc.get_foreign_slot(tmp_hdr, 1).is_none());
+
+    gc.unroot_flat_header(null_ref_slot, null_ref_obj);
+    gc.unroot_flat_header(los_slot, los_arr);
+    drop(phantom_owner);
+    drop(hook_target);
+    drop(stepped);
+    drop(child);
+    let _ = gc.collect_full();
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "covers LOS flat/rust/external card scans, external LOS promotion/drop, and async flat OOM recovery"
+)]
+fn collector_los_flat_rust_and_external_card_scans_and_async_flat_oom() {
+    use crate::arena::{GEN_YOUNG, MAX_IMMIX_OBJECT_SIZE};
+    use crate::header::HEADER_SIZE;
+    use crate::{FlatObjectKind, HeapRef, Trace};
+    use std::sync::atomic::AtomicPtr;
+
+    struct BigRustLos {
+        child: crate::cell::RwLock<Option<Gc<u32>>>,
+        _pad: [u8; 20_480],
+    }
+    // SAFETY: traces `self.child`.
+    unsafe impl Trace for BigRustLos {
+        fn trace(&self, collector: &GarbageCollector) {
+            self.child.trace(collector);
+        }
+    }
+
+    let gc = GarbageCollector::with_config(Configuration::builder().threads(0).build());
+
+    // 1. Large flat Instance (Arena LOS, non-ReferenceArray) with 1 ref field.
+    let big_inst_size = MAX_IMMIX_OBJECT_SIZE + 64;
+    let big_inst_tid = gc.types().register(TypeDescriptor {
+        kind: FlatObjectKind::Instance,
+        instance_size: u32::try_from(big_inst_size).expect("u32"),
+        ref_offsets: Box::new([u32::try_from(HEADER_SIZE).expect("u32")]),
+        reference_kind: None,
+        referent_offset: 0,
+        klass_token: 401,
+        klass_owner: None,
+    });
+    let (arena_flat_los, arena_flat_slot) = gc
+        .alloc_flat_zeroed_rooted(big_inst_size, big_inst_tid, 0, 0)
+        .expect("arena flat los instance");
+
+    // 2. Large Rust object (Arena LOS) holding an RwLock<Option<Gc<u32>>>.
+    let big_rust = Gc::new(
+        &gc,
+        BigRustLos {
+            child: crate::cell::RwLock::new(None),
+            _pad: [0u8; 20_480],
+        },
+    );
+
+    // 3. External LOS flat Instance (alignment = 64 forces ExternalLos) starting in GEN_YOUNG
+    //    so sweep promotes it to GEN_OLD (`sweep.rs` lines 528-548) and then Young GC scans its dirty card (`marking.rs` lines 520-532).
+    let ext_alloc = gc
+        .arena
+        .reserve_large_in_generation(big_inst_size, 64, big_inst_size, 0, 0, GEN_YOUNG)
+        .expect("ext los flat");
+    assert!(ext_alloc.is_external());
+    let ext_flat_los = ext_alloc.header;
+    // SAFETY: freshly reserved external LOS header.
+    unsafe {
+        (*ext_flat_los).init(
+            gc.current_alloc_mark_word() | ext_alloc.header_flags(),
+            big_inst_tid,
+            0,
+        );
+    }
+    ext_alloc.publish();
+    let ext_flat_slot = gc.insert_global_root(ext_flat_los);
+    gc.live_objects.fetch_add(1, Ordering::Relaxed);
+    gc.managed_bytes.fetch_add(big_inst_size, Ordering::Relaxed);
+
+    // Promote all three LOS objects to GEN_OLD across Young collections.
+    for _ in 0..4 {
+        gc.collect_young();
+    }
+
+    // Store fresh YOUNG objects into all three OLD LOS objects with write barriers.
+    let (y1, y1_slot) = gc
+        .alloc_flat_zeroed_rooted(32, crate::header::TYPE_ID_BYTE_ARRAY, 8, 0)
+        .expect("y1");
+    let (y2, y2_slot) = gc
+        .alloc_flat_zeroed_rooted(32, crate::header::TYPE_ID_BYTE_ARRAY, 8, 0)
+        .expect("y2");
+    let y3 = Gc::new(&gc, 999u32).into_rooted();
+    // SAFETY: `arena_flat_los` and `ext_flat_los` are rooted instances with a ref slot at `HEADER_SIZE`.
+    unsafe {
+        let s1 = arena_flat_los
+            .cast::<u8>()
+            .add(HEADER_SIZE)
+            .cast::<AtomicPtr<ObjectHeader>>();
+        (&*s1).store(y1, Ordering::Release);
+        gc.write_barrier_ref(HeapRef(arena_flat_los), s1 as usize, HeapRef::NULL);
+
+        let s2 = ext_flat_los
+            .cast::<u8>()
+            .add(HEADER_SIZE)
+            .cast::<AtomicPtr<ObjectHeader>>();
+        (&*s2).store(y2, Ordering::Release);
+        gc.write_barrier_ref(HeapRef(ext_flat_los), s2 as usize, HeapRef::NULL);
+    }
+    *big_rust.child.write() = Some(y3.rooted_clone());
+    // Unroot y1, y2, y3 so they survive strictly via the three OLD LOS card-scan paths!
+    gc.unroot_flat_header(y1_slot, y1);
+    gc.unroot_flat_header(y2_slot, y2);
+    drop(y3);
+    gc.collect_young();
+    assert!(gc.arena().is_active_header(y1));
+    assert!(gc.arena().is_active_header(y2));
+    assert_eq!(big_rust.child.read().as_deref().copied(), Some(999));
+
+    // Exercise `ChunkWork::Object` with a Rust GC object & `ChunkWork::Rust` fallback on a flat object.
+    gc.request_collection(CollectionKind::Full);
+    while !gc.satb_is_active() {
+        if gc.step() {
+            break;
+        }
+    }
+    gc.work_pool
+        .push_global_chunk(ChunkWork::Object(big_rust.header_ptr()));
+    gc.work_pool
+        .push_global_chunk(ChunkWork::rust_plain(arena_flat_los));
+    gc.collect_full().expect("finish full");
+
+    // Leave `ext_flat_los` live on a tiny collector drop to exercise `GarbageCollector::drop` external LOS cleanup.
+    let drop_gc = GarbageCollector::with_config(Configuration::builder().threads(0).build());
+    let ext_drop = drop_gc
+        .arena
+        .reserve_large_in_generation(big_inst_size, 64, big_inst_size, 0, 0, GEN_YOUNG)
+        .expect("ext drop");
+    let ext_drop_hdr = ext_drop.header;
+    // SAFETY: freshly reserved external LOS header.
+    unsafe {
+        (*ext_drop_hdr).init(
+            drop_gc.current_alloc_mark_word() | ext_drop.header_flags(),
+            crate::header::TYPE_ID_BYTE_ARRAY,
+            8,
+        );
+    }
+    ext_drop.publish();
+    drop(drop_gc);
+
+    // Exercise `alloc_flat_zeroed_rooted_async` OOM recovery path (`allocation.rs` lines 84-87).
+    let oom_gc = GarbageCollector::with_config(
+        Configuration::builder()
+            .threads(0)
+            .max_heap_bytes(256 * 1024)
+            .build(),
+    );
+    let mut junk = Vec::new();
+    for _ in 0..8 {
+        if let Ok(pair) = oom_gc.alloc_flat_zeroed_rooted(
+            32 * 1024,
+            crate::header::TYPE_ID_BYTE_ARRAY,
+            32 * 1000,
+            0,
+        ) {
+            junk.push(pair);
+        }
+    }
+    for (h, r) in junk {
+        oom_gc.unroot_flat_header(r, h);
+    }
+    let mut fut = std::pin::pin!(oom_gc.alloc_flat_zeroed_rooted_async(
+        32 * 1024,
+        crate::header::TYPE_ID_BYTE_ARRAY,
+        32 * 1000,
+        0,
+    ));
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let (h_async, r_async) = loop {
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(res) => break res.expect("async flat alloc"),
+            Poll::Pending => {
+                let _ = oom_gc.step();
+            }
+        }
+    };
+    oom_gc.unroot_flat_header(r_async, h_async);
+
+    gc.unroot_flat_header(ext_flat_slot, ext_flat_los);
+    gc.unroot_flat_header(arena_flat_slot, arena_flat_los);
+    drop(big_rust);
+    let _ = gc.collect_full();
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercises allocation guards, flat cloning, unloadable mirrors, and multi-step Rust tracing"
+)]
+fn collector_flat_clone_guards_unloadable_mirrors_and_overflow_checks() {
+    use crate::arena::MAX_IMMIX_OBJECT_SIZE;
+    use crate::header::{
+        BIAS_OWNER_SHIFT, HEADER_SIZE, INFLATED_LOCK_BIT, IS_REFERENCE_BIT, TYPE_ID_BYTE_ARRAY,
+    };
+    use crate::{FlatObjectKind, HeapRef, TraceProgress};
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    struct OverflowExternal(u8);
+    // SAFETY: `OverflowExternal` contains no GC pointers.
+    unsafe impl Trace for OverflowExternal {
+        fn trace(&self, _collector: &GarbageCollector) {}
+        fn external_size(&self) -> usize {
+            usize::MAX - usize::from(self.0)
+        }
+    }
+
+    struct MultiStepTrace {
+        children: Vec<Gc<u32>>,
+    }
+    // SAFETY: `MultiStepTrace` visits all stored `Gc<u32>` handles in both `trace` and `trace_step`.
+    unsafe impl Trace for MultiStepTrace {
+        fn trace(&self, collector: &GarbageCollector) {
+            for c in &self.children {
+                c.trace(collector);
+            }
+        }
+        fn trace_step(
+            &self,
+            collector: &GarbageCollector,
+            offset: usize,
+            budget: usize,
+        ) -> TraceProgress {
+            let end = (offset + budget.max(1)).min(self.children.len());
+            if let Some(slice) = self.children.get(offset..end) {
+                for child in slice {
+                    child.trace(collector);
+                }
+            }
+            if end < self.children.len() {
+                TraceProgress::Continue(end)
+            } else {
+                TraceProgress::Complete
+            }
+        }
+    }
+
+    let gc = GarbageCollector::with_config(
+        Configuration::builder()
+            .threads(0)
+            .incremental_step_size(1)
+            .diagnostics(true)
+            .build(),
+    );
+    gc.record_allocation(128);
+
+    // try_alloc_flat_fast_unrooted rejects IS_REFERENCE_BIT and oversized requests.
+    assert!(
+        gc.try_alloc_flat_fast_unrooted(HEADER_SIZE, TYPE_ID_BYTE_ARRAY, 0, IS_REFERENCE_BIT)
+            .is_none()
+    );
+    assert!(
+        gc.try_alloc_flat_fast_unrooted(MAX_IMMIX_OBJECT_SIZE + 64, TYPE_ID_BYTE_ARRAY, 0, 0)
+            .is_none()
+    );
+
+    // External memory byte overflow returns OutOfMemory cleanly.
+    assert!(matches!(
+        Gc::try_new(&gc, OverflowExternal(0)),
+        Err(Error::OutOfMemory)
+    ));
+
+    // Zero-payload instance + ReferenceArray cloning (both normal and during active SATB).
+    let empty_tid = gc.types().register(TypeDescriptor {
+        kind: FlatObjectKind::Instance,
+        instance_size: u32::try_from(HEADER_SIZE).expect("header size"),
+        ref_offsets: Box::new([]),
+        reference_kind: None,
+        referent_offset: 0,
+        klass_token: 1001,
+        klass_owner: None,
+    });
+    let ref_arr_tid = gc.types().register(TypeDescriptor {
+        kind: FlatObjectKind::ReferenceArray,
+        instance_size: 0,
+        ref_offsets: Box::new([]),
+        reference_kind: None,
+        referent_offset: 0,
+        klass_token: 1002,
+        klass_owner: None,
+    });
+    let (empty_hdr, empty_slot) = gc
+        .alloc_flat_zeroed_rooted(HEADER_SIZE, empty_tid, 0, 0)
+        .expect("empty inst");
+    let (arr_hdr, arr_slot) = gc
+        .alloc_flat_zeroed_rooted(HEADER_SIZE + 16, ref_arr_tid, 2, 0)
+        .expect("ref array");
+    // Unregistered type_id fails in clone helpers.
+    let (bad_hdr, bad_slot) = gc
+        .alloc_flat_zeroed_rooted(HEADER_SIZE, 999_998, 0, 0)
+        .expect("unknown tid");
+
+    let poll_clone = |hdr: *mut ObjectHeader| {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut fut = std::pin::pin!(
+            // SAFETY: `hdr` is a rooted flat header in `gc`.
+            unsafe { gc.alloc_flat_clone_rooted_async(HeapRef(hdr)) }
+        );
+        loop {
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(res) => return res,
+                Poll::Pending => {
+                    let _ = gc.step();
+                }
+            }
+        }
+    };
+
+    // SAFETY: headers are rooted above.
+    unsafe {
+        let (c_empty, s_empty) = poll_clone(empty_hdr).expect("clone empty");
+        gc.unroot_flat_header(s_empty, c_empty);
+
+        assert!(gc.alloc_flat_clone_try_fast(HeapRef(bad_hdr)).is_err());
+        assert!(poll_clone(bad_hdr).is_err());
+
+        // revoke_biased_lock returns false when owner is set alongside INFLATED_LOCK_BIT.
+        let owner_inflated = (7u64 << BIAS_OWNER_SHIFT) | INFLATED_LOCK_BIT;
+        (*empty_hdr)
+            .mark_word
+            .fetch_or(owner_inflated, Ordering::AcqRel);
+        assert!(!gc.revoke_biased_lock(empty_hdr));
+        (*empty_hdr)
+            .mark_word
+            .fetch_and(!owner_inflated, Ordering::AcqRel);
+    }
+
+    // Unloadable type with distinct mirror_header & base_mirror_header shaded during SATB.
+    let unload_tid = gc.types().register(TypeDescriptor {
+        kind: FlatObjectKind::Instance,
+        instance_size: u32::try_from(HEADER_SIZE).expect("header size"),
+        ref_offsets: Box::new([]),
+        reference_kind: None,
+        referent_offset: 0,
+        klass_token: 1003,
+        klass_owner: None,
+    });
+    let (m1, s_m1) = gc
+        .alloc_flat_zeroed_rooted(HEADER_SIZE, empty_tid, 0, 0)
+        .expect("m1");
+    let (m2, s_m2) = gc
+        .alloc_flat_zeroed_rooted(HEADER_SIZE, empty_tid, 0, 0)
+        .expect("m2");
+    if let Some(entry) = gc.types().get_compiled(unload_tid) {
+        entry.is_unloadable.store(true, Ordering::Release);
+        entry.mirror_header.store(m1, Ordering::Release);
+        entry.base_mirror_header.store(m2, Ordering::Release);
+    }
+    // Inactive SATB fast-return path.
+    gc.shade_type_mirror_if_unloadable(unload_tid);
+
+    // Multi-step Rust Trace object exercised through incremental steps + active SATB cloning.
+    let children = vec![
+        Gc::new(&gc, 1u32).into_rooted(),
+        Gc::new(&gc, 2u32).into_rooted(),
+        Gc::new(&gc, 3u32).into_rooted(),
+    ];
+    let multi = Gc::new(&gc, MultiStepTrace { children });
+    gc.request_collection(CollectionKind::Full);
+    // Advance into active marking so SATB is enabled.
+    let _ = gc.step();
+    gc.shade_type_mirror_if_unloadable(unload_tid);
+    let (u_hdr, u_slot) = gc
+        .alloc_flat_zeroed_rooted(HEADER_SIZE, unload_tid, 0, 0)
+        .expect("unloadable alloc during satb");
+    let (c_arr, s_arr) = poll_clone(arr_hdr).expect("clone ref array during satb");
+    gc.unroot_flat_header(s_arr, c_arr);
+
+    // Finish incremental cycle so MultiStepTrace::trace_step runs through Continue -> Complete.
+    while !gc.step() {}
+
+    // try_root_header_addr with 0 returns None.
+    assert!(gc.try_root_header_addr(0, None, |_| true).is_none());
+
+    gc.unroot_flat_header(u_slot, u_hdr);
+    gc.unroot_flat_header(s_m1, m1);
+    gc.unroot_flat_header(s_m2, m2);
+    gc.unroot_flat_header(bad_slot, bad_hdr);
+    gc.unroot_flat_header(arr_slot, arr_hdr);
+    gc.unroot_flat_header(empty_slot, empty_hdr);
+    drop(multi);
+    let _ = gc.collect_full();
+
+    // Max-memory exhaustion hits `try_reserve_managed_bytes_once` failure in fast unrooted path.
+    let tiny = GarbageCollector::with_config(
+        Configuration::builder()
+            .threads(0)
+            .max_heap_bytes(64)
+            .build(),
+    );
+    assert!(
+        tiny.try_alloc_flat_fast_unrooted(128, TYPE_ID_BYTE_ARRAY, 96, 0)
+            .is_none()
+    );
+}
