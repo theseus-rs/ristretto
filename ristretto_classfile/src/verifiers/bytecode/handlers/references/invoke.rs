@@ -277,3 +277,42 @@ pub(crate) fn handle_invokedynamic_with<'a, C: VerificationContext>(
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::verifiers::bytecode::handlers::test_utils::MockContext;
+
+    #[test]
+    fn covers_invoke_overflow_args_and_invalid_array_receiver_class() {
+        let ctx = MockContext::PERMISSIVE;
+        let desc = JavaStr::cow_from_str("(IIIIIIIIIIIIIIIIII)V");
+        let cls = JavaStr::cow_from_str("Test");
+        let name = JavaStr::cow_from_str("many");
+
+        let mut frame = Frame::new(1, 20);
+        for _ in 0..18 {
+            frame.push(VerificationType::Integer).unwrap();
+        }
+        assert!(handle_invoke(&mut frame, &cls, &name, &desc, true, &ctx).is_ok());
+
+        // Type mismatch in overflow arg (>16)
+        let mut bad_frame = Frame::new(1, 20);
+        for _ in 0..17 {
+            bad_frame.push(VerificationType::Integer).unwrap();
+        }
+        bad_frame.push(VerificationType::Float).unwrap();
+        assert!(handle_invoke(&mut bad_frame, &cls, &name, &desc, true, &ctx).is_err());
+
+        // Invalid array class name "[Q" for non-static invoke
+        let bad_arr_cls = JavaStr::cow_from_str("[Q");
+        let void_desc = JavaStr::cow_from_str("()V");
+        let mut obj_frame = Frame::new(1, 2);
+        obj_frame
+            .push(VerificationType::java_lang_object())
+            .unwrap();
+        assert!(
+            handle_invoke(&mut obj_frame, &bad_arr_cls, &name, &void_desc, false, &ctx).is_err()
+        );
+    }
+}

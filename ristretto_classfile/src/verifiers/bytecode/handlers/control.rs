@@ -1026,4 +1026,297 @@ mod tests {
             dispatch_control(&Instruction::Nop, &mut frame, None, JAVA_8.major(), &ctx).unwrap();
         assert!(!handled);
     }
+
+    #[test]
+    #[expect(clippy::too_many_lines)]
+    fn test_dispatch_control_and_vtype_all_branches() {
+        let ctx = MockContext::PERMISSIVE;
+        let strict = MockContext::STRICT;
+
+        // dispatch_control: this_uninitialized and return opcode mismatch
+        let mut frame = Frame::new(2, 4);
+        frame.this_uninitialized = true;
+        assert!(
+            dispatch_control(&Instruction::Return, &mut frame, None, JAVA_8.major(), &ctx).is_err()
+        );
+        frame.this_uninitialized = false;
+        assert!(
+            dispatch_control(
+                &Instruction::Return,
+                &mut frame,
+                Some(&FieldType::Base(BaseType::Int)),
+                JAVA_8.major(),
+                &ctx,
+            )
+            .is_err()
+        );
+        frame.push(VerificationType::Integer).unwrap();
+        assert!(
+            dispatch_control(
+                &Instruction::Ireturn,
+                &mut frame,
+                None,
+                JAVA_8.major(),
+                &ctx
+            )
+            .is_err()
+        );
+
+        // dispatch_control_vtype: cover every branch in one instantiation
+        let mut f = Frame::new(2, 4);
+        f.this_uninitialized = true;
+        assert!(
+            dispatch_control_vtype(&Instruction::Return, &mut f, None, JAVA_8.major(), &strict)
+                .is_err()
+        );
+        f.this_uninitialized = false;
+        assert!(
+            dispatch_control_vtype(
+                &Instruction::Return,
+                &mut f,
+                Some(&VerificationType::Integer),
+                JAVA_8.major(),
+                &strict,
+            )
+            .is_err()
+        );
+
+        assert!(
+            dispatch_control_vtype(&Instruction::Goto(0), &mut f, None, JAVA_8.major(), &strict)
+                .unwrap()
+        );
+        assert!(
+            dispatch_control_vtype(
+                &Instruction::Goto_w(0),
+                &mut f,
+                None,
+                JAVA_8.major(),
+                &strict
+            )
+            .unwrap()
+        );
+        assert!(
+            dispatch_control_vtype(&Instruction::Return, &mut f, None, JAVA_8.major(), &strict)
+                .unwrap()
+        );
+
+        // Ireturn: ok, wrong stack type, wrong expected return type
+        f.push(VerificationType::Integer).unwrap();
+        assert!(
+            dispatch_control_vtype(
+                &Instruction::Ireturn,
+                &mut f,
+                Some(&VerificationType::Integer),
+                JAVA_8.major(),
+                &strict,
+            )
+            .unwrap()
+        );
+        f.push(VerificationType::Float).unwrap();
+        assert!(
+            dispatch_control_vtype(
+                &Instruction::Ireturn,
+                &mut f,
+                Some(&VerificationType::Integer),
+                JAVA_8.major(),
+                &strict,
+            )
+            .is_err()
+        );
+        f.push(VerificationType::Integer).unwrap();
+        assert!(
+            dispatch_control_vtype(
+                &Instruction::Ireturn,
+                &mut f,
+                Some(&VerificationType::Float),
+                JAVA_8.major(),
+                &strict,
+            )
+            .is_err()
+        );
+
+        // Lreturn: ok, wrong stack type (Double), wrong expected return type
+        f.push_category2(VerificationType::Long).unwrap();
+        assert!(
+            dispatch_control_vtype(
+                &Instruction::Lreturn,
+                &mut f,
+                Some(&VerificationType::Long),
+                JAVA_8.major(),
+                &strict,
+            )
+            .unwrap()
+        );
+        f.push_category2(VerificationType::Double).unwrap();
+        assert!(
+            dispatch_control_vtype(
+                &Instruction::Lreturn,
+                &mut f,
+                Some(&VerificationType::Long),
+                JAVA_8.major(),
+                &strict,
+            )
+            .is_err()
+        );
+        f.push_category2(VerificationType::Long).unwrap();
+        assert!(
+            dispatch_control_vtype(
+                &Instruction::Lreturn,
+                &mut f,
+                Some(&VerificationType::Double),
+                JAVA_8.major(),
+                &strict,
+            )
+            .is_err()
+        );
+
+        // Freturn: ok, wrong stack type, wrong expected return type
+        f.push(VerificationType::Float).unwrap();
+        assert!(
+            dispatch_control_vtype(
+                &Instruction::Freturn,
+                &mut f,
+                Some(&VerificationType::Float),
+                JAVA_8.major(),
+                &strict,
+            )
+            .unwrap()
+        );
+        f.push(VerificationType::Integer).unwrap();
+        assert!(
+            dispatch_control_vtype(
+                &Instruction::Freturn,
+                &mut f,
+                Some(&VerificationType::Float),
+                JAVA_8.major(),
+                &strict,
+            )
+            .is_err()
+        );
+        f.push(VerificationType::Float).unwrap();
+        assert!(
+            dispatch_control_vtype(
+                &Instruction::Freturn,
+                &mut f,
+                Some(&VerificationType::Integer),
+                JAVA_8.major(),
+                &strict,
+            )
+            .is_err()
+        );
+
+        // Dreturn: ok, wrong stack type (Long), wrong expected return type
+        f.push_category2(VerificationType::Double).unwrap();
+        assert!(
+            dispatch_control_vtype(
+                &Instruction::Dreturn,
+                &mut f,
+                Some(&VerificationType::Double),
+                JAVA_8.major(),
+                &strict,
+            )
+            .unwrap()
+        );
+        f.push_category2(VerificationType::Long).unwrap();
+        assert!(
+            dispatch_control_vtype(
+                &Instruction::Dreturn,
+                &mut f,
+                Some(&VerificationType::Double),
+                JAVA_8.major(),
+                &strict,
+            )
+            .is_err()
+        );
+        f.push_category2(VerificationType::Double).unwrap();
+        assert!(
+            dispatch_control_vtype(
+                &Instruction::Dreturn,
+                &mut f,
+                Some(&VerificationType::Long),
+                JAVA_8.major(),
+                &strict,
+            )
+            .is_err()
+        );
+
+        // Areturn: ok, non-reference stack type, unassignable reference type
+        f.push(VerificationType::java_lang_string()).unwrap();
+        assert!(
+            dispatch_control_vtype(
+                &Instruction::Areturn,
+                &mut f,
+                Some(&VerificationType::java_lang_string()),
+                JAVA_8.major(),
+                &strict,
+            )
+            .unwrap()
+        );
+        f.push(VerificationType::Integer).unwrap();
+        assert!(
+            dispatch_control_vtype(
+                &Instruction::Areturn,
+                &mut f,
+                Some(&VerificationType::java_lang_object()),
+                JAVA_8.major(),
+                &strict,
+            )
+            .is_err()
+        );
+        f.push(VerificationType::java_lang_object()).unwrap();
+        assert!(
+            dispatch_control_vtype(
+                &Instruction::Areturn,
+                &mut f,
+                Some(&VerificationType::java_lang_string()),
+                JAVA_8.major(),
+                &strict,
+            )
+            .is_err()
+        );
+
+        // Switches, Jsr, Ret, and non-control instruction
+        f.push(VerificationType::Integer).unwrap();
+        assert!(
+            dispatch_control_vtype(
+                &Instruction::Tableswitch(Box::new(TableSwitch {
+                    default: 0,
+                    low: 0,
+                    high: 0,
+                    offsets: vec![0],
+                })),
+                &mut f,
+                None,
+                JAVA_8.major(),
+                &strict,
+            )
+            .unwrap()
+        );
+        f.push(VerificationType::Integer).unwrap();
+        assert!(
+            dispatch_control_vtype(
+                &Instruction::Lookupswitch(Box::new(LookupSwitch {
+                    default: 0,
+                    pairs: IndexMap::new(),
+                })),
+                &mut f,
+                None,
+                JAVA_8.major(),
+                &strict,
+            )
+            .unwrap()
+        );
+        assert!(
+            dispatch_control_vtype(&Instruction::Jsr(0), &mut f, None, JAVA_8.major(), &strict)
+                .is_err()
+        );
+        assert!(
+            dispatch_control_vtype(&Instruction::Ret(0), &mut f, None, JAVA_8.major(), &strict)
+                .is_err()
+        );
+        assert!(
+            !dispatch_control_vtype(&Instruction::Nop, &mut f, None, JAVA_8.major(), &strict)
+                .unwrap()
+        );
+    }
 }

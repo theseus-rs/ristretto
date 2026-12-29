@@ -936,4 +936,324 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    #[expect(clippy::too_many_lines)]
+    fn covers_format_header_method_attribute_field_constant_module_and_code_edges() -> Result<()> {
+        use crate::attributes::{
+            BootstrapMethod, LocalVariableTable, LocalVariableTypeTable, ModuleAccessFlags,
+            ModuleAttribute, Opens, Provides, Requires, RequiresFlags,
+        };
+        use crate::{BaseType, Field, FieldAccessFlags, FieldType};
+
+        // 1. Class header: self-superclass (line 123) and module with disallowed attribute
+        let mut cf = ClassFile {
+            version: Version::Java21 { minor: 0 },
+            ..ClassFile::default()
+        };
+        let cls_a = cf.constant_pool.add_class("A")?;
+        cf.this_class = cls_a;
+        cf.super_class = cls_a;
+        assert!(verify_class_header(&cf).is_err());
+
+        // 2. Method format: >255 param slots (line 206) and invalid Code count (line 223)
+        let mut mf = ClassFile {
+            version: Version::Java21 { minor: 0 },
+            ..ClassFile::default()
+        };
+        mf.this_class = mf.constant_pool.add_class("M")?;
+        mf.super_class = mf.constant_pool.add_class("java/lang/Object")?;
+        let big_desc = mf
+            .constant_pool
+            .add_utf8(format!("({})V", "I".repeat(255)))?;
+        let m_name = mf.constant_pool.add_utf8("m")?;
+        let bad_slots_m = Method {
+            access_flags: MethodAccessFlags::PUBLIC, // +1 receiver = 256 > 255!
+            name_index: m_name,
+            descriptor_index: big_desc,
+            attributes: Vec::new(),
+        };
+        assert!(verify_method_format(&mf, &bad_slots_m).is_err());
+
+        let void_desc = mf.constant_pool.add_utf8("()V")?;
+        let missing_code_m = Method {
+            access_flags: MethodAccessFlags::PUBLIC,
+            name_index: m_name,
+            descriptor_index: void_desc,
+            attributes: Vec::new(),
+        };
+        assert!(verify_method_format(&mf, &missing_code_m).is_err());
+
+        // 3. Attribute: Unknown (line 250), Java 7 BootstrapMethods ref kind & bad argument (lines 281, 289-291)
+        let unk_name = mf.constant_pool.add_utf8("CustomAttr")?;
+        assert!(!verify_attribute(
+            &mf,
+            &Attribute::Unknown {
+                name_index: unk_name,
+                info: vec![1, 2],
+            },
+            &[],
+            AttributeLocation::Class,
+        )?);
+        let mut cf7 = ClassFile {
+            version: Version::Java7 { minor: 0 },
+            ..ClassFile::default()
+        };
+        let bsm_name = cf7.constant_pool.add_utf8("BootstrapMethods")?;
+        let cls7 = cf7.constant_pool.add_class("B")?;
+        let fref = cf7.constant_pool.add_field_ref(cls7, "f", "I")?;
+        let mh_getfield = cf7
+            .constant_pool
+            .add_method_handle(ReferenceKind::GetField, fref)?;
+        let mref = cf7.constant_pool.add_method_ref(cls7, "bsm", "()V")?;
+        let mh_static = cf7
+            .constant_pool
+            .add_method_handle(ReferenceKind::InvokeStatic, mref)?;
+        let utf_bad_arg = cf7.constant_pool.add_utf8("not_loadable")?;
+        assert!(
+            verify_attribute(
+                &cf7,
+                &Attribute::BootstrapMethods {
+                    name_index: bsm_name,
+                    methods: vec![BootstrapMethod {
+                        bootstrap_method_ref: mh_getfield,
+                        arguments: Vec::new(),
+                    }],
+                },
+                &[],
+                AttributeLocation::Class,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_attribute(
+                &cf7,
+                &Attribute::BootstrapMethods {
+                    name_index: bsm_name,
+                    methods: vec![BootstrapMethod {
+                        bootstrap_method_ref: mh_static,
+                        arguments: vec![utf_bad_arg],
+                    }],
+                },
+                &[],
+                AttributeLocation::Class,
+            )
+            .is_err()
+        );
+
+        // 4. Field type disagrees with descriptor (line 322)
+        let fname = mf.constant_pool.add_utf8("f")?;
+        let fdesc = mf.constant_pool.add_utf8("I")?;
+        let bad_field = Field {
+            access_flags: FieldAccessFlags::PUBLIC,
+            name_index: fname,
+            descriptor_index: fdesc,
+            field_type: FieldType::Base(BaseType::Long),
+            attributes: Vec::new(),
+        };
+        assert!(verify_field(&mf, &bad_field).is_err());
+
+        // 5. verify_constant: Module on non-module (line 380), <init> returning non-void in NameAndType (404) and MethodRef (427)
+        let mod_name = mf.constant_pool.add_utf8("my.mod")?;
+        assert!(verify_constant(&mf, &Constant::Module(mod_name)).is_err());
+        let init_utf = mf.constant_pool.add_utf8("<init>")?;
+        let bad_init_desc = mf.constant_pool.add_utf8("()I")?;
+        assert!(
+            verify_constant(
+                &mf,
+                &Constant::NameAndType {
+                    name_index: init_utf,
+                    descriptor_index: bad_init_desc,
+                },
+            )
+            .is_err()
+        );
+        let bad_nat = mf.constant_pool.add_name_and_type("<init>", "()I")?;
+        assert!(
+            verify_constant(
+                &mf,
+                &Constant::MethodRef {
+                    class_index: mf.this_class,
+                    name_and_type_index: bad_nat,
+                },
+            )
+            .is_err()
+        );
+
+        // 6. Module attribute validation (lines 489, 502, 506, 524, 528)
+        let mut mod_cf = ClassFile {
+            version: Version::Java11 { minor: 0 },
+            access_flags: ClassAccessFlags::MODULE,
+            ..ClassFile::default()
+        };
+        let mod_attr_name = mod_cf.constant_pool.add_utf8("Module")?;
+        let java_base_mod = mod_cf.constant_pool.add_module("java.base")?;
+        let app_mod = mod_cf.constant_pool.add_module("com.app")?;
+        let pkg_idx = mod_cf.constant_pool.add_package("com/app")?;
+        let svc_cls = mod_cf.constant_pool.add_class("com/app/Svc")?;
+        for bad_mod in [
+            ModuleAttribute {
+                module_name_index: java_base_mod,
+                flags: ModuleAccessFlags::empty(),
+                version_index: 0,
+                requires: vec![Requires {
+                    index: app_mod,
+                    flags: RequiresFlags::empty(),
+                    version_index: 0,
+                }],
+                exports: Vec::new(),
+                opens: Vec::new(),
+                uses: Vec::new(),
+                provides: Vec::new(),
+            },
+            ModuleAttribute {
+                module_name_index: app_mod,
+                flags: ModuleAccessFlags::empty(),
+                version_index: 0,
+                requires: Vec::new(),
+                exports: Vec::new(),
+                opens: Vec::new(),
+                uses: Vec::new(),
+                provides: Vec::new(),
+            },
+            ModuleAttribute {
+                module_name_index: app_mod,
+                flags: ModuleAccessFlags::empty(),
+                version_index: 0,
+                requires: vec![Requires {
+                    index: java_base_mod,
+                    flags: RequiresFlags::STATIC_PHASE,
+                    version_index: 0,
+                }],
+                exports: Vec::new(),
+                opens: Vec::new(),
+                uses: Vec::new(),
+                provides: Vec::new(),
+            },
+            ModuleAttribute {
+                module_name_index: app_mod,
+                flags: ModuleAccessFlags::OPEN,
+                version_index: 0,
+                requires: vec![Requires {
+                    index: java_base_mod,
+                    flags: RequiresFlags::empty(),
+                    version_index: 0,
+                }],
+                exports: Vec::new(),
+                opens: vec![Opens {
+                    index: pkg_idx,
+                    flags: crate::attributes::OpensFlags::empty(),
+                    to_index: Vec::new(),
+                }],
+                uses: Vec::new(),
+                provides: Vec::new(),
+            },
+            ModuleAttribute {
+                module_name_index: app_mod,
+                flags: ModuleAccessFlags::empty(),
+                version_index: 0,
+                requires: vec![Requires {
+                    index: java_base_mod,
+                    flags: RequiresFlags::empty(),
+                    version_index: 0,
+                }],
+                exports: Vec::new(),
+                opens: Vec::new(),
+                uses: Vec::new(),
+                provides: vec![Provides {
+                    index: svc_cls,
+                    with_index: Vec::new(),
+                }],
+            },
+        ] {
+            let attr = Attribute::Module {
+                name_index: mod_attr_name,
+                module: Box::new(bad_mod),
+            };
+            assert!(verify_module_attribute(&mod_cf, &attr).is_err());
+        }
+
+        // 7. verify_code_metadata_with_mode: Runtime mode skipping type annotations, LVT & LVTT index bounds (lines 574, 586, 604, 625)
+        let lvt_name = mf.constant_pool.add_utf8("LocalVariableTable")?;
+        let type_table_name = mf.constant_pool.add_utf8("LocalVariableTypeTable")?;
+        let rta_name = mf.constant_pool.add_utf8("RuntimeVisibleTypeAnnotations")?;
+        let long_desc = mf.constant_pool.add_utf8("J")?;
+        let info =
+            crate::verifiers::bytecode::control_flow::CodeInfo::from_code(&[Instruction::Return])?;
+        let rt_code = Attribute::Code {
+            name_index: 0,
+            max_stack: 1,
+            max_locals: 1,
+            code: vec![Instruction::Return],
+            exception_table: Vec::new(),
+            attributes: vec![Attribute::RuntimeVisibleTypeAnnotations {
+                name_index: rta_name,
+                type_annotations: Vec::new(),
+            }],
+        };
+        verify_code_metadata_with_mode(
+            &mf,
+            &rt_code,
+            &info,
+            true,
+            crate::verifiers::attributes::AttributeVerificationMode::Runtime,
+        )?;
+        let bad_lvt_code = Attribute::Code {
+            name_index: 0,
+            max_stack: 1,
+            max_locals: 1,
+            code: vec![Instruction::Return],
+            exception_table: Vec::new(),
+            attributes: vec![Attribute::LocalVariableTable {
+                name_index: lvt_name,
+                variables: vec![LocalVariableTable {
+                    start_pc: 0,
+                    length: 1,
+                    name_index: fname,
+                    descriptor_index: long_desc,
+                    index: 0, // width 2 > max_locals 1!
+                }],
+            }],
+        };
+        assert!(
+            verify_code_metadata_with_mode(
+                &mf,
+                &bad_lvt_code,
+                &info,
+                true,
+                crate::verifiers::attributes::AttributeVerificationMode::Strict
+            )
+            .is_err()
+        );
+
+        let bad_type_table_code = Attribute::Code {
+            name_index: 0,
+            max_stack: 1,
+            max_locals: 1,
+            code: vec![Instruction::Return],
+            exception_table: Vec::new(),
+            attributes: vec![Attribute::LocalVariableTypeTable {
+                name_index: type_table_name,
+                variable_types: vec![LocalVariableTypeTable {
+                    start_pc: 0,
+                    length: 1,
+                    name_index: fname,
+                    signature_index: long_desc,
+                    index: 2, // >= max_locals 1!
+                }],
+            }],
+        };
+        assert!(
+            verify_code_metadata_with_mode(
+                &mf,
+                &bad_type_table_code,
+                &info,
+                true,
+                crate::verifiers::attributes::AttributeVerificationMode::Strict
+            )
+            .is_err()
+        );
+
+        Ok(())
+    }
 }

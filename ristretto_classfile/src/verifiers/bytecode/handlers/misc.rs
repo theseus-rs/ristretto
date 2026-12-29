@@ -912,4 +912,33 @@ mod tests {
         let handled = dispatch_misc(&Instruction::Iadd, &mut frame, &class_file).unwrap();
         assert!(!handled);
     }
+
+    #[test]
+    fn test_validate_and_type_ldc_and_ldc2_w_dynamic_and_errors() {
+        let mut cf = create_test_class_file();
+        let dyn_int = cf.constant_pool.add_dynamic(0, "c1", "I").unwrap();
+        let dyn_long = cf.constant_pool.add_dynamic(0, "c2", "J").unwrap();
+        let int_idx = cf.constant_pool.add_integer(42).unwrap();
+        let long_idx = cf.constant_pool.add_long(42).unwrap();
+
+        // validate_ldc
+        assert!(validate_ldc(&cf, 999).is_err());
+        assert!(validate_ldc(&cf, dyn_int).is_ok());
+        assert!(validate_ldc(&cf, dyn_long).is_err());
+        assert!(validate_ldc(&cf, long_idx).is_err());
+
+        // ldc_type with category-2 dynamic fails
+        assert!(ldc_type(&cf, dyn_long).is_err());
+
+        // validate_ldc2_w
+        assert!(validate_ldc2_w(&cf, 999).is_err());
+        assert!(validate_ldc2_w(&cf, long_idx).is_ok());
+        assert!(validate_ldc2_w(&cf, dyn_long).is_ok());
+        assert!(validate_ldc2_w(&cf, dyn_int).is_err());
+        assert!(validate_ldc2_w(&cf, int_idx).is_err());
+
+        // ldc2_w_type with category-2 dynamic succeeds and category-1 dynamic fails
+        assert_eq!(ldc2_w_type(&cf, dyn_long).unwrap(), VerificationType::Long);
+        assert!(ldc2_w_type(&cf, dyn_int).is_err());
+    }
 }

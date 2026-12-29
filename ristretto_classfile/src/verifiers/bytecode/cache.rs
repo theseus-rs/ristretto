@@ -478,4 +478,36 @@ mod tests {
         let after_clear = cache.intern_scope(vec![1, 2, 3]);
         assert!(!Arc::ptr_eq(&first, &after_clear));
     }
+
+    #[test]
+    fn covers_method_key_into_owned_disabled_put_and_poisoned_locks() {
+        let key = MethodKey::new("Test", "m", "()V");
+        let owned = key.into_owned();
+        assert_eq!(owned.class_name.as_ref(), "Test");
+        assert_eq!(owned.method_name.as_ref(), "m");
+        assert_eq!(owned.descriptor.as_ref(), "()V");
+
+        let disabled = VerificationCache::disabled();
+        let scope: CacheScope = vec![1u8].into();
+        disabled.put_result_scoped(&owned, &scope, CachedResult::Success);
+        assert_eq!(disabled.result_count(), 0);
+
+        // Poison scopes lock -> intern_scope falls back cleanly, clear skips poisoned locks
+        let cache = VerificationCache::new(true);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = cache.scopes.write().unwrap();
+            panic!("poison scopes");
+        }));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = cache.results.write().unwrap();
+            panic!("poison results");
+        }));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = cache.stats.write().unwrap();
+            panic!("poison stats");
+        }));
+        let fallback_scope = cache.intern_scope(vec![9, 9]);
+        assert_eq!(fallback_scope.as_ref(), &[9, 9]);
+        cache.clear();
+    }
 }

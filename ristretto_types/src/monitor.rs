@@ -1066,49 +1066,227 @@ mod tests {
 
     #[test]
     fn test_monitor_deflation_disabled_after_multi_thread_contention_or_revocation() -> Result<()> {
+        let deflations = AtomicUsize::new(0);
+        let on_deflate = || {
+            deflations.fetch_add(1, Ordering::Relaxed);
+        };
+
         // 1. Single-threaded consecutive uncontended releases deflate on the 2nd release.
         let single = Monitor::new();
-        let mut deflations = 0u32;
         for _ in 0..2 {
             assert!(single.try_acquire(1)?);
-            single.release_and_try_deflate(1, || deflations += 1)?;
+            single.release_and_try_deflate(1, on_deflate)?;
         }
-        assert_eq!(deflations, 1);
+        assert_eq!(deflations.load(Ordering::Relaxed), 1);
 
         // 2. Once a second distinct thread owns the monitor, deflation is permanently disabled.
         let shared = Monitor::new();
-        let mut shared_deflations = 0u32;
         assert!(shared.try_acquire(1)?);
-        shared.release_and_try_deflate(1, || shared_deflations += 1)?;
+        shared.release_and_try_deflate(1, on_deflate)?;
         assert!(shared.try_acquire(2)?);
-        shared.release_and_try_deflate(2, || shared_deflations += 1)?;
+        shared.release_and_try_deflate(2, on_deflate)?;
         for _ in 0..4 {
             assert!(shared.try_acquire(2)?);
-            shared.release_and_try_deflate(2, || shared_deflations += 1)?;
+            shared.release_and_try_deflate(2, on_deflate)?;
         }
-        assert_eq!(shared_deflations, 0);
+        assert_eq!(deflations.load(Ordering::Relaxed), 1);
 
         // 3. Once contention occurs, deflation is permanently disabled even for the original owner.
         let contended = Monitor::new();
-        let mut contended_deflations = 0u32;
         assert!(contended.try_acquire(1)?);
         assert!(!contended.try_acquire(2)?);
-        contended.release_and_try_deflate(1, || contended_deflations += 1)?;
+        contended.release_and_try_deflate(1, on_deflate)?;
         for _ in 0..4 {
             assert!(contended.try_acquire(1)?);
-            contended.release_and_try_deflate(1, || contended_deflations += 1)?;
+            contended.release_and_try_deflate(1, on_deflate)?;
         }
-        assert_eq!(contended_deflations, 0);
+        assert_eq!(deflations.load(Ordering::Relaxed), 1);
 
         // 4. Explicit `disable_deflation()` (used on biased-lock revocation) prevents deflation.
         let revoked = Monitor::new();
         revoked.disable_deflation();
-        let mut revoked_deflations = 0u32;
         for _ in 0..4 {
             assert!(revoked.try_acquire(1)?);
-            revoked.release_and_try_deflate(1, || revoked_deflations += 1)?;
+            revoked.release_and_try_deflate(1, on_deflate)?;
         }
-        assert_eq!(revoked_deflations, 0);
+        assert_eq!(deflations.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_virtual_thread_monitor_unblock_queue_and_registry() -> Result<()> {
+        let gc = ristretto_gc::GarbageCollector::new();
+        let vt_class = crate::test_utils::class(
+            "java/lang/VirtualThread",
+            &[
+                ("onWaitingList", "I"),
+                ("next", "Ljava/lang/VirtualThread;"),
+                ("state", "I"),
+                ("notified", "Z"),
+            ],
+        )?;
+        let make_vt = |state: i32| -> Result<Value> {
+            let mut obj = ristretto_classloader::Object::new(vt_class.clone())?;
+            obj.set_value("onWaitingList", Value::Int(0))?;
+            obj.set_value("next", Value::Object(None))?;
+            obj.set_value("state", Value::Int(state))?;
+            obj.set_value("notified", Value::from(false))?;
+            Ok(Value::try_from_object(&gc, obj)?)
+        };
+
+        // cas_object_field failure paths: non-object and missing field.
+        assert!(!cas_object_field(
+            &Value::Int(1),
+            "onWaitingList",
+            &Value::Int(0),
+            Value::Int(1)
+        ));
+        let plain_class = crate::test_utils::class("example/Plain", &[])?;
+        let plain_val =
+            Value::try_from_object(&gc, ristretto_classloader::Object::new(plain_class)?)?;
+        assert!(!cas_object_field(
+            &plain_val,
+            "onWaitingList",
+            &Value::Int(0),
+            Value::Int(1)
+        ));
+
+        // VirtualThreadUnblockQueue: enqueue ignores non-object & duplicates, take_list links VTs.
+        let queue = Arc::new(VirtualThreadUnblockQueue::new());
+        queue.enqueue(Value::Int(0));
+        let vt1 = make_vt(VT_STATE_BLOCKED)?;
+        let vt2 = make_vt(VT_STATE_BLOCKED)?;
+        queue.enqueue(vt1.clone());
+        queue.enqueue(vt1.clone()); // duplicate CAS rejected
+        queue.enqueue(vt2.clone());
+        let list_head = queue.take_list().await;
+        assert!(list_head.is_object());
+        let next = list_head.as_object_ref()?.value("next")?;
+        assert!(next.is_object() && !next.is_null());
+
+        // Async take_list suspends until enqueue wakes it.
+        let queue_bg = queue.clone();
+        let waiter = tokio::spawn(async move { queue_bg.take_list().await });
+        tokio::task::yield_now().await;
+        let vt3 = make_vt(VT_STATE_BLOCKED)?;
+        queue.enqueue(vt3);
+        let woken = waiter.await.expect("take_list task");
+        assert!(woken.is_object() && !woken.is_null());
+        queue.clear();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_virtual_thread_monitor_wait_notify_and_registry() -> Result<()> {
+        let gc = ristretto_gc::GarbageCollector::new();
+        let vt_class = crate::test_utils::class(
+            "java/lang/VirtualThread",
+            &[
+                ("onWaitingList", "I"),
+                ("next", "Ljava/lang/VirtualThread;"),
+                ("state", "I"),
+                ("notified", "Z"),
+            ],
+        )?;
+        let make_vt = |state: i32| -> Result<Value> {
+            let mut obj = ristretto_classloader::Object::new(vt_class.clone())?;
+            obj.set_value("onWaitingList", Value::Int(0))?;
+            obj.set_value("next", Value::Object(None))?;
+            obj.set_value("state", Value::Int(state))?;
+            obj.set_value("notified", Value::from(false))?;
+            Ok(Value::try_from_object(&gc, obj)?)
+        };
+
+        // MonitorRegistry metadata, VT wait-set promotion, try_acquire_with_count, contended acquire.
+        let registry = MonitorRegistry::new();
+        assert!(registry.is_empty());
+        assert_eq!(registry.len(), 0);
+        assert!(!registry.contains(55));
+        registry.remove(55); // fast path on empty registry
+
+        let monitor = registry.monitor(55);
+        assert!(!registry.is_empty());
+        assert_eq!(registry.len(), 1);
+        assert!(registry.contains(55));
+
+        assert_eq!(monitor.owner_thread_id(), None);
+        assert!(monitor.try_acquire_with_count(10, 2)?);
+        assert_eq!(monitor.owner_thread_id(), Some(10));
+        assert!(!monitor.try_acquire_with_count(20, 1)?);
+
+        // release_for_wait_vt error for non-owner, then success for owner.
+        let vt_wait = make_vt(VT_STATE_WAIT)?;
+        assert_illegal_monitor_state(&monitor.release_for_wait_vt(99, vt_wait.clone()));
+        let saved = monitor.release_for_wait_vt(10, vt_wait.clone())?;
+        assert_eq!(saved, 2);
+
+        // Add non-waiting VT and timed-wait VT to exercise notify & notify_all promotion loops.
+        assert!(monitor.try_acquire(11)?);
+        let vt_not_waiting = make_vt(0)?;
+        let vt_timed = make_vt(VT_STATE_TIMED_WAIT)?;
+        let vt_entry = make_vt(VT_STATE_BLOCKED)?;
+        monitor.enqueue_vt_entry_waiter(vt_entry);
+        monitor.vt_wait_set.lock().push_front(vt_not_waiting);
+        monitor.vt_wait_set.lock().push_back(vt_timed.clone());
+        // notify skips non-waiting VT and promotes vt_wait (VT_STATE_WAIT -> VT_STATE_BLOCKED).
+        monitor.notify(11)?;
+        assert_eq!(
+            vt_wait.as_object_ref()?.value("state")?.as_i32()?,
+            VT_STATE_BLOCKED
+        );
+        // notify_all promotes vt_timed (VT_STATE_TIMED_WAIT -> VT_STATE_BLOCKED).
+        monitor.notify_all(11)?;
+        assert_eq!(
+            vt_timed.as_object_ref()?.value("state")?.as_i32()?,
+            VT_STATE_BLOCKED
+        );
+
+        // Contended async acquire exercises WaiterCountGuard.
+        let mon_bg = monitor.clone();
+        let acq = tokio::spawn(async move { mon_bg.acquire(12).await });
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(monitor.release(11)?);
+        acq.await.expect("acquire task")?;
+        assert!(monitor.release(12)?);
+
+        // Drain unblock queue populated by wake_one_vt_entry_waiter on release.
+        let unblocked = registry.unblock_queue().take_list().await;
+        assert!(unblocked.is_object() && !unblocked.is_null());
+
+        // try_acquire_with_count and acquire on closed semaphore error.
+        let closed_mon = Monitor::new();
+        closed_mon.lock.close();
+        assert!(matches!(
+            closed_mon.try_acquire_with_count(1, 1),
+            Err(Error::InternalError(_))
+        ));
+        assert!(matches!(
+            closed_mon.acquire(1).await,
+            Err(Error::InternalError(_))
+        ));
+
+        // Contended acquire wakes up with error when semaphore is closed while waiting.
+        let closing_mon = Arc::new(Monitor::new());
+        assert!(closing_mon.try_acquire(1)?);
+        let closing_bg = closing_mon.clone();
+        let waiter_task = tokio::spawn(async move { closing_bg.acquire(2).await });
+        tokio::task::yield_now().await;
+        closing_mon.lock.close();
+        assert!(matches!(
+            waiter_task.await.expect("waiter task"),
+            Err(Error::InternalError(_))
+        ));
+
+        // take_list waits asynchronously when unblock queue is initially empty.
+        let q = registry.unblock_queue().clone();
+        let taker = tokio::spawn(async move { q.take_list().await });
+        tokio::task::yield_now().await;
+        let vt_late = make_vt(VT_STATE_BLOCKED)?;
+        registry.unblock_queue().enqueue(vt_late);
+        assert!(taker.await.expect("take_list").is_object());
+
+        registry.clear();
+        assert!(registry.is_empty());
         Ok(())
     }
 }

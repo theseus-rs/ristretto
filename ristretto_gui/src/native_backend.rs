@@ -845,17 +845,7 @@ impl GpuContext {
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
 
         let caps = surface.get_capabilities(&adapter);
-        let format = caps
-            .formats
-            .iter()
-            .copied()
-            .find(|f| {
-                matches!(
-                    f,
-                    wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm
-                )
-            })
-            .or_else(|| caps.formats.first().copied())?;
+        let format = select_surface_format(&caps.formats)?;
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ristretto-gui-blit"),
@@ -1033,25 +1023,8 @@ impl WgpuApp {
         transparent: bool,
     ) -> wgpu::SurfaceConfiguration {
         let caps = surface.get_capabilities(&gpu.adapter);
-        let alpha_mode = if transparent
-            && caps
-                .alpha_modes
-                .contains(&wgpu::CompositeAlphaMode::PreMultiplied)
-        {
-            wgpu::CompositeAlphaMode::PreMultiplied
-        } else {
-            caps.alpha_modes
-                .first()
-                .copied()
-                .unwrap_or(wgpu::CompositeAlphaMode::Opaque)
-        };
-        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
-            wgpu::PresentMode::Mailbox
-        } else if caps.present_modes.contains(&wgpu::PresentMode::Immediate) {
-            wgpu::PresentMode::Immediate
-        } else {
-            wgpu::PresentMode::AutoVsync
-        };
+        let alpha_mode = select_alpha_mode(&caps.alpha_modes, transparent);
+        let present_mode = select_present_mode(&caps.present_modes);
         wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: gpu.format,
@@ -1314,6 +1287,303 @@ impl WgpuApp {
             }
         }
     }
+
+    fn apply_pending_command(&mut self, event: &NativeCommand) {
+        match event {
+            NativeCommand::CreateWindow { id, config } => {
+                self.pending
+                    .insert(*id, PendingWindowState::new(config.clone()));
+            }
+            NativeCommand::DestroyWindow { id } => {
+                self.pending.remove(id);
+                if let Some(state) = self.windows.remove(id) {
+                    self.winit_to_id.remove(&state.window.id());
+                }
+            }
+            NativeCommand::SetVisible { id, visible } => {
+                if let Some(pending) = self.pending.get_mut(id) {
+                    pending.config.visible = *visible;
+                }
+            }
+            NativeCommand::SetBounds {
+                id,
+                x,
+                y,
+                width,
+                height,
+            } => {
+                if let Some(pending) = self.pending.get_mut(id) {
+                    pending.config.x = *x;
+                    pending.config.y = *y;
+                    pending.config.width = (*width).max(1);
+                    pending.config.height = (*height).max(1);
+                }
+            }
+            NativeCommand::SetTitle { id, title } => {
+                if let Some(pending) = self.pending.get_mut(id) {
+                    pending.config.title.clone_from(title);
+                }
+            }
+            NativeCommand::SetResizable { id, resizable } => {
+                if let Some(pending) = self.pending.get_mut(id) {
+                    pending.config.resizable = *resizable;
+                }
+            }
+            NativeCommand::SetDecorated { id, decorated } => {
+                if let Some(pending) = self.pending.get_mut(id) {
+                    pending.config.decorated = *decorated;
+                }
+            }
+            NativeCommand::SetAlwaysOnTop { id, always_on_top } => {
+                if let Some(pending) = self.pending.get_mut(id) {
+                    pending.config.always_on_top = *always_on_top;
+                }
+            }
+            NativeCommand::SetState { id, state } => {
+                if let Some(pending) = self.pending.get_mut(id) {
+                    pending.state = *state;
+                }
+            }
+            NativeCommand::SetMinMax { id, min, max } => {
+                if let Some(pending) = self.pending.get_mut(id) {
+                    pending.min_size = *min;
+                    pending.max_size = *max;
+                }
+            }
+            NativeCommand::SetIcon {
+                id,
+                width,
+                height,
+                rgba,
+            } => {
+                if let Some(pending) = self.pending.get_mut(id) {
+                    pending.icon = Some((*width, *height, rgba.clone()));
+                }
+            }
+            NativeCommand::SetCursor { id, cursor } => {
+                if let Some(pending) = self.pending.get_mut(id) {
+                    pending.cursor = *cursor;
+                }
+            }
+            NativeCommand::Flush { .. } => {
+                self.hub.clear_flush_pending();
+            }
+            NativeCommand::Shutdown => {
+                self.pending.clear();
+                self.windows.clear();
+                self.winit_to_id.clear();
+            }
+            NativeCommand::Focus { .. } => {}
+        }
+    }
+
+    fn handle_moved(&mut self, id: WindowId, phys_x: i32, phys_y: i32, scale: f64) {
+        #[expect(clippy::cast_possible_truncation)]
+        let x = (f64::from(phys_x) / scale).round() as i32;
+        #[expect(clippy::cast_possible_truncation)]
+        let y = (f64::from(phys_y) / scale).round() as i32;
+        if let Some(state) = self.windows.get_mut(&id) {
+            state.win_origin = (x, y);
+        }
+        self.virtual_backend.notify_host_move(id, x, y);
+    }
+
+    fn handle_modifiers_changed(&mut self, st: winit::keyboard::ModifiersState) {
+        let mut m =
+            self.current_modifiers & (Modifiers::BUTTON1 | Modifiers::BUTTON2 | Modifiers::BUTTON3);
+        if st.shift_key() {
+            m |= Modifiers::SHIFT;
+        }
+        if st.control_key() {
+            m |= Modifiers::CTRL;
+        }
+        if st.alt_key() {
+            m |= Modifiers::ALT;
+        }
+        if st.super_key() {
+            m |= Modifiers::META;
+        }
+        self.current_modifiers = m;
+    }
+
+    fn handle_cursor_moved(
+        &mut self,
+        id: WindowId,
+        pos_x: f64,
+        pos_y: f64,
+        scale: f64,
+        win_origin: (i32, i32),
+    ) {
+        #[expect(clippy::cast_possible_truncation)]
+        let x = (pos_x / scale).round() as i32;
+        #[expect(clippy::cast_possible_truncation)]
+        let y = (pos_y / scale).round() as i32;
+        self.pointer_pos = (x, y);
+        self.virtual_backend.push_event(DisplayEvent::MouseMoved {
+            window: id,
+            x,
+            y,
+            screen_x: win_origin.0 + x,
+            screen_y: win_origin.1 + y,
+            modifiers: self.current_modifiers,
+            timestamp_ms: monotonic_millis(),
+        });
+    }
+
+    fn handle_cursor_entered(&self, id: WindowId, win_origin: (i32, i32)) {
+        let (x, y) = self.pointer_pos;
+        self.virtual_backend.push_event(DisplayEvent::MouseEntered {
+            window: id,
+            x,
+            y,
+            screen_x: win_origin.0 + x,
+            screen_y: win_origin.1 + y,
+            modifiers: self.current_modifiers,
+            timestamp_ms: monotonic_millis(),
+        });
+    }
+
+    fn handle_cursor_left(&self, id: WindowId, win_origin: (i32, i32)) {
+        let (x, y) = self.pointer_pos;
+        self.virtual_backend.push_event(DisplayEvent::MouseExited {
+            window: id,
+            x,
+            y,
+            screen_x: win_origin.0 + x,
+            screen_y: win_origin.1 + y,
+            modifiers: self.current_modifiers,
+            timestamp_ms: monotonic_millis(),
+        });
+    }
+
+    fn handle_mouse_input(
+        &mut self,
+        id: WindowId,
+        state: ElementState,
+        button: WinitMouseButton,
+        win_origin: (i32, i32),
+    ) {
+        let btn = map_mouse_button(button);
+        let (x, y) = self.pointer_pos;
+        match state {
+            ElementState::Pressed => {
+                self.current_modifiers |= btn.to_modifier_bit();
+                self.virtual_backend.push_event(DisplayEvent::MousePressed {
+                    window: id,
+                    x,
+                    y,
+                    screen_x: win_origin.0 + x,
+                    screen_y: win_origin.1 + y,
+                    button: btn,
+                    click_count: 1,
+                    modifiers: self.current_modifiers,
+                    timestamp_ms: monotonic_millis(),
+                });
+            }
+            ElementState::Released => {
+                self.current_modifiers.remove(btn.to_modifier_bit());
+                self.virtual_backend
+                    .push_event(DisplayEvent::MouseReleased {
+                        window: id,
+                        x,
+                        y,
+                        screen_x: win_origin.0 + x,
+                        screen_y: win_origin.1 + y,
+                        button: btn,
+                        click_count: 1,
+                        modifiers: self.current_modifiers,
+                        timestamp_ms: monotonic_millis(),
+                    });
+            }
+        }
+    }
+
+    fn handle_mouse_wheel(&self, id: WindowId, delta: MouseScrollDelta, win_origin: (i32, i32)) {
+        let (dx, dy) = map_scroll_delta(delta);
+        let (x, y) = self.pointer_pos;
+        self.virtual_backend.push_event(DisplayEvent::MouseWheel {
+            window: id,
+            x,
+            y,
+            screen_x: win_origin.0 + x,
+            screen_y: win_origin.1 + y,
+            delta_x: dx,
+            delta_y: dy,
+            modifiers: self.current_modifiers,
+            timestamp_ms: monotonic_millis(),
+        });
+    }
+
+    fn handle_keyboard_input(
+        &self,
+        id: WindowId,
+        physical_key: PhysicalKey,
+        logical_key: &Key,
+        state: ElementState,
+        text: Option<&str>,
+    ) {
+        let (vk_code, key_location) = match physical_key {
+            PhysicalKey::Code(code) => keycodes::winit_keycode_to_vk(code),
+            PhysicalKey::Unidentified(_) => {
+                (keycodes::vk::UNDEFINED, keycodes::vk::LOCATION_UNKNOWN)
+            }
+        };
+        let key_char = map_logical_key_char(logical_key);
+        let raw_code = keycodes::vk_to_x11_keycode(vk_code);
+        let now = monotonic_millis();
+        match state {
+            ElementState::Pressed => {
+                self.virtual_backend.push_event(DisplayEvent::KeyPressed {
+                    window: id,
+                    key_code: vk_code,
+                    key_location,
+                    key_char,
+                    raw_code,
+                    modifiers: self.current_modifiers,
+                    timestamp_ms: now,
+                });
+                if let Some(text) = text {
+                    for ch in text.chars() {
+                        self.virtual_backend.push_event(DisplayEvent::KeyTyped {
+                            window: id,
+                            ch,
+                            modifiers: self.current_modifiers,
+                            timestamp_ms: now,
+                        });
+                    }
+                } else if let Some(ch) = key_char {
+                    self.virtual_backend.push_event(DisplayEvent::KeyTyped {
+                        window: id,
+                        ch,
+                        modifiers: self.current_modifiers,
+                        timestamp_ms: now,
+                    });
+                }
+            }
+            ElementState::Released => {
+                self.virtual_backend.push_event(DisplayEvent::KeyReleased {
+                    window: id,
+                    key_code: vk_code,
+                    key_location,
+                    key_char,
+                    raw_code,
+                    modifiers: self.current_modifiers,
+                    timestamp_ms: now,
+                });
+            }
+        }
+    }
+
+    fn handle_dropped_file(&self, id: WindowId, path: &std::path::Path) {
+        let (x, y) = self.pointer_pos;
+        self.virtual_backend
+            .push_event(DisplayEvent::DragDropFiles {
+                window: id,
+                x,
+                y,
+                paths: vec![path.to_string_lossy().into_owned()],
+            });
+    }
 }
 
 impl ApplicationHandler<NativeCommand> for WgpuApp {
@@ -1352,26 +1622,16 @@ impl ApplicationHandler<NativeCommand> for WgpuApp {
         }
     }
 
-    #[expect(clippy::too_many_lines)]
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: NativeCommand) {
+        self.apply_pending_command(&event);
         match event {
             NativeCommand::CreateWindow { id, config } => {
-                let visible = config.visible;
-                self.pending.insert(id, PendingWindowState::new(config));
-                if visible {
+                if config.visible {
                     self.realize_native_window(event_loop, id);
                 }
             }
-            NativeCommand::DestroyWindow { id } => {
-                self.pending.remove(&id);
-                if let Some(state) = self.windows.remove(&id) {
-                    self.winit_to_id.remove(&state.window.id());
-                }
-            }
+            NativeCommand::DestroyWindow { .. } => {}
             NativeCommand::SetVisible { id, visible } => {
-                if let Some(pending) = self.pending.get_mut(&id) {
-                    pending.config.visible = visible;
-                }
                 if visible {
                     if let Some(state) = self.windows.get(&id) {
                         state.window.set_visible(true);
@@ -1393,42 +1653,24 @@ impl ApplicationHandler<NativeCommand> for WgpuApp {
                 width,
                 height,
             } => {
-                if let Some(pending) = self.pending.get_mut(&id) {
-                    pending.config.x = x;
-                    pending.config.y = y;
-                    pending.config.width = width.max(1);
-                    pending.config.height = height.max(1);
-                }
                 self.apply_window_bounds(id, x, y, width, height);
             }
             NativeCommand::SetTitle { id, title } => {
-                if let Some(pending) = self.pending.get_mut(&id) {
-                    pending.config.title.clone_from(&title);
-                }
                 if let Some(state) = self.windows.get(&id) {
                     state.window.set_title(&title);
                 }
             }
             NativeCommand::SetResizable { id, resizable } => {
-                if let Some(pending) = self.pending.get_mut(&id) {
-                    pending.config.resizable = resizable;
-                }
                 if let Some(state) = self.windows.get(&id) {
                     state.window.set_resizable(resizable);
                 }
             }
             NativeCommand::SetDecorated { id, decorated } => {
-                if let Some(pending) = self.pending.get_mut(&id) {
-                    pending.config.decorated = decorated;
-                }
                 if let Some(state) = self.windows.get(&id) {
                     state.window.set_decorations(decorated);
                 }
             }
             NativeCommand::SetAlwaysOnTop { id, always_on_top } => {
-                if let Some(pending) = self.pending.get_mut(&id) {
-                    pending.config.always_on_top = always_on_top;
-                }
                 if let Some(state) = self.windows.get(&id) {
                     let level = if always_on_top {
                         winit::window::WindowLevel::AlwaysOnTop
@@ -1439,16 +1681,9 @@ impl ApplicationHandler<NativeCommand> for WgpuApp {
                 }
             }
             NativeCommand::SetState { id, state } => {
-                if let Some(pending) = self.pending.get_mut(&id) {
-                    pending.state = state;
-                }
                 self.apply_window_state(id, state);
             }
             NativeCommand::SetMinMax { id, min, max } => {
-                if let Some(pending) = self.pending.get_mut(&id) {
-                    pending.min_size = min;
-                    pending.max_size = max;
-                }
                 if let Some(state) = self.windows.get(&id) {
                     state.window.set_min_inner_size(
                         min.map(|(w, h)| LogicalSize::new(f64::from(w), f64::from(h))),
@@ -1464,9 +1699,6 @@ impl ApplicationHandler<NativeCommand> for WgpuApp {
                 height,
                 rgba,
             } => {
-                if let Some(pending) = self.pending.get_mut(&id) {
-                    pending.icon = Some((width, height, rgba.clone()));
-                }
                 if let Some(state) = self.windows.get(&id)
                     && let Ok(icon) = Icon::from_rgba(rgba, width, height)
                 {
@@ -1474,9 +1706,6 @@ impl ApplicationHandler<NativeCommand> for WgpuApp {
                 }
             }
             NativeCommand::SetCursor { id, cursor } => {
-                if let Some(pending) = self.pending.get_mut(&id) {
-                    pending.cursor = cursor;
-                }
                 if let Some(state) = self.windows.get(&id) {
                     state.window.set_cursor(map_cursor(cursor));
                 }
@@ -1487,19 +1716,14 @@ impl ApplicationHandler<NativeCommand> for WgpuApp {
                 }
             }
             NativeCommand::Flush { id } => {
-                self.hub.clear_flush_pending();
                 self.request_redraw(id);
             }
             NativeCommand::Shutdown => {
-                self.pending.clear();
-                self.windows.clear();
-                self.winit_to_id.clear();
                 event_loop.exit();
             }
         }
     }
 
-    #[expect(clippy::too_many_lines)]
     fn window_event(
         &mut self,
         _event_loop: &ActiveEventLoop,
@@ -1533,22 +1757,12 @@ impl ApplicationHandler<NativeCommand> for WgpuApp {
                     state.surface.configure(&gpu.device, &state.config);
                 }
                 let updated_scale = self.windows.get(&id).map_or(scale, |w| w.scale_factor);
-                #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let lw = (f64::from(sw) / updated_scale).round().max(1.0) as u32;
-                #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let lh = (f64::from(sh) / updated_scale).round().max(1.0) as u32;
+                let (lw, lh) = logical_size_from_physical(sw, sh, updated_scale);
                 self.virtual_backend
                     .notify_host_resize(id, lw, lh, updated_scale);
             }
             WindowEvent::Moved(pos) => {
-                #[expect(clippy::cast_possible_truncation)]
-                let x = (f64::from(pos.x) / scale).round() as i32;
-                #[expect(clippy::cast_possible_truncation)]
-                let y = (f64::from(pos.y) / scale).round() as i32;
-                if let Some(state) = self.windows.get_mut(&id) {
-                    state.win_origin = (x, y);
-                }
-                self.virtual_backend.notify_host_move(id, x, y);
+                self.handle_moved(id, pos.x, pos.y, scale);
             }
             WindowEvent::CloseRequested => {
                 self.virtual_backend
@@ -1562,197 +1776,113 @@ impl ApplicationHandler<NativeCommand> for WgpuApp {
                     });
             }
             WindowEvent::ModifiersChanged(mods) => {
-                let st = mods.state();
-                let mut m = self.current_modifiers
-                    & (Modifiers::BUTTON1 | Modifiers::BUTTON2 | Modifiers::BUTTON3);
-                if st.shift_key() {
-                    m |= Modifiers::SHIFT;
-                }
-                if st.control_key() {
-                    m |= Modifiers::CTRL;
-                }
-                if st.alt_key() {
-                    m |= Modifiers::ALT;
-                }
-                if st.super_key() {
-                    m |= Modifiers::META;
-                }
-                self.current_modifiers = m;
+                self.handle_modifiers_changed(mods.state());
             }
             WindowEvent::CursorMoved { position, .. } => {
-                #[expect(clippy::cast_possible_truncation)]
-                let x = (position.x / scale).round() as i32;
-                #[expect(clippy::cast_possible_truncation)]
-                let y = (position.y / scale).round() as i32;
-                self.pointer_pos = (x, y);
-                self.virtual_backend.push_event(DisplayEvent::MouseMoved {
-                    window: id,
-                    x,
-                    y,
-                    screen_x: win_origin.0 + x,
-                    screen_y: win_origin.1 + y,
-                    modifiers: self.current_modifiers,
-                    timestamp_ms: monotonic_millis(),
-                });
+                self.handle_cursor_moved(id, position.x, position.y, scale, win_origin);
             }
             WindowEvent::CursorEntered { .. } => {
-                let (x, y) = self.pointer_pos;
-                self.virtual_backend.push_event(DisplayEvent::MouseEntered {
-                    window: id,
-                    x,
-                    y,
-                    screen_x: win_origin.0 + x,
-                    screen_y: win_origin.1 + y,
-                    modifiers: self.current_modifiers,
-                    timestamp_ms: monotonic_millis(),
-                });
+                self.handle_cursor_entered(id, win_origin);
             }
             WindowEvent::CursorLeft { .. } => {
-                let (x, y) = self.pointer_pos;
-                self.virtual_backend.push_event(DisplayEvent::MouseExited {
-                    window: id,
-                    x,
-                    y,
-                    screen_x: win_origin.0 + x,
-                    screen_y: win_origin.1 + y,
-                    modifiers: self.current_modifiers,
-                    timestamp_ms: monotonic_millis(),
-                });
+                self.handle_cursor_left(id, win_origin);
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                let btn = match button {
-                    WinitMouseButton::Left => MouseButton::Left,
-                    WinitMouseButton::Middle => MouseButton::Middle,
-                    WinitMouseButton::Right => MouseButton::Right,
-                    WinitMouseButton::Back => MouseButton::Back,
-                    WinitMouseButton::Forward => MouseButton::Forward,
-                    WinitMouseButton::Other(n) => MouseButton::Other(n),
-                };
-                match state {
-                    ElementState::Pressed => {
-                        self.current_modifiers |= btn.to_modifier_bit();
-                        let (x, y) = self.pointer_pos;
-                        self.virtual_backend.push_event(DisplayEvent::MousePressed {
-                            window: id,
-                            x,
-                            y,
-                            screen_x: win_origin.0 + x,
-                            screen_y: win_origin.1 + y,
-                            button: btn,
-                            click_count: 1,
-                            modifiers: self.current_modifiers,
-                            timestamp_ms: monotonic_millis(),
-                        });
-                    }
-                    ElementState::Released => {
-                        self.current_modifiers.remove(btn.to_modifier_bit());
-                        let (x, y) = self.pointer_pos;
-                        self.virtual_backend
-                            .push_event(DisplayEvent::MouseReleased {
-                                window: id,
-                                x,
-                                y,
-                                screen_x: win_origin.0 + x,
-                                screen_y: win_origin.1 + y,
-                                button: btn,
-                                click_count: 1,
-                                modifiers: self.current_modifiers,
-                                timestamp_ms: monotonic_millis(),
-                            });
-                    }
-                }
+                self.handle_mouse_input(id, state, button, win_origin);
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let (dx, dy) = match delta {
-                    MouseScrollDelta::LineDelta(x, y) => (f64::from(x), -f64::from(y)),
-                    MouseScrollDelta::PixelDelta(p) => (p.x / 20.0, -p.y / 20.0),
-                };
-                let (x, y) = self.pointer_pos;
-                self.virtual_backend.push_event(DisplayEvent::MouseWheel {
-                    window: id,
-                    x,
-                    y,
-                    screen_x: win_origin.0 + x,
-                    screen_y: win_origin.1 + y,
-                    delta_x: dx,
-                    delta_y: dy,
-                    modifiers: self.current_modifiers,
-                    timestamp_ms: monotonic_millis(),
-                });
+                self.handle_mouse_wheel(id, delta, win_origin);
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                let (vk_code, key_location) = match event.physical_key {
-                    PhysicalKey::Code(code) => keycodes::winit_keycode_to_vk(code),
-                    PhysicalKey::Unidentified(_) => {
-                        (keycodes::vk::UNDEFINED, keycodes::vk::LOCATION_UNKNOWN)
-                    }
-                };
-                let key_char = match &event.logical_key {
-                    Key::Character(s) => s.chars().next(),
-                    Key::Named(winit::keyboard::NamedKey::Enter) => Some('\n'),
-                    Key::Named(winit::keyboard::NamedKey::Tab) => Some('\t'),
-                    Key::Named(winit::keyboard::NamedKey::Space) => Some(' '),
-                    Key::Named(winit::keyboard::NamedKey::Backspace) => Some('\x08'),
-                    Key::Named(winit::keyboard::NamedKey::Escape) => Some('\x1B'),
-                    Key::Named(winit::keyboard::NamedKey::Delete) => Some('\x7F'),
-                    _ => None,
-                };
-                let raw_code = keycodes::vk_to_x11_keycode(vk_code);
-                let now = monotonic_millis();
-                match event.state {
-                    ElementState::Pressed => {
-                        self.virtual_backend.push_event(DisplayEvent::KeyPressed {
-                            window: id,
-                            key_code: vk_code,
-                            key_location,
-                            key_char,
-                            raw_code,
-                            modifiers: self.current_modifiers,
-                            timestamp_ms: now,
-                        });
-                        if let Some(text) = event.text {
-                            for ch in text.chars() {
-                                self.virtual_backend.push_event(DisplayEvent::KeyTyped {
-                                    window: id,
-                                    ch,
-                                    modifiers: self.current_modifiers,
-                                    timestamp_ms: now,
-                                });
-                            }
-                        } else if let Some(ch) = key_char {
-                            self.virtual_backend.push_event(DisplayEvent::KeyTyped {
-                                window: id,
-                                ch,
-                                modifiers: self.current_modifiers,
-                                timestamp_ms: now,
-                            });
-                        }
-                    }
-                    ElementState::Released => {
-                        self.virtual_backend.push_event(DisplayEvent::KeyReleased {
-                            window: id,
-                            key_code: vk_code,
-                            key_location,
-                            key_char,
-                            raw_code,
-                            modifiers: self.current_modifiers,
-                            timestamp_ms: now,
-                        });
-                    }
-                }
+                self.handle_keyboard_input(
+                    id,
+                    event.physical_key,
+                    &event.logical_key,
+                    event.state,
+                    event.text.as_deref(),
+                );
             }
             WindowEvent::DroppedFile(path) => {
-                let (x, y) = self.pointer_pos;
-                self.virtual_backend
-                    .push_event(DisplayEvent::DragDropFiles {
-                        window: id,
-                        x,
-                        y,
-                        paths: vec![path.to_string_lossy().into_owned()],
-                    });
+                self.handle_dropped_file(id, &path);
             }
             _ => {}
         }
+    }
+}
+
+fn select_surface_format(formats: &[wgpu::TextureFormat]) -> Option<wgpu::TextureFormat> {
+    formats
+        .iter()
+        .copied()
+        .find(|f| {
+            matches!(
+                f,
+                wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm
+            )
+        })
+        .or_else(|| formats.first().copied())
+}
+
+fn select_alpha_mode(
+    modes: &[wgpu::CompositeAlphaMode],
+    transparent: bool,
+) -> wgpu::CompositeAlphaMode {
+    if transparent && modes.contains(&wgpu::CompositeAlphaMode::PreMultiplied) {
+        wgpu::CompositeAlphaMode::PreMultiplied
+    } else {
+        modes
+            .first()
+            .copied()
+            .unwrap_or(wgpu::CompositeAlphaMode::Opaque)
+    }
+}
+
+fn select_present_mode(modes: &[wgpu::PresentMode]) -> wgpu::PresentMode {
+    if modes.contains(&wgpu::PresentMode::Mailbox) {
+        wgpu::PresentMode::Mailbox
+    } else if modes.contains(&wgpu::PresentMode::Immediate) {
+        wgpu::PresentMode::Immediate
+    } else {
+        wgpu::PresentMode::AutoVsync
+    }
+}
+
+fn logical_size_from_physical(width: u32, height: u32, scale: f64) -> (u32, u32) {
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let lw = (f64::from(width) / scale).round().max(1.0) as u32;
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let lh = (f64::from(height) / scale).round().max(1.0) as u32;
+    (lw, lh)
+}
+
+const fn map_mouse_button(button: WinitMouseButton) -> MouseButton {
+    match button {
+        WinitMouseButton::Left => MouseButton::Left,
+        WinitMouseButton::Middle => MouseButton::Middle,
+        WinitMouseButton::Right => MouseButton::Right,
+        WinitMouseButton::Back => MouseButton::Back,
+        WinitMouseButton::Forward => MouseButton::Forward,
+        WinitMouseButton::Other(n) => MouseButton::Other(n),
+    }
+}
+
+fn map_scroll_delta(delta: MouseScrollDelta) -> (f64, f64) {
+    match delta {
+        MouseScrollDelta::LineDelta(x, y) => (f64::from(x), -f64::from(y)),
+        MouseScrollDelta::PixelDelta(p) => (p.x / 20.0, -p.y / 20.0),
+    }
+}
+
+fn map_logical_key_char(logical_key: &Key) -> Option<char> {
+    match logical_key {
+        Key::Character(s) => s.chars().next(),
+        Key::Named(winit::keyboard::NamedKey::Enter) => Some('\n'),
+        Key::Named(winit::keyboard::NamedKey::Tab) => Some('\t'),
+        Key::Named(winit::keyboard::NamedKey::Space) => Some(' '),
+        Key::Named(winit::keyboard::NamedKey::Backspace) => Some('\x08'),
+        Key::Named(winit::keyboard::NamedKey::Escape) => Some('\x1B'),
+        Key::Named(winit::keyboard::NamedKey::Delete) => Some('\x7F'),
+        _ => None,
     }
 }
 
@@ -1778,11 +1908,36 @@ fn map_cursor(cursor: CursorKind) -> CursorIcon {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use winit::dpi::PhysicalPosition;
+    use winit::keyboard::{KeyCode, ModifiersState, NamedKey, NativeKeyCode};
+
+    fn new_test_backend(headful: bool) -> (Arc<NativeDisplayBackend>, NativeGuiHandle) {
+        let inner = Arc::new(VirtualDisplayBackend::default());
+        let hub = Arc::new(CommandHub::new());
+        let hub_for_flush = hub.clone();
+        inner.set_flush_callback(Arc::new(move |win| {
+            hub_for_flush.send(NativeCommand::Flush { id: win });
+        }));
+        let backend = Arc::new(NativeDisplayBackend {
+            inner: inner.clone(),
+            hub: hub.clone(),
+            headful,
+        });
+        let handle = NativeGuiHandle { inner, hub };
+        (backend, handle)
+    }
 
     #[test]
     fn test_native_display_backend_needs_shutdown_tracks_gui_activation() {
         let (backend, _handle) = NativeDisplayBackend::new();
         assert!(!backend.needs_shutdown());
+        assert!(format!("{backend:?}").contains("NativeDisplayBackend"));
+        assert!(backend.as_any().is::<NativeDisplayBackend>());
+        assert_eq!(backend.virtual_backend().screens().len(), 1);
+
+        // Flush before GUI activation is ignored.
+        backend.hub.send(NativeCommand::Flush { id: None });
+        assert!(backend.hub.queue.lock().is_empty());
 
         // Creating an invisible window does not activate the native event loop.
         backend.hub.send(NativeCommand::CreateWindow {
@@ -1801,6 +1956,572 @@ mod tests {
         });
         assert!(backend.needs_shutdown());
 
+        // Coalescing burst flush notifications.
+        let before_flush = backend.hub.queue.lock().len();
+        backend.hub.send(NativeCommand::Flush {
+            id: Some(WindowId(1)),
+        });
+        backend.hub.send(NativeCommand::Flush {
+            id: Some(WindowId(1)),
+        });
+        assert_eq!(backend.hub.queue.lock().len(), before_flush + 1);
+        backend.hub.clear_flush_pending();
+        backend.hub.send(NativeCommand::Flush { id: None });
+        assert_eq!(backend.hub.queue.lock().len(), before_flush + 2);
+
         backend.shutdown();
+    }
+
+    #[test]
+    fn test_command_hub_wait_for_activation_and_run_with_native_gui() {
+        // Shutdown before activation makes wait_for_activation return false.
+        let hub = Arc::new(CommandHub::new());
+        let hub_clone = hub.clone();
+        let t = std::thread::spawn(move || {
+            hub_clone.send(NativeCommand::Shutdown);
+        });
+        assert!(!hub.wait_for_activation());
+        let _ = t.join();
+
+        // Visible window wakes wait_for_activation and returns true.
+        let active_hub = Arc::new(CommandHub::new());
+        let active_sender = active_hub.clone();
+        let t2 = std::thread::spawn(move || {
+            active_sender.send(NativeCommand::CreateWindow {
+                id: WindowId(7),
+                config: WindowConfig {
+                    visible: true,
+                    ..WindowConfig::default()
+                },
+            });
+        });
+        assert!(active_hub.wait_for_activation());
+        let _ = t2.join();
+
+        // NativeGuiHandle::run_until_shutdown returns immediately when shut down before activation.
+        let (backend, handle) = NativeDisplayBackend::new();
+        backend.shutdown();
+        handle.run_until_shutdown();
+
+        // new_background succeeds on non-macOS and stays lazy when no visible window is opened.
+        #[cfg(not(target_os = "macos"))]
+        {
+            let bg = NativeDisplayBackend::new_background().expect("new_background");
+            assert!(!bg.needs_shutdown());
+            bg.shutdown();
+        }
+
+        // run_with_native_gui returns closure result when no window is opened.
+        let value = run_with_native_gui(|_backend| 123u32);
+        assert_eq!(value, 123);
+
+        // run_with_native_gui propagates panics cleanly.
+        let panicked = std::panic::catch_unwind(|| {
+            run_with_native_gui(|_backend| -> () {
+                panic!("expected worker panic");
+            });
+        });
+        assert!(panicked.is_err());
+    }
+
+    #[test]
+    fn test_native_display_backend_headless_and_headful_trait_methods() -> Result<()> {
+        // Headless backend rejects create_window with HeadlessException.
+        let (headless, _h1) = new_test_backend(false);
+        assert!(!headless.is_headful());
+        assert!(headless.create_window(WindowConfig::default()).is_err());
+
+        // Headful backend without lazy background thread queues all commands headlessly.
+        let (backend, _h2) = new_test_backend(true);
+        assert!(backend.is_headful());
+        assert_eq!(backend.screens().len(), 1);
+
+        let win = backend.create_window(WindowConfig {
+            title: "Native Test".to_string(),
+            x: 10,
+            y: 20,
+            width: 80,
+            height: 60,
+            visible: true,
+            ..WindowConfig::default()
+        })?;
+        let win2 = backend.create_window(WindowConfig {
+            title: "Second".to_string(),
+            width: 40,
+            height: 40,
+            visible: false,
+            ..WindowConfig::default()
+        })?;
+        assert_eq!(backend.window_list().len(), 2);
+
+        backend.set_visible(win2, true)?;
+        backend.set_bounds(win, 5, 15, 100, 90)?;
+        let geom = backend.geometry(win).expect("geometry");
+        assert_eq!((geom.x, geom.y, geom.width, geom.height), (5, 15, 100, 90));
+        backend.set_title(win, "Updated")?;
+        backend.set_resizable(win, false)?;
+        backend.set_decorated(win, false)?;
+        backend.set_always_on_top(win, true)?;
+        backend.set_state(win, WindowState::Iconified)?;
+        assert_eq!(backend.state(win), WindowState::Iconified);
+        backend.set_state(win, WindowState::Normal)?;
+        backend.set_min_max_size(win, Some((10, 10)), Some((400, 400)))?;
+        backend.set_icon(win, 1, 1, &[255, 0, 0, 255])?;
+        backend.set_cursor(win, CursorKind::Hand)?;
+        backend.set_opacity(win, 0.75)?;
+        backend.focus_window(win)?;
+        assert_eq!(backend.focused_window(), Some(win));
+        backend.to_front(win2)?;
+        backend.to_back(win2)?;
+
+        assert!(backend.with_surface_mut(win, &mut |px, _, _| {
+            px.fill(0xFF_33_44_55);
+        }));
+        assert!(backend.with_surface_mut_dirty(
+            win,
+            Some(Rect::new(0, 0, 4, 4)),
+            &mut |px, _, _| {
+                if let Some(first) = px.first_mut() {
+                    *first = 0xFF_AA_BB_CC;
+                }
+            }
+        ));
+        let mut first_px = 0;
+        assert!(backend.with_surface(win, &mut |px, _, _| {
+            first_px = px.first().copied().unwrap_or(0);
+        }));
+        assert_eq!(first_px, 0xFF_AA_BB_CC);
+        backend.mark_dirty(win, Some(Rect::new(0, 0, 8, 8)));
+        backend.flush(Some(win));
+        backend.virtual_backend().flush(None);
+
+        while backend.poll_event().is_some() {}
+        backend.push_event(DisplayEvent::Wakeup);
+        assert!(matches!(backend.wait_event(0), Some(DisplayEvent::Wakeup)));
+        backend.wakeup();
+        assert!(matches!(backend.poll_event(), Some(DisplayEvent::Wakeup)));
+        assert!(backend.event_notify().is_some());
+        backend.set_pointer_position(10, 20)?;
+        assert_eq!(backend.pointer_position(), (10, 20));
+        assert_eq!(backend.modifier_state(), Modifiers::empty());
+        assert_eq!(backend.capture_screen(Rect::new(5, 15, 4, 4))?.len(), 16);
+        backend.beep();
+        assert_eq!(backend.virtual_backend().beep_count(), 1);
+
+        let tray_id = backend.tray_add(TrayIconConfig {
+            id: 0,
+            tooltip: String::new(),
+            width: 1,
+            height: 1,
+            rgba: vec![0, 0, 0, 255],
+        })?;
+        backend.tray_update(TrayIconConfig {
+            id: tray_id,
+            tooltip: "Native".to_string(),
+            width: 1,
+            height: 1,
+            rgba: vec![255, 0, 0, 255],
+        })?;
+        backend.tray_notify(tray_id, "C", "T")?;
+        backend.tray_remove(tray_id)?;
+        backend.taskbar_set_badge(Some("2"))?;
+        backend.taskbar_set_progress(Some(25))?;
+        assert_eq!(backend.system_colors().len(), 26);
+        assert!(backend.js_bridge().is_none());
+        assert!(backend.audio_bridge().is_none());
+
+        backend.destroy_window(win2)?;
+        backend.destroy_window(win)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_wgpu_app_pending_commands_and_attributes() {
+        let virtual_backend = Arc::new(VirtualDisplayBackend::default());
+        let hub = Arc::new(CommandHub::new());
+        let mut app = WgpuApp::new(virtual_backend, hub);
+        let id = WindowId(42);
+
+        // Apply all pending commands and inspect PendingWindowState transitions.
+        app.apply_pending_command(&NativeCommand::CreateWindow {
+            id,
+            config: WindowConfig {
+                title: "Init".to_string(),
+                x: 1,
+                y: 2,
+                width: 100,
+                height: 80,
+                visible: false,
+                ..WindowConfig::default()
+            },
+        });
+        app.apply_pending_command(&NativeCommand::SetVisible { id, visible: true });
+        app.apply_pending_command(&NativeCommand::SetBounds {
+            id,
+            x: 10,
+            y: 20,
+            width: 300,
+            height: 200,
+        });
+        app.apply_pending_command(&NativeCommand::SetTitle {
+            id,
+            title: "Renamed".to_string(),
+        });
+        app.apply_pending_command(&NativeCommand::SetResizable {
+            id,
+            resizable: false,
+        });
+        app.apply_pending_command(&NativeCommand::SetDecorated {
+            id,
+            decorated: false,
+        });
+        app.apply_pending_command(&NativeCommand::SetAlwaysOnTop {
+            id,
+            always_on_top: true,
+        });
+        app.apply_pending_command(&NativeCommand::SetState {
+            id,
+            state: WindowState::MaximizedBoth,
+        });
+        app.apply_pending_command(&NativeCommand::SetMinMax {
+            id,
+            min: Some((50, 50)),
+            max: Some((800, 600)),
+        });
+        app.apply_pending_command(&NativeCommand::SetIcon {
+            id,
+            width: 2,
+            height: 2,
+            rgba: vec![255; 16],
+        });
+        app.apply_pending_command(&NativeCommand::SetCursor {
+            id,
+            cursor: CursorKind::Hand,
+        });
+        app.apply_pending_command(&NativeCommand::Focus { id });
+        app.apply_pending_command(&NativeCommand::Flush { id: Some(id) });
+
+        let pending = app.pending.get(&id).expect("pending window");
+        assert_eq!(pending.config.title, "Renamed");
+        assert_eq!(
+            (
+                pending.config.x,
+                pending.config.y,
+                pending.config.width,
+                pending.config.height
+            ),
+            (10, 20, 300, 200)
+        );
+        assert!(pending.config.visible);
+        assert!(!pending.config.resizable);
+        assert!(!pending.config.decorated);
+        assert!(pending.config.always_on_top);
+        assert_eq!(pending.state, WindowState::MaximizedBoth);
+        assert_eq!(pending.cursor, CursorKind::Hand);
+
+        // build_window_attributes with all optional fields populated (valid + invalid icon).
+        let _attrs = WgpuApp::build_window_attributes(pending);
+        let mut bad_icon_pending = PendingWindowState::new(WindowConfig::default());
+        bad_icon_pending.icon = Some((2, 2, vec![0; 3]));
+        let _attrs_default = WgpuApp::build_window_attributes(&bad_icon_pending);
+
+        app.apply_pending_command(&NativeCommand::DestroyWindow { id });
+        assert!(!app.pending.contains_key(&id));
+        app.apply_pending_command(&NativeCommand::CreateWindow {
+            id,
+            config: WindowConfig::default(),
+        });
+        app.apply_pending_command(&NativeCommand::Shutdown);
+        assert!(app.pending.is_empty());
+    }
+
+    #[test]
+    fn test_wgpu_app_unrealized_window_noops() {
+        let virtual_backend = Arc::new(VirtualDisplayBackend::default());
+        let hub = Arc::new(CommandHub::new());
+        let mut app = WgpuApp::new(virtual_backend.clone(), hub);
+        let id = WindowId(42);
+        app.present_window(id);
+        let vis_id = virtual_backend
+            .create_window(WindowConfig {
+                visible: true,
+                ..WindowConfig::default()
+            })
+            .expect("visible window");
+        app.present_window(vis_id);
+        app.apply_window_bounds(id, 0, 0, 10, 10);
+        app.apply_window_state(id, WindowState::Normal);
+        app.request_redraw(Some(id));
+        app.request_redraw(None);
+    }
+
+    #[test]
+    fn test_surface_selection_and_logical_size_helpers() {
+        assert_eq!(
+            select_surface_format(&[
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+                wgpu::TextureFormat::Bgra8Unorm,
+            ]),
+            Some(wgpu::TextureFormat::Bgra8Unorm)
+        );
+        assert_eq!(
+            select_surface_format(&[wgpu::TextureFormat::Rgba8UnormSrgb]),
+            Some(wgpu::TextureFormat::Rgba8UnormSrgb)
+        );
+        assert_eq!(select_surface_format(&[]), None);
+
+        assert_eq!(
+            select_alpha_mode(
+                &[
+                    wgpu::CompositeAlphaMode::Opaque,
+                    wgpu::CompositeAlphaMode::PreMultiplied,
+                ],
+                true
+            ),
+            wgpu::CompositeAlphaMode::PreMultiplied
+        );
+        assert_eq!(
+            select_alpha_mode(&[wgpu::CompositeAlphaMode::PostMultiplied], false),
+            wgpu::CompositeAlphaMode::PostMultiplied
+        );
+        assert_eq!(
+            select_alpha_mode(&[], true),
+            wgpu::CompositeAlphaMode::Opaque
+        );
+
+        assert_eq!(
+            select_present_mode(&[wgpu::PresentMode::Fifo, wgpu::PresentMode::Mailbox]),
+            wgpu::PresentMode::Mailbox
+        );
+        assert_eq!(
+            select_present_mode(&[wgpu::PresentMode::Fifo, wgpu::PresentMode::Immediate]),
+            wgpu::PresentMode::Immediate
+        );
+        assert_eq!(
+            select_present_mode(&[wgpu::PresentMode::Fifo]),
+            wgpu::PresentMode::AutoVsync
+        );
+
+        assert_eq!(logical_size_from_physical(800, 600, 2.0), (400, 300));
+        assert_eq!(logical_size_from_physical(0, 0, 2.0), (1, 1));
+    }
+
+    #[test]
+    fn test_wgpu_app_pointer_and_wheel_handlers() {
+        let virtual_backend = Arc::new(VirtualDisplayBackend::default());
+        let hub = Arc::new(CommandHub::new());
+        let mut app = WgpuApp::new(virtual_backend.clone(), hub);
+        let id = virtual_backend
+            .create_window(WindowConfig {
+                width: 200,
+                height: 150,
+                visible: true,
+                ..WindowConfig::default()
+            })
+            .expect("window");
+        while virtual_backend.poll_event().is_some() {}
+
+        // Move and cursor movement with scale factor 2.0.
+        app.handle_moved(id, 200, 100, 2.0);
+        assert!(matches!(
+            virtual_backend.poll_event(),
+            Some(DisplayEvent::WindowMoved { x: 100, y: 50, .. })
+        ));
+
+        app.handle_modifiers_changed(
+            ModifiersState::SHIFT
+                | ModifiersState::CONTROL
+                | ModifiersState::ALT
+                | ModifiersState::SUPER,
+        );
+        assert_eq!(
+            app.current_modifiers,
+            Modifiers::SHIFT | Modifiers::CTRL | Modifiers::ALT | Modifiers::META
+        );
+
+        app.handle_cursor_moved(id, 40.0, 60.0, 2.0, (100, 50));
+        assert_eq!(app.pointer_pos, (20, 30));
+        assert!(matches!(
+            virtual_backend.poll_event(),
+            Some(DisplayEvent::MouseMoved {
+                x: 20,
+                y: 30,
+                screen_x: 120,
+                screen_y: 80,
+                ..
+            })
+        ));
+        app.handle_cursor_entered(id, (100, 50));
+        assert!(matches!(
+            virtual_backend.poll_event(),
+            Some(DisplayEvent::MouseEntered { x: 20, y: 30, .. })
+        ));
+        app.handle_cursor_left(id, (100, 50));
+        assert!(matches!(
+            virtual_backend.poll_event(),
+            Some(DisplayEvent::MouseExited { x: 20, y: 30, .. })
+        ));
+
+        // Mouse input for all button variants + button modifier preservation.
+        for btn in [
+            WinitMouseButton::Left,
+            WinitMouseButton::Middle,
+            WinitMouseButton::Right,
+            WinitMouseButton::Back,
+            WinitMouseButton::Forward,
+            WinitMouseButton::Other(9),
+        ] {
+            app.handle_mouse_input(id, ElementState::Pressed, btn, (100, 50));
+            assert!(matches!(
+                virtual_backend.poll_event(),
+                Some(DisplayEvent::MousePressed { .. })
+            ));
+            app.handle_mouse_input(id, ElementState::Released, btn, (100, 50));
+            assert!(matches!(
+                virtual_backend.poll_event(),
+                Some(DisplayEvent::MouseReleased { .. })
+            ));
+        }
+
+        // Scroll delta (line and pixel).
+        app.handle_mouse_wheel(id, MouseScrollDelta::LineDelta(1.0, 2.0), (100, 50));
+        assert!(matches!(
+            virtual_backend.poll_event(),
+            Some(DisplayEvent::MouseWheel { delta_x, delta_y, .. })
+                if (delta_x - 1.0).abs() < f64::EPSILON && (delta_y + 2.0).abs() < f64::EPSILON
+        ));
+        app.handle_mouse_wheel(
+            id,
+            MouseScrollDelta::PixelDelta(PhysicalPosition::new(40.0, -20.0)),
+            (100, 50),
+        );
+        assert!(matches!(
+            virtual_backend.poll_event(),
+            Some(DisplayEvent::MouseWheel { delta_x, delta_y, .. })
+                if (delta_x - 2.0).abs() < f64::EPSILON && (delta_y - 1.0).abs() < f64::EPSILON
+        ));
+    }
+
+    #[test]
+    fn test_wgpu_app_keyboard_dnd_and_cursor_mappings() {
+        let virtual_backend = Arc::new(VirtualDisplayBackend::default());
+        let hub = Arc::new(CommandHub::new());
+        let app = WgpuApp::new(virtual_backend.clone(), hub);
+        let id = virtual_backend
+            .create_window(WindowConfig {
+                width: 200,
+                height: 150,
+                visible: true,
+                ..WindowConfig::default()
+            })
+            .expect("window");
+        while virtual_backend.poll_event().is_some() {}
+
+        let named_keys = [
+            (NamedKey::Enter, Some('\n')),
+            (NamedKey::Tab, Some('\t')),
+            (NamedKey::Space, Some(' ')),
+            (NamedKey::Backspace, Some('\x08')),
+            (NamedKey::Escape, Some('\x1B')),
+            (NamedKey::Delete, Some('\x7F')),
+            (NamedKey::Shift, None),
+        ];
+        for (named, expected_char) in named_keys {
+            assert_eq!(map_logical_key_char(&Key::Named(named)), expected_char);
+        }
+        assert_eq!(map_logical_key_char(&Key::Character("x".into())), Some('x'));
+
+        // Press with explicit text emits KeyPressed + KeyTyped per char.
+        app.handle_keyboard_input(
+            id,
+            PhysicalKey::Code(KeyCode::KeyA),
+            &Key::Character("a".into()),
+            ElementState::Pressed,
+            Some("ab"),
+        );
+        assert!(matches!(
+            virtual_backend.poll_event(),
+            Some(DisplayEvent::KeyPressed {
+                key_code: keycodes::vk::A,
+                ..
+            })
+        ));
+        assert!(matches!(
+            virtual_backend.poll_event(),
+            Some(DisplayEvent::KeyTyped { ch: 'a', .. })
+        ));
+        assert!(matches!(
+            virtual_backend.poll_event(),
+            Some(DisplayEvent::KeyTyped { ch: 'b', .. })
+        ));
+
+        // Press without text falls back to logical key_char.
+        app.handle_keyboard_input(
+            id,
+            PhysicalKey::Unidentified(NativeKeyCode::Unidentified),
+            &Key::Named(NamedKey::Enter),
+            ElementState::Pressed,
+            None,
+        );
+        assert!(matches!(
+            virtual_backend.poll_event(),
+            Some(DisplayEvent::KeyPressed {
+                key_code: keycodes::vk::UNDEFINED,
+                ..
+            })
+        ));
+        assert!(matches!(
+            virtual_backend.poll_event(),
+            Some(DisplayEvent::KeyTyped { ch: '\n', .. })
+        ));
+
+        // Key release.
+        app.handle_keyboard_input(
+            id,
+            PhysicalKey::Code(KeyCode::KeyA),
+            &Key::Character("a".into()),
+            ElementState::Released,
+            None,
+        );
+        assert!(matches!(
+            virtual_backend.poll_event(),
+            Some(DisplayEvent::KeyReleased {
+                key_code: keycodes::vk::A,
+                ..
+            })
+        ));
+
+        // Dropped file.
+        app.handle_dropped_file(id, std::path::Path::new("/tmp/sample.txt"));
+        match virtual_backend.poll_event() {
+            Some(DisplayEvent::DragDropFiles { paths, .. }) => {
+                assert_eq!(paths, vec!["/tmp/sample.txt".to_string()]);
+            }
+            other => panic!("expected DragDropFiles, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_map_cursor_exhaustive() {
+        let cursors = [
+            (CursorKind::Default, CursorIcon::Default),
+            (CursorKind::Custom(1), CursorIcon::Default),
+            (CursorKind::Crosshair, CursorIcon::Crosshair),
+            (CursorKind::Text, CursorIcon::Text),
+            (CursorKind::Wait, CursorIcon::Wait),
+            (CursorKind::SwResize, CursorIcon::SwResize),
+            (CursorKind::SeResize, CursorIcon::SeResize),
+            (CursorKind::NwResize, CursorIcon::NwResize),
+            (CursorKind::NeResize, CursorIcon::NeResize),
+            (CursorKind::NResize, CursorIcon::NResize),
+            (CursorKind::SResize, CursorIcon::SResize),
+            (CursorKind::WResize, CursorIcon::WResize),
+            (CursorKind::EResize, CursorIcon::EResize),
+            (CursorKind::Hand, CursorIcon::Pointer),
+            (CursorKind::Move, CursorIcon::Move),
+        ];
+        for (kind, expected) in cursors {
+            assert_eq!(map_cursor(kind), expected);
+        }
     }
 }

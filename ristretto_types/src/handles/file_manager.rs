@@ -120,6 +120,22 @@ mod tests {
         drop(active);
         assert!(close.await.is_some());
         assert!(files.remove(&3).await.is_none());
+
+        // Exercise `entry()`, `FileEntry::write()`, and `insert()` replacing an active descriptor.
+        let entry = files.entry(&4).await.expect("entry 4");
+        let guard = entry.write().await.expect("write entry 4");
+        let mut replace =
+            std::pin::pin!(files.insert(4, (File::from_std(tempfile::tempfile()?), true).into()));
+        tokio::select! {
+            biased;
+            _ = &mut replace => panic!("insert replaced active fd while locked"),
+            () = tokio::task::yield_now() => {}
+        }
+        drop(guard);
+        replace.await?;
+        // Previous entry is now closed/empty.
+        assert!(entry.write().await.is_none());
+        assert!(!files.is_empty().await);
         Ok(())
     }
 }

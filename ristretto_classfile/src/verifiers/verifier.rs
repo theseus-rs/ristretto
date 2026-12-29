@@ -222,6 +222,7 @@ mod test {
         class_file.this_class = constant_pool.add_class("Foo")?;
         class_file.super_class = constant_pool.add_class("java/lang/Object")?;
         assert_eq!(Ok(()), verify(&class_file));
+        assert!(verify_with_code_info(&class_file)?.is_empty());
         Ok(())
     }
 }

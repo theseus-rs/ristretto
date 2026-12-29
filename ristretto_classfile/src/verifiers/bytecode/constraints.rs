@@ -541,4 +541,205 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    #[expect(clippy::too_many_lines)]
+    fn covers_static_constraints_member_access_and_invokespecial_state() -> Result<()> {
+        struct CheckingContext;
+        impl crate::verifiers::context::VerificationContext for CheckingContext {
+            fn is_subclass(&self, subclass: &JavaStr, superclass: &JavaStr) -> Result<bool> {
+                Ok(subclass == superclass || (subclass == "Test" && superclass == "Parent"))
+            }
+            fn is_assignable(&self, target: &JavaStr, source: &JavaStr) -> Result<bool> {
+                self.is_subclass(source, target)
+            }
+            fn common_superclass(
+                &self,
+                _class1: &JavaStr,
+                _class2: &JavaStr,
+            ) -> Result<crate::JavaString> {
+                Ok(crate::JavaString::from("java/lang/Object"))
+            }
+            fn checks_member_access(&self) -> bool {
+                true
+            }
+            fn verify_member_access(&self, _access: &MemberAccess<'_>) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut cf = class()?;
+        cf.version = crate::Version::Java8 { minor: 0 };
+        let iface_cls = cf.constant_pool.add_class("MyIface")?;
+        cf.interfaces.push(iface_cls);
+        let m_name = cf.constant_pool.add_utf8("m")?;
+        let desc_void = cf.constant_pool.add_utf8("()V")?;
+        let code_name = cf.constant_pool.add_utf8("Code")?;
+
+        let make_method = |flags: MethodAccessFlags, attrs: Vec<Attribute>| Method {
+            access_flags: flags,
+            name_index: m_name,
+            descriptor_index: desc_void,
+            attributes: attrs,
+        };
+        let code_attr = |code: Vec<Instruction>, max_locals: u16| Attribute::Code {
+            name_index: code_name,
+            max_stack: 4,
+            max_locals,
+            code,
+            exception_table: Vec::new(),
+            attributes: Vec::new(),
+        };
+
+        // Abstract method with Code attribute fails (lines 48-50)
+        assert!(
+            verify_static_with_code_info(
+                &cf,
+                &make_method(
+                    MethodAccessFlags::ABSTRACT,
+                    vec![code_attr(vec![Instruction::Return], 1)]
+                ),
+                None,
+            )
+            .is_err()
+        );
+        // Empty code with Some(code_info) and None (lines 60, 73)
+        let empty_m = make_method(MethodAccessFlags::PUBLIC, vec![code_attr(Vec::new(), 1)]);
+        let empty_info = CodeInfo::new(Vec::new(), 0);
+        assert!(verify_static_with_code_info(&cf, &empty_m, Some(&empty_info)).is_err());
+        assert!(verify_static_with_code_info(&cf, &empty_m, None).is_err());
+
+        // Code > 65535 bytes with None (line 69)
+        let huge_m = make_method(
+            MethodAccessFlags::PUBLIC,
+            vec![code_attr(vec![Instruction::Nop; 65536], 1)],
+        );
+        assert!(verify_static_with_code_info(&cf, &huge_m, None).is_err());
+
+        // Local index >= max_locals (line 82)
+        let bad_local = make_method(
+            MethodAccessFlags::PUBLIC,
+            vec![code_attr(
+                vec![Instruction::Iload_3, Instruction::Return],
+                2,
+            )],
+        );
+        assert!(verify_static_with_code_info(&cf, &bad_local, None).is_err());
+
+        // Anewarray >= 255 dims (line 113)
+        let dims_255_cls = cf
+            .constant_pool
+            .add_class(format!("{}I", "[".repeat(255)))?;
+        let bad_anew = make_method(
+            MethodAccessFlags::PUBLIC,
+            vec![code_attr(vec![Instruction::Anewarray(dims_255_cls)], 1)],
+        );
+        assert!(verify_static_with_code_info(&cf, &bad_anew, None).is_err());
+
+        // Reserved opcode (line 119)
+        let reserved = make_method(
+            MethodAccessFlags::PUBLIC,
+            vec![code_attr(vec![Instruction::Breakpoint], 1)],
+        );
+        assert!(verify_static_with_code_info(&cf, &reserved, None).is_err());
+
+        // Invalid CP index in invokevirtual (line 134), wrong ref kind in invokeinterface (line 138),
+        // illegal <clinit>/<init> invocation (line 149), invokeinterface count mismatch (line 162), jsr on Java 8 (line 196)
+        let mref = cf.constant_pool.add_method_ref(cf.this_class, "m", "()V")?;
+        let clinit_ref = cf
+            .constant_pool
+            .add_method_ref(cf.this_class, "<clinit>", "()V")?;
+        let imref = cf
+            .constant_pool
+            .add_interface_method_ref(iface_cls, "im", "(I)V")?;
+        for instr in [
+            Instruction::Invokevirtual(999),
+            Instruction::Invokeinterface(mref, 1),
+            Instruction::Invokestatic(clinit_ref),
+            Instruction::Invokeinterface(imref, 5),
+            Instruction::Jsr(0),
+        ] {
+            let m = make_method(MethodAccessFlags::PUBLIC, vec![code_attr(vec![instr], 1)]);
+            assert!(verify_static_with_code_info(&cf, &m, None).is_err());
+        }
+
+        // verify_state with member access enabled (CheckingContext) + non-<init> invokespecial
+        let long_field = cf.constant_pool.add_field_ref(cf.this_class, "f", "J")?;
+        let mut frame = Frame::new(2, 5);
+        frame.push(VerificationType::object("Test"))?;
+        frame.push_category2(VerificationType::Long)?;
+        verify_state(
+            &cf,
+            &[],
+            &empty_info,
+            &Instruction::Putfield(long_field),
+            &frame,
+            &CheckingContext,
+        )?;
+
+        // Non-<init> invokespecial: valid self/parent/direct-interface, invalid receiver, invalid unrelated owner
+        let parent_m = cf
+            .constant_pool
+            .add_method_ref(cf.super_class, "p", "()V")?;
+        let other_cls = cf.constant_pool.add_class("Other")?;
+        let other_m = cf.constant_pool.add_method_ref(other_cls, "o", "()V")?;
+        let mut f_ok = Frame::new(1, 2);
+        f_ok.push(VerificationType::object("Test"))?;
+        verify_state(
+            &cf,
+            &[],
+            &empty_info,
+            &Instruction::Invokespecial(mref),
+            &f_ok,
+            &CheckingContext,
+        )?;
+        verify_state(
+            &cf,
+            &[],
+            &empty_info,
+            &Instruction::Invokespecial(parent_m),
+            &f_ok,
+            &CheckingContext,
+        )?;
+        assert!(
+            verify_state(
+                &cf,
+                &[],
+                &empty_info,
+                &Instruction::Invokespecial(other_m),
+                &f_ok,
+                &CheckingContext
+            )
+            .is_err()
+        );
+
+        let mut f_bad = Frame::new(1, 2);
+        f_bad.push(VerificationType::object("Other"))?;
+        assert!(
+            verify_state(
+                &cf,
+                &[],
+                &empty_info,
+                &Instruction::Invokespecial(mref),
+                &f_bad,
+                &CheckingContext
+            )
+            .is_err()
+        );
+
+        // invalidate_constructor_receiver replaces matching local alias with Top
+        let ctor_ref = cf
+            .constant_pool
+            .add_method_ref(cf.this_class, CONSTRUCTOR_NAME, "()V")?;
+        let ctor_code = [Instruction::Invokespecial(ctor_ref)];
+        let ctor_info = CodeInfo::from_code(&ctor_code)?;
+        let mut before = Frame::new(2, 2);
+        before.set_local(0, VerificationType::UninitializedThis)?;
+        before.push(VerificationType::UninitializedThis)?;
+        let mut handler = before.clone();
+        invalidate_constructor_receiver(&cf, &ctor_code, &ctor_info, 0, &before, &mut handler)?;
+        assert_eq!(*handler.get_local(0)?, VerificationType::Top);
+
+        Ok(())
+    }
 }

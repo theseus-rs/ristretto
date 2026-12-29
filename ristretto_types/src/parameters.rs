@@ -544,4 +544,35 @@ mod tests {
         let vec = parameters.into_vec();
         assert_eq!(vec, vec![Value::Int(1), Value::Int(2)]);
     }
+
+    #[test]
+    fn test_call_site_signature_eq() -> Result<()> {
+        let void_cls = crate::test_utils::class("void", &[])?;
+        let int_cls = crate::test_utils::class("int", &[])?;
+        let long_cls = crate::test_utils::class("long", &[])?;
+
+        let sig_a = CallSiteSignature {
+            return_type: void_cls.clone(),
+            parameter_types: Box::new([int_cls.clone()]),
+        };
+        let sig_a_clone = sig_a.clone();
+        let sig_diff_ret = CallSiteSignature {
+            return_type: int_cls.clone(),
+            parameter_types: Box::new([int_cls.clone()]),
+        };
+        let sig_diff_len = CallSiteSignature {
+            return_type: void_cls.clone(),
+            parameter_types: Box::new([int_cls, long_cls.clone()]),
+        };
+        let sig_diff_param = CallSiteSignature {
+            return_type: void_cls,
+            parameter_types: Box::new([long_cls]),
+        };
+
+        assert_eq!(sig_a, sig_a_clone);
+        assert_ne!(sig_a, sig_diff_ret);
+        assert_ne!(sig_a, sig_diff_len);
+        assert_ne!(sig_a, sig_diff_param);
+        Ok(())
+    }
 }

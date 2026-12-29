@@ -627,4 +627,12 @@ mod test {
             Err(InvalidStackFrameOffset(65536))
         );
     }
+
+    #[test]
+    fn test_empty_code_is_rejected() {
+        let class = ClassFile::default();
+        let method = get_dummy_method();
+        let result = verify(&class, &method, 0, 0, &[], &[], &[]);
+        assert!(matches!(result, Err(VerificationError { .. })));
+    }
 }

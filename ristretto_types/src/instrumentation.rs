@@ -297,3 +297,85 @@ impl InstrumentationManager {
             .store(any_prefix, Ordering::Release);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_utils;
+    use ristretto_classfile::JAVA_21;
+
+    #[test]
+    fn test_java_agent_and_instrumentation_manager() -> Result<()> {
+        let agent = JavaAgent::new(PathBuf::from("/opt/agent.jar"), Some("k=v".to_string()));
+        assert_eq!(agent.jar_path(), &PathBuf::from("/opt/agent.jar"));
+        assert_eq!(agent.options(), Some("k=v"));
+
+        let vm = test_utils::MockVm::new(JAVA_21);
+        assert!(InstrumentationManager::try_for_vm(&*vm).is_none());
+        let mgr = InstrumentationManager::for_vm(&*vm)?;
+        assert!(InstrumentationManager::try_for_vm(&*vm).is_some());
+        assert!(!mgr.has_active_transformers());
+        assert!(!mgr.has_native_prefixes());
+        assert!(mgr.agents().is_empty());
+
+        let caps = AgentCapabilities {
+            can_redefine_classes: true,
+            can_retransform_classes: true,
+            can_set_native_method_prefix: true,
+        };
+        let entry1 = mgr.register_agent("a.jar".to_string(), caps, false);
+        assert_eq!(entry1.jar_path(), "a.jar");
+        assert_eq!(entry1.capabilities(), caps);
+        assert!(!entry1.has_transformers());
+        assert!(!entry1.has_retransformable_transformers());
+        assert_eq!(entry1.instance(), None);
+        entry1.set_instance(Some(Value::Int(7)));
+        assert_eq!(entry1.instance(), Some(Value::Int(7)));
+
+        mgr.set_has_transformers(entry1.handle(), true);
+        assert!(mgr.has_active_transformers());
+        mgr.set_has_transformers(entry1.handle(), false);
+        assert!(!mgr.has_active_transformers());
+
+        mgr.set_has_retransformable_transformers(entry1.handle(), true);
+        assert!(entry1.has_retransformable_transformers());
+        assert!(mgr.has_active_transformers());
+        mgr.set_has_retransformable_transformers(999, true);
+        mgr.set_has_transformers(999, true);
+
+        let entry2 = mgr.register_agent("b.jar".to_string(), AgentCapabilities::default(), true);
+        assert!(entry2.has_transformers());
+        assert_eq!(mgr.agents().len(), 2);
+        assert!(mgr.agent(entry2.handle()).is_some());
+        assert!(mgr.agent(999).is_none());
+
+        mgr.set_native_method_prefixes(
+            entry1.handle(),
+            false,
+            vec![String::new(), "wrap_".to_string()],
+        );
+        mgr.set_native_method_prefixes(
+            entry1.handle(),
+            true,
+            vec!["retrans_".to_string(), String::new()],
+        );
+        mgr.set_native_method_prefixes(999, false, vec!["ignored_".to_string()]);
+        assert!(mgr.has_native_prefixes());
+        assert_eq!(
+            mgr.all_native_method_prefixes(),
+            vec!["wrap_".to_string(), "retrans_".to_string()]
+        );
+
+        mgr.set_native_method_prefixes(entry1.handle(), false, Vec::new());
+        assert!(mgr.has_native_prefixes());
+        mgr.set_native_method_prefixes(entry1.handle(), true, Vec::new());
+        assert!(!mgr.has_native_prefixes());
+
+        mgr.clear();
+        assert!(mgr.agents().is_empty());
+        assert!(!mgr.has_active_transformers());
+        assert!(!mgr.has_native_prefixes());
+        assert_eq!(entry1.instance(), None);
+        Ok(())
+    }
+}

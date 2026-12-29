@@ -226,6 +226,21 @@ mod tests {
     use super::*;
     use ristretto_classfile::JAVA_21;
 
+    #[expect(clippy::unnecessary_wraps)]
+    fn sync_none(_thread: Arc<()>, _params: Parameters) -> Result<Option<Value>> {
+        Ok(None)
+    }
+
+    #[expect(clippy::unnecessary_wraps)]
+    fn sync_one(_thread: Arc<()>, _params: Parameters) -> Result<Option<Value>> {
+        Ok(Some(Value::Int(1)))
+    }
+
+    #[expect(clippy::unnecessary_wraps)]
+    fn sync_nine(_thread: Arc<()>, _params: Parameters) -> Result<Option<Value>> {
+        Ok(Some(Value::Int(9)))
+    }
+
     #[test]
     fn duplicate_registration_keeps_the_original() -> Result<()> {
         static META: IntrinsicMetadata = IntrinsicMetadata {
@@ -235,25 +250,87 @@ mod tests {
             versions: 31,
         };
         let mut registry = IntrinsicRegistry::<()>::new(&JAVA_21);
-        registry.register(&META, IntrinsicMethod::Sync(|_, _| Ok(None)))?;
+        registry.register(&META, IntrinsicMethod::Sync(sync_none))?;
         assert!(
             registry
-                .register(
-                    &META,
-                    IntrinsicMethod::Sync(|_, _| Err(Error::InternalError("replaced".into())))
-                )
+                .register(&META, IntrinsicMethod::Sync(sync_one))
                 .is_err()
         );
         let method = registry
             .methods()
             .get(META.signature)
             .expect("registered method");
+        assert!(matches!(method, IntrinsicMethod::Sync(_)));
         if let IntrinsicMethod::Sync(function) = method {
             assert_eq!(function(Arc::new(()), Parameters::default())?, None);
-        } else {
-            panic!("sync method");
         }
         assert_eq!(registry.methods().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn test_version_bits_filtering_clone_and_static_registry() -> Result<()> {
+        use ristretto_classfile::JAVA_8;
+
+        static ONLY_JAVA_8: IntrinsicMetadata = IntrinsicMetadata {
+            signature: "pkg/Legacy.run()V",
+            implementation: "legacy",
+            source: "legacy.rs",
+            versions: 1,
+        };
+        static ENTRIES: &[(&str, IntrinsicMethod<()>)] = &[
+            ("a/A.m()V", IntrinsicMethod::Sync(sync_none)),
+            ("b/B.m()V", IntrinsicMethod::Sync(sync_one)),
+        ];
+        static OVERRIDES: &[(&str, IntrinsicMethod<()>)] =
+            &[("a/A.m()V", IntrinsicMethod::Sync(sync_nine))];
+
+        assert_eq!(intrinsic_version_bit(&JAVA_8), 1);
+        assert_eq!(intrinsic_version_bit(&JAVA_11), 2);
+        assert_eq!(intrinsic_version_bit(&JAVA_17), 4);
+        assert_eq!(intrinsic_version_bit(&JAVA_21), 8);
+        assert_eq!(intrinsic_version_bit(&JAVA_25), 16);
+
+        let mut registry = IntrinsicRegistry::<()>::new(&JAVA_25);
+        registry.register(&ONLY_JAVA_8, IntrinsicMethod::Sync(sync_none))?;
+        assert!(registry.methods().is_empty());
+
+        let sync_method: IntrinsicMethod<()> = IntrinsicMethod::Sync(sync_none);
+        #[expect(clippy::clone_on_copy, reason = "explicitly tests Clone impl")]
+        let cloned_method = sync_method.clone();
+        assert!(matches!(cloned_method, IntrinsicMethod::Sync(_)));
+
+        let empty = StaticIntrinsicRegistry::<()>::new(&[]);
+        assert!(empty.is_empty());
+        assert_eq!(empty.len(), 0);
+        assert!(empty.get("missing").is_none());
+
+        let static_reg = StaticIntrinsicRegistry::new(ENTRIES);
+        #[expect(clippy::clone_on_copy, reason = "explicitly tests Clone impl")]
+        let static_clone = static_reg.clone();
+        assert!(!static_clone.is_empty());
+        assert_eq!(static_clone.len(), 2);
+        assert_eq!(static_clone.entries().len(), 2);
+        if let Some(IntrinsicMethod::Sync(func)) = static_clone.get("b/B.m()V") {
+            assert_eq!(
+                func(Arc::new(()), Parameters::default())?,
+                Some(Value::Int(1))
+            );
+        }
+        assert!(static_clone.get("c/C.m()V").is_none());
+
+        let with_ov = StaticIntrinsicRegistry::with_overrides(ENTRIES, OVERRIDES);
+        assert_eq!(with_ov.len(), 3);
+        let overridden = with_ov.get("a/A.m()V").expect("override hit");
+        assert!(matches!(overridden, IntrinsicMethod::Sync(_)));
+        if let IntrinsicMethod::Sync(func) = overridden {
+            assert_eq!(
+                func(Arc::new(()), Parameters::default())?,
+                Some(Value::Int(9))
+            );
+        }
+        assert!(with_ov.get("b/B.m()V").is_some());
+        assert!(with_ov.get("z/Z.m()V").is_none());
         Ok(())
     }
 }

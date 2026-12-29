@@ -657,11 +657,32 @@ mod tests {
     #[test]
     fn test_host_bridge_audio_and_js() -> Result<()> {
         let host = HostBridgeDisplayBackend::new(1024, 768);
+        assert!(!host.has_pending_audio());
+
         let audio = host.audio_bridge().expect("audio bridge");
+        // Empty slices are ignored.
+        audio.write_pcm(1, 44_100, 2, &[]);
+        audio.send_midi(&[]);
+        assert!(!host.has_pending_audio());
+
         audio.write_pcm(1, 44_100, 2, &[0.25, -0.25]);
+        audio.close_stream(1);
         audio.send_midi(&[0x90, 60, 100]);
+        assert!(host.has_pending_audio());
         let chunks = host.take_audio_chunks();
-        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks.len(), 3);
+        assert!(!host.has_pending_audio());
+
+        // Overflow ring buffer beyond MAX_AUDIO_CHUNKS drops oldest entries.
+        for i in 0..i64::try_from(MAX_AUDIO_CHUNKS + 4).unwrap_or(260) {
+            audio.close_stream(i);
+        }
+        let drained = host.take_audio_chunks();
+        assert_eq!(drained.len(), MAX_AUDIO_CHUNKS);
+        assert_eq!(
+            drained.first(),
+            Some(&AudioChunk::CloseStream { stream_id: 4 })
+        );
 
         let js = host.js_bridge().expect("js bridge");
         let win = js.root_window()?;
@@ -669,12 +690,239 @@ mod tests {
             js.get_member(win, "name")?,
             JsValue::String("ristretto-desktop".to_string())
         );
+        assert_eq!(
+            js.eval("window.location.href")?,
+            JsValue::String("https://theseus-rs.github.io/ristretto/desktop/".to_string())
+        );
+        assert_eq!(
+            js.eval("location.href")?,
+            JsValue::String("https://theseus-rs.github.io/ristretto/desktop/".to_string())
+        );
+        assert_eq!(js.eval("1 + 1")?, JsValue::Undefined);
         js.eval("document.title = 'Applet Ready';")?;
         assert_eq!(
             js.eval("document.title")?,
             JsValue::String("Applet Ready".to_string())
         );
+
+        let host_js = host.host_js_bridge();
+        let obj = host_js.alloc_object();
+        host_js.host_set_property(obj, "k".to_string(), JsValue::Number(42.0));
+        assert_eq!(js.get_member(obj, "k")?, JsValue::Number(42.0));
+
+        // Exercise all JsValue variants and handle targets in set_member and call.
+        let values = [
+            JsValue::String("s".to_string()),
+            JsValue::Number(3.5),
+            JsValue::Bool(true),
+            JsValue::Null,
+            JsValue::Undefined,
+            JsValue::Object(obj),
+        ];
+        for (idx, handle) in [HostJsBridge::WINDOW_HANDLE, 2, 3, obj]
+            .into_iter()
+            .enumerate()
+        {
+            let val = values.get(idx % values.len()).cloned().expect("value");
+            js.set_member(handle, "prop", val)?;
+            assert_eq!(js.call(handle, "fn", &values)?, JsValue::Undefined);
+        }
+        for (idx, val) in values.iter().enumerate() {
+            js.set_slot(obj, i32::try_from(idx).unwrap_or(0), val.clone())?;
+            assert_eq!(js.get_slot(obj, i32::try_from(idx).unwrap_or(0))?, *val);
+        }
+        js.remove_member(obj, "k")?;
+        assert_eq!(js.get_member(obj, "k")?, JsValue::Undefined);
+        js.remove_member(9999, "missing")?;
+
         assert_ne!(host.take_host_requests(), Vec::new());
+        Ok(())
+    }
+
+    #[test]
+    fn test_host_bridge_window_and_surface_delegation() -> Result<()> {
+        let host = HostBridgeDisplayBackend::new(800, 600);
+        assert!(host.is_headful());
+        assert_eq!(host.virtual_backend().screens().len(), 1);
+        assert!(host.as_any().is::<HostBridgeDisplayBackend>());
+
+        // Viewport updates with positive and non-positive scale factors.
+        host.set_viewport(1280, 720, 2.0);
+        let screens = host.screens();
+        let primary = screens.first().expect("primary screen");
+        assert_eq!(primary.width, 1280);
+        assert!((primary.scale_factor - 2.0).abs() < f64::EPSILON);
+        host.set_viewport(0, 0, -1.0);
+        let fallback_screens = host.screens();
+        let fallback = fallback_screens.first().expect("primary screen");
+        assert_eq!((fallback.width, fallback.height), (1, 1));
+        assert!((fallback.scale_factor - 1.0).abs() < f64::EPSILON);
+
+        let win = host.create_window(WindowConfig {
+            title: "Host Window".to_string(),
+            x: 10,
+            y: 20,
+            width: 64,
+            height: 48,
+            visible: true,
+            ..WindowConfig::default()
+        })?;
+        let win2 = host.create_window(WindowConfig {
+            title: "Second".to_string(),
+            x: 0,
+            y: 0,
+            width: 32,
+            height: 32,
+            visible: true,
+            ..WindowConfig::default()
+        })?;
+        assert!(host.has_dirty_frames());
+        assert_eq!(host.window_snapshots().len(), 2);
+        assert_eq!(host.window_list().len(), 2);
+
+        host.set_visible(win, false)?;
+        host.set_visible(win, true)?;
+        host.set_bounds(win, 5, 6, 80, 60)?;
+        let geom = host.geometry(win).expect("geometry");
+        assert_eq!((geom.x, geom.y, geom.width, geom.height), (5, 6, 80, 60));
+        host.set_title(win, "Renamed")?;
+        host.set_resizable(win, false)?;
+        host.set_decorated(win, false)?;
+        host.set_always_on_top(win, true)?;
+        host.set_state(win, WindowState::Iconified)?;
+        assert_eq!(host.state(win), WindowState::Iconified);
+        host.set_state(win, WindowState::Normal)?;
+        host.set_min_max_size(win, Some((10, 10)), Some((500, 500)))?;
+        host.set_icon(win, 1, 1, &[255, 0, 0, 255])?;
+        host.set_cursor(win, CursorKind::Hand)?;
+        host.set_opacity(win, 0.8)?;
+        host.focus_window(win)?;
+        assert_eq!(host.focused_window(), Some(win));
+        host.to_front(win2)?;
+        host.to_back(win2)?;
+
+        assert!(host.with_surface_mut(win, &mut |pixels, _, _| {
+            pixels.fill(0xFF_11_22_33);
+        }));
+        assert!(host.with_surface_mut_dirty(
+            win,
+            Some(Rect::new(0, 0, 10, 10)),
+            &mut |pixels, _, _| {
+                if let Some(first) = pixels.first_mut() {
+                    *first = 0xFF_AA_BB_CC;
+                }
+            }
+        ));
+        let mut read_first = 0;
+        assert!(host.with_surface(win, &mut |pixels, _, _| {
+            read_first = pixels.first().copied().unwrap_or(0);
+        }));
+        assert_eq!(read_first, 0xFF_AA_BB_CC);
+        host.mark_dirty(win, Some(Rect::new(0, 0, 4, 4)));
+        host.flush(Some(win));
+        assert_ne!(host.take_dirty_frames(), Vec::new());
+
+        host.destroy_window(win2)?;
+        host.destroy_window(win)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_host_bridge_events_dialogs_and_requests() -> Result<()> {
+        let host = HostBridgeDisplayBackend::new(800, 600);
+        let win = host.create_window(WindowConfig {
+            x: 5,
+            y: 6,
+            width: 80,
+            height: 60,
+            visible: true,
+            ..WindowConfig::default()
+        })?;
+
+        // Event & pointer delegation.
+        while host.poll_event().is_some() {}
+        assert!(host.wait_event(10).is_none());
+        host.push_event(DisplayEvent::Wakeup);
+        assert!(matches!(host.wait_event(10), Some(DisplayEvent::Wakeup)));
+        host.wakeup();
+        assert!(matches!(host.poll_event(), Some(DisplayEvent::Wakeup)));
+        assert!(host.event_notify().is_some());
+        host.set_pointer_position(12, 14)?;
+        assert_eq!(host.pointer_position(), (12, 14));
+        assert_eq!(host.modifier_state(), Modifiers::empty());
+        assert_eq!(host.capture_screen(Rect::new(5, 6, 4, 4))?.len(), 16);
+
+        // Outbound host requests: beep, clipboard, save_file_bytes, desktop_action, tray, taskbar.
+        host.beep();
+        host.clipboard_set(ClipboardData::Text("hello".to_string()))?;
+        assert_eq!(
+            host.clipboard_get(),
+            Some(ClipboardData::Text("hello".to_string()))
+        );
+        host.clipboard_set(ClipboardData::ImageRgba {
+            width: 1,
+            height: 1,
+            pixels: vec![0, 0, 0, 255],
+        })?;
+        assert!(host.save_file_bytes("out.txt", b"abc")?);
+        assert!(host.desktop_action(DesktopAction::Browse("https://example.com".to_string()))?);
+        assert!(host.desktop_action(DesktopAction::Mail("mailto:a@b.c".to_string()))?);
+        assert!(!host.desktop_action(DesktopAction::Open("/tmp/x".to_string()))?);
+
+        // File dialog: unstaged delegates to inner (None), staged drains and returns files.
+        assert_eq!(host.show_file_dialog(FileDialogRequest::default())?, None);
+        host.stage_selected_files(vec![SelectedFile {
+            name: "demo.txt".to_string(),
+            path: None,
+            bytes: Some(b"hi".to_vec()),
+        }]);
+        let picked = host
+            .show_file_dialog(FileDialogRequest::default())?
+            .expect("staged files");
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked.first().map(|f| f.name.as_str()), Some("demo.txt"));
+
+        let tray_id = host.tray_add(TrayIconConfig {
+            id: 0,
+            tooltip: String::new(),
+            width: 1,
+            height: 1,
+            rgba: vec![0, 0, 0, 255],
+        })?;
+        host.tray_update(TrayIconConfig {
+            id: tray_id,
+            tooltip: "Updated".to_string(),
+            width: 1,
+            height: 1,
+            rgba: vec![255, 0, 0, 255],
+        })?;
+        host.tray_notify(tray_id, "Cap", "Msg")?;
+        host.tray_remove(tray_id)?;
+        host.taskbar_set_badge(Some("3"))?;
+        host.taskbar_set_progress(Some(50))?;
+        assert_eq!(host.system_colors().len(), 26);
+
+        let requests = host.take_host_requests();
+        assert!(requests.contains(&HostRequest::Beep));
+        assert!(requests.contains(&HostRequest::SetClipboardText {
+            text: "hello".to_string()
+        }));
+        assert!(requests.contains(&HostRequest::DownloadFile {
+            filename: "out.txt".to_string(),
+            bytes: b"abc".to_vec(),
+        }));
+        assert!(requests.contains(&HostRequest::OpenUrl {
+            url: "https://example.com".to_string()
+        }));
+        assert!(requests.contains(&HostRequest::OpenUrl {
+            url: "mailto:a@b.c".to_string()
+        }));
+        assert!(requests.contains(&HostRequest::Notify {
+            caption: "Cap".to_string(),
+            text: "Msg".to_string(),
+        }));
+
+        host.destroy_window(win)?;
         Ok(())
     }
 }

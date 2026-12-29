@@ -174,3 +174,25 @@ pub fn handle_putstatic<C: VerificationContext>(
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::verifiers::bytecode::handlers::test_utils::MockContext;
+
+    #[test]
+    fn covers_putfield_and_putstatic_invalid_descriptor() {
+        let ctx = MockContext::PERMISSIVE;
+        let cls = JavaStr::cow_from_str("Test");
+        let bad = JavaStr::cow_from_str("??");
+        let mut frame = Frame::new(1, 4);
+        assert!(matches!(
+            handle_putfield(&mut frame, &cls, &bad, &ctx),
+            Err(VerifyError::ClassFormatError(_))
+        ));
+        assert!(matches!(
+            handle_putstatic(&mut frame, &bad, &ctx),
+            Err(VerifyError::ClassFormatError(_))
+        ));
+    }
+}

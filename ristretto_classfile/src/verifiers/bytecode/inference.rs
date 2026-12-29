@@ -3123,4 +3123,282 @@ mod tests {
             vec![VerificationType::Integer, VerificationType::Top]
         );
     }
+
+    #[test]
+    #[expect(clippy::too_many_lines)]
+    fn covers_subroutine_verification_and_error_paths() {
+        use super::super::config::VerifierFlags;
+
+        let mut class = create_mock_class_file();
+        class.version = Version::Java6 { minor: 0 };
+        let throwable = class
+            .constant_pool
+            .add_class("java/lang/Throwable")
+            .unwrap();
+        let non_throwable = class.constant_pool.add_class("java/lang/String").unwrap();
+        let allow_cfg = VerifierConfig {
+            flags: VerifierFlags::ALLOW_JSR_RET,
+            ..VerifierConfig::default()
+        };
+
+        // 1. Valid subroutine with Jsr, Jsr_w, Ret, Ret_w, branch merge inside subroutine, and exception handlers (catch 0 & Throwable)
+        let code = vec![
+            Instruction::Jsr(9),    // 0 (3) -> 9, ret = 3
+            Instruction::Jsr_w(18), // 3 (5) -> 3+18=21, ret = 8
+            Instruction::Return,    // 8 (1)
+            // sub1 at 9:
+            Instruction::Astore_1, // 9 (1)
+            Instruction::Iconst_0, // 10 (1)
+            Instruction::Ifeq(6),  // 11 (3) -> 17
+            Instruction::Goto(3),  // 14 (3) -> 17
+            Instruction::Nop,      // 17 (1)
+            Instruction::Nop,      // 18 (1)
+            Instruction::Ret(1),   // 19 (2) -> next 21
+            // sub2 at 21:
+            Instruction::Astore_w(2), // 21 (4)
+            Instruction::Ret_w(2),    // 25 (4) -> next 29
+            // handler at 29:
+            Instruction::Pop,    // 29 (1)
+            Instruction::Return, // 30 (1)
+        ];
+        let method = Method {
+            access_flags: MethodAccessFlags::STATIC,
+            name_index: class.constant_pool.add_utf8("subTest").unwrap(),
+            descriptor_index: class.constant_pool.add_utf8("()V").unwrap(),
+            attributes: vec![Attribute::Code {
+                name_index: class.constant_pool.add_utf8("Code").unwrap(),
+                max_stack: 4,
+                max_locals: 4,
+                code,
+                exception_table: vec![
+                    ExceptionTableEntry {
+                        range_pc: 9..21,
+                        handler_pc: 29,
+                        catch_type: 0,
+                    },
+                    ExceptionTableEntry {
+                        range_pc: 21..29,
+                        handler_pc: 29,
+                        catch_type: throwable,
+                    },
+                ],
+                attributes: Vec::new(),
+            }],
+        };
+        let mut verifier =
+            inference_verifier(&class, &method, &MockContext::PERMISSIVE, &allow_cfg);
+        assert!(verifier.verify().is_ok());
+
+        // 2. Non-Throwable catch type in subroutine (lines 1395-1396)
+        let bad_catch_method = Method {
+            access_flags: MethodAccessFlags::STATIC,
+            name_index: method.name_index,
+            descriptor_index: method.descriptor_index,
+            attributes: vec![Attribute::Code {
+                name_index: class.constant_pool.add_utf8("Code").unwrap(),
+                max_stack: 4,
+                max_locals: 4,
+                code: vec![
+                    Instruction::Jsr(4),
+                    Instruction::Return,
+                    Instruction::Astore_1,
+                    Instruction::Ret(1),
+                    Instruction::Pop,
+                    Instruction::Return,
+                ],
+                exception_table: vec![ExceptionTableEntry {
+                    range_pc: 4..7,
+                    handler_pc: 7,
+                    catch_type: non_throwable,
+                }],
+                attributes: Vec::new(),
+            }],
+        };
+        let mut v = inference_verifier(&class, &bad_catch_method, &MockContext::STRICT, &allow_cfg);
+        assert!(v.verify().is_err());
+
+        // 3. Subroutine iteration limit exceeded (lines 1357-1359)
+        let tiny_cfg = VerifierConfig {
+            flags: VerifierFlags::ALLOW_JSR_RET,
+            max_inference_iterations: 0,
+            ..VerifierConfig::default()
+        };
+        let mut v = inference_verifier(&class, &method, &MockContext::PERMISSIVE, &tiny_cfg);
+        assert!(v.verify().is_err());
+
+        // 4. Jsr with uninitialized reference, recursive Jsr, Ret/Ret_w outside subroutine, invalid Ret/Ret_w local
+        let this_cls = class.this_class;
+        for bad_code in [
+            vec![
+                Instruction::New(this_cls),
+                Instruction::Jsr(4),
+                Instruction::Return,
+                Instruction::Astore_1,
+                Instruction::Ret(1),
+            ],
+            vec![Instruction::Jsr(0), Instruction::Return],
+            vec![Instruction::Ret(0)],
+            vec![Instruction::Ret_w(0)],
+            vec![
+                Instruction::Jsr(4),
+                Instruction::Return,
+                Instruction::Astore_1,
+                Instruction::Ret(2),
+            ],
+            vec![
+                Instruction::Jsr(4),
+                Instruction::Return,
+                Instruction::Astore_1,
+                Instruction::Ret_w(2),
+            ],
+        ] {
+            let m = static_method(bad_code, 4, 4);
+            let mut v = inference_verifier(&class, &m, &MockContext::PERMISSIVE, &allow_cfg);
+            assert!(v.verify().is_err());
+        }
+
+        // 5. Subroutines rejected on Java 7+ (lines 858-860) and in StackMapTable generation (line 1149)
+        let mut class7 = create_mock_class_file();
+        class7.version = Version::Java7 { minor: 0 };
+        let m_jsr = static_method(
+            vec![
+                Instruction::Jsr(4),
+                Instruction::Return,
+                Instruction::Astore_1,
+                Instruction::Ret(1),
+            ],
+            2,
+            2,
+        );
+        let mut v7 = inference_verifier(&class7, &m_jsr, &MockContext::PERMISSIVE, &allow_cfg);
+        assert!(v7.verify().is_err());
+        let mut v6_sm = inference_verifier(&class, &m_jsr, &MockContext::PERMISSIVE, &allow_cfg);
+        assert!(v6_sm.infer_stack_map_frames().is_err());
+    }
+
+    #[test]
+    #[expect(clippy::too_many_lines)]
+    fn covers_liveness_cat2_delta_preservation_local_use_def_and_fast_handlers() {
+        // local_use_def wide opcodes (lines 593, 600, 619, 626)
+        assert_eq!(
+            local_use_def(&Instruction::Lload_w(4)),
+            (Some((4, true)), None)
+        );
+        assert_eq!(
+            local_use_def(&Instruction::Iinc_w(4, 1)),
+            (Some((4, false)), Some((4, false)))
+        );
+        assert_eq!(
+            local_use_def(&Instruction::Istore_w(4)),
+            (None, Some((4, false)))
+        );
+        assert_eq!(
+            local_use_def(&Instruction::Lstore_w(4)),
+            (None, Some((4, true)))
+        );
+        assert_eq!(
+            local_use_def(&Instruction::Iload_w(4)),
+            (Some((4, false)), None)
+        );
+        assert_eq!(
+            local_use_def(&Instruction::Lload(4)),
+            (Some((4, true)), None)
+        );
+        assert_eq!(
+            local_use_def(&Instruction::Lstore(4)),
+            (None, Some((4, true)))
+        );
+
+        // Pruned liveness with category-2 dead locals, interior cat-2 slot, >3 dead locals delta preservation, and exception handler ending at code_length
+        let mut class = create_mock_class_file();
+        let non_throwable = class.constant_pool.add_class("java/lang/String").unwrap();
+        let code = vec![
+            Instruction::Lconst_0,  // 0
+            Instruction::Lstore_0,  // 1: slots 0..1 (cat2)
+            Instruction::Iconst_0,  // 2
+            Instruction::Istore_2,  // 3: slot 2
+            Instruction::Iconst_0,  // 4
+            Instruction::Istore_3,  // 5: slot 3
+            Instruction::Iconst_0,  // 6
+            Instruction::Istore(4), // 7 (2 bytes): slot 4
+            Instruction::Iconst_0,  // 9
+            Instruction::Istore(5), // 10 (2 bytes): slot 5
+            Instruction::Iconst_0,  // 12
+            Instruction::Ifeq(4),   // 13 (3 bytes) -> target 17
+            Instruction::Return,    // 16
+            // target 17: reads slot 5 only, then branch to 23 where nothing is read (preserves >3 dead locals + interior cat2!)
+            Instruction::Iload(5), // 17 (2 bytes)
+            Instruction::Ifeq(4),  // 19 (3 bytes) -> target 23
+            Instruction::Return,   // 22
+            Instruction::Return,   // 23
+            Instruction::Pop,      // 24 (handler)
+            Instruction::Return,   // 25 (code_length = 26)
+        ];
+        let method = Method {
+            access_flags: MethodAccessFlags::STATIC,
+            name_index: class.constant_pool.add_utf8("pruneTest").unwrap(),
+            descriptor_index: class.constant_pool.add_utf8("()V").unwrap(),
+            attributes: vec![Attribute::Code {
+                name_index: class.constant_pool.add_utf8("Code").unwrap(),
+                max_stack: 4,
+                max_locals: 8,
+                code,
+                exception_table: vec![ExceptionTableEntry {
+                    range_pc: 0..26,
+                    handler_pc: 24,
+                    catch_type: 0,
+                }],
+                attributes: Vec::new(),
+            }],
+        };
+        let cfg = VerifierConfig::default();
+        let mut v = inference_verifier(&class, &method, &MockContext::PERMISSIVE, &cfg);
+        assert!(v.infer_stack_map_frames_pruned().is_ok());
+
+        // Unreachable code in infer_stack_map_frames_pruned (lines 927-931)
+        let unreachable_m = static_method(
+            vec![Instruction::Goto(4), Instruction::Nop, Instruction::Return],
+            2,
+            2,
+        );
+        let mut v_unreach =
+            inference_verifier(&class, &unreachable_m, &MockContext::PERMISSIVE, &cfg);
+        assert!(v_unreach.infer_stack_map_frames_pruned().is_err());
+
+        // Inference iteration limit exceeded in infer_block_with (line 1251)
+        let zero_iter_cfg = VerifierConfig {
+            max_inference_iterations: 0,
+            ..VerifierConfig::default()
+        };
+        let loop_m = static_method(vec![Instruction::Return], 1, 1);
+        let mut v_iter =
+            inference_verifier(&class, &loop_m, &MockContext::PERMISSIVE, &zero_iter_cfg);
+        assert!(v_iter.verify().is_err());
+
+        // Non-Throwable catch type in process_exception_handlers_fast (lines 1798-1800)
+        let bad_exc_m = Method {
+            access_flags: MethodAccessFlags::STATIC,
+            name_index: method.name_index,
+            descriptor_index: method.descriptor_index,
+            attributes: vec![Attribute::Code {
+                name_index: class.constant_pool.add_utf8("Code").unwrap(),
+                max_stack: 2,
+                max_locals: 1,
+                code: vec![
+                    Instruction::Nop,
+                    Instruction::Return,
+                    Instruction::Pop,
+                    Instruction::Return,
+                ],
+                exception_table: vec![ExceptionTableEntry {
+                    range_pc: 0..2,
+                    handler_pc: 2,
+                    catch_type: non_throwable,
+                }],
+                attributes: Vec::new(),
+            }],
+        };
+        let mut v_exc = inference_verifier(&class, &bad_exc_m, &MockContext::STRICT, &cfg);
+        assert!(v_exc.verify().is_err());
+    }
 }

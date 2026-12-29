@@ -290,5 +290,18 @@ mod tests {
         assert!(!config.apply_cli_flag("-Xmx1g"));
         assert!(!config.apply_cli_flag("-e"));
         assert!(!config.apply_cli_flag("-eab"));
+
+        // Exercise apply_target(None, ...), empty target, and long CLI flag aliases.
+        config.apply_target(None, true);
+        assert!(config.user_default());
+        config.apply_target(Some(""), false);
+        assert_eq!(config.class_rules(), []);
+        assert!(config.apply_cli_flag("-enableassertions"));
+        assert!(config.apply_cli_flag("-disableassertions"));
+        assert!(config.apply_cli_flag("-enablesystemassertions"));
+        assert!(config.apply_cli_flag("-disablesystemassertions"));
+        // Class without package falls back to user/system default when no unnamed package rule exists.
+        config.set_user_default(true);
+        assert!(config.desired_assertion_status("NoPackageClass", false));
     }
 }

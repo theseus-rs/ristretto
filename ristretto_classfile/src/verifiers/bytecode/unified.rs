@@ -1551,4 +1551,137 @@ mod tests {
         .unwrap_err();
         assert_eq!(ErrorClass::classify(&err), ErrorClass::VerifyError);
     }
+
+    #[test]
+    #[expect(clippy::too_many_lines)]
+    fn covers_preverified_code_presence_fast_path_fallback_and_cached_scope() {
+        struct CachedCtx;
+        impl VerificationContext for CachedCtx {
+            fn is_subclass(&self, subclass: &JavaStr, superclass: &JavaStr) -> Result<bool> {
+                MockContext::PERMISSIVE.is_subclass(subclass, superclass)
+            }
+            fn is_assignable(&self, target: &JavaStr, source: &JavaStr) -> Result<bool> {
+                MockContext::PERMISSIVE.is_assignable(target, source)
+            }
+            fn common_superclass(&self, class1: &JavaStr, class2: &JavaStr) -> Result<JavaString> {
+                MockContext::PERMISSIVE.common_superclass(class1, class2)
+            }
+            fn verify_member_access(&self, access: &MemberAccess<'_>) -> Result<()> {
+                MockContext::PERMISSIVE.verify_member_access(access)
+            }
+            fn cache_token(&self) -> Option<u64> {
+                Some(7)
+            }
+        }
+        let mut cf = ClassFile::default();
+        cf.version = JAVA_8;
+        cf.this_class = cf.constant_pool.add_class("U").unwrap();
+        cf.super_class = cf.constant_pool.add_class("java/lang/Object").unwrap();
+        let m_name = cf.constant_pool.add_utf8("m").unwrap();
+        let desc = cf.constant_pool.add_utf8("()V").unwrap();
+        let code_name = cf.constant_pool.add_utf8("Code").unwrap();
+
+        // Native method with Code attribute fails in verify_method_preverified (lines 146-156)
+        let native_with_code = Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::NATIVE,
+            name_index: m_name,
+            descriptor_index: desc,
+            attributes: vec![Attribute::Code {
+                name_index: code_name,
+                max_stack: 1,
+                max_locals: 1,
+                code: vec![Instruction::Return],
+                exception_table: Vec::new(),
+                attributes: Vec::new(),
+            }],
+        };
+        assert!(
+            verify_method_preverified(
+                &cf,
+                &native_with_code,
+                &MockContext::PERMISSIVE,
+                &VerifierConfig::default(),
+                None,
+            )
+            .is_err()
+        );
+
+        // Concrete method without Code attribute fails (lines 168-170)
+        let concrete_no_code = Method {
+            access_flags: MethodAccessFlags::PUBLIC,
+            name_index: m_name,
+            descriptor_index: desc,
+            attributes: Vec::new(),
+        };
+        assert!(
+            verify_method_preverified(
+                &cf,
+                &concrete_no_code,
+                &MockContext::PERMISSIVE,
+                &VerifierConfig::default(),
+                None,
+            )
+            .is_err()
+        );
+
+        // Java 8 method with branch and missing StackMapTable triggers NeedsFallback -> Err (line 220)
+        let branch_no_smt = Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            name_index: m_name,
+            descriptor_index: desc,
+            attributes: vec![Attribute::Code {
+                name_index: code_name,
+                max_stack: 1,
+                max_locals: 1,
+                code: vec![Instruction::Goto(3), Instruction::Return],
+                exception_table: Vec::new(),
+                attributes: Vec::new(),
+            }],
+        };
+        assert!(
+            verify_method(
+                &cf,
+                &branch_no_smt,
+                &MockContext::PERMISSIVE,
+                &VerifierConfig::default(),
+            )
+            .is_err()
+        );
+
+        // verify_method_cached with cache_token = Some(7) (line 240)
+        let ok_method = Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            name_index: m_name,
+            descriptor_index: desc,
+            attributes: vec![Attribute::Code {
+                name_index: code_name,
+                max_stack: 1,
+                max_locals: 1,
+                code: vec![Instruction::Return],
+                exception_table: Vec::new(),
+                attributes: Vec::new(),
+            }],
+        };
+        let cache = VerificationCache::new(true);
+        assert!(
+            verify_method_cached(
+                &cf,
+                &ok_method,
+                &CachedCtx,
+                &VerifierConfig::default(),
+                &cache
+            )
+            .is_ok()
+        );
+        assert!(
+            verify_method_cached(
+                &cf,
+                &ok_method,
+                &CachedCtx,
+                &VerifierConfig::default(),
+                &cache
+            )
+            .is_ok()
+        );
+    }
 }

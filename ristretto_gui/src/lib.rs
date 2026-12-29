@@ -105,3 +105,29 @@ pub fn default_display_backend() -> Arc<dyn DisplayBackend> {
     }
     Arc::new(HeadlessDisplayBackend)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_headful_detection_and_default_backend() {
+        let detected = detect_headful_environment();
+        let has_default = has_default_headful_backend();
+        #[cfg(all(
+            feature = "native",
+            not(target_family = "wasm"),
+            not(target_os = "macos")
+        ))]
+        assert_eq!(has_default, detected);
+        #[cfg(not(all(
+            feature = "native",
+            not(target_family = "wasm"),
+            not(target_os = "macos")
+        )))]
+        assert!(!has_default);
+
+        let backend = default_display_backend();
+        assert_eq!(backend.is_headful(), has_default);
+    }
+}

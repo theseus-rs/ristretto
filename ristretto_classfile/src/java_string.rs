@@ -1115,5 +1115,15 @@ mod tests {
             assert_eq!(JavaString::from(value), value);
             assert_eq!(value, JavaString::from(value));
         }
+        // Mutf8CharIter edge cases: raw NUL, truncated 2-byte/3-byte, high surrogate + non-low 0xED
+        let mut raw_nul = Mutf8CharIter::new(&[0x00]);
+        assert_eq!(raw_nul.next(), Some('\0'));
+        let mut trunc2 = Mutf8CharIter::new(&[0xC2]);
+        assert_eq!(trunc2.next(), Some('\u{FFFD}'));
+        let mut trunc3 = Mutf8CharIter::new(&[0xE0, 0xA0]);
+        assert_eq!(trunc3.next(), Some('\u{FFFD}'));
+        let mut non_pair = Mutf8CharIter::new(&[0xED, 0xA0, 0x80, 0xED, 0xA0, 0x80]);
+        assert_eq!(non_pair.next(), Some('\u{FFFD}'));
+        assert!(non_pair.has_unpaired_surrogate);
     }
 }

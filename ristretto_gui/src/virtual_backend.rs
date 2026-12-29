@@ -1590,4 +1590,446 @@ mod tests {
         let update = win.take_dirty_rgba().expect("dirty frame");
         assert_eq!(update.rgba.len(), 4 * 4 * 4);
     }
+
+    #[test]
+    fn test_virtual_backend_screens_and_window_attributes() -> Result<()> {
+        // Empty screens falls back to default screen; Debug and Default impls work.
+        let empty = VirtualDisplayBackend::with_screens(Vec::new());
+        assert_eq!(empty.screens().len(), 1);
+        assert!(format!("{empty:?}").contains("VirtualDisplayBackend"));
+        let default_backend = VirtualDisplayBackend::default();
+        assert_eq!(default_backend.screens().len(), 1);
+
+        let backend = VirtualDisplayBackend::new(640, 480);
+        // set_screens ignores empty and applies non-empty.
+        backend.set_screens(Vec::new());
+        assert_eq!(backend.screens().first().map(|s| s.width), Some(640));
+        backend.set_screens(vec![ScreenInfo {
+            width: 1024,
+            height: 768,
+            scale_factor: 2.0,
+            ..ScreenInfo::default()
+        }]);
+        assert_eq!(backend.screens().first().map(|s| s.width), Some(1024));
+
+        // Create invisible window, transparent window, and popup window.
+        let hidden = backend.create_window(WindowConfig {
+            title: "Hidden".to_string(),
+            x: 10,
+            y: 10,
+            width: 20,
+            height: 20,
+            visible: false,
+            transparent: true,
+            ..WindowConfig::default()
+        })?;
+        assert!(!backend.is_window_visible(hidden));
+        assert!(!backend.is_window_visible(WindowId(9999)));
+        assert_eq!(backend.window_painted_pixel_count(WindowId(9999)), 0);
+        assert_eq!(backend.window_painted_pixel_count(hidden), 0);
+
+        let popup = backend.create_window(WindowConfig {
+            title: "Popup".to_string(),
+            x: 5,
+            y: 5,
+            width: 12,
+            height: 12,
+            visible: true,
+            kind: WindowKind::Popup,
+            ..WindowConfig::default()
+        })?;
+        // Popups do not steal focus.
+        assert_eq!(backend.focused_window(), None);
+
+        // Make hidden window visible -> raises and focuses it.
+        backend.set_visible(hidden, true)?;
+        assert!(backend.is_window_visible(hidden));
+        assert_eq!(backend.focused_window(), Some(hidden));
+        backend.set_visible(hidden, true)?;
+        backend.set_visible(WindowId(9999), true)?;
+        backend.set_visible(popup, false)?;
+        backend.set_visible(popup, true)?;
+
+        // Bounds: no-op same bounds, move only, resize only (transparent), nonexistent window.
+        backend.set_bounds(hidden, 10, 10, 20, 20)?;
+        backend.set_bounds(hidden, 15, 25, 20, 20)?;
+        backend.set_bounds(hidden, 15, 25, 30, 15)?;
+        backend.set_bounds(WindowId(9999), 0, 0, 10, 10)?;
+
+        // Host notifications & insets.
+        backend.set_window_insets(hidden, 20, 4, 4, 4);
+        backend.set_window_insets(WindowId(9999), 1, 1, 1, 1);
+        backend.notify_host_move(hidden, 30, 40);
+        backend.notify_host_move(WindowId(9999), 1, 2);
+        backend.notify_host_resize(hidden, 30, 15, 1.5);
+        backend.notify_host_resize(hidden, 24, 18, 1.5);
+        backend.notify_host_resize(WindowId(9999), 10, 10, 1.0);
+
+        let snap = backend.snapshot_window(hidden).expect("snapshot");
+        assert_eq!((snap.0, snap.1), (24, 18));
+        assert!(backend.snapshot_window(WindowId(9999)).is_none());
+
+        for id in [hidden, WindowId(9999)] {
+            backend.set_title(id, "Title")?;
+            backend.set_resizable(id, false)?;
+            backend.set_decorated(id, false)?;
+            backend.set_always_on_top(id, true)?;
+            backend.set_min_max_size(id, Some((5, 5)), Some((500, 500)))?;
+            backend.set_icon(id, 1, 1, &[255, 255, 255, 255])?;
+            backend.set_cursor(id, CursorKind::Crosshair)?;
+            backend.set_opacity(id, 0.5)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_virtual_backend_states_focus_z_order_and_patches() -> Result<()> {
+        let backend = VirtualDisplayBackend::new(640, 480);
+        let hidden = backend.create_window(WindowConfig {
+            width: 24,
+            height: 18,
+            visible: true,
+            transparent: true,
+            ..WindowConfig::default()
+        })?;
+        let popup = backend.create_window(WindowConfig {
+            width: 12,
+            height: 12,
+            visible: true,
+            kind: WindowKind::Popup,
+            ..WindowConfig::default()
+        })?;
+
+        // States: Fullscreen, Iconified, Normal, same-state no-op, missing window.
+        assert_eq!(backend.state(WindowId(9999)), WindowState::Normal);
+        backend.set_state(WindowId(9999), WindowState::Iconified)?;
+        backend.set_state(hidden, WindowState::Iconified)?;
+        assert_eq!(backend.state(hidden), WindowState::Iconified);
+        backend.set_state(hidden, WindowState::Iconified)?;
+        backend.set_state(hidden, WindowState::Fullscreen)?;
+        assert_eq!(backend.state(hidden), WindowState::Fullscreen);
+        backend.set_state(hidden, WindowState::Normal)?;
+
+        // Focus switching, z-order to_front/to_back.
+        backend.focus_window(popup)?;
+        assert_eq!(backend.focused_window(), Some(popup));
+        backend.focus_window(popup)?;
+        backend.to_back(popup)?;
+        backend.to_back(WindowId(9999))?;
+        backend.to_front(popup)?;
+        backend.to_front(WindowId(9999))?;
+
+        // Surface access, dirty marking, flush callback, invalidate_all.
+        assert!(!backend.with_surface_mut_dirty(WindowId(9999), None, &mut |_, _, _| {}));
+        assert!(!backend.with_surface(WindowId(9999), &mut |_, _, _| {}));
+        let mut saw_pixels = 0usize;
+        assert!(backend.with_surface(hidden, &mut |px, _, _| {
+            saw_pixels = px.len();
+        }));
+        assert!(saw_pixels > 0);
+        backend.mark_dirty(hidden, Some(Rect::new(0, 0, 4, 4)));
+        backend.mark_dirty(hidden, Some(Rect::new(2, 2, 4, 4)));
+        backend.mark_dirty(hidden, Some(Rect::new(5000, 5000, 4, 4)));
+        backend.mark_dirty(WindowId(9999), None);
+
+        backend.flush(Some(hidden));
+        let flushed = Arc::new(AtomicU64::new(0));
+        let flushed_clone = flushed.clone();
+        backend.set_flush_callback(Arc::new(move |_| {
+            flushed_clone.fetch_add(1, Ordering::Relaxed);
+        }));
+        backend.flush(None);
+        assert_eq!(flushed.load(Ordering::Relaxed), 1);
+
+        // Dirty frames and take_dirty_bgra_patch (transparent + opaque, force_full + incremental).
+        assert!(backend.has_dirty_frames());
+        let mut bgra = Vec::new();
+        assert!(
+            backend
+                .take_dirty_bgra_patch(WindowId(9999), true, &mut bgra)
+                .is_none()
+        );
+        let patch = backend
+            .take_dirty_bgra_patch(hidden, false, &mut bgra)
+            .expect("transparent dirty patch");
+        assert!(!patch.2.is_empty());
+        assert!(
+            backend
+                .take_dirty_bgra_patch(hidden, false, &mut bgra)
+                .is_none()
+        );
+        assert!(
+            backend
+                .take_dirty_bgra_patch(hidden, true, &mut bgra)
+                .is_some()
+        );
+        assert!(
+            backend
+                .take_dirty_bgra_patch(popup, true, &mut bgra)
+                .is_some()
+        );
+
+        backend.invalidate_all();
+        assert!(backend.has_dirty_frames());
+        let _ = backend.take_dirty_frames();
+        assert!(!backend.has_dirty_frames());
+
+        backend.destroy_window(popup)?;
+        assert_eq!(backend.focused_window(), Some(hidden));
+        backend.destroy_window(hidden)?;
+        assert_eq!(backend.focused_window(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn test_virtual_backend_capture_and_input_events() -> Result<()> {
+        let backend = VirtualDisplayBackend::new(320, 240);
+        assert!(backend.as_any().is::<VirtualDisplayBackend>());
+        assert!(backend.event_notify().is_some());
+        assert!(backend.js_bridge().is_none());
+        assert!(backend.audio_bridge().is_none());
+
+        let win = backend.create_window(WindowConfig {
+            title: "Main".to_string(),
+            x: 10,
+            y: 10,
+            width: 50,
+            height: 40,
+            visible: true,
+            ..WindowConfig::default()
+        })?;
+        let overlay = backend.create_window(WindowConfig {
+            title: "Overlay".to_string(),
+            x: 20,
+            y: 20,
+            width: 30,
+            height: 20,
+            visible: true,
+            transparent: true,
+            ..WindowConfig::default()
+        })?;
+        let iconified = backend.create_window(WindowConfig {
+            title: "Iconified".to_string(),
+            x: 0,
+            y: 0,
+            width: 20,
+            height: 20,
+            visible: true,
+            ..WindowConfig::default()
+        })?;
+        backend.set_state(iconified, WindowState::Iconified)?;
+        let _offscreen = backend.create_window(WindowConfig {
+            title: "Offscreen".to_string(),
+            x: 200,
+            y: 200,
+            width: 10,
+            height: 10,
+            visible: true,
+            ..WindowConfig::default()
+        })?;
+
+        assert!(backend.with_surface_mut(win, &mut |px, _, _| {
+            px.fill(0xFF_00_00_FF);
+        }));
+        assert!(backend.with_surface_mut(overlay, &mut |px, _, _| {
+            px.fill(0x80_FF_00_00);
+        }));
+        backend.set_opacity(overlay, 0.5)?;
+
+        assert_eq!(
+            backend.capture_screen(Rect::new(0, 0, 0, 10))?,
+            Vec::<u32>::new()
+        );
+        let captured = backend.capture_screen(Rect::new(10, 10, 40, 30))?;
+        assert_eq!(captured.len(), 40 * 30);
+        assert_eq!(captured.first().copied(), Some(0xFF_00_00_FF));
+        assert_ne!(captured.get(15 * 40 + 15).copied(), Some(0xFF_00_00_FF));
+        Ok(())
+    }
+
+    #[test]
+    fn test_virtual_backend_input_and_coalescing_events() -> Result<()> {
+        let backend = VirtualDisplayBackend::new(320, 240);
+        let win = backend.create_window(WindowConfig {
+            title: "Main".to_string(),
+            x: 10,
+            y: 10,
+            width: 50,
+            height: 40,
+            visible: true,
+            ..WindowConfig::default()
+        })?;
+        let overlay = backend.create_window(WindowConfig {
+            title: "Overlay".to_string(),
+            x: 20,
+            y: 20,
+            width: 30,
+            height: 20,
+            visible: true,
+            transparent: true,
+            ..WindowConfig::default()
+        })?;
+
+        while backend.poll_event().is_some() {}
+        assert!(backend.wait_event(0).is_none());
+        assert!(backend.wait_event(2).is_none());
+        backend.wakeup();
+        assert!(matches!(backend.wait_event(0), Some(DisplayEvent::Wakeup)));
+
+        // Coalescing consecutive MouseMoved events with same window & modifiers.
+        backend.push_event(DisplayEvent::MouseMoved {
+            window: win,
+            x: 1,
+            y: 1,
+            screen_x: 11,
+            screen_y: 11,
+            modifiers: Modifiers::empty(),
+            timestamp_ms: 1,
+        });
+        backend.push_event(DisplayEvent::MouseMoved {
+            window: win,
+            x: 2,
+            y: 3,
+            screen_x: 12,
+            screen_y: 13,
+            modifiers: Modifiers::empty(),
+            timestamp_ms: 2,
+        });
+        assert!(matches!(
+            backend.poll_event(),
+            Some(DisplayEvent::MouseMoved { x: 2, y: 3, .. })
+        ));
+        assert!(backend.poll_event().is_none());
+
+        backend.push_event(DisplayEvent::MouseEntered {
+            window: win,
+            x: 0,
+            y: 0,
+            screen_x: 10,
+            screen_y: 10,
+            modifiers: Modifiers::ALT,
+            timestamp_ms: 3,
+        });
+        assert_eq!(backend.modifier_state(), Modifiers::ALT);
+        backend.push_event(DisplayEvent::MouseExited {
+            window: win,
+            x: 0,
+            y: 0,
+            screen_x: 9,
+            screen_y: 9,
+            modifiers: Modifiers::empty(),
+            timestamp_ms: 4,
+        });
+        while backend.poll_event().is_some() {}
+
+        backend.set_pointer_position(25, 25)?;
+        assert_eq!(backend.pointer_position(), (25, 25));
+        assert!(matches!(
+            backend.poll_event(),
+            Some(DisplayEvent::MouseMoved { window, .. }) if window == overlay
+        ));
+        backend.set_pointer_position(300, 230)?;
+        assert_eq!(backend.pointer_position(), (300, 230));
+        assert!(backend.poll_event().is_none());
+
+        backend.inject_type_text(win, "Ab");
+        let mut typed = Vec::new();
+        while let Some(ev) = backend.poll_event() {
+            if let DisplayEvent::KeyTyped { ch, .. } = ev {
+                typed.push(ch);
+            }
+        }
+        assert_eq!(typed, vec!['A', 'b']);
+        Ok(())
+    }
+
+    #[test]
+    fn test_virtual_backend_handlers_tray_taskbar_and_edge_patches() -> Result<()> {
+        let backend = VirtualDisplayBackend::new(320, 240);
+        assert_eq!(backend.beep_count(), 0);
+        backend.beep();
+        assert_eq!(backend.beep_count(), 1);
+
+        let custom_colors = [0xFF_12_34_56; 26];
+        backend.set_system_colors(custom_colors);
+        assert_eq!(backend.system_colors(), custom_colors);
+
+        assert_eq!(
+            backend.show_file_dialog(FileDialogRequest::default())?,
+            None
+        );
+        assert!(!backend.save_file_bytes("a.bin", b"1")?);
+        assert!(!backend.desktop_action(DesktopAction::Browse("https://x".to_string()))?);
+
+        backend.set_file_dialog_handler(Arc::new(|_| {
+            Ok(Some(vec![SelectedFile {
+                name: "picked.txt".to_string(),
+                path: None,
+                bytes: None,
+            }]))
+        }));
+        backend.set_save_file_handler(Arc::new(|_, _| Ok(true)));
+        backend.set_desktop_action_handler(Arc::new(|_| Ok(true)));
+
+        assert_eq!(
+            backend
+                .show_file_dialog(FileDialogRequest::default())?
+                .map(|v| v.len()),
+            Some(1)
+        );
+        assert!(backend.save_file_bytes("a.bin", b"1")?);
+        assert!(backend.desktop_action(DesktopAction::Browse("https://x".to_string()))?);
+
+        let tray_id = backend.tray_add(TrayIconConfig {
+            id: 0,
+            tooltip: String::new(),
+            width: 1,
+            height: 1,
+            rgba: vec![0, 0, 0, 255],
+        })?;
+        backend.tray_update(TrayIconConfig {
+            id: tray_id,
+            tooltip: "Tip".to_string(),
+            width: 1,
+            height: 1,
+            rgba: vec![255, 0, 0, 255],
+        })?;
+        backend.tray_update(TrayIconConfig {
+            id: 9999,
+            tooltip: String::new(),
+            width: 1,
+            height: 1,
+            rgba: vec![0, 0, 0, 255],
+        })?;
+        backend.tray_notify(tray_id, "Title", "Body")?;
+        backend.tray_notify(9999, "Title", "Body")?;
+        backend.tray_remove(tray_id)?;
+        backend.taskbar_set_badge(Some("1"))?;
+        backend.taskbar_set_badge(None)?;
+        backend.taskbar_set_progress(Some(75))?;
+        backend.taskbar_set_progress(None)?;
+        assert_eq!(backend.clipboard_get(), None);
+
+        let mut trans_win = VirtualWindow::new(
+            WindowId(500),
+            WindowConfig {
+                width: 20,
+                height: 10,
+                transparent: true,
+                visible: true,
+                ..WindowConfig::default()
+            },
+            1.0,
+        );
+        trans_win.dirty = Some(Rect::new(100, 100, 5, 5));
+        assert!(trans_win.take_dirty_rgba().is_none());
+        trans_win.dirty = Some(Rect::new(1, 1, 10, 2));
+        let sub = trans_win.take_dirty_rgba().expect("transparent subrect");
+        assert_eq!(sub.rgba.len(), 10 * 2 * 4);
+        trans_win.pixels.truncate(20 + 4);
+        trans_win.dirty = Some(Rect::new(1, 1, 10, 2));
+        let partial = trans_win.take_dirty_rgba().expect("partial truncated row");
+        assert_eq!(partial.rgba.len(), 10 * 2 * 4);
+        Ok(())
+    }
 }

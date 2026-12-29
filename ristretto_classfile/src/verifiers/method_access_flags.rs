@@ -190,4 +190,19 @@ mod test {
 
         assert_eq!(Ok(()), verify(&class_file, &method));
     }
+
+    #[test]
+    fn test_class_initializer_exempt_from_flag_combinations() {
+        let mut class_file = ClassFile::default();
+        let clinit = class_file
+            .constant_pool
+            .add_utf8(CLASS_INITIALIZER_NAME)
+            .unwrap();
+        let method = Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::PRIVATE,
+            name_index: clinit,
+            ..Default::default()
+        };
+        assert_eq!(Ok(()), verify(&class_file, &method));
+    }
 }

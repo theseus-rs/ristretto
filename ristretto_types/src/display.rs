@@ -1250,30 +1250,400 @@ impl DisplayBackend for HeadlessDisplayBackend {
 mod tests {
     use super::*;
 
+    #[derive(Debug)]
+    struct MinimalBackend {
+        surface_exists: bool,
+        dirty_marked: std::sync::atomic::AtomicBool,
+    }
+
+    impl DisplayBackend for MinimalBackend {
+        fn is_headful(&self) -> bool {
+            true
+        }
+
+        fn screens(&self) -> Vec<ScreenInfo> {
+            vec![ScreenInfo::default()]
+        }
+
+        fn create_window(&self, _config: WindowConfig) -> Result<WindowId> {
+            Ok(WindowId::new(1))
+        }
+
+        fn destroy_window(&self, _window: WindowId) -> Result<()> {
+            Ok(())
+        }
+
+        fn set_visible(&self, _window: WindowId, _visible: bool) -> Result<()> {
+            Ok(())
+        }
+
+        fn set_bounds(
+            &self,
+            _window: WindowId,
+            _x: i32,
+            _y: i32,
+            _width: u32,
+            _height: u32,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        fn geometry(&self, _window: WindowId) -> Option<WindowGeometry> {
+            Some(WindowGeometry::default())
+        }
+
+        fn set_title(&self, _window: WindowId, _title: &str) -> Result<()> {
+            Ok(())
+        }
+
+        fn set_resizable(&self, _window: WindowId, _resizable: bool) -> Result<()> {
+            Ok(())
+        }
+
+        fn set_decorated(&self, _window: WindowId, _decorated: bool) -> Result<()> {
+            Ok(())
+        }
+
+        fn set_always_on_top(&self, _window: WindowId, _always_on_top: bool) -> Result<()> {
+            Ok(())
+        }
+
+        fn set_state(&self, _window: WindowId, _state: WindowState) -> Result<()> {
+            Ok(())
+        }
+
+        fn state(&self, _window: WindowId) -> WindowState {
+            WindowState::Normal
+        }
+
+        fn set_min_max_size(
+            &self,
+            _window: WindowId,
+            _min: Option<(u32, u32)>,
+            _max: Option<(u32, u32)>,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        fn set_icon(&self, _window: WindowId, _w: u32, _h: u32, _rgba: &[u8]) -> Result<()> {
+            Ok(())
+        }
+
+        fn set_cursor(&self, _window: WindowId, _cursor: CursorKind) -> Result<()> {
+            Ok(())
+        }
+
+        fn set_opacity(&self, _window: WindowId, _opacity: f32) -> Result<()> {
+            Ok(())
+        }
+
+        fn focus_window(&self, _window: WindowId) -> Result<()> {
+            Ok(())
+        }
+
+        fn to_front(&self, _window: WindowId) -> Result<()> {
+            Ok(())
+        }
+
+        fn to_back(&self, _window: WindowId) -> Result<()> {
+            Ok(())
+        }
+
+        fn focused_window(&self) -> Option<WindowId> {
+            None
+        }
+
+        fn window_list(&self) -> Vec<WindowId> {
+            Vec::new()
+        }
+
+        fn with_surface_mut(
+            &self,
+            _window: WindowId,
+            f: &mut dyn FnMut(&mut [u32], u32, u32),
+        ) -> bool {
+            if !self.surface_exists {
+                return false;
+            }
+            let mut px = [0u32; 4];
+            f(&mut px, 2, 2);
+            true
+        }
+
+        fn with_surface(&self, _window: WindowId, f: &mut dyn FnMut(&[u32], u32, u32)) -> bool {
+            if !self.surface_exists {
+                return false;
+            }
+            let px = [0u32; 4];
+            f(&px, 2, 2);
+            true
+        }
+
+        fn mark_dirty(&self, _window: WindowId, _rect: Option<Rect>) {
+            self.dirty_marked
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        fn flush(&self, _window: Option<WindowId>) {}
+
+        fn poll_event(&self) -> Option<DisplayEvent> {
+            None
+        }
+
+        fn wait_event(&self, _timeout_ms: u64) -> Option<DisplayEvent> {
+            None
+        }
+
+        fn push_event(&self, _event: DisplayEvent) {}
+
+        fn wakeup(&self) {}
+
+        fn pointer_position(&self) -> (i32, i32) {
+            (0, 0)
+        }
+
+        fn modifier_state(&self) -> Modifiers {
+            Modifiers::empty()
+        }
+
+        fn set_pointer_position(&self, _x: i32, _y: i32) -> Result<()> {
+            Ok(())
+        }
+
+        fn capture_screen(&self, _rect: Rect) -> Result<Vec<u32>> {
+            Ok(Vec::new())
+        }
+
+        fn beep(&self) {}
+
+        fn clipboard_get(&self) -> Option<ClipboardData> {
+            None
+        }
+
+        fn clipboard_set(&self, _data: ClipboardData) -> Result<()> {
+            Ok(())
+        }
+
+        fn show_file_dialog(
+            &self,
+            _request: FileDialogRequest,
+        ) -> Result<Option<Vec<SelectedFile>>> {
+            Ok(None)
+        }
+
+        fn desktop_action(&self, _action: DesktopAction) -> Result<bool> {
+            Ok(false)
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
     #[test]
-    fn test_rect_union() {
+    fn test_window_id_rect_geometry_cursor_and_mouse_button() {
+        assert!(WindowId::NONE.is_none());
+        assert_eq!(WindowId::NONE.raw(), 0);
+        let id = WindowId::new(42);
+        assert!(!id.is_none());
+        assert_eq!(id.raw(), 42);
+
         let a = Rect::new(10, 20, 30, 40);
         let b = Rect::new(25, 10, 50, 20);
-        let u = a.union(b);
-        assert_eq!(u, Rect::new(10, 10, 65, 50));
+        assert_eq!(a.union(b), Rect::new(10, 10, 65, 50));
         assert_eq!(Rect::default().union(a), a);
         assert_eq!(a.union(Rect::default()), a);
+
+        let geom = WindowGeometry::default();
+        assert_eq!((geom.width, geom.height), (800, 600));
+        assert!((geom.scale_factor - 1.0).abs() < f64::EPSILON);
+
+        let cursors = [
+            (0, CursorKind::Default),
+            (1, CursorKind::Crosshair),
+            (2, CursorKind::Text),
+            (3, CursorKind::Wait),
+            (4, CursorKind::SwResize),
+            (5, CursorKind::SeResize),
+            (6, CursorKind::NwResize),
+            (7, CursorKind::NeResize),
+            (8, CursorKind::NResize),
+            (9, CursorKind::SResize),
+            (10, CursorKind::WResize),
+            (11, CursorKind::EResize),
+            (12, CursorKind::Hand),
+            (13, CursorKind::Move),
+            (99, CursorKind::Default),
+        ];
+        for (awt_type, expected) in cursors {
+            assert_eq!(CursorKind::from_awt_type(awt_type), expected);
+        }
+
+        let buttons = [
+            (MouseButton::Left, 1, 1, Modifiers::BUTTON1),
+            (MouseButton::Middle, 2, 2, Modifiers::BUTTON2),
+            (MouseButton::Right, 3, 3, Modifiers::BUTTON3),
+            (MouseButton::Back, 4, 8, Modifiers::empty()),
+            (MouseButton::Forward, 5, 9, Modifiers::empty()),
+            (MouseButton::Other(7), 7, 7, Modifiers::empty()),
+        ];
+        for (btn, awt, x11, mods) in buttons {
+            assert_eq!(btn.to_awt_button(), awt);
+            assert_eq!(btn.to_x11_button(), x11);
+            assert_eq!(btn.to_modifier_bit(), mods);
+        }
     }
 
+    #[expect(clippy::too_many_lines)]
     #[test]
-    fn test_cursor_kind_from_awt() {
-        assert_eq!(CursorKind::from_awt_type(0), CursorKind::Default);
-        assert_eq!(CursorKind::from_awt_type(2), CursorKind::Text);
-        assert_eq!(CursorKind::from_awt_type(12), CursorKind::Hand);
-        assert_eq!(CursorKind::from_awt_type(99), CursorKind::Default);
-    }
-
-    #[test]
-    fn test_headless_backend() {
+    fn test_display_backend_default_methods_and_headless_backend() -> Result<()> {
         let backend = HeadlessDisplayBackend;
+        let id = WindowId::new(1);
         assert!(!backend.is_headful());
+        assert!(!backend.needs_shutdown());
         assert_eq!(backend.screens(), Vec::new());
         assert!(backend.create_window(WindowConfig::default()).is_err());
+        backend.destroy_window(id)?;
+        backend.set_visible(id, true)?;
+        backend.set_bounds(id, 0, 0, 100, 100)?;
+        assert_eq!(backend.geometry(id), None);
+        backend.set_title(id, "Title")?;
+        backend.set_resizable(id, true)?;
+        backend.set_decorated(id, false)?;
+        backend.set_always_on_top(id, true)?;
+        backend.set_state(id, WindowState::Iconified)?;
+        assert_eq!(backend.state(id), WindowState::Normal);
+        backend.set_min_max_size(id, Some((10, 10)), Some((200, 200)))?;
+        backend.set_icon(id, 1, 1, &[0, 0, 0, 255])?;
+        backend.set_cursor(id, CursorKind::Hand)?;
+        backend.set_opacity(id, 0.5)?;
+        backend.focus_window(id)?;
+        backend.to_front(id)?;
+        backend.to_back(id)?;
+        assert_eq!(backend.focused_window(), None);
+        assert_eq!(backend.window_list(), Vec::new());
+        let mut mut_noop = |_: &mut [u32], _: u32, _: u32| {};
+        let mut ref_noop = |_: &[u32], _: u32, _: u32| {};
+        assert!(!backend.with_surface_mut(id, &mut mut_noop));
+        assert!(!backend.with_surface_mut_dirty(id, Some(Rect::new(0, 0, 1, 1)), &mut mut_noop));
+        assert!(!backend.with_surface(id, &mut ref_noop));
+        backend.mark_dirty(id, None);
+        backend.flush(None);
+        assert_eq!(backend.poll_event(), None);
+        assert_eq!(backend.wait_event(0), None);
+        backend.push_event(DisplayEvent::Wakeup);
+        backend.wakeup();
+        assert!(backend.event_notify().is_none());
+        assert_eq!(backend.pointer_position(), (0, 0));
+        assert_eq!(backend.modifier_state(), Modifiers::empty());
+        assert!(backend.set_pointer_position(1, 2).is_err());
+        assert!(backend.capture_screen(Rect::new(0, 0, 10, 10)).is_err());
+        backend.beep();
+        assert_eq!(backend.clipboard_get(), None);
+        assert!(
+            backend
+                .clipboard_set(ClipboardData::Text("x".to_string()))
+                .is_err()
+        );
+        assert!(
+            backend
+                .show_file_dialog(FileDialogRequest::default())
+                .is_err()
+        );
+        assert!(!backend.save_file_bytes("a.txt", b"data")?);
+        assert!(!backend.desktop_action(DesktopAction::Browse("https://x".to_string()))?);
+        assert_eq!(
+            backend.tray_add(TrayIconConfig {
+                id: 0,
+                tooltip: String::new(),
+                width: 1,
+                height: 1,
+                rgba: vec![0; 4],
+            })?,
+            0
+        );
+        backend.tray_update(TrayIconConfig {
+            id: 0,
+            tooltip: "t".to_string(),
+            width: 1,
+            height: 1,
+            rgba: vec![0; 4],
+        })?;
+        backend.tray_remove(0)?;
+        backend.tray_notify(0, "c", "m")?;
+        backend.taskbar_set_badge(Some("1"))?;
+        backend.taskbar_set_progress(Some(50))?;
         assert_eq!(backend.system_colors().len(), 26);
+        assert!(backend.js_bridge().is_none());
+        assert!(backend.audio_bridge().is_none());
+        assert!(backend.as_any().is::<HeadlessDisplayBackend>());
+
+        // Exercise default `with_surface_mut_dirty` and all `MinimalBackend` trait methods.
+        let minimal = MinimalBackend {
+            surface_exists: true,
+            dirty_marked: std::sync::atomic::AtomicBool::new(false),
+        };
+        assert!(minimal.is_headful());
+        assert_eq!(minimal.screens().len(), 1);
+        assert_eq!(minimal.create_window(WindowConfig::default())?, id);
+        minimal.destroy_window(id)?;
+        minimal.set_visible(id, true)?;
+        minimal.set_bounds(id, 0, 0, 100, 100)?;
+        assert!(minimal.geometry(id).is_some());
+        minimal.set_title(id, "T")?;
+        minimal.set_resizable(id, true)?;
+        minimal.set_decorated(id, true)?;
+        minimal.set_always_on_top(id, false)?;
+        minimal.set_state(id, WindowState::Normal)?;
+        assert_eq!(minimal.state(id), WindowState::Normal);
+        minimal.set_min_max_size(id, None, None)?;
+        minimal.set_icon(id, 1, 1, &[0; 4])?;
+        minimal.set_cursor(id, CursorKind::Default)?;
+        minimal.set_opacity(id, 1.0)?;
+        minimal.focus_window(id)?;
+        minimal.to_front(id)?;
+        minimal.to_back(id)?;
+        assert_eq!(minimal.focused_window(), None);
+        assert_eq!(minimal.window_list().len(), 0);
+        assert!(minimal.with_surface(id, &mut ref_noop));
+        assert!(minimal.with_surface_mut_dirty(id, None, &mut mut_noop));
+        assert!(
+            !minimal
+                .dirty_marked
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+        assert!(minimal.with_surface_mut_dirty(id, Some(Rect::new(0, 0, 2, 2)), &mut mut_noop));
+        assert!(
+            minimal
+                .dirty_marked
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+        minimal.flush(Some(id));
+        assert_eq!(minimal.poll_event(), None);
+        assert_eq!(minimal.wait_event(0), None);
+        minimal.push_event(DisplayEvent::Wakeup);
+        minimal.wakeup();
+        assert_eq!(minimal.pointer_position(), (0, 0));
+        assert_eq!(minimal.modifier_state(), Modifiers::empty());
+        minimal.set_pointer_position(0, 0)?;
+        assert_eq!(minimal.capture_screen(Rect::default())?.len(), 0);
+        minimal.beep();
+        assert_eq!(minimal.clipboard_get(), None);
+        minimal.clipboard_set(ClipboardData::Text("ok".to_string()))?;
+        assert!(
+            minimal
+                .show_file_dialog(FileDialogRequest::default())?
+                .is_none()
+        );
+        assert!(!minimal.desktop_action(DesktopAction::Browse("https://x".to_string()))?);
+        assert!(minimal.as_any().is::<MinimalBackend>());
+
+        let missing = MinimalBackend {
+            surface_exists: false,
+            dirty_marked: std::sync::atomic::AtomicBool::new(false),
+        };
+        assert!(!missing.with_surface_mut(id, &mut mut_noop));
+        assert!(!missing.with_surface(id, &mut ref_noop));
+        Ok(())
     }
 }

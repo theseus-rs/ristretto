@@ -463,3 +463,26 @@ enum ConstantEntry<'a> {
     ///    position for these 8-byte constants.
     Placeholder,
 }
+
+#[cfg(test)]
+mod extra_tests {
+    use super::*;
+
+    #[test]
+    fn covers_constant_pool_set_width_and_from_bytes_errors() {
+        let mut cp = ConstantPool::new();
+        let idx = cp.add_integer(1).unwrap();
+        assert!(cp.set(idx, Constant::Long(2)).is_err());
+        assert!(cp.set(idx, Constant::Integer(3)).is_ok());
+
+        // count == 0 error in both from_bytes and from_bytes_owned
+        let zero_count = [0u8, 0];
+        assert!(ConstantPool::from_bytes(&mut ByteReader::new(&zero_count)).is_err());
+        assert!(ConstantPool::from_bytes_owned(&mut ByteReader::new(&zero_count)).is_err());
+
+        // Long (tag 5, 8 bytes) in last slot of count=2 (only 1 slot available)
+        let trunc_long = [0u8, 2, 5, 0, 0, 0, 0, 0, 0, 0, 1];
+        assert!(ConstantPool::from_bytes(&mut ByteReader::new(&trunc_long)).is_err());
+        assert!(ConstantPool::from_bytes_owned(&mut ByteReader::new(&trunc_long)).is_err());
+    }
+}

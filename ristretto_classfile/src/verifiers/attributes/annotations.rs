@@ -258,3 +258,102 @@ pub(super) fn verify_annotation_default(
 ) -> Result<()> {
     verify_annotation_element(class_file, element)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Method;
+
+    #[test]
+    fn covers_void_class_literal_throws_target_and_type_annotation_modes() -> Result<()> {
+        let mut cf = ClassFile::default();
+        let void_idx = cf.constant_pool.add_utf8("V")?;
+        let str_idx = cf.constant_pool.add_utf8("Ljava/lang/String;")?;
+        let int_idx = cf.constant_pool.add_integer(1)?;
+        let exc_name = cf.constant_pool.add_utf8("Exceptions")?;
+        let ex_cls = cf.constant_pool.add_class("java/lang/Exception")?;
+
+        // void.class literal (descriptor "V")
+        verify_annotation_element(
+            &cf,
+            &AnnotationElement::Class {
+                class_info_index: void_idx,
+            },
+        )?;
+
+        // TargetType::Throws out of bounds vs valid
+        let method = Method {
+            attributes: vec![Attribute::Exceptions {
+                name_index: exc_name,
+                exception_indexes: vec![ex_cls],
+            }],
+            ..Method::default()
+        };
+        assert!(
+            verify_annotation_target(
+                &cf,
+                AttributeContext::Method(&method),
+                &TargetType::Throws {
+                    target_type: 0x17,
+                    throws_type_index: 0,
+                },
+            )
+            .is_ok()
+        );
+        assert!(
+            verify_annotation_target(
+                &cf,
+                AttributeContext::Method(&method),
+                &TargetType::Throws {
+                    target_type: 0x17,
+                    throws_type_index: 1,
+                },
+            )
+            .is_err()
+        );
+
+        // verify_type_annotations with verify_constant_pool = false (skips invalid type_index)
+        let ta_bad_cp = TypeAnnotation {
+            target_type: TargetType::Empty { target_type: 0x14 },
+            type_path: vec![],
+            type_index: 999,
+            elements: vec![],
+        };
+        verify_type_annotations(
+            &cf,
+            AttributeContext::Method(&method),
+            std::slice::from_ref(&ta_bad_cp),
+            false,
+        )?;
+        assert!(matches!(
+            verify_type_annotations(&cf, AttributeContext::Method(&method), &[ta_bad_cp], true),
+            Err(InvalidConstantPoolIndex(999))
+        ));
+
+        let ta_wrong_type = TypeAnnotation {
+            target_type: TargetType::Empty { target_type: 0x14 },
+            type_path: vec![],
+            type_index: int_idx,
+            elements: vec![],
+        };
+        assert!(matches!(
+            verify_type_annotations(
+                &cf,
+                AttributeContext::Method(&method),
+                &[ta_wrong_type],
+                true
+            ),
+            Err(InvalidConstantPoolIndexType(_))
+        ));
+
+        let ta_ok = TypeAnnotation {
+            target_type: TargetType::Empty { target_type: 0x14 },
+            type_path: vec![],
+            type_index: str_idx,
+            elements: vec![],
+        };
+        verify_type_annotations(&cf, AttributeContext::Method(&method), &[ta_ok], true)?;
+
+        Ok(())
+    }
+}

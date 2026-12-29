@@ -1584,4 +1584,141 @@ mod tests {
                 .unwrap()
         );
     }
+
+    #[test]
+    #[expect(clippy::too_many_lines)]
+    fn test_class_name_traits_display_and_parsed_field_assignability() {
+        use std::borrow::Borrow;
+
+        let cn = ClassName::from_java_str(&JavaStr::cow_from_str("java/lang/String"));
+        let as_ref_val: &JavaStr = cn.as_ref();
+        let borrow_val: &JavaStr = cn.borrow();
+        assert_eq!(as_ref_val, "java/lang/String");
+        assert_eq!(borrow_val, "java/lang/String");
+        assert_eq!(format!("{cn}"), "java/lang/String");
+        assert_eq!(cn, *"java/lang/String");
+        assert_eq!(cn, "java/lang/String");
+        assert_eq!(cn, *as_ref_val);
+        assert_eq!(cn, as_ref_val);
+        let owned = JavaString::from("java/lang/String");
+        assert_eq!(cn, owned);
+
+        // VerificationType Display for remaining variants
+        assert_eq!(
+            format!("{}", VerificationType::ReturnAddress(4)),
+            "returnAddress(4)"
+        );
+        assert_eq!(format!("{}", VerificationType::Boolean), "boolean");
+        assert_eq!(format!("{}", VerificationType::Byte), "byte");
+        assert_eq!(format!("{}", VerificationType::Char), "char");
+        assert_eq!(format!("{}", VerificationType::Short), "short");
+
+        // is_assignable_to_class for Array and non-reference
+        let ctx = MockContext;
+        let arr = VerificationType::Integer.make_array();
+        assert!(
+            arr.is_assignable_to_class(&JavaStr::cow_from_str("java/lang/Object"), &ctx)
+                .unwrap()
+        );
+        assert!(
+            arr.is_assignable_to_class(&JavaStr::cow_from_str("java/lang/Cloneable"), &ctx)
+                .unwrap()
+        );
+        assert!(
+            arr.is_assignable_to_class(&JavaStr::cow_from_str("java/io/Serializable"), &ctx)
+                .unwrap()
+        );
+        assert!(
+            !arr.is_assignable_to_class(&JavaStr::cow_from_str("java/lang/String"), &ctx)
+                .unwrap()
+        );
+        assert!(
+            !VerificationType::Integer
+                .is_assignable_to_class(&JavaStr::cow_from_str("java/lang/Object"), &ctx)
+                .unwrap()
+        );
+
+        // is_assignable_to_parsed_field edge cases (Null, 2D arrays, primitive arrays, object arrays, non-array, invalid MUTF-8)
+        let null_ty = VerificationType::Null;
+        let obj_arr_s = JavaStr::cow_from_str("[Ljava/lang/Object;");
+        let obj_2d_s = JavaStr::cow_from_str("[[Ljava/lang/Object;");
+        let obj_arr_field = FieldType::parse_field_descriptor_borrowed(&obj_arr_s).unwrap();
+        let obj_2d_field = FieldType::parse_field_descriptor_borrowed(&obj_2d_s).unwrap();
+        assert!(
+            null_ty
+                .is_assignable_to_parsed_field(obj_arr_field, &ctx)
+                .unwrap()
+        );
+        assert!(
+            !VerificationType::Integer
+                .is_assignable_to_parsed_field(obj_arr_field, &ctx)
+                .unwrap()
+        );
+        assert!(
+            !VerificationType::Integer
+                .make_array()
+                .is_assignable_to_parsed_field(obj_arr_field, &ctx)
+                .unwrap()
+        );
+        assert!(
+            !VerificationType::Integer
+                .make_array()
+                .is_assignable_to_parsed_field(obj_2d_field, &ctx)
+                .unwrap()
+        );
+        assert!(
+            VerificationType::Null
+                .make_array()
+                .is_assignable_to_parsed_field(obj_2d_field, &ctx)
+                .unwrap()
+        );
+        assert!(
+            VerificationType::java_lang_string()
+                .make_array()
+                .make_array()
+                .is_assignable_to_parsed_field(obj_2d_field, &ctx)
+                .unwrap()
+        );
+
+        for (desc, vty) in [
+            ("[Z", VerificationType::Boolean),
+            ("[B", VerificationType::Byte),
+            ("[C", VerificationType::Char),
+            ("[S", VerificationType::Short),
+            ("[I", VerificationType::Integer),
+            ("[F", VerificationType::Float),
+            ("[J", VerificationType::Long),
+            ("[D", VerificationType::Double),
+        ] {
+            let desc_s = JavaStr::cow_from_str(desc);
+            let pf = FieldType::parse_field_descriptor_borrowed(&desc_s).unwrap();
+            assert!(
+                vty.make_array()
+                    .is_assignable_to_parsed_field(pf, &ctx)
+                    .unwrap()
+            );
+        }
+
+        // Invalid MUTF-8 in ParsedBase::Object
+        let bad_scalar = ParsedField {
+            dimensions: 0,
+            base: ParsedBase::Object(&[0xFF]),
+        };
+        assert!(VerificationType::from_parsed_field(bad_scalar).is_err());
+        assert!(
+            VerificationType::java_lang_object()
+                .is_assignable_to_parsed_field(bad_scalar, &ctx)
+                .is_err()
+        );
+        let bad_arr = ParsedField {
+            dimensions: 1,
+            base: ParsedBase::Object(&[0xFF]),
+        };
+        assert!(
+            VerificationType::java_lang_object()
+                .make_array()
+                .is_assignable_to_parsed_field(bad_arr, &ctx)
+                .is_err()
+        );
+    }
 }

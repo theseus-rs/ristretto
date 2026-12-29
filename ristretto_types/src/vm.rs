@@ -527,4 +527,242 @@ mod tests {
         assert!(!vm_ref.has_headful_display());
         assert_eq!(vm.display_backend_calls(), 0);
     }
+
+    struct DefaultDisplayVm(Arc<test_utils::MockVm>);
+
+    impl VM for DefaultDisplayVm {
+        type ThreadType = test_utils::MockThread;
+        type ModuleSystem = test_utils::MockModuleSystem;
+        fn garbage_collector(&self) -> &Arc<GarbageCollector> {
+            self.0.garbage_collector()
+        }
+        fn java_home(&self) -> &PathBuf {
+            self.0.java_home()
+        }
+        fn java_version(&self) -> &str {
+            self.0.java_version()
+        }
+        fn java_major_version(&self) -> u16 {
+            self.0.java_major_version()
+        }
+        fn java_class_file_version(&self) -> &Version {
+            self.0.java_class_file_version()
+        }
+        fn string_factory(&self) -> &StringFactory {
+            self.0.string_factory()
+        }
+        fn system_properties(&self) -> &AHashMap<String, String> {
+            self.0.system_properties()
+        }
+        fn runtime_arguments(&self) -> &[String] {
+            self.0.runtime_arguments()
+        }
+        fn assertion_configuration(&self) -> &AssertionConfiguration {
+            self.0.assertion_configuration()
+        }
+        fn next_thread_id(&self) -> Result<u64> {
+            self.0.next_thread_id()
+        }
+        fn next_hidden_class_suffix(&self) -> Result<u64> {
+            self.0.next_hidden_class_suffix()
+        }
+        fn next_nio_fd(&self) -> i32 {
+            self.0.next_nio_fd()
+        }
+        fn class<'a>(&'a self, class_name: &'a str) -> crate::BoxFuture<'a, Result<Arc<Class>>> {
+            self.0.class(class_name)
+        }
+        fn invoke_main<'a>(
+            &'a self,
+            parameters: &'a [&'a str],
+        ) -> crate::BoxFuture<'a, Result<Option<Value>>> {
+            self.0.invoke_main(parameters)
+        }
+        fn module_system(&self) -> &Self::ModuleSystem {
+            self.0.module_system()
+        }
+        fn class_path(&self) -> &ClassPath {
+            self.0.class_path()
+        }
+        fn verify_mode(&self) -> VerifyMode {
+            self.0.verify_mode()
+        }
+        fn preview_features(&self) -> bool {
+            self.0.preview_features()
+        }
+        fn finalization_enabled(&self) -> bool {
+            self.0.finalization_enabled()
+        }
+        fn stdin(&self) -> Arc<Mutex<dyn Read + Send + Sync>> {
+            self.0.stdin()
+        }
+        fn stdout(&self) -> Arc<Mutex<dyn Write + Send + Sync>> {
+            self.0.stdout()
+        }
+        fn stderr(&self) -> Arc<Mutex<dyn Write + Send + Sync>> {
+            self.0.stderr()
+        }
+        fn native_memory(&self) -> &NativeMemory {
+            self.0.native_memory()
+        }
+        fn resource_manager(&self) -> &ResourceManager {
+            self.0.resource_manager()
+        }
+        fn metrics(&self) -> &VmMetrics {
+            self.0.metrics()
+        }
+        fn file_handles(&self) -> &FileHandleManager {
+            self.0.file_handles()
+        }
+        #[cfg(not(target_family = "wasm"))]
+        fn socket_handles(&self) -> &HandleManager<i32, SocketHandle> {
+            self.0.socket_handles()
+        }
+        fn thread_handles(&self) -> &HandleManager<u64, ThreadHandle<Self::ThreadType>> {
+            self.0.thread_handles()
+        }
+        fn monitor_registry(&self) -> &MonitorRegistry {
+            self.0.monitor_registry()
+        }
+        fn class_loader(&self) -> Arc<RwLock<Arc<ClassLoader>>> {
+            self.0.class_loader()
+        }
+        fn intern_string<'a>(
+            &'a self,
+            thread: &'a Self::ThreadType,
+            string: &'a str,
+        ) -> crate::BoxFuture<'a, Result<Value>> {
+            self.0.intern_string(thread, string)
+        }
+        fn object<'a>(
+            &'a self,
+            class_name: &'a str,
+            descriptor: &'a str,
+            parameters: &'a [Value],
+        ) -> crate::BoxFuture<'a, Result<Value>> {
+            self.0.object(class_name, descriptor, parameters)
+        }
+        fn create_thread(&self, id: u64) -> Result<Arc<Self::ThreadType>> {
+            self.0.create_thread(id)
+        }
+    }
+
+    #[expect(clippy::too_many_lines)]
+    #[tokio::test]
+    async fn test_vm_default_trait_methods_and_arc_forwarding() -> Result<()> {
+        let vm: Arc<test_utils::MockVm> = test_utils::MockVm::new(JAVA_17);
+        let vm_ref: &dyn VM<ThreadType = test_utils::MockThread, ModuleSystem = test_utils::MockModuleSystem> =
+            &vm;
+
+        assert!(vm_ref.finalization_enabled());
+        assert!(!vm_ref.is_stdin_redirected());
+        assert!(!vm_ref.is_stdout_redirected());
+        assert!(!vm_ref.is_stderr_redirected());
+        assert!(!vm_ref.allow_native_memory_access());
+        assert!(vm_ref.class_registry().is_none());
+        assert!(vm_ref.display_backend().is_none());
+        assert!(vm_ref.sandbox_policy().is_none());
+        assert_eq!(vm_ref.max_metaspace_bytes(), usize::MAX);
+        assert!(!vm_ref.is_jit_enabled());
+        assert!(vm_ref.cached_primitive_array_mirror_return(1).is_none());
+        let cls = test_utils::class("java/lang/Object", &[])?;
+        let gc = vm_ref.garbage_collector();
+        let mirror = GcObject::try_new_instance(gc, &cls)?;
+        vm_ref.cache_primitive_array_mirror(1, &mirror);
+        vm_ref.release_thread_resources(1);
+        assert_eq!(
+            vm_ref
+                .metrics()
+                .total_loaded_classes
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+
+        assert_eq!(
+            vm.module_system().all_defined_packages(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            vm_ref
+                .class("java/lang/module/ModuleDescriptor")
+                .await?
+                .name(),
+            "java/lang/module/ModuleDescriptor"
+        );
+
+        let default_vm = DefaultDisplayVm(vm.clone());
+        assert!(default_vm.display_backend().is_none());
+        assert!(!default_vm.has_display_backend());
+        assert!(!default_vm.has_headful_display());
+        assert!(Arc::ptr_eq(
+            default_vm.garbage_collector(),
+            test_utils::MockVm::garbage_collector(&vm)
+        ));
+        assert_eq!(default_vm.java_home(), vm.java_home());
+        assert_eq!(default_vm.java_version(), vm.java_version());
+        assert_eq!(default_vm.java_major_version(), vm.java_major_version());
+        assert_eq!(
+            default_vm.java_class_file_version(),
+            vm.java_class_file_version()
+        );
+        assert!(std::ptr::eq(
+            default_vm.string_factory(),
+            vm.string_factory()
+        ));
+        assert!(default_vm.system_properties().is_empty());
+        assert_eq!(default_vm.runtime_arguments().len(), 0);
+        assert!(!default_vm.assertion_configuration().user_default());
+        assert!(default_vm.next_thread_id()? > 0);
+        assert!(default_vm.next_hidden_class_suffix()? > 0);
+        assert!(default_vm.next_nio_fd() >= FIRST_NIO_FD);
+        assert_eq!(
+            default_vm.class("java/lang/Object").await?.name(),
+            "java/lang/Object"
+        );
+        assert_eq!(
+            default_vm.invoke_main(&[]).await?.expect("main"),
+            Value::Int(0)
+        );
+        assert_eq!(default_vm.module_system().all_defined_packages().len(), 0);
+        assert!(default_vm.class_path().iter().next().is_none());
+        assert_eq!(default_vm.verify_mode(), VerifyMode::Remote);
+        assert!(!default_vm.preview_features());
+        assert!(default_vm.finalization_enabled());
+        assert!(default_vm.stdin().try_lock().is_ok());
+        assert!(default_vm.stdout().try_lock().is_ok());
+        assert!(default_vm.stderr().try_lock().is_ok());
+        assert!(!default_vm.native_memory().contains(0));
+        assert!(format!("{:?}", default_vm.resource_manager()).contains("ResourceManager"));
+        assert_eq!(
+            default_vm
+                .metrics()
+                .total_loaded_classes
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        assert!(default_vm.file_handles().is_empty().await);
+        #[cfg(not(target_family = "wasm"))]
+        assert!(default_vm.socket_handles().read().await.is_empty());
+        assert!(default_vm.thread_handles().read().await.is_empty());
+        assert!(Arc::ptr_eq(
+            &default_vm.monitor_registry().monitor(1),
+            &vm.monitor_registry().monitor(1)
+        ));
+        assert_eq!(default_vm.class_loader().read().await.name(), "bootstrap");
+        let thread = default_vm.create_thread(99)?;
+        assert_eq!(thread.id(), 99);
+        assert!(
+            default_vm
+                .intern_string(&thread, "default")
+                .await?
+                .is_object()
+        );
+        assert!(
+            default_vm
+                .object("java/lang/Object", "()V", &[])
+                .await?
+                .is_object()
+        );
+        Ok(())
+    }
 }

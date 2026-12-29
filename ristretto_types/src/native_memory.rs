@@ -2682,4 +2682,487 @@ mod tests {
             NativeAccessResult::Unmanaged
         );
     }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[derive(Debug)]
+    struct TestBacking {
+        base: i64,
+        data: RwLock<Vec<u8>>,
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    impl NativeBacking for TestBacking {
+        fn base_address(&self) -> i64 {
+            self.base
+        }
+
+        fn len(&self) -> usize {
+            self.data.read().len()
+        }
+
+        fn host_ptr(&self) -> *const u8 {
+            self.data.read().as_ptr()
+        }
+
+        fn copy_to(&self, offset: usize, dst: &mut [u8]) -> Option<()> {
+            let data = self.data.read();
+            let slice = data.get(offset..offset.checked_add(dst.len())?)?;
+            dst.copy_from_slice(slice);
+            Some(())
+        }
+
+        fn copy_from(&self, offset: usize, src: &[u8]) -> Option<()> {
+            let mut data = self.data.write();
+            let slice = data.get_mut(offset..offset.checked_add(src.len())?)?;
+            slice.copy_from_slice(src);
+            Some(())
+        }
+
+        fn fill(&self, offset: usize, len: usize, value: u8) -> Option<()> {
+            let mut data = self.data.write();
+            let slice = data.get_mut(offset..offset.checked_add(len)?)?;
+            slice.fill(value);
+            Some(())
+        }
+
+        fn compare_exchange_atomic(
+            &self,
+            offset: usize,
+            expected: &[u8],
+            replacement: &[u8],
+            previous: &mut [u8],
+        ) -> Option<()> {
+            let mut data = self.data.write();
+            let slice = data.get_mut(offset..offset.checked_add(expected.len())?)?;
+            previous.copy_from_slice(slice);
+            if slice == expected {
+                slice.copy_from_slice(replacement);
+            }
+            Some(())
+        }
+
+        fn read_cstring(&self, offset: usize) -> Option<Vec<u8>> {
+            let data = self.data.read();
+            let rest = data.get(offset..)?;
+            let nul = rest.iter().position(|&b| b == 0)?;
+            Some(rest.get(..nul)?.to_vec())
+        }
+
+        fn sync(&self, _offset: usize, _len: usize) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn is_loaded(&self, _offset: usize, _len: usize) -> bool {
+            true
+        }
+
+        fn advise(&self, _offset: usize, _len: usize, _will_need: bool) {}
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn test_native_memory_external_backing_and_status() {
+        let mem = NativeMemory::new();
+        assert!(format!("{:?}", mem.occupancy).contains("ManagedOccupancy"));
+        let page_block = PageBlock::zeroed();
+        assert!(format!("{page_block:?}").contains("PageBlock"));
+
+        // Invalid base_address <= 0 is rejected.
+        let invalid = TestBacking {
+            base: 0,
+            data: RwLock::new(vec![0u8; 16]),
+        };
+        assert!(!invalid.is_empty());
+        assert_eq!(invalid.backing_len(), 16);
+        assert!(mem.register_backing(Box::new(invalid)).is_none());
+
+        let base = 0x1_0000_0000i64;
+        let backing = TestBacking {
+            base,
+            data: RwLock::new(vec![0u8; 64]),
+        };
+        assert_eq!(mem.register_backing(Box::new(backing)), Some(base));
+        assert!(mem.is_external_backing(base));
+        assert_eq!(
+            mem.with_host_range(base, 4, |ptr, _len| !ptr.is_null()),
+            Some(true)
+        );
+        assert!(mem.with_host_range(0x2_0000_0000, 8, |_, _| ()).is_none());
+
+        assert_eq!(
+            mem.write_bytes_with_ordering(base, b"hello\0", Ordering::Release),
+            NativeAccessResult::Managed(())
+        );
+        assert_eq!(
+            mem.write_bytes_with_ordering(base, b"world\0", Ordering::SeqCst),
+            NativeAccessResult::Managed(())
+        );
+        assert_eq!(mem.read_cstring(base), b"world".to_vec());
+
+        assert_eq!(
+            mem.read_with_ordering(base, 5, Ordering::Acquire, <[u8]>::to_vec),
+            NativeAccessResult::Managed(b"world".to_vec())
+        );
+        assert_eq!(
+            mem.read_with_status(base, 5, <[u8]>::to_vec),
+            NativeAccessResult::Managed(b"world".to_vec())
+        );
+        assert_eq!(
+            mem.read_with_status(base, 0, <[u8]>::len),
+            NativeAccessResult::Managed(0)
+        );
+        assert_eq!(
+            mem.read_with_status(base + 60, 16, <[u8]>::len),
+            NativeAccessResult::OutOfBounds
+        );
+        assert_eq!(
+            mem.read_with_status(0x2_0000_0000, 8, <[u8]>::len),
+            NativeAccessResult::Unmanaged
+        );
+
+        assert_eq!(
+            mem.set_bytes_with_status(base + 16, 8, 0xAB),
+            NativeAccessResult::Managed(())
+        );
+        assert_eq!(
+            mem.set_bytes_with_status(base, 0, 0xAB),
+            NativeAccessResult::Managed(())
+        );
+        assert_eq!(
+            mem.read_bytes_with_status(base + 16, 4),
+            NativeAccessResult::Managed(vec![0xAB; 4])
+        );
+        assert_eq!(
+            mem.read_bytes_with_status(base, 0),
+            NativeAccessResult::Managed(Vec::new())
+        );
+        assert_eq!(
+            mem.read_bytes_with_status(base + 60, 16),
+            NativeAccessResult::OutOfBounds
+        );
+        assert_eq!(mem.read_bytes(0x2_0000_0000, 4), vec![0u8; 4]);
+        assert_eq!(
+            mem.compare_exchange::<4>(0x2_0000_0000, [0; 4], [1; 4]),
+            None
+        );
+        assert_eq!(
+            mem.compare_exchange_with_status::<4>(0x2_0000_0000, [0; 4], [1; 4]),
+            NativeAccessResult::Unmanaged
+        );
+        assert_eq!(
+            mem.write_bytes_with_ordering(base, &[], Ordering::Relaxed),
+            NativeAccessResult::Managed(())
+        );
+        assert_eq!(
+            mem.read_fixed_ordered::<0>(base, Ordering::Relaxed),
+            NativeAccessResult::Managed([])
+        );
+        assert_eq!(
+            mem.write_fixed_ordered::<0>(base, [], Ordering::Relaxed),
+            NativeAccessResult::Managed(())
+        );
+        assert_eq!(
+            mem.classify_miss_locked(&mem.memory.read(), base, 0),
+            NativeAccessResult::Unmanaged
+        );
+        mem.free(base);
+        assert!(!mem.is_external_backing(base));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn test_native_memory_external_hints_and_try_read_into() {
+        let mem = NativeMemory::new();
+        let base = 0x1_0000_0000i64;
+        let backing = TestBacking {
+            base,
+            data: RwLock::new(vec![0xABu8; 64]),
+        };
+        assert_eq!(mem.register_backing(Box::new(backing)), Some(base));
+        assert!(mem.advise_external(base, 16, true));
+        assert!(!mem.advise_external(base + 128, 8, true));
+        assert!(!mem.advise_external(0x0001_0000, 8, true));
+        assert!(mem.sync_external(base, 16).is_some());
+        assert_eq!(mem.is_external_loaded(base, 16), Some(true));
+
+        let mut buf = [0u8; 4];
+        assert_eq!(mem.try_read_into(base, &mut []), Some(()));
+        assert_eq!(mem.try_read_into(0x2_0000_0000, &mut buf), None);
+        assert_eq!(mem.try_read_into(base + 62, &mut buf), None);
+        assert_eq!(mem.try_read_into(base + 16, &mut buf), Some(()));
+        assert_eq!(buf, [0xAB; 4]);
+        mem.free(base);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn test_native_memory_occupancy_tombstones_and_realloc() {
+        let mem = NativeMemory::new();
+
+        // Zero-length and overflow foreign ranges + subsumed foreign range.
+        mem.register_foreign_range(0x5000, 0);
+        mem.register_foreign_range(usize::MAX, 16);
+        mem.register_foreign_range(0x5000, 0x200);
+        mem.register_foreign_range(0x5050, 0x50);
+        assert!(!mem.is_registered_foreign_range(usize::MAX, 16));
+
+        // Reallocate with new_size == 0 frees non-zero allocation and returns 0.
+        let addr = allocate(&mem, 32);
+        assert_eq!(
+            mem.write_bytes_with_ordering(addr, &[1, 2, 3, 4], Ordering::Relaxed),
+            NativeAccessResult::Managed(())
+        );
+        let moved = mem.reallocate(addr, 64).expect("realloc grow");
+        assert_eq!(
+            mem.read_with_status(addr, 4, <[u8]>::len),
+            NativeAccessResult::Freed
+        );
+        assert_eq!(mem.reallocate(moved, 0), Some(0));
+        assert_eq!(
+            mem.read_with_status(moved, 4, <[u8]>::len),
+            NativeAccessResult::Freed
+        );
+
+        // Exercise ManagedOccupancy edge paths: zero-len, huge >= MANAGED_OCCUPANCY_BITS, multi-bucket.
+        let occ = ManagedOccupancy::default();
+        occ.add_range(0x1000, 0);
+        occ.remove_range(0x1000, 0);
+        assert!(occ.is_definitely_unmanaged(0x1000, MANAGED_OCCUPANCY_BUCKET_BYTES * 2));
+        let span = MANAGED_OCCUPANCY_BITS * MANAGED_OCCUPANCY_BUCKET_BYTES;
+        assert!(!occ.is_definitely_unmanaged(0x1000, span));
+        occ.add_range(0x1000, span);
+        assert!(!occ.is_definitely_unmanaged(0x1000, 8));
+        occ.remove_range(0x1000, span);
+        assert!(occ.is_definitely_unmanaged(0x1000, 8));
+
+        // Exercise FreedRanges edge paths: len == 0, overlap with prev/next, > MAX_FREED_TOMBSTONES.
+        let mut tombstones = FreedRanges::default();
+        tombstones.insert(0x1000, 0);
+        tombstones.insert(0x1000, 0x100);
+        tombstones.insert(0x1200, 0x100);
+        assert!(tombstones.overlaps(0x1180, 0x100));
+        tombstones.remove_overlap(0x1080, 0x100);
+        for i in 0..=(MAX_FREED_TOMBSTONES + 2) {
+            tombstones.insert(i64::try_from(0x10_0000 + i * 0x100).unwrap_or(0), 0x40);
+        }
+        assert!(tombstones.ranges.len() <= MAX_FREED_TOMBSTONES);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[expect(clippy::too_many_lines)]
+    #[test]
+    fn test_native_memory_external_ordered_cas_and_quarantine_eviction() {
+        let mem = NativeMemory::new();
+
+        // Register a TestBacking at an 8-byte aligned positive base address.
+        let backing = Box::new(TestBacking {
+            base: 0x0010_0000,
+            data: RwLock::new(vec![0u8; 64]),
+        });
+        let ext_base = mem.register_backing(backing).expect("register external");
+        assert!(mem.is_external_backing(ext_base));
+        assert!(mem.sync_external(ext_base, 16).is_some());
+        assert_eq!(mem.is_external_loaded(ext_base, 16), Some(true));
+        assert!(mem.advise_external(ext_base, 16, true));
+        assert!(!mem.advise_external(0x10, 16, false));
+        assert!(!mem.advise_external(ext_base + 128, 16, false));
+
+        // External write/read with Relaxed, Acquire/Release, SeqCst orderings + fill + CAS.
+        for ord in [Ordering::Relaxed, Ordering::Release, Ordering::SeqCst] {
+            assert_eq!(
+                mem.write_fixed_ordered::<4>(ext_base, [1, 2, 3, 4], ord),
+                NativeAccessResult::Managed(())
+            );
+            assert_eq!(
+                mem.write_bytes_with_ordering(ext_base + 8, &[5, 6, 7, 8], ord),
+                NativeAccessResult::Managed(())
+            );
+            assert_eq!(
+                mem.write_bytes_with_ordering(ext_base + 13, &[9, 10, 11], ord),
+                NativeAccessResult::Managed(())
+            );
+        }
+        for ord in [Ordering::Relaxed, Ordering::Acquire, Ordering::SeqCst] {
+            assert_eq!(
+                mem.read_fixed_ordered::<4>(ext_base, ord),
+                NativeAccessResult::Managed([1, 2, 3, 4])
+            );
+            assert_eq!(
+                mem.read_with_ordering(ext_base + 8, 4, ord, <[u8]>::to_vec),
+                NativeAccessResult::Managed(vec![5, 6, 7, 8])
+            );
+        }
+        assert_eq!(
+            mem.set_bytes_with_status(ext_base + 16, 8, 0xCC),
+            NativeAccessResult::Managed(())
+        );
+        assert_eq!(
+            mem.read_bytes_with_status(ext_base + 16, 4),
+            NativeAccessResult::Managed(vec![0xCC; 4])
+        );
+        // External compare_exchange_atomic (match + mismatch + OOB).
+        assert_eq!(
+            mem.compare_exchange_with_status::<4>(ext_base, [1, 2, 3, 4], [10, 20, 30, 40]),
+            NativeAccessResult::Managed([1, 2, 3, 4])
+        );
+        assert_eq!(
+            mem.compare_exchange_with_status::<4>(ext_base, [1, 2, 3, 4], [0, 0, 0, 0]),
+            NativeAccessResult::Managed([10, 20, 30, 40])
+        );
+        assert_eq!(
+            mem.compare_exchange_with_status::<4>(ext_base + 62, [0; 4], [1; 4]),
+            NativeAccessResult::OutOfBounds
+        );
+        // Unaligned CAS on external backing.
+        assert_eq!(
+            mem.compare_exchange_with_status::<4>(ext_base + 1, [20, 30, 40, 0], [21, 31, 41, 1]),
+            NativeAccessResult::Managed([20, 30, 40, 0])
+        );
+
+        // Heap allocation covering read/write_fixed_ordered::<4> & <8> across orderings, unaligned, OOB, 0-size.
+        let heap = allocate(&mem, 32);
+        assert!(!mem.advise_external(heap, 8, true));
+        assert_eq!(
+            mem.read_fixed_ordered::<0>(heap, Ordering::Relaxed),
+            NativeAccessResult::Managed([])
+        );
+        assert_eq!(
+            mem.write_fixed_ordered::<0>(heap, [], Ordering::Relaxed),
+            NativeAccessResult::Managed(())
+        );
+        assert_eq!(
+            mem.read_bytes_with_status(heap, 0),
+            NativeAccessResult::Managed(Vec::new())
+        );
+        assert_eq!(
+            mem.write_bytes_with_ordering(heap, &[], Ordering::Relaxed),
+            NativeAccessResult::Managed(())
+        );
+        assert_eq!(
+            mem.set_bytes_with_status(heap, 0, 1),
+            NativeAccessResult::Managed(())
+        );
+        for ord in [Ordering::Relaxed, Ordering::Release, Ordering::SeqCst] {
+            assert_eq!(
+                mem.write_fixed_ordered::<4>(heap, [1, 2, 3, 4], ord),
+                NativeAccessResult::Managed(())
+            );
+            assert_eq!(
+                mem.write_fixed_ordered::<4>(heap + 1, [5, 6, 7, 8], ord),
+                NativeAccessResult::Managed(())
+            );
+            assert_eq!(
+                mem.write_fixed_ordered::<8>(heap + 8, [9; 8], ord),
+                NativeAccessResult::Managed(())
+            );
+            assert_eq!(
+                mem.write_bytes_with_ordering(heap + 16, &[1, 2, 3, 4], ord),
+                NativeAccessResult::Managed(())
+            );
+        }
+        for ord in [Ordering::Relaxed, Ordering::Acquire, Ordering::SeqCst] {
+            assert!(matches!(
+                mem.read_fixed_ordered::<4>(heap, ord),
+                NativeAccessResult::Managed(_)
+            ));
+            assert!(matches!(
+                mem.read_fixed_ordered::<4>(heap + 1, ord),
+                NativeAccessResult::Managed(_)
+            ));
+            assert!(matches!(
+                mem.read_fixed_ordered::<8>(heap + 8, ord),
+                NativeAccessResult::Managed(_)
+            ));
+        }
+        // Heap aligned CAS (4-byte + 8-byte match/mismatch) and unaligned CAS + OOB.
+        assert_eq!(
+            mem.write_fixed_ordered::<4>(heap, [1, 2, 3, 4], Ordering::SeqCst),
+            NativeAccessResult::Managed(())
+        );
+        assert_eq!(
+            mem.compare_exchange_with_status::<4>(heap, [1, 2, 3, 4], [4, 3, 2, 1]),
+            NativeAccessResult::Managed([1, 2, 3, 4])
+        );
+        assert_eq!(
+            mem.compare_exchange_with_status::<4>(heap, [1, 2, 3, 4], [0, 0, 0, 0]),
+            NativeAccessResult::Managed([4, 3, 2, 1])
+        );
+        assert_eq!(
+            mem.compare_exchange_with_status::<8>(heap + 8, [9; 8], [7; 8]),
+            NativeAccessResult::Managed([9; 8])
+        );
+        assert_eq!(
+            mem.compare_exchange_with_status::<4>(heap + 1, [3, 2, 1, 8], [6, 6, 6, 6]),
+            NativeAccessResult::Managed([3, 2, 1, 8])
+        );
+        assert_eq!(
+            mem.read_fixed_ordered::<4>(heap + 30, Ordering::Relaxed),
+            NativeAccessResult::OutOfBounds
+        );
+        assert_eq!(
+            mem.write_fixed_ordered::<4>(heap + 30, [0; 4], Ordering::Relaxed),
+            NativeAccessResult::OutOfBounds
+        );
+        assert_eq!(
+            mem.read_bytes_with_status(heap + 30, 8),
+            NativeAccessResult::OutOfBounds
+        );
+        assert_eq!(
+            mem.set_bytes_with_status(heap + 30, 8, 1),
+            NativeAccessResult::OutOfBounds
+        );
+        assert_eq!(
+            mem.read_bytes_with_status(0x2_0000_0000, 4),
+            NativeAccessResult::Unmanaged
+        );
+        assert_eq!(
+            mem.set_bytes_with_status(0x2_0000_0000, 4, 1),
+            NativeAccessResult::Unmanaged
+        );
+        assert_eq!(
+            mem.read_bytes(0x2_0000_0000, MAX_NATIVE_ALLOCATION_BYTES + 1)
+                .len(),
+            0
+        );
+
+        // Reallocate edge cases: address == 0, new_size == 0 with address == 0, unmanaged address.
+        assert_eq!(mem.reallocate(0, 0), Some(0));
+        let fresh = mem.reallocate(0, 16).expect("realloc from 0");
+        mem.free(fresh);
+        assert_eq!(
+            mem.read_bytes_with_status(fresh, 4),
+            NativeAccessResult::Freed
+        );
+        assert_eq!(
+            mem.compare_exchange_with_status::<4>(fresh, [0; 4], [1; 4]),
+            NativeAccessResult::Freed
+        );
+        assert_eq!(
+            mem.compare_exchange_with_status::<4>(0x2_0000_0000, [0; 4], [1; 4]),
+            NativeAccessResult::Unmanaged
+        );
+        assert!(
+            mem.reallocate(heap, MAX_NATIVE_ALLOCATION_BYTES + 1)
+                .is_none()
+        );
+
+        // Quarantine eviction loop: allocate and free enough chunks to exceed MAX_FREED_QUARANTINE_BYTES.
+        let chunk_size = MAX_FREED_QUARANTINE_BYTES / 3;
+        let mut addrs = Vec::new();
+        for _ in 0..5 {
+            addrs.push(allocate(&mem, chunk_size));
+        }
+        for addr in addrs {
+            mem.free(addr);
+        }
+
+        // FreedRanges::remove_overlap with len == 0.
+        let mut fr = FreedRanges::default();
+        fr.remove_overlap(0x1000, 0);
+
+        // External free path.
+        mem.free(ext_base);
+        mem.free(heap);
+        assert!(!mem.is_external_backing(ext_base));
+    }
 }

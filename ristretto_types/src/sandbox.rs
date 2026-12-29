@@ -594,5 +594,111 @@ mod tests {
             Path::new("/Windows/System32/cmd.exe"),
             Path::new("/Windows/Fonts")
         ));
+        assert_eq!(
+            strip_windows_verbatim(Path::new("/plain/path")),
+            PathBuf::from("/plain/path")
+        );
+        assert!(!windows_path_starts_with(Path::new("/a"), Path::new("")));
+        assert!(!windows_path_starts_with(
+            Path::new("/a"),
+            Path::new("/a/b/c")
+        ));
+        assert_eq!(
+            normalize_path(Path::new("/a/./b/../c")),
+            PathBuf::from("/a/c")
+        );
+    }
+
+    #[test]
+    fn test_sandbox_modes_fonts_properties_and_print() -> Result<()> {
+        let default_policy = SandboxPolicy::default();
+        assert_eq!(default_policy.mode(), SandboxMode::Unrestricted);
+        assert!(
+            default_policy
+                .check_file_delete(Path::new("/tmp/x"))
+                .is_ok()
+        );
+        assert!(default_policy.check_network_listen(8080).is_ok());
+        assert!(default_policy.check_property_read("user.home").is_ok());
+        assert!(default_policy.check_property_write("user.home").is_ok());
+        assert!(default_policy.check_print().is_ok());
+
+        let trusted_no_exit = SandboxPolicy::trusted(false);
+        assert_eq!(trusted_no_exit.mode(), SandboxMode::Trusted);
+        assert!(!trusted_no_exit.is_sandboxed());
+        assert!(trusted_no_exit.check_exit(0).is_err());
+        assert!(trusted_no_exit.check_exec("ls").is_ok());
+
+        let trusted_exit = SandboxPolicy::trusted(true);
+        assert!(trusted_exit.check_exit(0).is_ok());
+
+        let mut strict = SandboxPolicy::sandboxed(Some("example.com".to_string()), None);
+        assert_eq!(strict.mode(), SandboxMode::Sandboxed);
+        assert!(strict.check_network_connect("EXAMPLE.COM", 8080).is_ok());
+        assert!(strict.check_file_delete(Path::new("/tmp/denied")).is_err());
+        assert!(strict.check_property_read("javaws.cfg").is_ok());
+        assert!(strict.check_property_write("jnlp.flag").is_ok());
+        assert!(strict.check_property_write("user.home").is_err());
+        assert!(strict.check_print().is_ok());
+        strict.allow_print = false;
+        assert!(strict.check_print().is_err());
+
+        strict.allow_system_font_paths();
+        #[cfg(all(target_family = "unix", not(target_os = "macos")))]
+        assert!(
+            strict
+                .check_file_read(Path::new("/usr/share/fonts/a.ttf"))
+                .is_ok()
+        );
+
+        // Canonicalization branch via symlink inside a temporary directory.
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir()?;
+            let real_dir = dir.path().join("real");
+            std::fs::create_dir_all(&real_dir)?;
+            let link_dir = dir.path().join("link");
+            std::os::unix::fs::symlink(&real_dir, &link_dir)?;
+            strict.allow_read_path(&link_dir);
+            assert!(strict.check_file_read(&real_dir.join("a.txt")).is_ok());
+            strict.allow_write_path(&link_dir);
+            assert!(strict.check_file_write(&real_dir.join("b.txt")).is_ok());
+        }
+
+        // Sandboxed with no codebase host denies all network connections.
+        let no_net = SandboxPolicy::sandboxed(None, None);
+        assert!(no_net.check_network_connect("localhost", 80).is_err());
+
+        // Path normalization, Windows verbatim stripping, and case-insensitive prefix matching.
+        assert_eq!(
+            strip_windows_verbatim(Path::new(r"\\?\UNC\server\share\file.txt")),
+            PathBuf::from(r"\\server\share\file.txt")
+        );
+        assert_eq!(
+            strip_windows_verbatim(Path::new(r"\\?\C:\dir\file.txt")),
+            PathBuf::from(r"C:\dir\file.txt")
+        );
+        assert_eq!(
+            strip_windows_verbatim(Path::new("/regular/path")),
+            PathBuf::from("/regular/path")
+        );
+        assert!(!windows_path_starts_with(Path::new("/a"), Path::new("")));
+        assert!(!windows_path_starts_with(
+            Path::new("/a"),
+            Path::new("/a/b/c")
+        ));
+        assert!(windows_path_starts_with(
+            Path::new("/Foo/Bar/baz.txt"),
+            Path::new("/foo/bar")
+        ));
+        assert!(!windows_path_starts_with(
+            Path::new("/Foo/Other"),
+            Path::new("/foo/bar")
+        ));
+        assert_eq!(
+            normalize_path(Path::new("/a/./b/../c")),
+            PathBuf::from("/a/c")
+        );
+        Ok(())
     }
 }
