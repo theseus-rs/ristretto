@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 //! Java compiler (`javac`) library and CLI supporting both the pure-Rust `ristretto_compiler`
 //! engine (`ristretto` feature) and `OpenJDK` `javac` hosted inside `ristretto_vm` (`openjdk`
 //! feature).

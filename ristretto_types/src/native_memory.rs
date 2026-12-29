@@ -22,7 +22,9 @@ pub const MANAGED_OCCUPANCY_WORDS: usize = MANAGED_OCCUPANCY_BITS / 64;
 
 #[cfg(not(target_family = "wasm"))]
 const _: () = assert!(
-    size_of::<AtomicU64>() == size_of::<u64>() && align_of::<AtomicU64>() == align_of::<u64>()
+    size_of::<AtomicU64>() == size_of::<u64>()
+        && align_of::<AtomicU64>() >= align_of::<u64>()
+        && align_of::<AtomicU64>() == 8
 );
 
 const MAX_NATIVE_ALLOCATION_BYTES: usize = 512 * 1024 * 1024;

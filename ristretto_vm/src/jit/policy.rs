@@ -139,10 +139,14 @@ pub(super) fn is_daemon_blocking_method(class: &Class, method: &Method) -> bool 
         || (cname == "java/util/TimerThread" && matches!(mname, "run" | "mainLoop"))
 }
 
-/// Returns `true` if `method` is `@CallerSensitive` or part of stack-walking / reflection /
-/// `AccessController` machinery whose frames must remain visible on `Thread`'s Java call stack
-/// (so it must execute via normal VM dispatch rather than direct fast-JIT calls or inlining).
+/// Returns `true` if `method` is `@CallerSensitive`, `@ScopedMemoryAccess$Scoped`, or part of
+/// stack-walking / reflection / `AccessController` machinery whose frames must remain visible on
+/// `Thread`'s Java call stack (so it must execute via normal VM dispatch rather than direct
+/// fast-JIT calls or inlining).
 pub(crate) fn is_stack_sensitive_method(class: &Class, method: &Method) -> bool {
+    if method.is_scoped_memory_access() {
+        return true;
+    }
     let cname = class.name();
     if cname.starts_with("jdk/internal/reflect/")
         || cname.starts_with("sun/reflect/")

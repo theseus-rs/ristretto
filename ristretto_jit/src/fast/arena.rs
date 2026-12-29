@@ -40,7 +40,10 @@ use crate::fast::compiler::{jit_cos, jit_drem, jit_frem, jit_sin};
 use crate::fast::wasm_backend::CompileTarget;
 #[cfg(not(target_family = "wasm"))]
 use cranelift::codegen::MachReloc;
-#[cfg(target_os = "linux")]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 use cranelift::codegen::binemit::Reloc;
 use cranelift::codegen::ir::{ExtFuncData, ExternalName, Function, UserExternalName};
 #[cfg(not(target_family = "wasm"))]
@@ -488,12 +491,84 @@ impl HelperDecls {
     }
 }
 
+/// Flushes the data cache to PoU and invalidates the instruction cache for `[ptr, ptr + len)`
+/// on ARM64 Linux using the architectural `CTR_EL0` / `DC CVAU` / `IC IVAU` sequence.
+///
+/// Using inline assembly avoids an external link dependency on libgcc's `__clear_cache`, which
+/// is unavailable on static `aarch64-unknown-linux-musl` targets.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+unsafe fn flush_aarch64_icache(ptr: *const u8, len: usize) {
+    use std::arch::asm;
+    use std::sync::atomic::AtomicU64;
+
+    if len == 0 {
+        return;
+    }
+
+    // Bit 31 of CTR_EL0 is RES1, so 0 indicates uninitialized.
+    static CTR_EL0: AtomicU64 = AtomicU64::new(0);
+    let mut ctr = CTR_EL0.load(Ordering::Relaxed);
+    if ctr == 0 {
+        // SAFETY: `CTR_EL0` is readable from EL0 on Linux ARM64 (the kernel traps and emulates a
+        // system-wide safe value across heterogeneous cores).
+        unsafe {
+            asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags));
+        }
+        CTR_EL0.store(ctr, Ordering::Relaxed);
+    }
+
+    let idc = (ctr & (1 << 28)) != 0;
+    let dic = (ctr & (1 << 29)) != 0;
+    let dmin_line = 4u64 << ((ctr >> 16) & 15);
+    let imin_line = 4u64 << (ctr & 15);
+
+    let start = ptr.addr() as u64;
+    let end = start.saturating_add(len as u64);
+
+    if !idc {
+        let mut addr = start - (start % dmin_line);
+        while addr < end {
+            // SAFETY: caller guarantees `[ptr, ptr + len)` is a mapped executable region.
+            unsafe {
+                asm!("dc cvau, {}", in(reg) addr, options(nostack, preserves_flags));
+            }
+            addr = addr.saturating_add(dmin_line);
+        }
+    }
+    // SAFETY: inner-shareable data synchronization barrier before instruction invalidation.
+    unsafe {
+        asm!("dsb ish", options(nostack, preserves_flags));
+    }
+
+    if !dic {
+        let mut addr = start - (start % imin_line);
+        while addr < end {
+            // SAFETY: caller guarantees `[ptr, ptr + len)` is a mapped executable region.
+            unsafe {
+                asm!("ic ivau, {}", in(reg) addr, options(nostack, preserves_flags));
+            }
+            addr = addr.saturating_add(imin_line);
+        }
+        // SAFETY: inner-shareable data synchronization barrier after instruction invalidation.
+        unsafe {
+            asm!("dsb ish", options(nostack, preserves_flags));
+        }
+    }
+    // SAFETY: instruction synchronization barrier before executing newly written instructions.
+    unsafe {
+        asm!("isb", options(nostack, preserves_flags));
+    }
+}
+
 /// Shared [`JITModule`] arena owned jointly by [`FastCompiler`](super::FastCompiler) and all
 /// Dense W^X dual-mapped executable code chunk on Linux (`memfd_create` mapped once `RW` and once
 /// `RX`). Eliminates per-function 4 KiB page rounding waste and per-function `mprotect` TLB
 /// shootdowns while preserving strict W^X (no virtual page is ever simultaneously writable and
 /// executable).
-#[cfg(target_os = "linux")]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 struct DualMapChunk {
     rw_base: *mut u8,
     rx_base: *const u8,
@@ -501,16 +576,31 @@ struct DualMapChunk {
     cursor: usize,
 }
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 // SAFETY: `DualMapChunk` owns exclusive `mmap` regions synchronized by `SharedJitArena::module`.
-#[cfg(target_os = "linux")]
 unsafe impl Send for DualMapChunk {}
 
-#[cfg(target_os = "linux")]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 impl DualMapChunk {
     fn new(capacity: usize, helper_slots: &[usize]) -> io::Result<Self> {
         let cap = (capacity.max(4096) + 4095) & !4095;
-        // SAFETY: valid NUL-terminated name and flags for `memfd_create`.
-        let fd = unsafe { libc::memfd_create(c"ristretto-jit".as_ptr(), libc::MFD_CLOEXEC) };
+        // Invoke `SYS_memfd_create` directly so binaries link cleanly against older glibc sysroots
+        // that predate the glibc `memfd_create` wrapper symbol.
+        // SAFETY: valid NUL-terminated name and flags for `SYS_memfd_create`.
+        let raw_fd = unsafe {
+            libc::syscall(
+                libc::SYS_memfd_create,
+                c"ristretto-jit".as_ptr(),
+                libc::MFD_CLOEXEC,
+            )
+        };
+        let fd = libc::c_int::try_from(raw_fd).unwrap_or(-1);
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -633,7 +723,10 @@ impl DualMapChunk {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 impl Drop for DualMapChunk {
     fn drop(&mut self) {
         // SAFETY: `SharedJitArena::drop` guarantees no executing code references these mappings.
@@ -644,7 +737,10 @@ impl Drop for DualMapChunk {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 struct DualMapArena {
     chunks: Vec<DualMapChunk>,
     next_chunk_size: usize,
@@ -653,7 +749,10 @@ struct DualMapArena {
     allocated_chunks: Arc<AtomicUsize>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 impl DualMapArena {
     fn new(live_chunks: Arc<AtomicUsize>, allocated_chunks: Arc<AtomicUsize>) -> Self {
         Self {
@@ -707,13 +806,22 @@ impl DualMapArena {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 struct ArenaPublishState {
     module: Option<JITModule>,
     dual_map: DualMapArena,
 }
 
-#[cfg(all(not(target_family = "wasm"), not(target_os = "linux")))]
+#[cfg(all(
+    not(target_family = "wasm"),
+    not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))
+))]
 struct ArenaPublishState {
     module: Option<JITModule>,
 }
@@ -722,9 +830,15 @@ struct ArenaPublishState {
 #[cfg(not(target_family = "wasm"))]
 pub(crate) struct SharedJitArena {
     helper_symbols: Vec<(String, usize)>,
-    #[cfg(target_os = "linux")]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     helper_addrs: ahash::AHashMap<u32, (usize, usize)>,
-    #[cfg(target_os = "linux")]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     helper_slot_addrs: Vec<usize>,
     helper_decls: HelperDecls,
     state: Mutex<ArenaPublishState>,
@@ -753,7 +867,10 @@ impl SharedJitArena {
         jit_builder.symbol(symbols::SIN, jit_sin as *const u8);
         jit_builder.symbol(symbols::COS, jit_cos as *const u8);
         let mut snapshot = Vec::with_capacity(helper_symbols.len());
-        #[cfg(target_os = "linux")]
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
         let mut name_to_addr: ahash::AHashMap<&str, usize> = ahash::AHashMap::from([
             (symbols::FREM, jit_frem as *const () as usize),
             (symbols::DREM, jit_drem as *const () as usize),
@@ -763,7 +880,10 @@ impl SharedJitArena {
         for &(name, ptr) in helper_symbols {
             jit_builder.symbol(name, ptr);
             snapshot.push((name.to_owned(), ptr as usize));
-            #[cfg(target_os = "linux")]
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
             {
                 name_to_addr.insert(name, ptr as usize);
             }
@@ -773,9 +893,15 @@ impl SharedJitArena {
             Arc::clone(&stats.allocated_chunks),
         )));
         let mut jit_module = JITModule::new(jit_builder);
-        #[cfg(target_os = "linux")]
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
         let mut helper_addrs: ahash::AHashMap<u32, (usize, usize)> = ahash::AHashMap::new();
-        #[cfg(target_os = "linux")]
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
         let mut helper_slot_addrs: Vec<usize> = Vec::new();
         let helper_decls =
             HelperDecls::build(CompileTarget::Native(target_isa.as_ref()), |name, sig| {
@@ -783,7 +909,10 @@ impl SharedJitArena {
                     .declare_function(name, Linkage::Import, &sig)
                     .map(cranelift::module::FuncId::as_u32)
                     .map_err(|e| InternalError(format!("Failed to declare {name}: {e}")))?;
-                #[cfg(target_os = "linux")]
+                #[cfg(all(
+                    target_os = "linux",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                ))]
                 if let Some(&addr) = name_to_addr.get(name) {
                     let slot = helper_slot_addrs.len();
                     helper_slot_addrs.push(addr);
@@ -794,14 +923,23 @@ impl SharedJitArena {
         stats.module_count.fetch_add(1, Ordering::Relaxed);
         Ok(Self {
             helper_symbols: snapshot,
-            #[cfg(target_os = "linux")]
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
             helper_addrs,
-            #[cfg(target_os = "linux")]
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
             helper_slot_addrs,
             helper_decls,
             state: Mutex::new(ArenaPublishState {
                 module: Some(jit_module),
-                #[cfg(target_os = "linux")]
+                #[cfg(all(
+                    target_os = "linux",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                ))]
                 dual_map: DualMapArena::new(
                     Arc::clone(&stats.live_chunks),
                     Arc::clone(&stats.allocated_chunks),
@@ -830,7 +968,10 @@ impl SharedJitArena {
     /// zero `mprotect` syscalls and 16-byte packing. Returns `None` (falling back cleanly to
     /// `JITModule`) if any relocation uses an unsupported target or kind, or if `memfd_create`
     /// is unavailable in the host environment.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     #[expect(
         clippy::too_many_lines,
         reason = "pre-validates and patches all supported x86_64/aarch64 relocations into dual-mapped RW/RX chunks atomically"
@@ -966,15 +1107,10 @@ impl SharedJitArena {
         // Ensure all instruction bytes and patched relocations are visible before publishing `exec_ptr`.
         std::sync::atomic::fence(Ordering::Release);
         #[cfg(target_arch = "aarch64")]
-        // SAFETY: flush data cache and invalidate instruction cache for `exec_ptr..exec_ptr + len` on ARM64.
+        // SAFETY: flush data cache and invalidate instruction cache for `exec_ptr..exec_ptr + len` on ARM64
+        // without relying on libgcc's `__clear_cache` symbol (absent in static musl toolchains).
         unsafe {
-            unsafe extern "C" {
-                fn __clear_cache(start: *mut u8, end: *mut u8);
-            }
-            __clear_cache(
-                exec_ptr.cast_mut(),
-                exec_ptr.cast_mut().add(code_bytes.len()),
-            );
+            flush_aarch64_icache(exec_ptr, code_bytes.len());
         }
         Some(exec_ptr)
     }
@@ -994,7 +1130,10 @@ impl SharedJitArena {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        #[cfg(target_os = "linux")]
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
         if let Some(code) = self.try_publish_dual_map(
             &mut guard.dual_map,
             func,
@@ -1044,7 +1183,10 @@ impl Drop for SharedJitArena {
             Ok(s) => s,
             Err(e) => e.into_inner(),
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
         state.dual_map.free_all();
         if let Some(module) = state.module.take() {
             // SAFETY: this `Arc<SharedJitArena>` is the final owner of every `FastFunction` and

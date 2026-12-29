@@ -17,6 +17,7 @@
 use crate::Error::InternalError;
 use crate::Result;
 use ahash::AHashMap;
+use portable_atomic::AtomicU64;
 use ristretto_classloader::module::{
     Exports, ModuleDescriptor, ModuleFlags, ModuleReference, ModuleSource, Opens, Provides,
     Requires, RequiresFlags, ResolvedConfiguration, ResolvedModule,
@@ -26,7 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::UNIX_EPOCH;
 

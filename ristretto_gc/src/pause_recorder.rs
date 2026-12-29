@@ -16,7 +16,8 @@
 //! Closing requires the caller to stop/join every producer first. A snapshot with
 //! unfinished or dropped events is incomplete; it never waits for a producer to finish.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use portable_atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 /// Identity of this mutator-stall recorder protocol.
 pub const RECORDER: &str = "ristretto-mutator-stall-v3";

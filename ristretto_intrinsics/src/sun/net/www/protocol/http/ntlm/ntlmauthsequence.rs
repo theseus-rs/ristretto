@@ -1,13 +1,14 @@
 #![expect(unsafe_code, reason = "Windows SSPI NTLM authentication intrinsics")]
 
 use parking_lot::Mutex;
+use portable_atomic::AtomicI64;
 use ristretto_classfile::VersionSpecification::Any;
 use ristretto_classloader::{GcObject, Reference, Value};
 use ristretto_macros::intrinsic_method;
 use ristretto_types::{Parameters, Result, Thread, VM};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::Ordering;
 use windows_sys::Win32::Foundation::{
     SEC_E_OK, SEC_I_COMPLETE_AND_CONTINUE, SEC_I_COMPLETE_NEEDED, SEC_I_CONTINUE_NEEDED,
 };

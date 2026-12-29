@@ -3,12 +3,13 @@
 //! Implements the exact shared-memory wire layout and host-endian JDWP packet framing used by
 //! `OpenJDK`'s `dt_shmem.dll` (`SharedMemoryTransport`, `SharedStream`, `SharedMemory`).
 
+use portable_atomic::AtomicI64;
 use ristretto_gc::sync::RwLock;
 use ristretto_types::JavaError::{IoException, NullPointerException};
 use ristretto_types::{Error, JavaObject, Result, Thread, VM};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
     WAIT_ABANDONED_0, WAIT_OBJECT_0, WAIT_TIMEOUT,
