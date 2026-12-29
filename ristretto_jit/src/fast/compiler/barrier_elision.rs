@@ -822,5 +822,53 @@ mod barrier_elision_tests {
         );
         assert!((jit_frem(7.5, 2.0) - 1.5).abs() < f32::EPSILON);
         assert!((jit_drem(7.5, 2.0) - 1.5).abs() < f64::EPSILON);
+
+        // Cover remaining edge paths in BarrierElisionState & ImmutableFacts::intersect_with.
+        let mut st = BarrierElisionState::default();
+        let v1 = Value::from_u32(1);
+        let v2 = Value::from_u32(2);
+        let k1 = ((0usize, 10usize), 16u32);
+        let k2 = ((0usize, 20usize), 24u32);
+        st.record_uint_upper_bound(v1, 100);
+        st.record_uint_upper_bound(v1, 50);
+        assert_eq!(st.known_uint_upper_bound(v1), Some(50));
+        st.record_type_id_set(v1, &[7]);
+        assert_eq!(st.known_type_id(v1), Some(7));
+        st.record_type_id_set(v2, &[8, 9]);
+        let child = st.seed_for_inline(&[(StackType::Reference, v2)]);
+        assert_eq!(child.known_type_id_set(v2), Some(&[8u32, 9][..]));
+
+        let mut f_a = st.snapshot_immutable();
+        let mut f_b = st.snapshot_immutable();
+        f_a.vobj_ref_facts.insert(
+            k1,
+            super::VobjRefFact {
+                non_null: false,
+                const_array_len: Some(4),
+                type_id: None,
+            },
+        );
+        f_a.vobj_ref_facts.insert(
+            k2,
+            super::VobjRefFact {
+                non_null: true,
+                const_array_len: None,
+                type_id: None,
+            },
+        );
+        f_b.vobj_ref_facts.insert(
+            k1,
+            super::VobjRefFact {
+                non_null: false,
+                const_array_len: Some(8),
+                type_id: None,
+            },
+        );
+        f_a.intersect_with(&f_b);
+        assert!(f_a.vobj_ref_facts.is_empty());
+
+        let mut st2 = BarrierElisionState::default();
+        st2.merge_inlined_exit_facts(&f_b, &[], None);
+        assert!(st2.known_vobj_ref_fact(k1).is_some());
     }
 }

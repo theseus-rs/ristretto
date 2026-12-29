@@ -524,4 +524,33 @@ mod tests {
         assert!(operand_stack.reset(&function_builder).is_err());
         Ok(())
     }
+
+    #[test]
+    fn test_inherit_block_references_and_arity_mismatch() -> Result<()> {
+        let (mut module_context, mut function_context) = create_function_builder_contexts()?;
+        let mut fb = FunctionBuilder::new(&mut module_context.func, &mut function_context);
+        let entry = fb.create_block();
+        let cont = fb.create_block();
+        fb.append_block_param(cont, types::I64);
+        fb.append_block_param(cont, types::I32);
+        let bad_cont = fb.create_block();
+        fb.append_block_param(bad_cont, types::I64);
+        fb.switch_to_block(entry);
+
+        let mut stack = OperandStack::with_capacity(2);
+        let obj = fb.ins().iconst(types::I64, 0);
+        let num = fb.ins().iconst(types::I32, 7);
+        stack.push_object(&fb, obj)?;
+        stack.push_int(&fb, num)?;
+
+        assert!(stack.inherit_block_references(&fb, bad_cont).is_err());
+        stack.inherit_block_references(&fb, cont)?;
+        let params = fb.func.dfg.block_params(cont);
+        let [p0, p1] = *params else {
+            panic!("expected 2 block params");
+        };
+        assert!(stack.is_reference(p0));
+        assert!(!stack.is_reference(p1));
+        Ok(())
+    }
 }

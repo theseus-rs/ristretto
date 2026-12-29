@@ -1841,22 +1841,8 @@ pub(super) fn extract_partial_early_return_guards(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fast::compiler::InlineCalleeCallback;
+    use crate::fast::compiler::NoInline;
     use ristretto_classfile::ConstantPool;
-
-    struct NoopInliner;
-
-    impl InlineProvider for NoopInliner {
-        fn with_inline_callee(
-            &self,
-            _caller_class_ptr: usize,
-            _invoke_kind: u32,
-            _cp_index: u16,
-            _f: &mut InlineCalleeCallback<'_>,
-        ) -> bool {
-            false
-        }
-    }
 
     #[test]
     fn swap_after_merge_with_single_known_stack_element_does_not_keep_known_type_on_top() {
@@ -1904,7 +1890,7 @@ mod tests {
             0x2000,
             &instructions,
             &[],
-            &NoopInliner,
+            &NoInline,
             &known_params,
         );
         assert!(

@@ -267,7 +267,10 @@ fn test_fast_ic_table_mega_profiles_targets_and_debug() {
     let (top_at, total_at) = root.hot_megamorphic_targets_at(20, 2);
     assert_eq!(total_at, 250);
     assert_eq!(top_at[0], (101, 200));
-    assert_eq!(root.hot_megamorphic_targets_at(999, 2), (Vec::new(), 0));
+    assert_eq!(
+        root.hot_megamorphic_targets_at(999, 2),
+        (Vec::<(u32, u32)>::new(), 0)
+    );
     assert!(root.has_hot_megamorphic_profile_above(100));
     assert!(!root.has_hot_megamorphic_profile_above(500));
     assert!(root.has_hot_megamorphic_profile_cost_scaled(100, 100));
@@ -301,7 +304,7 @@ fn test_fast_ic_table_mega_profiles_targets_and_debug() {
 
     assert_eq!(root.bundled_root_method_ptrs(), vec![0x500]);
     assert!(root.references_target_addr(0x7001));
-    assert_eq!(root.observed_call_receivers_at(999), Vec::<u32>::new());
+    assert!(root.observed_call_receivers_at(999).is_empty());
     assert_eq!(root.observed_call_receivers_for_method(0x500, 5), vec![77]);
     assert_eq!(
         root.observed_all_call_receivers_for_method(0x500, 5, 2),
@@ -452,4 +455,218 @@ fn aastore_ic_unloading_owner_dedup_and_target_invalidation_across_states() {
         .1
         .len();
     assert_eq!(owners_after_insert, owners_after_dup);
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "comprehensive unit test for FastIcTable, CallIc, TypeCheckIc, AastoreIc, and bundled sub-tables"
+)]
+fn ic_table_bundled_mh_mega_type_check_and_edge_cases() {
+    // 1. TypeCheckIc & AastoreIc edge cases (tid == 0, duplicate entries).
+    let tc = TypeCheckIc::default();
+    tc.record_positive_tid(0);
+    tc.record_positive_tid(11);
+    tc.record_positive_tid(11);
+    tc.record_negative_tid(0);
+    tc.record_negative_tid(22);
+    tc.record_negative_tid(22);
+    assert_eq!(tc.pos_tids[0].load(Ordering::Acquire), 11);
+    assert_eq!(tc.neg_tids[0].load(Ordering::Acquire), 22);
+
+    let aas = AastoreIc::default();
+    aas.record_valid_pair(0, 5);
+    aas.record_valid_pair(5, 0);
+    aas.record_valid_pair(7, 9);
+    aas.record_valid_pair(7, 9);
+    assert_ne!(aas.pair0.load(Ordering::Relaxed), 0);
+
+    assert!(CallIcPic::fn_offset(0) >= 0);
+
+    // 2. CallIcMega null address and edge-case builder coverage.
+    // SAFETY: table_addr == 0 is explicitly checked as a safe no-op guard by every helper.
+    unsafe {
+        assert!(CallIcMega::snapshot_hit_counts(0).is_empty());
+        assert!(!CallIcMega::has_hit_at_least(0, 1));
+        assert!(!CallIcMega::cost_scaled_hot(0, 1, 1));
+        assert_eq!(CallIcMega::snapshot_tids(0, 4), [] as [u32; 0]);
+    }
+    let built_empty = CallIcMega::build(&[(0, 0x1000), (5, 0)]);
+    assert_ne!(built_empty.table_addr(), 0);
+    let built_dup = CallIcMega::build(&[(10, 0x1000), (10, 0x2000), (20, 0x3000), (0, 0x4000)]);
+    assert_ne!(built_dup.table_addr(), 0);
+
+    // 3. CallIc direct guards (null pointers, non-megamorphic, reset, NoopInit conflict).
+    let standalone_ic = CallIc::default();
+    assert_eq!(standalone_ic.observed_pic_type_ids(), [] as [u32; 0]);
+    assert_eq!(
+        standalone_ic.hot_megamorphic_targets(4),
+        (Vec::<(u32, u32)>::new(), 0)
+    );
+    standalone_ic.reset();
+    let table_small = FastIcTable::new(0, 0, 0, 0, 2, 0, Vec::new());
+    let c0 = table_small.calls.first().expect("call slot 0");
+    let ep = table_small.call_epoch();
+    assert!(table_small.try_populate_call(
+        c0,
+        ep,
+        CallIcTarget::DirectFast {
+            fn_ptr: 0x5555,
+            owner: Arc::new(()),
+        }
+    ));
+    // NoopInit rejected when not UNRESOLVED.
+    assert!(!table_small.try_populate_call(c0, ep, CallIcTarget::NoopInit));
+    // Stale/zero args rejected for insert_megamorphic & replace_target_addr.
+    assert!(!table_small.insert_megamorphic(ep, c0, 0, 0x1111, Arc::new(())));
+    assert!(!table_small.insert_megamorphic(ep, c0, 5, 0, Arc::new(())));
+    assert!(!table_small.insert_megamorphic(ep + 99, c0, 5, 0x1111, Arc::new(())));
+    assert!(!table_small.replace_target_addr(
+        0x5555,
+        0,
+        &(Arc::new(()) as Arc<dyn Any + Send + Sync>)
+    ));
+    assert!(!table_small.replace_target_addr(
+        0x5555,
+        0x5555,
+        &(Arc::new(()) as Arc<dyn Any + Send + Sync>)
+    ));
+    assert!(!table_small.replace_target_addr(
+        0,
+        0x6666,
+        &(Arc::new(()) as Arc<dyn Any + Send + Sync>)
+    ));
+    assert_eq!(table_small.observed_call_receivers_at(0), [] as [u32; 0]);
+    assert!(!table_small.is_call_site_megamorphic_at(0));
+    assert_eq!(
+        table_small.hot_megamorphic_targets_at(0, 4),
+        (Vec::<(u32, u32)>::new(), 0)
+    );
+    assert_eq!(table_small.bundled_method_ptrs(), &[] as &[usize]);
+    assert!(table_small.try_claim_safepoint_tier2_check());
+    assert!(!table_small.try_claim_safepoint_tier2_check());
+
+    // 4. MethodHandle MH_FAST dispatch table populate, overflow, replace, invalidate.
+    let mh_table = FastIcTable::new(0, 0, 0, 0, 2, 0, Vec::new());
+    let mh_ic = mh_table.calls.first().expect("mh call 0");
+    let mh_ep = mh_table.call_epoch();
+    let mk_entry = |key_ptr: usize, fn_ptr: usize, flags: u32| MhDispatchEntry {
+        key_ptr,
+        fn_ptr,
+        flags,
+        ..MhDispatchEntry::default()
+    };
+    // key_ptr == 0 rejected
+    assert!(!mh_table.upsert_mh_dispatch(mh_ep, mh_ic, mk_entry(0, 0x7001, 0), Arc::new(())));
+    // Foreign ic rejected
+    assert!(!mh_table.upsert_mh_dispatch(
+        mh_ep,
+        &standalone_ic,
+        mk_entry(0x1000, 0x7001, 0),
+        Arc::new(())
+    ));
+    // Fill up to MH_DISPATCH_ENTRIES
+    for i in 0..MH_DISPATCH_ENTRIES {
+        assert!(mh_table.upsert_mh_dispatch(
+            mh_ep,
+            mh_ic,
+            mk_entry(0x1000 + i * 8, 0x8000 + i * 16, 0),
+            Arc::new(()),
+        ));
+    }
+    // Updating existing key succeeds; adding beyond capacity fails!
+    assert!(mh_table.upsert_mh_dispatch(mh_ep, mh_ic, mk_entry(0x1000, 0x8000, 0), Arc::new(()),));
+    assert!(!mh_table.upsert_mh_dispatch(mh_ep, mh_ic, mk_entry(0x9999, 0x9999, 0), Arc::new(()),));
+    // Stale epoch rejected
+    assert!(!mh_table.upsert_mh_dispatch(
+        mh_ep + 1,
+        mh_ic,
+        mk_entry(0x1000, 0x8000, 0),
+        Arc::new(()),
+    ));
+    // Replace & invalidate target in MH_FAST
+    let repl_owner: Arc<dyn Any + Send + Sync> = Arc::new(());
+    assert!(mh_table.replace_target_addr(0x8000, 0x8888, &repl_owner));
+    assert!(mh_table.references_target_addr(0x8888));
+    mh_table.invalidate_target_addr(0x8888);
+    assert!(!mh_table.references_target_addr(0x8888));
+    // Non-UNRESOLVED/MH_FAST state rejected for upsert_mh_dispatch
+    let mh_ic1 = mh_table.calls.get(1).expect("mh call 1");
+    let mh_ep2 = mh_table.call_epoch();
+    assert!(mh_table.try_populate_call(
+        mh_ic1,
+        mh_ep2,
+        CallIcTarget::DirectFast {
+            fn_ptr: 0x4444,
+            owner: Arc::new(()),
+        }
+    ));
+    assert!(!mh_table.upsert_mh_dispatch(
+        mh_ep2,
+        mh_ic1,
+        mk_entry(0x2000, 0x4444, 0),
+        Arc::new(()),
+    ));
+
+    // 5. Bundled sub-tables delegation across ALL query, signal, invalidation, and unload APIs!
+    let root = Arc::new(FastIcTable::new(0, 0, 0, 0, 1, 0, Vec::new()));
+    let sub = Arc::new(FastIcTable::new(0, 0, 0, 0, 2, 0, Vec::new()));
+    sub.set_call_site_locations(vec![(0, 0x2001, 10), (0, 0x2001, 20)]);
+    let sub_c0 = sub.calls.first().expect("sub call 0");
+    let sub_c1 = sub.calls.get(1).expect("sub call 1");
+    sub_c0.mark_guarded_miss();
+    let sub_ep = sub.call_epoch();
+    assert!(sub.try_populate_call(
+        sub_c0,
+        sub_ep,
+        CallIcTarget::PolymorphicFast {
+            expected_type_id: 501,
+            fn_ptr: 0xF001,
+            owner: Arc::new(()),
+        }
+    ));
+    for i in 0..5u32 {
+        assert!(sub.try_populate_call(
+            sub_c1,
+            sub_ep,
+            CallIcTarget::PolymorphicFast {
+                expected_type_id: 600 + i,
+                fn_ptr: 0xF100 + usize::try_from(i).unwrap_or(0),
+                owner: Arc::new(()),
+            }
+        ));
+    }
+    sub.mark_pic_miss_reopt_ready();
+    // SAFETY: `sub` is alive and `mega_profile_ready_ptr()` points to its `AtomicU32`.
+    unsafe {
+        (*sub.mega_profile_ready_ptr()).store(1, Ordering::Release);
+    }
+    root.set_bundled_ic_tables(vec![Arc::clone(&sub)], vec![0x1001], vec![0x2001]);
+
+    assert_eq!(root.bundled_method_ptrs(), &[0x2001]);
+    assert!(sub.observed_call_receivers_at(10).contains(&501));
+    assert!(root.is_call_site_megamorphic_for_method(0x2001, 20));
+    assert!(root.has_megamorphic_sites());
+    assert!(root.has_populated_guarded_miss());
+    assert!(root.has_mega_profile_ready());
+    assert!(root.has_pic_miss_reopt_ready());
+    assert!(root.take_mega_profile_ready());
+    assert!(root.take_pic_miss_reopt_ready());
+    assert!(root.references_target_addr(0xF001));
+    assert!(root.references_type_ids(|tid| tid == 602));
+    assert!(!root.references_type_ids(|tid| tid == 9999));
+
+    let repl_owner2: Arc<dyn Any + Send + Sync> = Arc::new(());
+    assert!(root.replace_target_addr(0xF001, 0xF999, &repl_owner2));
+    assert!(root.references_target_addr(0xF999));
+
+    // Invalidate all entries of a megamorphic site so site_map becomes empty -> reset_locked()!
+    for i in 0..5usize {
+        root.invalidate_target_addr(0xF100 + i);
+    }
+    assert_eq!(sub_c1.state_value(), CallIc::UNRESOLVED);
+
+    root.reset_for_unloaded_types(|tid| tid == 501);
+    root.reset_calls();
+    assert_eq!(sub_c0.state_value(), CallIc::UNRESOLVED);
 }

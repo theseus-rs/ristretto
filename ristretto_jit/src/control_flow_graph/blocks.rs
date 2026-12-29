@@ -275,4 +275,52 @@ mod tests {
         let _block_10 = blocks.get(&10).expect("block10");
         Ok(())
     }
+
+    #[test]
+    fn test_blocks_error_cases() {
+        let constant_pool = ConstantPool::new();
+        let mut function_context = FunctionBuilderContext::new();
+        let mut function = Function::new();
+        let mut fb = FunctionBuilder::new(&mut function, &mut function_context);
+
+        // Unsupported Jsr instruction
+        assert!(matches!(
+            get_blocks(&mut fb, &constant_pool, &[Instruction::Jsr(0)], &[]),
+            Err(UnsupportedInstruction(Instruction::Jsr(0)))
+        ));
+
+        // Invalid branch target address
+        assert!(matches!(
+            get_blocks(&mut fb, &constant_pool, &[Instruction::Goto(99)], &[]),
+            Err(InvalidBlockAddress(99))
+        ));
+
+        // Invalid exception handler address
+        let bad_handler = [ExceptionTableEntry {
+            range_pc: 0..1,
+            handler_pc: 50,
+            catch_type: 0,
+        }];
+        assert!(matches!(
+            get_blocks(
+                &mut fb,
+                &constant_pool,
+                &[Instruction::Return],
+                &bad_handler
+            ),
+            Err(InvalidBlockAddress(50))
+        ));
+
+        // Mismatched stack height at merge block
+        let mismatched = [
+            Instruction::Iconst_0, // 0
+            Instruction::Ifeq(4),  // 1 -> 5 (empty stack)
+            Instruction::Iconst_1, // 4 (pushes 1 int, falls through to 5!)
+            Instruction::Return,   // 5
+        ];
+        assert!(matches!(
+            get_blocks(&mut fb, &constant_pool, &mismatched, &[]),
+            Err(InternalError(_))
+        ));
+    }
 }

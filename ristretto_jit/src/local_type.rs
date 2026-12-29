@@ -66,3 +66,34 @@ impl LocalType for Instruction {
         Ok(Some(local_type))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_wide_local_types() -> Result<()> {
+        assert_eq!(
+            Instruction::Aload_w(300).local_type()?,
+            Some((300, OBJECT_TYPE))
+        );
+        assert_eq!(
+            Instruction::Astore_w(301).local_type()?,
+            Some((301, OBJECT_TYPE))
+        );
+        assert_eq!(
+            Instruction::Dload_w(302).local_type()?,
+            Some((302, FieldType::Base(BaseType::Double)))
+        );
+        assert_eq!(
+            Instruction::Fload_w(303).local_type()?,
+            Some((303, FieldType::Base(BaseType::Float)))
+        );
+        assert_eq!(
+            Instruction::Lload_w(304).local_type()?,
+            Some((304, FieldType::Base(BaseType::Long)))
+        );
+        assert_eq!(Instruction::Nop.local_type()?, None);
+        Ok(())
+    }
+}
