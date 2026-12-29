@@ -360,4 +360,187 @@ mod tests {
         assert!(result.is_none());
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_is_loaded_plain_and_missing_range() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let plain_addr = vm.native_memory().allocate(4096).expect("alloc");
+        let loaded_plain = is_loaded_0(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Long(plain_addr),
+                Value::Long(4096),
+                Value::Long(1),
+            ]),
+        )?;
+        #[cfg(target_os = "windows")]
+        assert_eq!(loaded_plain, Some(Value::Int(0)));
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(loaded_plain, Some(Value::Int(1)));
+        let loaded_missing = is_loaded_0(
+            thread,
+            Parameters::new(vec![
+                Value::Long(0x0012_3456),
+                Value::Long(16),
+                Value::Long(1),
+            ]),
+        )?;
+        #[cfg(target_family = "wasm")]
+        assert_eq!(loaded_missing, Some(Value::Int(1)));
+        #[cfg(not(target_family = "wasm"))]
+        assert_eq!(loaded_missing, Some(Value::Int(0)));
+        vm.native_memory().free(plain_addr);
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    async fn setup_rw_temp_handle<V: VM>(
+        vm: &V,
+        fd: i64,
+        size: usize,
+    ) -> Result<tempfile::NamedTempFile> {
+        use ristretto_types::handles::{FileHandle, FileModeFlags};
+
+        let temp =
+            tempfile::NamedTempFile::new().map_err(|e| IoException(format!("tempfile: {e}")))?;
+        std::fs::write(temp.path(), vec![b'A'; size])
+            .map_err(|e| IoException(format!("write: {e}")))?;
+        let rw_file = tokio::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(temp.path())
+            .await
+            .map_err(|e| IoException(format!("open: {e}")))?;
+        vm.file_handles()
+            .insert(
+                fd,
+                FileHandle {
+                    file: rw_file,
+                    append: false,
+                    mode: FileModeFlags::empty(),
+                },
+            )
+            .await?;
+        Ok(temp)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_force_and_advisory_ops_on_os_mappings() -> Result<()> {
+        use crate::java::nio::mapped_regions::MapMode;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let regions = vm.resource_manager().get_or_init(MappedRegions::new)?;
+        let fd = 666_666i64;
+        let _temp = setup_rw_temp_handle(&*vm, fd, 4096).await?;
+
+        let ro_addr = regions
+            .map_file(&*vm, fd, MapMode::ReadOnly, 0, 4096, None, None)
+            .await?;
+        assert_eq!(
+            force_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Object(None),
+                    Value::Long(ro_addr),
+                    Value::Long(4096),
+                ]),
+            )
+            .await?,
+            None
+        );
+        let _ = is_loaded_0(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Long(ro_addr - 8),
+                Value::Long(4104),
+                Value::Long(1),
+            ]),
+        )?;
+        let _ = load_0(
+            thread.clone(),
+            Parameters::new(vec![Value::Long(ro_addr), Value::Long(4096)]),
+        )?;
+        let _ = unload_0(
+            thread.clone(),
+            Parameters::new(vec![Value::Long(ro_addr), Value::Long(4096)]),
+        )?;
+        regions.unmap(&*vm, ro_addr, 4096).await;
+
+        let writable_addr = regions
+            .map_file(&*vm, fd, MapMode::ReadWrite, 0, 4096, None, None)
+            .await?;
+        assert_eq!(
+            force_0(
+                thread,
+                Parameters::new(vec![
+                    Value::Object(None),
+                    Value::Long(writable_addr),
+                    Value::Long(4096),
+                ]),
+            )
+            .await?,
+            None
+        );
+        regions.unmap(&*vm, writable_addr, 4096).await;
+        vm.file_handles().remove(&fd).await;
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_force_on_heap_emulated_region() -> Result<()> {
+        use crate::java::nio::mapped_regions::{MapMode, MappedRegion};
+
+        let (vm, thread) = crate::test::thread().await?;
+        let regions = vm.resource_manager().get_or_init(MappedRegions::new)?;
+        let fd = 666_667i64;
+        let _temp = setup_rw_temp_handle(&*vm, fd, 64).await?;
+
+        let heap_addr = vm.native_memory().allocate(32).expect("heap alloc");
+        vm.native_memory().write_bytes(heap_addr, b"hello");
+        regions
+            .register(
+                &*vm,
+                heap_addr,
+                MappedRegion {
+                    channel_fd: Some(fd),
+                    position: 0,
+                    length: 32,
+                    mode: MapMode::ReadWrite,
+                    file_key: None,
+                    path: None,
+                },
+            )
+            .await?;
+        assert_eq!(
+            force_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Object(None),
+                    Value::Long(heap_addr),
+                    Value::Long(32),
+                ]),
+            )
+            .await?,
+            None
+        );
+
+        regions.backing_files.remove(&heap_addr).await;
+        assert!(
+            force_0(
+                thread,
+                Parameters::new(vec![
+                    Value::Object(None),
+                    Value::Long(heap_addr),
+                    Value::Long(32),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+        regions.unmap(&*vm, heap_addr, 32).await;
+        vm.file_handles().remove(&fd).await;
+        Ok(())
+    }
 }

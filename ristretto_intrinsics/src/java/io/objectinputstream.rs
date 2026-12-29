@@ -159,4 +159,122 @@ mod tests {
         assert_eq!(&*bytes, vec![3.0f32, 42.0f32]);
         Ok(())
     }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_bytes_to_doubles_and_floats_errors() -> Result<()> {
+        let (vm, thread) = crate::test::java11_thread().await?;
+        let gc = vm.garbage_collector();
+        let bytes = Value::new_object(gc, Reference::from(vec![0i8; 4]));
+        let doubles = Value::new_object(gc, Reference::from(vec![0f64; 1]));
+        let floats = Value::new_object(gc, Reference::from(vec![0f32; 1]));
+
+        // Null destination & null source
+        assert!(
+            bytes_to_doubles(
+                thread.clone(),
+                Parameters::new(vec![
+                    bytes.clone(),
+                    Value::Int(0),
+                    Value::Object(None),
+                    Value::Int(0),
+                    Value::Int(1),
+                ]),
+            )
+            .is_err()
+        );
+        assert!(
+            bytes_to_doubles(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Object(None),
+                    Value::Int(0),
+                    doubles.clone(),
+                    Value::Int(0),
+                    Value::Int(1),
+                ]),
+            )
+            .is_err()
+        );
+        assert!(
+            bytes_to_doubles(
+                thread.clone(),
+                Parameters::new(vec![
+                    bytes.clone(),
+                    Value::Int(10),
+                    doubles.clone(),
+                    Value::Int(0),
+                    Value::Int(1),
+                ]),
+            )
+            .is_err()
+        );
+        assert!(
+            bytes_to_doubles(
+                thread.clone(),
+                Parameters::new(vec![
+                    bytes.clone(),
+                    Value::Int(0),
+                    doubles,
+                    Value::Int(100),
+                    Value::Int(1),
+                ]),
+            )
+            .is_err()
+        );
+
+        assert!(
+            bytes_to_floats(
+                thread.clone(),
+                Parameters::new(vec![
+                    bytes.clone(),
+                    Value::Int(0),
+                    Value::Object(None),
+                    Value::Int(0),
+                    Value::Int(1),
+                ]),
+            )
+            .is_err()
+        );
+        assert!(
+            bytes_to_floats(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Object(None),
+                    Value::Int(0),
+                    floats.clone(),
+                    Value::Int(0),
+                    Value::Int(1),
+                ]),
+            )
+            .is_err()
+        );
+        assert!(
+            bytes_to_floats(
+                thread.clone(),
+                Parameters::new(vec![
+                    bytes.clone(),
+                    Value::Int(10),
+                    floats.clone(),
+                    Value::Int(0),
+                    Value::Int(1),
+                ]),
+            )
+            .is_err()
+        );
+        assert!(
+            bytes_to_floats(
+                thread,
+                Parameters::new(vec![
+                    bytes,
+                    Value::Int(0),
+                    floats,
+                    Value::Int(100),
+                    Value::Int(1),
+                ]),
+            )
+            .is_err()
+        );
+        Ok(())
+    }
 }

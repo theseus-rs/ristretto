@@ -1173,4 +1173,681 @@ mod tests {
         let result = socket_0(thread, Parameters::default()).await;
         assert!(result.is_err());
     }
+
+    #[test]
+    fn test_accept_status_and_connect_pending_helpers() -> Result<()> {
+        assert_eq!(
+            accept_status(&std::io::Error::from(std::io::ErrorKind::WouldBlock))?,
+            IOS_UNAVAILABLE
+        );
+        assert_eq!(
+            accept_status(&std::io::Error::from(std::io::ErrorKind::Interrupted))?,
+            IOS_INTERRUPTED
+        );
+        assert!(accept_status(&std::io::Error::from(std::io::ErrorKind::Other)).is_err());
+        assert!(connect_pending(&std::io::Error::from(
+            std::io::ErrorKind::WouldBlock
+        )));
+        #[cfg(unix)]
+        assert!(connect_pending(&std::io::Error::from_raw_os_error(
+            libc::EINPROGRESS
+        )));
+        assert!(!connect_pending(&std::io::Error::from(
+            std::io::ErrorKind::ConnectionRefused
+        )));
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_net_socket_full_tcp_udp_unix_lifecycle() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+
+        // 1. Create IPv4 TCP, IPv6 TCP, IPv4 UDP, IPv6 UDP sockets via socket_0
+        let tcp_server_fd = socket_0(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::from(false),
+                Value::from(true),
+                Value::from(true),
+                Value::from(false),
+            ]),
+        )
+        .await?
+        .expect("tcp server fd")
+        .as_i32()?;
+        let tcp_client_fd = socket_0(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::from(true),
+                Value::from(true),
+                Value::from(false),
+                Value::from(false),
+            ]),
+        )
+        .await?
+        .expect("tcp client fd")
+        .as_i32()?;
+        let udp4_fd = socket_0(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::from(false),
+                Value::from(false),
+                Value::from(true),
+                Value::from(false),
+            ]),
+        )
+        .await?
+        .expect("udp4 fd")
+        .as_i32()?;
+        let udp6_fd = socket_0(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::from(true),
+                Value::from(false),
+                Value::from(true),
+                Value::from(false),
+            ]),
+        )
+        .await?
+        .expect("udp6 fd")
+        .as_i32()?;
+
+        let make_fd = |fd: i32| {
+            let thread = thread.clone();
+            async move {
+                let obj = thread
+                    .object("java/io/FileDescriptor", "", &[] as &[Value])
+                    .await?;
+                set_fd(&obj, fd)?;
+                Ok::<Value, ristretto_types::Error>(obj)
+            }
+        };
+        let srv_fd_obj = make_fd(tcp_server_fd).await?;
+        let cli_fd_obj = make_fd(tcp_client_fd).await?;
+        let udp4_fd_obj = make_fd(udp4_fd).await?;
+        let udp6_fd_obj = make_fd(udp6_fd).await?;
+
+        let lo_bytes = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::ByteArray(vec![127i8, 0, 0, 1]),
+        )
+        .await?;
+        let lo_inet = thread
+            .try_invoke(
+                "java/net/InetAddress",
+                "getByAddress([B)Ljava/net/InetAddress;",
+                &[lo_bytes],
+            )
+            .await?;
+
+        // 2. bind_0 + local_inet_address + local_port + listen
+        bind_0(
+            thread.clone(),
+            Parameters::new(vec![
+                srv_fd_obj.clone(),
+                Value::from(false),
+                Value::from(false),
+                lo_inet.clone(),
+                Value::Int(0),
+            ]),
+        )
+        .await?;
+        let bound_port = local_port(thread.clone(), Parameters::new(vec![srv_fd_obj.clone()]))
+            .await?
+            .expect("port")
+            .as_i32()?;
+        assert!(bound_port > 0);
+        let local_addr =
+            local_inet_address(thread.clone(), Parameters::new(vec![srv_fd_obj.clone()]))
+                .await?
+                .expect("local inet");
+        assert!(!local_addr.is_null());
+
+        // Listening on UDP socket fails and restores handle
+        assert!(
+            listen(
+                thread.clone(),
+                Parameters::new(vec![udp4_fd_obj.clone(), Value::Int(5)]),
+            )
+            .await
+            .is_err()
+        );
+        // Listen on TCP server converts Raw -> TcpListener
+        listen(
+            thread.clone(),
+            Parameters::new(vec![srv_fd_obj.clone(), Value::Int(8)]),
+        )
+        .await?;
+
+        // 3. Blocking accept on TcpListener concurrently with connect_0 from IPv6 dual-stack client
+        let accepted_fd_obj = make_fd(-1).await?;
+        let isas = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::try_from((
+                thread.class("[Ljava/net/InetSocketAddress;").await?,
+                vec![Value::Object(None)],
+            ))?,
+        )
+        .await?;
+        let accept_task = tokio::spawn({
+            let thread = thread.clone();
+            let srv = srv_fd_obj.clone();
+            let acc = accepted_fd_obj.clone();
+            let isas = isas.clone();
+            async move { accept(thread, Parameters::new(vec![srv, acc, isas])).await }
+        });
+        let conn_res = connect_0(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::from(true),
+                cli_fd_obj.clone(),
+                lo_inet.clone(),
+                Value::Int(bound_port),
+            ]),
+        )
+        .await?;
+        assert_eq!(conn_res, Some(Value::Int(1)));
+        let acc_res = accept_task.await.expect("accept join")?;
+        assert_eq!(acc_res, Some(Value::Int(1)));
+        let accepted_fd = get_fd(&accepted_fd_obj)?;
+
+        // 4. available, send_oob, discard_oob, remote_inet_address, remote_port, shutdown
+        let avail0 = available(
+            thread.clone(),
+            Parameters::new(vec![accepted_fd_obj.clone()]),
+        )
+        .await?
+        .expect("avail0")
+        .as_i32()?;
+        assert_eq!(avail0, 0);
+
+        let sent_oob = send_oob(
+            thread.clone(),
+            Parameters::new(vec![cli_fd_obj.clone(), Value::Int(0x41)]),
+        )
+        .await?
+        .expect("send_oob")
+        .as_i32()?;
+        assert_eq!(sent_oob, 1);
+
+        // Give kernel a brief moment to deliver loopback OOB byte, then discard
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let _ = discard_oob(
+            thread.clone(),
+            Parameters::new(vec![accepted_fd_obj.clone()]),
+        )
+        .await;
+        let _ = discard_oob(
+            thread.clone(),
+            Parameters::new(vec![accepted_fd_obj.clone()]),
+        )
+        .await;
+
+        let r_addr = remote_inet_address(thread.clone(), Parameters::new(vec![cli_fd_obj.clone()]))
+            .await?
+            .expect("r_addr");
+        assert!(!r_addr.is_null());
+        let r_port = remote_port(thread.clone(), Parameters::new(vec![cli_fd_obj.clone()]))
+            .await?
+            .expect("r_port")
+            .as_i32()?;
+        assert_eq!(r_port, bound_port);
+
+        // finish_connect on already-upgraded TcpStream returns Ok(true)
+        assert!(finish_connect(vm.as_ref(), tcp_client_fd).await?);
+        assert_eq!(check_connect(vm.as_ref(), tcp_client_fd, false).await?, 1);
+
+        // Shutdown Read(0), Write(1), Both(2), plus NotConnected on udp4
+        shutdown(
+            thread.clone(),
+            Parameters::new(vec![cli_fd_obj.clone(), Value::Int(0)]),
+        )
+        .await?;
+        shutdown(
+            thread.clone(),
+            Parameters::new(vec![cli_fd_obj.clone(), Value::Int(1)]),
+        )
+        .await?;
+        shutdown(
+            thread.clone(),
+            Parameters::new(vec![accepted_fd_obj, Value::Int(2)]),
+        )
+        .await?;
+        shutdown(
+            thread.clone(),
+            Parameters::new(vec![udp4_fd_obj.clone(), Value::Int(2)]),
+        )
+        .await?;
+
+        // 5. Connect UDP socket (keeps Raw in finish_connect)
+        bind_0(
+            thread.clone(),
+            Parameters::new(vec![
+                udp4_fd_obj.clone(),
+                Value::from(false),
+                Value::from(false),
+                lo_inet.clone(),
+                Value::Int(0),
+            ]),
+        )
+        .await?;
+        let udp_port = local_port(thread.clone(), Parameters::new(vec![udp4_fd_obj.clone()]))
+            .await?
+            .expect("udp port")
+            .as_i32()?;
+        let udp_conn = connect_0(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::from(true),
+                udp6_fd_obj.clone(),
+                lo_inet.clone(),
+                Value::Int(udp_port),
+            ]),
+        )
+        .await?;
+        assert_eq!(udp_conn, Some(Value::Int(1)));
+
+        // 6. Non-blocking TCP connect and check_connect
+        let nb_cli_fd = socket_0(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::from(false),
+                Value::from(true),
+                Value::from(false),
+                Value::from(false),
+            ]),
+        )
+        .await?
+        .expect("nb cli")
+        .as_i32()?;
+        {
+            let mut h = vm.socket_handles().get_mut(&nb_cli_fd).await.expect("h");
+            h.non_blocking = true;
+            h.socket_type.as_raw().expect("raw").set_nonblocking(true)?;
+        }
+        let nb_cli_obj = make_fd(nb_cli_fd).await?;
+        let nb_res = connect_0(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::from(false),
+                nb_cli_obj,
+                lo_inet,
+                Value::Int(bound_port),
+            ]),
+        )
+        .await?
+        .expect("nb res")
+        .as_i32()?;
+        assert!(nb_res == 1 || nb_res == IOS_UNAVAILABLE);
+        assert_eq!(check_connect(vm.as_ref(), nb_cli_fd, true).await?, 1);
+
+        // 7. Unix domain listener exercises is_unix branch in listen
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir()?;
+            let sock_path = dir.path().join("net_listen.sock");
+            let unix_sock = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+            unix_sock.bind(&SockAddr::unix(&sock_path)?)?;
+            let ufd = vm.next_nio_fd();
+            let mut uh = SocketHandle::new(SocketType::Raw(unix_sock));
+            uh.is_unix = true;
+            vm.socket_handles().insert(ufd, uh).await?;
+            let ufd_obj = make_fd(ufd).await?;
+            listen(
+                thread.clone(),
+                Parameters::new(vec![ufd_obj, Value::Int(4)]),
+            )
+            .await?;
+            vm.socket_handles().remove(&ufd).await;
+        }
+
+        // Listening a second time on a TcpListener hits the non-raw error branch
+        assert!(
+            listen(
+                thread.clone(),
+                Parameters::new(vec![srv_fd_obj, Value::Int(8)]),
+            )
+            .await
+            .is_err()
+        );
+
+        for fd in [
+            tcp_server_fd,
+            tcp_client_fd,
+            accepted_fd,
+            udp4_fd,
+            udp6_fd,
+            nb_cli_fd,
+        ] {
+            vm.socket_handles().remove(&fd).await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_net_socket_error_paths_and_edge_cases() -> Result<()> {
+        use crate::java::io::socketfiledescriptor::set_fd;
+        use ristretto_classloader::Reference;
+        use ristretto_types::handles::{SocketHandle, SocketType};
+
+        let (vm, thread) = crate::test::java17_thread().await?;
+        let make_fd = |fd: i32| {
+            let thread = thread.clone();
+            async move {
+                let obj = thread
+                    .object("java.io.FileDescriptor", "", &[] as &[Value])
+                    .await?;
+                set_fd(&obj, fd)?;
+                Ok::<Value, ristretto_types::Error>(obj)
+            }
+        };
+
+        // is_windows_invalid_argument helper
+        assert!(!is_windows_invalid_argument(&std::io::Error::from(
+            std::io::ErrorKind::InvalidInput
+        )));
+
+        // inet_address_value with non-IP (Unix) SockAddr -> fallback 0.0.0.0 (line 258)
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir()?;
+            let addr = SockAddr::unix(dir.path().join("fallback.sock"))?;
+            let inet = inet_address_value(&thread, &addr).await?;
+            assert!(!inet.is_null());
+        }
+
+        // Nonexistent fd error paths across finish_connect, accept, available, bind_0, connect_0,
+        // is_oob_inline / recv_oob, listen, local/remote addr/port, send_oob, shutdown
+        let missing_fd = 999_888;
+        let missing_obj = make_fd(missing_fd).await?;
+        let lo_bytes = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::from(vec![127i8, 0, 0, 1]),
+        )
+        .await?;
+        let lo_inet = thread
+            .try_invoke(
+                "java.net.InetAddress",
+                "getByAddress([B)Ljava/net/InetAddress;",
+                &[lo_bytes],
+            )
+            .await?;
+        let isa_arr = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::try_from((
+                thread.class("[Ljava/net/InetSocketAddress;").await?,
+                vec![Value::Object(None)],
+            ))?,
+        )
+        .await?;
+        let new_fd_obj = make_fd(-1).await?;
+
+        assert!(finish_connect(vm.as_ref(), missing_fd).await.is_err());
+        assert!(
+            accept(
+                thread.clone(),
+                Parameters::new(vec![
+                    missing_obj.clone(),
+                    new_fd_obj.clone(),
+                    isa_arr.clone()
+                ]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            available(thread.clone(), Parameters::new(vec![missing_obj.clone()]))
+                .await
+                .is_err()
+        );
+        assert!(
+            bind_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    missing_obj.clone(),
+                    Value::from(false),
+                    Value::from(false),
+                    lo_inet.clone(),
+                    Value::Int(0),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            connect_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::from(false),
+                    missing_obj.clone(),
+                    lo_inet.clone(),
+                    Value::Int(1),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            discard_oob(thread.clone(), Parameters::new(vec![missing_obj.clone()]))
+                .await
+                .is_err()
+        );
+        assert!(
+            listen(
+                thread.clone(),
+                Parameters::new(vec![missing_obj.clone(), Value::Int(1)])
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            local_inet_address(thread.clone(), Parameters::new(vec![missing_obj.clone()]))
+                .await
+                .is_err()
+        );
+        assert!(
+            local_port(thread.clone(), Parameters::new(vec![missing_obj.clone()]))
+                .await
+                .is_err()
+        );
+        assert!(
+            remote_inet_address(thread.clone(), Parameters::new(vec![missing_obj.clone()]))
+                .await
+                .is_err()
+        );
+        assert!(
+            remote_port(thread.clone(), Parameters::new(vec![missing_obj.clone()]))
+                .await
+                .is_err()
+        );
+        assert!(
+            send_oob(
+                thread.clone(),
+                Parameters::new(vec![missing_obj.clone(), Value::Int(1)]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            shutdown(
+                thread.clone(),
+                Parameters::new(vec![missing_obj, Value::Int(0)]),
+            )
+            .await
+            .is_err()
+        );
+
+        // finish_connect on already-upgraded TcpStream re-inserts and returns Ok(true) (lines 56-69)
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let srv_addr = listener.local_addr()?;
+        let (cli_stream, (srv_stream, _)) =
+            tokio::try_join!(tokio::net::TcpStream::connect(srv_addr), listener.accept())?;
+        let sfd = vm.next_nio_fd();
+        vm.socket_handles()
+            .insert(
+                sfd,
+                SocketHandle::new(SocketType::TcpStream(Arc::new(cli_stream))),
+            )
+            .await?;
+        let sfd_obj = make_fd(sfd).await?;
+        assert!(finish_connect(vm.as_ref(), sfd).await?);
+        // bind_0 & connect_0 on non-Raw socket return InternalError (lines 476, 522)
+        assert!(
+            bind_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    sfd_obj.clone(),
+                    Value::from(false),
+                    Value::from(false),
+                    lo_inet.clone(),
+                    Value::Int(0),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            connect_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::from(false),
+                    sfd_obj.clone(),
+                    lo_inet.clone(),
+                    Value::Int(i32::from(srv_addr.port())),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+        // discard_oob with no OOB data -> Err(IoException) on Linux (EINVAL) or Ok(false) on WouldBlock
+        let oob_res = discard_oob(thread.clone(), Parameters::new(vec![sfd_obj.clone()])).await;
+        assert!(oob_res.is_err() || matches!(oob_res, Ok(Some(Value::Int(0)))));
+        drop(srv_stream);
+        vm.socket_handles().remove(&sfd).await;
+
+        // Unconnected raw socket: remote_inet_address, remote_port, send_oob, check_connect(block=false)
+        let raw_fd = socket_0(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::from(false),
+                Value::from(true),
+                Value::from(false),
+                Value::from(false),
+            ]),
+        )
+        .await?
+        .expect("raw_fd")
+        .as_i32()?;
+        let raw_obj = make_fd(raw_fd).await?;
+        assert!(
+            remote_inet_address(thread.clone(), Parameters::new(vec![raw_obj.clone()]))
+                .await
+                .is_err()
+        );
+        assert!(
+            remote_port(thread.clone(), Parameters::new(vec![raw_obj.clone()]))
+                .await
+                .is_err()
+        );
+        assert!(
+            send_oob(
+                thread.clone(),
+                Parameters::new(vec![raw_obj.clone(), Value::Int(1)])
+            )
+            .await
+            .is_err()
+        );
+        // check_connect(block=false) on unconnected raw socket returns -2 (lines 111-113)
+        assert_eq!(check_connect(vm.as_ref(), raw_fd, false).await?, -2);
+        // Double bind to occupied port without SO_REUSEADDR triggers BindException (lines 484-487)
+        let occupy = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let occ_port = i32::from(occupy.local_addr()?.port());
+        let bind_err = bind_0(
+            thread.clone(),
+            Parameters::new(vec![
+                raw_obj.clone(),
+                Value::from(false),
+                Value::from(false),
+                lo_inet.clone(),
+                Value::Int(occ_port),
+            ]),
+        )
+        .await;
+        assert!(bind_err.is_err());
+        drop(occupy);
+
+        // Connect to closed port -> ConnectException (lines 588-595 or 34)
+        let closed_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let closed_port = i32::from(closed_listener.local_addr()?.port());
+        drop(closed_listener);
+        let conn_err = connect_0(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::from(false),
+                raw_obj,
+                lo_inet,
+                Value::Int(closed_port),
+            ]),
+        )
+        .await;
+        assert!(conn_err.is_err());
+        vm.socket_handles().remove(&raw_fd).await;
+
+        // Raw listening socket accept path (lines 340-350)
+        let raw_srv = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+        raw_srv.bind(&SockAddr::from(std::net::SocketAddr::from((
+            std::net::Ipv4Addr::LOCALHOST,
+            0,
+        ))))?;
+        raw_srv.listen(4)?;
+        let raw_srv_addr = raw_srv.local_addr()?.as_socket().expect("sock");
+        let raw_srv_fd = vm.next_nio_fd();
+        vm.socket_handles()
+            .insert(raw_srv_fd, SocketHandle::new(SocketType::Raw(raw_srv)))
+            .await?;
+        let raw_srv_obj = make_fd(raw_srv_fd).await?;
+        let connector = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = tokio::net::TcpStream::connect(raw_srv_addr).await;
+        });
+        let acc_res = accept(
+            thread.clone(),
+            Parameters::new(vec![raw_srv_obj, new_fd_obj, isa_arr]),
+        )
+        .await?;
+        assert_eq!(acc_res, Some(Value::Int(1)));
+        let _ = connector.await;
+        vm.socket_handles().remove(&raw_srv_fd).await;
+
+        // Accept on TcpListener interrupted via closing the socket handle (lines 321-323)
+        let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let l2_fd = vm.next_nio_fd();
+        vm.socket_handles()
+            .insert(
+                l2_fd,
+                SocketHandle::new(SocketType::TcpListener(Arc::new(l2))),
+            )
+            .await?;
+        let l2_obj = make_fd(l2_fd).await?;
+        let vm_bg = vm.clone();
+        let closer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            vm_bg.socket_handles().remove(&l2_fd).await;
+        });
+        let new_fd2 = make_fd(-1).await?;
+        let isa_arr2 = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::try_from((
+                thread.class("[Ljava/net/InetSocketAddress;").await?,
+                vec![Value::Object(None)],
+            ))?,
+        )
+        .await?;
+        let interrupted = accept(thread, Parameters::new(vec![l2_obj, new_fd2, isa_arr2])).await?;
+        assert_eq!(interrupted, Some(Value::Int(IOS_INTERRUPTED)));
+        let _ = closer.await;
+        Ok(())
+    }
 }

@@ -2149,4 +2149,397 @@ mod tests {
         assert_eq!(std::fs::read(temp.path())?, b"stdin-transfer");
         Ok(())
     }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_file_dispatcher_file_socket_dup_pread_iov_and_transfer_paths() -> Result<()> {
+        use crate::java::io::socketfiledescriptor::set_fd;
+        use ristretto_classloader::{Object, Reference};
+        use ristretto_types::handles::{FileHandle, FileModeFlags, SocketHandle, SocketType};
+
+        let (vm, thread) = crate::test::java17_thread().await?;
+        let mem = vm.native_memory();
+        let make_fd = |fd: i32| {
+            let vm = vm.clone();
+            let thread = thread.clone();
+            async move {
+                let class = thread.class("java/io/FileDescriptor").await?;
+                let mut object = Object::new(class)?;
+                object.set_value("fd", Value::Int(fd))?;
+                object.set_value("handle", Value::Long(i64::from(fd)))?;
+                Ok::<Value, ristretto_types::Error>(Value::new_object(
+                    vm.garbage_collector(),
+                    Reference::Object(object),
+                ))
+            }
+        };
+
+        let temp = tempfile::NamedTempFile::new_in(crate::properties::host_temp_dir())?;
+        std::fs::write(temp.path(), b"abcdefgh")?;
+        let file = tokio::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(temp.path())
+            .await?;
+        let fd_num = vm.next_nio_fd();
+        vm.file_handles()
+            .insert(
+                i64::from(fd_num),
+                FileHandle::from((file, FileModeFlags::READ_WRITE)),
+            )
+            .await?;
+        let fd_obj = make_fd(fd_num).await?;
+        let buf = mem.allocate(16).expect("buf");
+
+        // pread_0: valid read, EOF read, and negative position error
+        assert_eq!(
+            pread_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    fd_obj.clone(),
+                    Value::Long(buf),
+                    Value::Int(4),
+                    Value::Long(2)
+                ]),
+            )
+            .await?,
+            Some(Value::Int(4))
+        );
+        assert_eq!(mem.read_bytes(buf, 4), b"cdef");
+        assert_eq!(
+            pread_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    fd_obj.clone(),
+                    Value::Long(buf),
+                    Value::Int(4),
+                    Value::Long(100)
+                ]),
+            )
+            .await?,
+            Some(Value::Int(-1))
+        );
+        assert!(
+            pread_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    fd_obj.clone(),
+                    Value::Long(buf),
+                    Value::Int(4),
+                    Value::Long(-1)
+                ]),
+            )
+            .await
+            .is_err()
+        );
+        // pwrite_0, lock_0, release_0, seek_0 negative-position errors
+        assert!(
+            pwrite_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    fd_obj.clone(),
+                    Value::Long(buf),
+                    Value::Int(4),
+                    Value::Long(-1)
+                ]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            lock_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    fd_obj.clone(),
+                    Value::Int(0),
+                    Value::Long(-1),
+                    Value::Long(4),
+                    Value::Int(0),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            release_0(
+                thread.clone(),
+                Parameters::new(vec![fd_obj.clone(), Value::Long(-1), Value::Long(4)]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            release_0(
+                thread.clone(),
+                Parameters::new(vec![fd_obj.clone(), Value::Long(0), Value::Long(-1)]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            seek_0(
+                thread.clone(),
+                Parameters::new(vec![fd_obj.clone(), Value::Long(-2)]),
+            )
+            .await
+            .is_err()
+        );
+
+        // dup_0 on real file (success + non-object dst error)
+        let dup_dst = make_fd(-1).await?;
+        dup_0(
+            thread.clone(),
+            Parameters::new(vec![fd_obj.clone(), dup_dst.clone()]),
+        )
+        .await?;
+        let dup_fd_num = dup_dst.as_object_ref()?.value("fd")?.as_i32()?;
+        assert!(dup_fd_num > 0);
+        let bad_dst =
+            Value::try_new_object_async(vm.garbage_collector(), Reference::from(vec![0i8; 2]))
+                .await?;
+        assert!(
+            dup_0(
+                thread.clone(),
+                Parameters::new(vec![fd_obj.clone(), bad_dst])
+            )
+            .await
+            .is_err()
+        );
+        close_int_fd(
+            thread.clone(),
+            Parameters::new(vec![Value::Int(dup_fd_num)]),
+        )
+        .await?;
+
+        // readv_0 / writev_0 with 0-len iovecs, multi-buffer partial read, EOF, and bad fd error
+        let mut zero_iov = Vec::new();
+        for w in [usize::try_from(buf)?, 0usize] {
+            zero_iov.extend_from_slice(&w.to_ne_bytes());
+        }
+        let z_iov = mem.allocate(zero_iov.len()).expect("z_iov");
+        mem.write_bytes(z_iov, &zero_iov);
+        assert_eq!(
+            readv_0(
+                thread.clone(),
+                Parameters::new(vec![fd_obj.clone(), Value::Long(z_iov), Value::Int(1)]),
+            )
+            .await?,
+            Some(Value::Long(0))
+        );
+        assert_eq!(
+            writev_0(
+                thread.clone(),
+                Parameters::new(vec![fd_obj.clone(), Value::Long(z_iov), Value::Int(1)]),
+            )
+            .await?,
+            Some(Value::Long(0))
+        );
+
+        // 2-entry iovec reading 8-byte file (buffer1=8, buffer2=8 -> buffer2 hits remaining==0 break), then EOF
+        let mut two_iov_b = Vec::new();
+        for (base, len) in [
+            (usize::try_from(buf)?, 8usize),
+            (usize::try_from(buf)? + 8, 8usize),
+        ] {
+            two_iov_b.extend_from_slice(&base.to_ne_bytes());
+            two_iov_b.extend_from_slice(&len.to_ne_bytes());
+        }
+        let t_iov = mem.allocate(two_iov_b.len()).expect("t_iov");
+        mem.write_bytes(t_iov, &two_iov_b);
+        assert_eq!(
+            readv_0(
+                thread.clone(),
+                Parameters::new(vec![fd_obj.clone(), Value::Long(t_iov), Value::Int(2)]),
+            )
+            .await?,
+            Some(Value::Long(8))
+        );
+        assert_eq!(
+            readv_0(
+                thread.clone(),
+                Parameters::new(vec![fd_obj.clone(), Value::Long(t_iov), Value::Int(2)]),
+            )
+            .await?,
+            Some(Value::Long(-1))
+        );
+
+        // truncate_0 success + bad fd errors for readv_0/writev_0/seek_0/size_0
+        assert_eq!(
+            truncate_0(
+                thread.clone(),
+                Parameters::new(vec![fd_obj.clone(), Value::Long(4)]),
+            )
+            .await?,
+            Some(Value::Int(0))
+        );
+        let bad_fd = make_fd(999_777).await?;
+        assert!(
+            readv_0(
+                thread.clone(),
+                Parameters::new(vec![bad_fd.clone(), Value::Long(t_iov), Value::Int(1)])
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            writev_0(
+                thread.clone(),
+                Parameters::new(vec![bad_fd.clone(), Value::Long(t_iov), Value::Int(1)])
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            seek_0(
+                thread.clone(),
+                Parameters::new(vec![bad_fd.clone(), Value::Long(0)])
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            size_0(thread.clone(), Parameters::new(vec![bad_fd]))
+                .await
+                .is_err()
+        );
+
+        // Socket delegation in FileDispatcherImpl (read_0, readv_0, write_0, writev_0)
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let (cli, (srv, _)) = tokio::try_join!(
+            tokio::net::TcpStream::connect(listener.local_addr()?),
+            listener.accept()
+        )?;
+        let cfd = vm.next_nio_fd();
+        let sfd = vm.next_nio_fd();
+        vm.socket_handles()
+            .insert(cfd, SocketHandle::new(SocketType::TcpStream(Arc::new(cli))))
+            .await?;
+        vm.socket_handles()
+            .insert(sfd, SocketHandle::new(SocketType::TcpStream(Arc::new(srv))))
+            .await?;
+        let cfd_obj = make_fd(cfd).await?;
+        let sfd_obj = make_fd(sfd).await?;
+        set_fd(&cfd_obj, cfd)?;
+        set_fd(&sfd_obj, sfd)?;
+        mem.write_bytes(buf, b"12345678");
+        assert_eq!(
+            write_0(
+                thread.clone(),
+                Parameters::new(vec![cfd_obj.clone(), Value::Long(buf), Value::Int(4)]),
+            )
+            .await?,
+            Some(Value::Int(4))
+        );
+        assert_eq!(
+            read_0(
+                thread.clone(),
+                Parameters::new(vec![sfd_obj.clone(), Value::Long(buf), Value::Int(4)]),
+            )
+            .await?,
+            Some(Value::Int(4))
+        );
+        assert_eq!(
+            writev_0(
+                thread.clone(),
+                Parameters::new(vec![cfd_obj, Value::Long(t_iov), Value::Int(1)]),
+            )
+            .await?,
+            Some(Value::Long(8))
+        );
+        assert_eq!(
+            readv_0(
+                thread.clone(),
+                Parameters::new(vec![sfd_obj, Value::Long(t_iov), Value::Int(1)]),
+            )
+            .await?,
+            Some(Value::Long(8))
+        );
+        vm.socket_handles().remove(&cfd).await;
+        vm.socket_handles().remove(&sfd).await;
+
+        // transfer_from0: count <= 0, negative pos, regular-file-to-regular-file + EOF
+        let temp2 = tempfile::NamedTempFile::new_in(crate::properties::host_temp_dir())?;
+        let dst_file = tokio::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(temp2.path())
+            .await?;
+        let dst_num = vm.next_nio_fd();
+        vm.file_handles()
+            .insert(
+                i64::from(dst_num),
+                FileHandle::from((dst_file, FileModeFlags::READ_WRITE)),
+            )
+            .await?;
+        let dst_obj = make_fd(dst_num).await?;
+        assert_eq!(
+            transfer_from0(
+                thread.clone(),
+                Parameters::new(vec![
+                    fd_obj.clone(),
+                    dst_obj.clone(),
+                    Value::Long(0),
+                    Value::Long(0),
+                    Value::from(false),
+                ]),
+            )
+            .await?,
+            Some(Value::Long(0))
+        );
+        assert!(
+            transfer_from0(
+                thread.clone(),
+                Parameters::new(vec![
+                    fd_obj.clone(),
+                    dst_obj.clone(),
+                    Value::Long(-1),
+                    Value::Long(4),
+                    Value::from(false),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+        seek_0(
+            thread.clone(),
+            Parameters::new(vec![fd_obj.clone(), Value::Long(0)]),
+        )
+        .await?;
+        assert_eq!(
+            transfer_from0(
+                thread.clone(),
+                Parameters::new(vec![
+                    fd_obj.clone(),
+                    dst_obj.clone(),
+                    Value::Long(0),
+                    Value::Long(4),
+                    Value::from(false),
+                ]),
+            )
+            .await?,
+            Some(Value::Long(4))
+        );
+        // Second transfer hits EOF -> -1
+        assert_eq!(
+            transfer_from0(
+                thread.clone(),
+                Parameters::new(vec![
+                    fd_obj.clone(),
+                    dst_obj.clone(),
+                    Value::Long(4),
+                    Value::Long(4),
+                    Value::from(false),
+                ]),
+            )
+            .await?,
+            Some(Value::Long(-1))
+        );
+        close_0(thread.clone(), Parameters::new(vec![fd_obj])).await?;
+        close_0(thread, Parameters::new(vec![dst_obj])).await?;
+        mem.free(buf);
+        mem.free(z_iov);
+        mem.free(t_iov);
+        Ok(())
+    }
 }

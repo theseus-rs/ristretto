@@ -1010,4 +1010,224 @@ mod tests {
         assert!(vm.socket_handles().get(&fd).await.is_none());
         Ok(())
     }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_plain_datagram_send_receive_peek_and_multicast_interfaces() -> Result<()> {
+        let (vm, thread) = crate::test::java17_thread().await?;
+        let gc = vm.garbage_collector();
+
+        let make_impl = |ipv6: bool| {
+            let vm = vm.clone();
+            let thread = thread.clone();
+            async move {
+                let cls = thread.class("java.net.PlainDatagramSocketImpl").await?;
+                let obj = Value::try_new_object(
+                    vm.garbage_collector(),
+                    Reference::Object(Object::new(cls)?),
+                )?;
+                let fd_obj = thread.object("java.io.FileDescriptor", "", &[]).await?;
+                obj.as_object_mut()?.set_value("fd", fd_obj)?;
+                obj.as_object_mut()?.set_value("timeout", Value::Int(200))?;
+                let fd = socket_ops::create(vm.as_ref(), false, ipv6).await?;
+                set_impl_fd(&obj, fd)?;
+                Ok::<(Value, i32), Error>((obj, fd))
+            }
+        };
+
+        let (rx_impl, _rx_fd) = make_impl(false).await?;
+        let (tx_impl, _tx_fd) = make_impl(false).await?;
+        let loopback =
+            java_inet_address(&thread, InetAddressValue::V4(Ipv4Addr::LOCALHOST), None).await?;
+
+        bind_0(
+            thread.clone(),
+            Parameters::new(vec![rx_impl.clone(), Value::Int(0), loopback.clone()]),
+        )
+        .await?;
+        let rx_port = rx_impl.as_object_ref()?.value("localPort")?.as_i32()?;
+        bind_0(
+            thread.clone(),
+            Parameters::new(vec![tx_impl.clone(), Value::Int(0), loopback.clone()]),
+        )
+        .await?;
+
+        // Send a packet via send_0 and test peek, peek_data, receive_0
+        let payload = Value::new_object(
+            gc,
+            Reference::from(vec![b'o'.cast_signed(), b'k'.cast_signed()]),
+        );
+        let send_pkt = thread
+            .object(
+                "java.net.DatagramPacket",
+                "[BIILjava/net/InetAddress;I",
+                &[
+                    payload,
+                    Value::Int(0),
+                    Value::Int(2),
+                    loopback.clone(),
+                    Value::Int(rx_port),
+                ],
+            )
+            .await?;
+        send_0(
+            thread.clone(),
+            Parameters::new(vec![tx_impl.clone(), send_pkt.clone()]),
+        )
+        .await?;
+
+        let peek_addr =
+            java_inet_address(&thread, InetAddressValue::V4(Ipv4Addr::UNSPECIFIED), None).await?;
+        let peek_port = peek(
+            thread.clone(),
+            Parameters::new(vec![rx_impl.clone(), peek_addr]),
+        )
+        .await?
+        .expect("peek port")
+        .as_i32()?;
+        assert!(peek_port > 0);
+
+        let rx_buf = Value::new_object(gc, Reference::from(vec![0i8; 8]));
+        let rx_pkt = thread
+            .object(
+                "java.net.DatagramPacket",
+                "[BII",
+                &[rx_buf.clone(), Value::Int(0), Value::Int(8)],
+            )
+            .await?;
+        let peek_data_port = peek_data(
+            thread.clone(),
+            Parameters::new(vec![rx_impl.clone(), rx_pkt.clone()]),
+        )
+        .await?
+        .expect("peek_data port")
+        .as_i32()?;
+        assert_eq!(peek_data_port, peek_port);
+
+        receive_0(
+            thread.clone(),
+            Parameters::new(vec![rx_impl.clone(), rx_pkt.clone()]),
+        )
+        .await?;
+        assert_eq!(rx_pkt.as_object_ref()?.value("length")?.as_i32()?, 2);
+
+        // Also exercise Java 8 `send` wrapper
+        send(
+            thread.clone(),
+            Parameters::new(vec![tx_impl.clone(), send_pkt]),
+        )
+        .await?;
+        receive_0(
+            thread.clone(),
+            Parameters::new(vec![rx_impl.clone(), rx_pkt.clone()]),
+        )
+        .await?;
+
+        // Timeout on empty receiver
+        rx_impl
+            .as_object_mut()?
+            .set_value("timeout", Value::Int(5))?;
+        assert!(
+            receive_0(
+                thread.clone(),
+                Parameters::new(vec![rx_impl.clone(), rx_pkt]),
+            )
+            .await
+            .is_err()
+        );
+
+        // Non-null NetworkInterface multicast helpers + IPv4 & IPv6 socketGetOption / socketSetOption0
+        let all_ifaces =
+            crate::java::net::networkinterface::get_all(thread.clone(), Parameters::default())
+                .await?
+                .expect("ifaces");
+        let (_, iface_vals) = all_ifaces.as_class_vec_ref()?;
+        if let Some(first_iface) = iface_vals.first().cloned() {
+            let _ = multicast_interface_index(&first_iface)?;
+            let _ = multicast_interface_v4(&first_iface)?;
+            let _ = socket_set_option_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    rx_impl.clone(),
+                    Value::Int(JAVA_IP_MULTICAST_IF2),
+                    first_iface.clone(),
+                ]),
+            )
+            .await;
+            let _ = socket_get_option(
+                thread.clone(),
+                Parameters::new(vec![rx_impl.clone(), Value::Int(JAVA_IP_MULTICAST_IF)]),
+            )
+            .await?;
+            let _ = socket_get_option(
+                thread.clone(),
+                Parameters::new(vec![rx_impl.clone(), Value::Int(JAVA_IP_MULTICAST_IF2)]),
+            )
+            .await;
+
+            // IPv6 socket multicast options
+            if let Ok((v6_impl, _)) = make_impl(true).await {
+                let unspec_v4 =
+                    java_inet_address(&thread, InetAddressValue::V4(Ipv4Addr::UNSPECIFIED), None)
+                        .await?;
+                let _ = socket_set_option_0(
+                    thread.clone(),
+                    Parameters::new(vec![
+                        v6_impl.clone(),
+                        Value::Int(JAVA_IP_MULTICAST_IF),
+                        unspec_v4,
+                    ]),
+                )
+                .await;
+                let scoped_v6 = java_inet_address(
+                    &thread,
+                    InetAddressValue::V6(std::net::Ipv6Addr::LOCALHOST, 1),
+                    None,
+                )
+                .await?;
+                let _ = socket_set_option_0(
+                    thread.clone(),
+                    Parameters::new(vec![
+                        v6_impl.clone(),
+                        Value::Int(JAVA_IP_MULTICAST_IF),
+                        scoped_v6,
+                    ]),
+                )
+                .await;
+                let _ = socket_set_option_0(
+                    thread.clone(),
+                    Parameters::new(vec![
+                        v6_impl.clone(),
+                        Value::Int(JAVA_IP_MULTICAST_IF),
+                        loopback,
+                    ]),
+                )
+                .await;
+                let _ = socket_set_option_0(
+                    thread.clone(),
+                    Parameters::new(vec![
+                        v6_impl.clone(),
+                        Value::Int(JAVA_IP_MULTICAST_IF2),
+                        first_iface,
+                    ]),
+                )
+                .await;
+                let _ = socket_get_option(
+                    thread.clone(),
+                    Parameters::new(vec![v6_impl.clone(), Value::Int(JAVA_IP_MULTICAST_IF)]),
+                )
+                .await?;
+                let _ = socket_get_option(
+                    thread.clone(),
+                    Parameters::new(vec![v6_impl.clone(), Value::Int(JAVA_IP_MULTICAST_IF2)]),
+                )
+                .await?;
+                datagram_socket_close(thread.clone(), Parameters::new(vec![v6_impl])).await?;
+            }
+        }
+
+        datagram_socket_close(thread.clone(), Parameters::new(vec![rx_impl])).await?;
+        datagram_socket_close(thread, Parameters::new(vec![tx_impl])).await?;
+        Ok(())
+    }
 }

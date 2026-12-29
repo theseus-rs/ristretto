@@ -147,4 +147,165 @@ mod tests {
             ))
         ));
     }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_socket_read_0_loopback_timeout_eof_and_cancel() -> Result<()> {
+        use crate::java::io::socketfiledescriptor::set_fd;
+        use ristretto_classloader::Reference;
+        use ristretto_types::handles::{SocketHandle, SocketType};
+        use std::io::Write;
+
+        let (vm, thread) = crate::test::java17_thread().await?;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let client = std::net::TcpStream::connect(addr)?;
+        let (mut server, _) = listener.accept()?;
+        client.set_nonblocking(true)?;
+
+        let fd = vm.next_nio_fd();
+        let handle = SocketHandle::new(SocketType::TcpStream(Arc::new(
+            tokio::net::TcpStream::from_std(client)?,
+        )));
+        vm.socket_handles().insert(fd, handle).await?;
+
+        let fd_obj = thread
+            .object("java/io/FileDescriptor", "", &[] as &[Value])
+            .await?;
+        set_fd(&fd_obj, fd)?;
+        let buf =
+            Value::try_new_object_async(vm.garbage_collector(), Reference::from(vec![0i8; 16]))
+                .await?;
+
+        // Zero-length read returns 0 immediately
+        assert_eq!(
+            socket_read_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Object(None),
+                    fd_obj.clone(),
+                    buf.clone(),
+                    Value::Int(0),
+                    Value::Int(0),
+                    Value::Int(0),
+                ]),
+            )
+            .await?,
+            Some(Value::Int(0))
+        );
+
+        // Read with short timeout when no data -> SocketTimeoutException
+        let timed_out = socket_read_0(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Object(None),
+                fd_obj.clone(),
+                buf.clone(),
+                Value::Int(0),
+                Value::Int(8),
+                Value::Int(20),
+            ]),
+        )
+        .await;
+        assert!(matches!(
+            timed_out,
+            Err(ristretto_types::Error::JavaError(
+                JavaError::SocketTimeoutException(_)
+            ))
+        ));
+
+        // Write from server and read at offset 2 (timeout > 0 and timeout == 0)
+        server.write_all(b"hello")?;
+        let n = socket_read_0(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Object(None),
+                fd_obj.clone(),
+                buf.clone(),
+                Value::Int(2),
+                Value::Int(5),
+                Value::Int(1000),
+            ]),
+        )
+        .await?;
+        assert_eq!(n, Some(Value::Int(5)));
+        let bytes: Vec<u8> = buf
+            .as_byte_vec_ref()?
+            .iter()
+            .skip(2)
+            .take(5)
+            .map(|b| b.cast_unsigned())
+            .collect();
+        assert_eq!(bytes, b"hello");
+
+        // Close server -> peer EOF returns -1 (with timeout == 0)
+        drop(server);
+        let eof = socket_read_0(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Object(None),
+                fd_obj.clone(),
+                buf.clone(),
+                Value::Int(0),
+                Value::Int(4),
+                Value::Int(0),
+            ]),
+        )
+        .await?;
+        assert_eq!(eof, Some(Value::Int(-1)));
+
+        // Cancel lifecycle via SocketHandle::close -> SocketException("Socket closed")
+        let listener2 = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let c2 = std::net::TcpStream::connect(listener2.local_addr()?)?;
+        let (_s2, _) = listener2.accept()?;
+        c2.set_nonblocking(true)?;
+        let fd2 = vm.next_nio_fd();
+        let h2 = SocketHandle::new(SocketType::TcpStream(Arc::new(
+            tokio::net::TcpStream::from_std(c2)?,
+        )));
+        h2.close();
+        vm.socket_handles().insert(fd2, h2).await?;
+        let cancelled_fd_obj = thread
+            .object("java/io/FileDescriptor", "", &[] as &[Value])
+            .await?;
+        set_fd(&cancelled_fd_obj, fd2)?;
+        let cancelled = socket_read_0(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Object(None),
+                cancelled_fd_obj,
+                buf.clone(),
+                Value::Int(0),
+                Value::Int(4),
+                Value::Int(0),
+            ]),
+        )
+        .await;
+        assert!(matches!(
+            cancelled,
+            Err(ristretto_types::Error::JavaError(
+                JavaError::SocketException(_)
+            ))
+        ));
+
+        // Missing fd -> SocketException
+        vm.socket_handles().remove(&fd).await;
+        vm.socket_handles().remove(&fd2).await;
+        assert!(
+            socket_read_0(
+                thread,
+                Parameters::new(vec![
+                    Value::Object(None),
+                    fd_obj,
+                    buf,
+                    Value::Int(0),
+                    Value::Int(4),
+                    Value::Int(0),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+        Ok(())
+    }
 }

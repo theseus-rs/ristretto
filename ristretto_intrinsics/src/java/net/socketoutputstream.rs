@@ -135,4 +135,106 @@ mod tests {
             ))
         ));
     }
+
+    #[tokio::test]
+    async fn test_socket_write_0_loopback_and_errors() -> Result<()> {
+        use crate::java::io::socketfiledescriptor::set_fd;
+        use ristretto_classloader::Reference;
+        use ristretto_types::handles::{SocketHandle, SocketType};
+        use std::io::Read;
+
+        let (vm, thread) = crate::test::java17_thread().await?;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let client = std::net::TcpStream::connect(listener.local_addr()?)?;
+        let (mut server, _) = listener.accept()?;
+        client.set_nonblocking(true)?;
+
+        let fd = vm.next_nio_fd();
+        vm.socket_handles()
+            .insert(
+                fd,
+                SocketHandle::new(SocketType::TcpStream(Arc::new(
+                    tokio::net::TcpStream::from_std(client)?,
+                ))),
+            )
+            .await?;
+        let fd_obj = thread
+            .object("java/io/FileDescriptor", "", &[] as &[Value])
+            .await?;
+        set_fd(&fd_obj, fd)?;
+
+        let payload: Vec<i8> = b"xxworldyy".iter().map(|&b| b.cast_signed()).collect();
+        let buf =
+            Value::try_new_object_async(vm.garbage_collector(), Reference::from(payload)).await?;
+
+        // Write slice [2..7] ("world")
+        assert_eq!(
+            socket_write_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Object(None),
+                    fd_obj.clone(),
+                    buf.clone(),
+                    Value::Int(2),
+                    Value::Int(5),
+                ]),
+            )
+            .await?,
+            None
+        );
+        let mut received = [0u8; 5];
+        server.read_exact(&mut received)?;
+        assert_eq!(&received, b"world");
+
+        // Non-byte-array buffer fails
+        assert!(
+            socket_write_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Object(None),
+                    fd_obj.clone(),
+                    fd_obj.clone(),
+                    Value::Int(0),
+                    Value::Int(1),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+        // Out of bounds fails
+        assert!(
+            socket_write_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Object(None),
+                    fd_obj.clone(),
+                    buf.clone(),
+                    Value::Int(20),
+                    Value::Int(5),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+
+        // Missing fd returns SocketException
+        vm.socket_handles().remove(&fd).await;
+        assert!(matches!(
+            socket_write_0(
+                thread,
+                Parameters::new(vec![
+                    Value::Object(None),
+                    fd_obj,
+                    buf,
+                    Value::Int(0),
+                    Value::Int(1),
+                ]),
+            )
+            .await,
+            Err(ristretto_types::Error::JavaError(
+                JavaError::SocketException(_)
+            ))
+        ));
+        Ok(())
+    }
 }

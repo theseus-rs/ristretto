@@ -1587,4 +1587,310 @@ mod tests {
             "expected ParametersUnderflow, got {result:?}"
         );
     }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_attributes_success_and_error_paths() -> Result<()> {
+        use std::os::fd::AsRawFd;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let temp = tempfile::NamedTempFile::new()?;
+        let path_str = temp.path().to_str().expect("temp path");
+        let path_addr = write_cstring_to_native(&*vm, path_str);
+        let missing_addr = write_cstring_to_native(&*vm, "/nonexistent_attr_test_file_xyz");
+        let attrs = thread
+            .object("sun.nio.fs.UnixFileAttributes", "", &[] as &[Value])
+            .await?;
+
+        // access_0_0 ENOENT, chmod_0 ENOENT, chown_0 ENOENT
+        assert!(
+            access_0_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(missing_addr), Value::Int(libc::F_OK)]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            chmod_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(missing_addr), Value::Int(0o644)]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            chown_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Long(missing_addr),
+                    Value::Int(-1),
+                    Value::Int(-1)
+                ]),
+            )
+            .await
+            .is_err()
+        );
+
+        // fchmod / fchmod_0 / fchown / fchown_0 (ok + EBADF)
+        let raw_fd = temp.as_file().as_raw_fd();
+        fchmod(
+            thread.clone(),
+            Parameters::new(vec![Value::Int(raw_fd), Value::Int(0o644)]),
+        )
+        .await?;
+        assert!(
+            fchmod_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(-1), Value::Int(0o644)]),
+            )
+            .await
+            .is_err()
+        );
+        fchown(
+            thread.clone(),
+            Parameters::new(vec![Value::Int(raw_fd), Value::Int(-1), Value::Int(-1)]),
+        )
+        .await?;
+        assert!(
+            fchown_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(-1), Value::Int(-1), Value::Int(-1)]),
+            )
+            .await
+            .is_err()
+        );
+
+        // fstat / fstat_0 (ok via managed file + EBADF)
+        let managed_file = tokio::fs::File::open(temp.path()).await?;
+        let mfd = managed_file.as_raw_fd();
+        vm.file_handles()
+            .insert(
+                i64::from(mfd),
+                ristretto_types::handles::FileHandle::from((managed_file, false)),
+            )
+            .await?;
+        fstat(
+            thread.clone(),
+            Parameters::new(vec![Value::Int(mfd), attrs.clone()]),
+        )
+        .await?;
+        managed_files::close(vm.file_handles(), i64::from(mfd)).await;
+        assert!(
+            fstat_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(99999), attrs.clone()]),
+            )
+            .await
+            .is_err()
+        );
+
+        // fstatat_0 (null + ENOENT)
+        assert!(
+            fstatat_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Int(libc::AT_FDCWD),
+                    Value::Long(path_addr),
+                    Value::Int(0),
+                    Value::Object(None),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            fstatat_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Int(libc::AT_FDCWD),
+                    Value::Long(missing_addr),
+                    Value::Int(0),
+                    attrs.clone(),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+
+        // futimens / futimes (ok + EBADF)
+        futimens(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Int(raw_fd),
+                Value::Long(1_700_000_000_000_000_000),
+                Value::Long(1_700_000_000_000_000_000),
+            ]),
+        )
+        .await?;
+        assert!(
+            futimens_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(-1), Value::Long(0), Value::Long(0)]),
+            )
+            .await
+            .is_err()
+        );
+        futimes(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Int(raw_fd),
+                Value::Long(1_700_000_000_000_000),
+                Value::Long(1_700_000_000_000_000),
+            ]),
+        )
+        .await?;
+        assert!(
+            futimes_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(-1), Value::Long(0), Value::Long(0)]),
+            )
+            .await
+            .is_err()
+        );
+
+        // lchown_0 (ok + ENOENT), lstat_0 (null + ENOENT), lutimes_0 (ENOENT)
+        lchown_0(
+            thread.clone(),
+            Parameters::new(vec![Value::Long(path_addr), Value::Int(-1), Value::Int(-1)]),
+        )
+        .await?;
+        assert!(
+            lchown_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Long(missing_addr),
+                    Value::Int(-1),
+                    Value::Int(-1),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            lstat_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(path_addr), Value::Object(None)]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            lstat_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(missing_addr), attrs.clone()]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            lutimes_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Long(missing_addr),
+                    Value::Long(0),
+                    Value::Long(0)
+                ]),
+            )
+            .await
+            .is_err()
+        );
+
+        // stat_0_0 & stat_0_1 (ok + ENOENT + null), stat_1 (ENOENT -> 0)
+        stat_0_0(
+            thread.clone(),
+            Parameters::new(vec![Value::Long(path_addr), attrs.clone()]),
+        )
+        .await?;
+        assert!(
+            stat_0_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(missing_addr), attrs.clone()]),
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            stat_0_1(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(path_addr), attrs.clone()]),
+            )?,
+            Some(Value::Int(0))
+        );
+        assert_eq!(
+            stat_0_1(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(missing_addr), attrs]),
+            )?,
+            Some(Value::Int(libc::ENOENT))
+        );
+        assert!(
+            stat_0_1(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(path_addr), Value::Object(None)]),
+            )
+            .is_err()
+        );
+        assert_eq!(
+            stat_1(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(missing_addr)])
+            )
+            .await?,
+            Some(Value::Int(0))
+        );
+
+        // statvfs_0 (ok + ENOENT + null), utimes_0 (ENOENT), utimensat_0 (ENOENT)
+        let store_attrs = thread
+            .object("sun.nio.fs.UnixFileStoreAttributes", "", &[] as &[Value])
+            .await?;
+        statvfs_0(
+            thread.clone(),
+            Parameters::new(vec![Value::Long(path_addr), store_attrs.clone()]),
+        )
+        .await?;
+        assert!(
+            statvfs_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(missing_addr), store_attrs]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            statvfs_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(path_addr), Value::Object(None)]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            utimes_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Long(missing_addr),
+                    Value::Long(0),
+                    Value::Long(0)
+                ]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            utimensat_0(
+                thread,
+                Parameters::new(vec![
+                    Value::Int(libc::AT_FDCWD),
+                    Value::Long(missing_addr),
+                    Value::Long(0),
+                    Value::Long(0),
+                    Value::Int(0),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+        Ok(())
+    }
 }

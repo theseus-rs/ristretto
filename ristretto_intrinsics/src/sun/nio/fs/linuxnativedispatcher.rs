@@ -676,4 +676,257 @@ mod tests {
         let r = endmntent(thread.clone(), params).await.expect("endmntent");
         assert!(r.is_none());
     }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_direct_copy_getlinelen_xattr_wrappers_and_errors() -> Result<()> {
+        use std::io::{Seek, Write};
+        use std::os::fd::AsRawFd;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let dir = tempfile::tempdir()?;
+        let src_path = dir.path().join("src.bin");
+        let dst_path = dir.path().join("dst.bin");
+        std::fs::write(&src_path, b"line one\nline two\n")?;
+
+        let mut src_file = std::fs::File::open(&src_path)?;
+        let mut dst_file = std::fs::File::create(&dst_path)?;
+
+        // 1. directCopy0 normal copy (cancel_addr = 0)
+        let rc = direct_copy_0(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Int(dst_file.as_raw_fd()),
+                Value::Int(src_file.as_raw_fd()),
+                Value::Long(0),
+            ]),
+        )
+        .await?;
+        assert_eq!(rc, Some(Value::Int(0)));
+        assert_eq!(std::fs::read(&dst_path)?, b"line one\nline two\n");
+
+        // 2. directCopy0 with cancel flag = 0 then cancel flag = 1, plus invalid cancel address
+        src_file.rewind()?;
+        dst_file.set_len(0)?;
+        dst_file.rewind()?;
+        let cancel_addr = vm.native_memory().allocate(4).expect("cancel");
+        vm.native_memory()
+            .write_bytes(cancel_addr, &0i32.to_ne_bytes());
+        assert_eq!(
+            direct_copy_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Int(dst_file.as_raw_fd()),
+                    Value::Int(src_file.as_raw_fd()),
+                    Value::Long(cancel_addr),
+                ]),
+            )
+            .await?,
+            Some(Value::Int(0))
+        );
+        vm.native_memory()
+            .write_bytes(cancel_addr, &1i32.to_ne_bytes());
+        assert!(
+            direct_copy_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Int(dst_file.as_raw_fd()),
+                    Value::Int(src_file.as_raw_fd()),
+                    Value::Long(cancel_addr),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            direct_copy_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Int(dst_file.as_raw_fd()),
+                    Value::Int(src_file.as_raw_fd()),
+                    Value::Long(12345),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+        // Invalid fd throws UnixException
+        assert!(
+            direct_copy_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Int(dst_file.as_raw_fd()),
+                    Value::Int(-1),
+                    Value::Long(0),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+        // Pipe -> file triggers copy_file_range EINVAL -> falls back to sendfile -> UNSUPPORTED_CASE (-6)
+        let mut pipe_fds = [0i32; 2];
+        #[expect(unsafe_code)]
+        // SAFETY: pipe_fds has two writable ints.
+        let prc = unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
+        assert_eq!(prc, 0);
+        let pipe_res = direct_copy_0(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Int(dst_file.as_raw_fd()),
+                Value::Int(pipe_fds[0]),
+                Value::Long(0),
+            ]),
+        )
+        .await;
+        #[expect(unsafe_code)]
+        // SAFETY: close newly created pipe descriptors.
+        unsafe {
+            libc::close(pipe_fds[0]);
+            libc::close(pipe_fds[1]);
+        }
+        assert!(matches!(
+            pipe_res,
+            Ok(Some(Value::Int(
+                IO_STATUS_UNSUPPORTED_CASE | IO_STATUS_UNAVAILABLE
+            ))) | Err(_)
+        ));
+        vm.native_memory().free(cancel_addr);
+
+        // 3. getlinelen roundtrip + error paths
+        assert!(
+            getlinelen(thread.clone(), Parameters::new(vec![Value::Long(0)]))
+                .await
+                .is_err()
+        );
+        assert!(
+            getlinelen(thread.clone(), Parameters::new(vec![Value::Long(999_999)]))
+                .await
+                .is_err()
+        );
+        let mut path_c = src_path.to_string_lossy().as_bytes().to_vec();
+        path_c.push(0);
+        let path_addr = vm.native_memory().allocate(path_c.len()).expect("path");
+        vm.native_memory().write_bytes(path_addr, &path_c);
+        let mode_addr = vm.native_memory().allocate(2).expect("mode");
+        vm.native_memory().write_bytes(mode_addr, b"r\0");
+
+        let handle = setmntent_0(
+            thread.clone(),
+            Parameters::new(vec![Value::Long(path_addr), Value::Long(mode_addr)]),
+        )
+        .await?
+        .expect("fp")
+        .as_i64()?;
+        assert_eq!(
+            getlinelen(thread.clone(), Parameters::new(vec![Value::Long(handle)])).await?,
+            Some(Value::Int(9))
+        );
+        assert_eq!(
+            getlinelen(thread.clone(), Parameters::new(vec![Value::Long(handle)])).await?,
+            Some(Value::Int(9))
+        );
+        assert_eq!(
+            getlinelen(thread.clone(), Parameters::new(vec![Value::Long(handle)])).await?,
+            Some(Value::Int(-1))
+        );
+
+        // getmntent_0 invalid scratch & invalid handle error paths
+        let entry = thread
+            .object("sun.nio.fs.UnixMountEntry", "", &[] as &[Value])
+            .await?;
+        assert!(
+            getmntent_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Long(handle),
+                    entry.clone(),
+                    Value::Long(0),
+                    Value::Int(0),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+        let scratch = vm.native_memory().allocate(64).expect("scratch");
+        assert!(
+            getmntent_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Long(999_999),
+                    entry,
+                    Value::Long(scratch),
+                    Value::Int(64),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+        endmntent(thread.clone(), Parameters::new(vec![Value::Long(handle)])).await?;
+
+        // setmntent_0 on nonexistent file fails with ENOENT
+        let missing = b"/nonexistent_ristretto_mtab_file\0";
+        let miss_addr = vm.native_memory().allocate(missing.len()).expect("miss");
+        vm.native_memory().write_bytes(miss_addr, missing);
+        assert!(
+            setmntent_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(miss_addr), Value::Long(mode_addr)]),
+            )
+            .await
+            .is_err()
+        );
+
+        // 4. Java 11 xattr delegation wrappers
+        let attr_name = b"user.ristretto_lnd\0";
+        let name_addr = vm.native_memory().allocate(attr_name.len()).expect("name");
+        vm.native_memory().write_bytes(name_addr, attr_name);
+        let val_addr = vm.native_memory().allocate(16).expect("val");
+        vm.native_memory().write_bytes(val_addr, b"abc");
+        let _ = fsetxattr0(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Int(dst_file.as_raw_fd()),
+                Value::Long(name_addr),
+                Value::Long(val_addr),
+                Value::Int(3),
+            ]),
+        )
+        .await;
+        let _ = fgetxattr0(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Int(dst_file.as_raw_fd()),
+                Value::Long(name_addr),
+                Value::Long(val_addr),
+                Value::Int(16),
+            ]),
+        )
+        .await;
+        let _ = flistxattr(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Int(dst_file.as_raw_fd()),
+                Value::Long(val_addr),
+                Value::Int(16),
+            ]),
+        )
+        .await;
+        let _ = fremovexattr0(
+            thread,
+            Parameters::new(vec![
+                Value::Int(dst_file.as_raw_fd()),
+                Value::Long(name_addr),
+            ]),
+        )
+        .await;
+
+        dst_file.flush()?;
+        for ptr in [
+            path_addr, mode_addr, scratch, miss_addr, name_addr, val_addr,
+        ] {
+            vm.native_memory().free(ptr);
+        }
+        Ok(())
+    }
 }

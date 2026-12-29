@@ -1116,4 +1116,113 @@ mod tests {
         }
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_plain_options_cancellation_and_errors() -> Result<()> {
+        let (vm, _thread) = crate::test::java17_thread().await?;
+        let fd = create_preferred(vm.as_ref(), true).await?;
+
+        // get_plain_socket_option maps 0 -> -1 for boolean options, keeps int values
+        for opt in [TCP_NODELAY, SO_OOBINLINE, SO_KEEPALIVE, SO_REUSEADDR] {
+            set_int_option(vm.as_ref(), fd, opt, 0).await?;
+            assert_eq!(get_plain_socket_option(vm.as_ref(), fd, opt).await?, -1);
+            set_int_option(vm.as_ref(), fd, opt, 1).await?;
+            assert_eq!(get_plain_socket_option(vm.as_ref(), fd, opt).await?, 1);
+        }
+        assert!(get_plain_socket_option(vm.as_ref(), fd, SO_SNDBUF).await? > 0);
+        set_int_option(vm.as_ref(), fd, SO_LINGER, -1).await?;
+        assert_eq!(
+            get_plain_socket_option(vm.as_ref(), fd, SO_LINGER).await?,
+            -1
+        );
+
+        // wait_for_connect on Raw socket errors; accept on Raw socket errors
+        assert!(wait_for_connect(vm.as_ref(), fd, 0).await.is_err());
+        assert!(accept(vm.as_ref(), fd, Some(5)).await.is_err());
+
+        // accept cancellation via close()
+        let srv_fd = create(vm.as_ref(), true, false).await?;
+        bind(
+            vm.as_ref(),
+            srv_fd,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        )
+        .await?;
+        listen(vm.as_ref(), srv_fd, 4).await?;
+        // bind on TcpListener errors
+        assert!(
+            bind(
+                vm.as_ref(),
+                srv_fd,
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0))
+            )
+            .await
+            .is_err()
+        );
+        let vm_bg = vm.clone();
+        let closer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            close(vm_bg.as_ref(), srv_fd).await;
+        });
+        assert!(accept(vm.as_ref(), srv_fd, None).await.is_err());
+        let _ = closer.await;
+
+        // wait_for_connect with timeout == 0 on live loopback
+        let srv2 = create(vm.as_ref(), true, false).await?;
+        bind(
+            vm.as_ref(),
+            srv2,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        )
+        .await?;
+        let srv2_addr = local_address(vm.as_ref(), srv2).await?;
+        listen(vm.as_ref(), srv2, 4).await?;
+        let cli2 = create(vm.as_ref(), true, false).await?;
+        let _ = connect_start(vm.as_ref(), cli2, &srv2_addr).await?;
+        wait_for_connect(vm.as_ref(), cli2, 0).await?;
+        close(vm.as_ref(), cli2).await;
+        close(vm.as_ref(), srv2).await;
+        close(vm.as_ref(), fd).await;
+
+        // connect to closed port -> take_error() ConnectException (line 412)
+        let closed_l = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let closed_addr = closed_l.local_addr()?;
+        drop(closed_l);
+        let cli_err = create(vm.as_ref(), true, false).await?;
+        if connect_start(vm.as_ref(), cli_err, &closed_addr)
+            .await
+            .is_ok()
+        {
+            assert!(wait_for_connect(vm.as_ref(), cli_err, 500).await.is_err());
+        }
+        close(vm.as_ref(), cli_err).await;
+
+        // Bind failure on occupied port (line 215)
+        let occ = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let occ_addr = occ.local_addr()?;
+        let dup_fd = create(vm.as_ref(), true, false).await?;
+        assert!(bind(vm.as_ref(), dup_fd, occ_addr).await.is_err());
+        close(vm.as_ref(), dup_fd).await;
+        drop(occ);
+
+        // Unix socket in socket_handles triggers "not an internet socket" in local_address & peer_address
+        #[cfg(unix)]
+        {
+            use ristretto_types::handles::{SocketHandle, SocketType};
+            let dir = tempfile::tempdir()?;
+            let sock = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+            sock.bind(&SockAddr::unix(dir.path().join("ops.sock"))?)?;
+            let ufd = vm.next_nio_fd();
+            vm.socket_handles()
+                .insert(ufd, SocketHandle::new(SocketType::Raw(sock)))
+                .await?;
+            assert!(local_address(vm.as_ref(), ufd).await.is_err());
+            assert!(peer_address(vm.as_ref(), ufd).await.is_err());
+            // TCP_NODELAY & IP_TOS on Unix socket hit getsockopt error paths (lines 640, 643)
+            assert!(get_int_option(vm.as_ref(), ufd, TCP_NODELAY).await.is_err());
+            assert!(get_int_option(vm.as_ref(), ufd, IP_TOS).await.is_err());
+            close(vm.as_ref(), ufd).await;
+        }
+        Ok(())
+    }
 }

@@ -656,6 +656,71 @@ pub(crate) mod native {
             }
         }
 
+        #[cfg(all(test, unix))]
+        #[expect(clippy::too_many_arguments)]
+        pub(crate) fn from_test_fns(
+            release_name: FnReleaseName,
+            import_name: FnImportName,
+            compare_name: FnCompareName,
+            canonicalize_name: FnCanonicalizeName,
+            export_name: FnExportName,
+            display_name: FnDisplayName,
+            acquire_cred: FnAcquireCred,
+            release_cred: FnReleaseCred,
+            inquire_cred: FnInquireCred,
+            import_sec_context: FnImportSecContext,
+            init_sec_context: FnInitSecContext,
+            accept_sec_context: FnAcceptSecContext,
+            inquire_context: FnInquireContext,
+            delete_sec_context: FnDeleteSecContext,
+            context_time: FnContextTime,
+            wrap_size_limit: FnWrapSizeLimit,
+            export_sec_context: FnExportSecContext,
+            get_mic: FnGetMic,
+            verify_mic: FnVerifyMic,
+            wrap: FnWrap,
+            unwrap: FnUnwrap,
+            indicate_mechs: FnIndicateMechs,
+            inquire_names_for_mech: FnInquireNamesForMech,
+            add_oid_set_member: FnAddOidSetMember,
+            display_status: FnDisplayStatus,
+            create_empty_oid_set: FnCreateEmptyOidSet,
+            release_oid_set: FnReleaseOidSet,
+            release_buffer: FnReleaseBuffer,
+        ) -> Self {
+            Self {
+                release_name,
+                import_name,
+                compare_name,
+                canonicalize_name,
+                export_name,
+                display_name,
+                acquire_cred,
+                release_cred,
+                inquire_cred,
+                import_sec_context,
+                init_sec_context,
+                accept_sec_context,
+                inquire_context,
+                delete_sec_context,
+                context_time,
+                wrap_size_limit,
+                export_sec_context,
+                get_mic,
+                verify_mic,
+                wrap,
+                unwrap,
+                indicate_mechs,
+                inquire_names_for_mech,
+                add_oid_set_member,
+                display_status,
+                create_empty_oid_set,
+                release_oid_set,
+                release_buffer,
+                _library: libloading::os::unix::Library::this().into(),
+            }
+        }
+
         pub(crate) fn check_status(
             &self,
             major: OmUint32,
@@ -900,6 +965,98 @@ mod tests {
         {
             assert_eq!(size_of::<GssOidDesc>(), 16);
             assert_eq!(size_of::<GssChannelBindings>(), 64);
+        }
+    }
+
+    #[test]
+    fn test_channel_bindings_der_edges_and_debug_impls() {
+        let empty_cb = ChannelBindingData {
+            initiator_addrtype: GSS_C_AF_NULLADDR,
+            initiator_address: Vec::new(),
+            acceptor_addrtype: GSS_C_AF_NULLADDR,
+            acceptor_address: Vec::new(),
+            application_data: Vec::new(),
+        };
+        let ffi_empty = empty_cb.as_ffi();
+        assert_eq!(ffi_empty.initiator_address.length, 0);
+        assert!(ffi_empty.initiator_address.value.is_null());
+        assert_eq!(ffi_empty.acceptor_address.length, 0);
+        assert_eq!(ffi_empty.application_data.length, 0);
+
+        let full_cb = ChannelBindingData {
+            initiator_addrtype: GSS_C_AF_INET,
+            initiator_address: vec![127, 0, 0, 1],
+            acceptor_addrtype: GSS_C_AF_INET,
+            acceptor_address: vec![127, 0, 0, 2],
+            application_data: b"tls-server-end-point:abc".to_vec(),
+        };
+        let ffi_full = full_cb.as_ffi();
+        assert_eq!(ffi_full.initiator_address.length, 4);
+        assert_eq!(ffi_full.acceptor_address.length, 4);
+        assert_eq!(ffi_full.application_data.length, 24);
+
+        // DER edge cases: indefinite length (0x80), too many length octets, truncated body
+        assert_eq!(der_to_gss_oid_bytes(&[0x06, 0x80]), None);
+        assert_eq!(der_to_gss_oid_bytes(&[0x06, 0x99, 0x01]), None);
+        assert_eq!(der_to_gss_oid_bytes(&[0x06, 0x82, 0x01]), None);
+        assert_eq!(der_to_gss_oid_bytes(&[0x06, 0x05, 0x01, 0x02]), None);
+
+        // Calling errors and unknown routine/supplementary codes
+        assert_eq!(
+            map_gss_major_error(1 << 24),
+            (
+                JAVA_GSS_FAILURE,
+                Some("A required input parameter cannot be read")
+            )
+        );
+        assert_eq!(
+            map_gss_major_error(2 << 24),
+            (
+                JAVA_GSS_FAILURE,
+                Some("A required output parameter cannot be write")
+            )
+        );
+        assert_eq!(
+            map_gss_major_error(3 << 24),
+            (JAVA_GSS_FAILURE, Some("A parameter was malformed"))
+        );
+        assert_eq!(map_gss_major_error(4 << 24), (JAVA_GSS_FAILURE, None));
+        assert_eq!(map_gss_major_error(30 << 16), (JAVA_GSS_FAILURE, None));
+        assert_eq!(map_gss_major_error(0), (JAVA_GSS_FAILURE, None));
+
+        assert!(is_gss_error(1 << 16));
+        assert!(is_gss_error(1 << 24));
+        assert!(!is_gss_error(GSS_S_CONTINUE_NEEDED));
+
+        // Debug formatting on internal types
+        let raw = RawGssPtr(ptr::null_mut());
+        assert!(format!("{raw:?}").contains("RawGssPtr"));
+        let gss = GssState::default();
+        assert!(format!("{gss:?}").contains("GssState"));
+        let inner = gss.inner.lock();
+        assert!(format!("{inner:?}").contains("GssInner"));
+        drop(inner);
+
+        #[cfg(not(target_family = "wasm"))]
+        {
+            assert!(native::GssLibrary::read_oid_body(ptr::null()).is_none());
+            let empty_oid = GssOidDesc {
+                length: 0,
+                elements: ptr::null_mut(),
+            };
+            assert!(native::GssLibrary::read_oid_body(&raw const empty_oid).is_none());
+            assert_eq!(
+                native::GssLibrary::read_oid_set(ptr::null()),
+                [] as [Vec<u8>; 0]
+            );
+            let empty_set = GssOidSetDesc {
+                count: 0,
+                elements: ptr::null_mut(),
+            };
+            assert_eq!(
+                native::GssLibrary::read_oid_set(&raw const empty_set),
+                [] as [Vec<u8>; 0]
+            );
         }
     }
 }

@@ -587,4 +587,229 @@ mod tests {
             .expect("socket");
         assert!(matches!(result, Some(Value::Int(fd)) if fd >= 0));
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_unix_domain_socket_bind_listen_connect_accept_lifecycle() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let dir = tempfile::tempdir()?;
+        let sock_path = dir.path().join("ristretto_uds.sock");
+        let sock_path_bytes = path_bytes(&sock_path);
+        let path_val = byte_array(&*vm, &sock_path_bytes).await?;
+
+        let server_fd = socket_0(thread.clone(), Parameters::default())
+            .await?
+            .expect("server fd")
+            .as_i32()?;
+        let client_fd = socket_0(thread.clone(), Parameters::default())
+            .await?
+            .expect("client fd")
+            .as_i32()?;
+
+        let make_fd = |fd: i32| {
+            let thread = thread.clone();
+            async move {
+                let obj = thread
+                    .object("java/io/FileDescriptor", "", &[] as &[Value])
+                    .await?;
+                set_fd(&obj, fd)?;
+                Ok::<Value, ristretto_types::Error>(obj)
+            }
+        };
+        let srv_obj = make_fd(server_fd).await?;
+        let cli_obj = make_fd(client_fd).await?;
+        let acc_obj = make_fd(-1).await?;
+
+        // Bind server and verify localAddress0
+        bind_0(
+            thread.clone(),
+            Parameters::new(vec![srv_obj.clone(), path_val.clone()]),
+        )
+        .await?;
+        let local_bytes_val =
+            local_address_0(thread.clone(), Parameters::new(vec![srv_obj.clone()]))
+                .await?
+                .expect("local bytes");
+        let local_bytes: Vec<u8> = local_bytes_val
+            .as_byte_vec_ref()?
+            .iter()
+            .map(|b| b.cast_unsigned())
+            .collect();
+        assert_eq!(local_bytes, sock_path_bytes);
+
+        // Listen via Net.listen
+        super::super::net::listen(
+            thread.clone(),
+            Parameters::new(vec![srv_obj.clone(), Value::Int(8)]),
+        )
+        .await?;
+
+        // Non-blocking accept with no pending connection -> -2
+        {
+            let mut h = vm.socket_handles().get_mut(&server_fd).await.expect("h");
+            h.non_blocking = true;
+            h.socket_type.as_raw().expect("raw").set_nonblocking(true)?;
+        }
+        let obj_arr_cls = thread.class("[Ljava/lang/Object;").await?;
+        let peer_arr = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::try_from((obj_arr_cls.clone(), vec![Value::Object(None)]))?,
+        )
+        .await?;
+        let empty_arr = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::try_from((obj_arr_cls, Vec::<Value>::new()))?,
+        )
+        .await?;
+        assert!(
+            accept_0(
+                thread.clone(),
+                Parameters::new(vec![srv_obj.clone(), acc_obj.clone(), empty_arr]),
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            accept_0(
+                thread.clone(),
+                Parameters::new(vec![srv_obj.clone(), acc_obj.clone(), peer_arr.clone(),]),
+            )
+            .await?,
+            Some(Value::Int(-2))
+        );
+
+        // Blocking connect + accept
+        {
+            let mut h = vm.socket_handles().get_mut(&server_fd).await.expect("h");
+            h.non_blocking = false;
+            h.socket_type
+                .as_raw()
+                .expect("raw")
+                .set_nonblocking(false)?;
+        }
+        let conn_res = connect_0(
+            thread.clone(),
+            Parameters::new(vec![cli_obj.clone(), path_val.clone()]),
+        )
+        .await?;
+        assert_eq!(conn_res, Some(Value::Int(1)));
+
+        let acc_res = accept_0(
+            thread.clone(),
+            Parameters::new(vec![srv_obj, acc_obj.clone(), peer_arr]),
+        )
+        .await?;
+        assert_eq!(acc_res, Some(Value::Int(1)));
+        let accepted_fd = get_fd(&acc_obj)?;
+
+        // Connect to nonexistent socket path exercises error + restore_blocking path
+        let missing_fd = socket_0(thread.clone(), Parameters::default())
+            .await?
+            .expect("missing fd")
+            .as_i32()?;
+        let missing_obj = make_fd(missing_fd).await?;
+        let missing_path = byte_array(
+            &*vm,
+            path_bytes(&dir.path().join("missing.sock")).as_slice(),
+        )
+        .await?;
+        assert!(
+            connect_0(
+                thread.clone(),
+                Parameters::new(vec![missing_obj, missing_path]),
+            )
+            .await
+            .is_err()
+        );
+        // Invalid fd & non-raw socket error paths across restore_blocking, accept_0, bind_0, connect_0, local_address_0
+        assert!(connect_pending(&std::io::Error::from(
+            std::io::ErrorKind::WouldBlock
+        )));
+        let bad_fd_obj = make_fd(999_999).await?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let lfd = vm.next_nio_fd();
+        vm.socket_handles()
+            .insert(
+                lfd,
+                SocketHandle::new(SocketType::TcpListener(Arc::new(listener))),
+            )
+            .await?;
+        let lfd_obj = make_fd(lfd).await?;
+        let empty_peer_arr = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::try_from((
+                thread.class("[Ljava/lang/Object;").await?,
+                Vec::<Value>::new(),
+            ))?,
+        )
+        .await?;
+        assert!(restore_blocking(vm.as_ref(), 999_999).await.is_err());
+        assert!(restore_blocking(vm.as_ref(), lfd).await.is_err());
+        for fobj in [bad_fd_obj, lfd_obj] {
+            assert!(
+                local_address_0(thread.clone(), Parameters::new(vec![fobj.clone()]))
+                    .await
+                    .is_err()
+            );
+            assert!(
+                bind_0(
+                    thread.clone(),
+                    Parameters::new(vec![fobj.clone(), path_val.clone()])
+                )
+                .await
+                .is_err()
+            );
+            assert!(
+                connect_0(
+                    thread.clone(),
+                    Parameters::new(vec![fobj.clone(), path_val.clone()])
+                )
+                .await
+                .is_err()
+            );
+            assert!(
+                accept_0(
+                    thread.clone(),
+                    Parameters::new(vec![fobj, acc_obj.clone(), empty_peer_arr.clone()]),
+                )
+                .await
+                .is_err()
+            );
+        }
+        vm.socket_handles().remove(&lfd).await;
+        // accept_0 on non-listening raw socket & bind_0 on nonexistent dir path
+        let raw_fd = socket_0(thread.clone(), Parameters::default())
+            .await?
+            .expect("raw_fd")
+            .as_i32()?;
+        let raw_obj = make_fd(raw_fd).await?;
+        let bad_dir_path = byte_array(
+            &*vm,
+            path_bytes(&dir.path().join("no_such_dir/s.sock")).as_slice(),
+        )
+        .await?;
+        assert!(
+            bind_0(
+                thread.clone(),
+                Parameters::new(vec![raw_obj.clone(), bad_dir_path])
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            accept_0(
+                thread,
+                Parameters::new(vec![raw_obj, acc_obj, empty_peer_arr])
+            )
+            .await
+            .is_err()
+        );
+        vm.socket_handles().remove(&raw_fd).await;
+
+        for fd in [server_fd, client_fd, accepted_fd, missing_fd] {
+            vm.socket_handles().remove(&fd).await;
+        }
+        Ok(())
+    }
 }

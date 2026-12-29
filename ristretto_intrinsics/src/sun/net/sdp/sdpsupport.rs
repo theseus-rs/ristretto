@@ -185,4 +185,58 @@ mod tests {
         #[cfg(target_os = "linux")]
         let _ = result; // Succeeds only if InfiniBand SDP kernel module is loaded.
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_copy_sockopt_valid_and_invalid_fds() {
+        use std::os::fd::AsRawFd;
+
+        let from = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
+            .expect("from socket");
+        let to = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
+            .expect("to socket");
+        from.set_reuse_address(true).expect("set reuse address");
+
+        copy_sockopt(
+            from.as_raw_fd(),
+            to.as_raw_fd(),
+            libc::SO_REUSEADDR,
+            0 as libc::c_int,
+        );
+        assert!(to.reuse_address().expect("get reuse address"));
+
+        copy_sockopt(
+            from.as_raw_fd(),
+            to.as_raw_fd(),
+            libc::SO_LINGER,
+            libc::linger {
+                l_onoff: 0,
+                l_linger: 0,
+            },
+        );
+
+        // Invalid fd exercises the getsockopt rc != 0 path without panicking.
+        copy_sockopt(-1, to.as_raw_fd(), libc::SO_REUSEADDR, 0 as libc::c_int);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_convert_0_with_registered_socket_handle() -> Result<()> {
+        use ristretto_types::handles::{SocketHandle, SocketType};
+
+        let (vm, thread) = crate::test::thread().await?;
+        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
+            .expect("tcp socket");
+        let nio_fd = vm.next_nio_fd();
+        vm.socket_handles()
+            .insert(nio_fd, SocketHandle::new(SocketType::Raw(socket)))
+            .await?;
+
+        let result = convert_0(thread, Parameters::new(vec![Value::Int(nio_fd)])).await;
+        // On systems without the InfiniBand SDP kernel module this returns IoException after
+        // looking up the handle and calling libc::socket(AF_INET_SDP, ...).
+        let _ = result;
+        let _ = vm.socket_handles().remove(&nio_fd).await;
+        Ok(())
+    }
 }

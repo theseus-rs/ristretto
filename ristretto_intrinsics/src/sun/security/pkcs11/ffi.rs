@@ -1123,6 +1123,23 @@ pub(crate) fn secmod_state<T: Thread + 'static>(thread: &T) -> Result<Arc<Secmod
         .get_or_init(SecmodState::default)
 }
 
+#[cfg(all(test, unix))]
+impl Pkcs11Module {
+    pub(crate) fn from_test_fns(
+        fn_list: &CkFunctionList,
+        fn_list_30: Option<&CkFunctionList30>,
+        version: CkVersion,
+    ) -> Self {
+        let library = Library::from(libloading::os::unix::Library::this());
+        Self {
+            fn_list: *fn_list,
+            fn_list_30: fn_list_30.copied(),
+            version,
+            _library: library,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1140,5 +1157,52 @@ mod tests {
             size_of::<CkFunctionList30>(),
             size_of::<CkFunctionList>() + 24 * fn_ptr_size
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_pkcs11_state_secmod_state_and_load_errors() {
+        // Nonexistent library fails cleanly.
+        assert!(Pkcs11Module::load("/nonexistent_pkcs11_test_lib.so", None).is_err());
+        assert!(
+            Pkcs11Module::load("/nonexistent_pkcs11_test_lib.so", Some("CustomGetFnList")).is_err()
+        );
+        // Existing system library without PKCS#11 symbols exercises both default and custom paths.
+        #[cfg(target_os = "linux")]
+        {
+            assert!(Pkcs11Module::load("libc.so.6", None).is_err());
+            assert!(Pkcs11Module::load("libc.so.6", Some("MissingSym")).is_err());
+        }
+
+        // SAFETY: `CkFunctionList` is a POD struct of Option<fn> and CkVersion where zero is valid.
+        let fl: CkFunctionList = unsafe { std::mem::zeroed() };
+        let module = Pkcs11Module::from_test_fns(
+            &fl,
+            None,
+            CkVersion {
+                major: 2,
+                minor: 40,
+            },
+        );
+        assert!(format!("{module:?}").contains("Pkcs11Module"));
+
+        let state = Pkcs11State::default();
+        state.set_debug(true);
+        assert!(format!("{state:?}").contains("Pkcs11State"));
+        assert!(state.get(0).is_none());
+        assert!(state.get(-1).is_none());
+        let id = state.insert(module);
+        assert!(state.get(id).is_some());
+        state.remove(0);
+        state.remove(id);
+        assert!(state.get(id).is_none());
+
+        let secmod = SecmodState::default();
+        assert!(format!("{secmod:?}").contains("SecmodState"));
+        assert!(secmod.get(0).is_none());
+        let lib = Library::from(libloading::os::unix::Library::this());
+        let nss_id = secmod.insert(lib);
+        let nss = secmod.get(nss_id).expect("nss lib");
+        assert!(format!("{nss:?}").contains("NssLibrary"));
     }
 }

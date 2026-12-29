@@ -646,6 +646,283 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_random_access_file_full_lifecycle_and_errors() -> Result<()> {
+        use ristretto_classloader::Object;
+        use ristretto_types::JavaObject;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let dir = tempfile::tempdir_in(crate::properties::host_temp_dir())?;
+        let file_path = dir.path().join("raf.dat");
+        let path_str = file_path.to_string_lossy().to_string();
+
+        let raf_cls = thread.class("java/io/RandomAccessFile").await?;
+        let make_raf = || {
+            let thread = thread.clone();
+            let raf_cls = raf_cls.clone();
+            let gc = vm.garbage_collector().clone();
+            async move {
+                let mut obj = Object::new(raf_cls)?;
+                let fd_obj = thread
+                    .object("java/io/FileDescriptor", "", &[] as &[Value])
+                    .await?;
+                obj.set_value("fd", fd_obj)?;
+                Ok::<Value, ristretto_types::Error>(
+                    Value::try_new_object_async(&gc, Reference::Object(obj)).await?,
+                )
+            }
+        };
+
+        let raf = make_raf().await?;
+
+        // Error paths: empty path, missing file (READ_ONLY), directory path, closed fd ops
+        let empty_str = "".to_object(&thread).await?;
+        assert!(
+            open_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    raf.clone(),
+                    empty_str,
+                    Value::Int(i32::from(FileModeFlags::READ_ONLY.bits())),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+        let j_path = path_str.as_str().to_object(&thread).await?;
+        assert!(
+            open_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    raf.clone(),
+                    j_path.clone(),
+                    Value::Int(i32::from(FileModeFlags::READ_ONLY.bits())),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+        let dir_str = dir.path().to_string_lossy().to_string();
+        let j_dir = dir_str.as_str().to_object(&thread).await?;
+        assert!(
+            open_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    raf.clone(),
+                    j_dir,
+                    Value::Int(i32::from(FileModeFlags::READ_ONLY.bits())),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            get_file_pointer(thread.clone(), Parameters::new(vec![raf.clone()]))
+                .await
+                .is_err()
+        );
+        assert!(
+            length(thread.clone(), Parameters::new(vec![raf.clone()]))
+                .await
+                .is_err()
+        );
+        assert!(
+            seek_0(
+                thread.clone(),
+                Parameters::new(vec![raf.clone(), Value::Long(0)]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            set_length(
+                thread.clone(),
+                Parameters::new(vec![raf.clone(), Value::Long(4)]),
+            )
+            .await
+            .is_err()
+        );
+        let buf = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::from(vec![
+                b'A'.cast_signed(),
+                b'B'.cast_signed(),
+                b'C'.cast_signed(),
+            ]),
+        )
+        .await?;
+        assert!(
+            read_bytes(
+                thread.clone(),
+                Parameters::new(vec![raf.clone(), buf.clone(), Value::Int(0), Value::Int(1)]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            write_bytes(
+                thread.clone(),
+                Parameters::new(vec![raf.clone(), buf.clone(), Value::Int(0), Value::Int(1)]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            write_bytes_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    raf.clone(),
+                    Value::Object(None),
+                    Value::Int(0),
+                    Value::Int(1),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+
+        // Open RW, write0 + writeBytes (len=0 and slice), length, seek0, read0, readBytes, EOF, setLength
+        open_0(
+            thread.clone(),
+            Parameters::new(vec![
+                raf.clone(),
+                j_path.clone(),
+                Value::Int(i32::from(FileModeFlags::READ_WRITE.bits())),
+            ]),
+        )
+        .await?;
+        write_0(
+            thread.clone(),
+            Parameters::new(vec![raf.clone(), Value::Int(i32::from(b'Z'))]),
+        )
+        .await?;
+        write_bytes(
+            thread.clone(),
+            Parameters::new(vec![raf.clone(), buf.clone(), Value::Int(0), Value::Int(0)]),
+        )
+        .await?;
+        write_bytes(
+            thread.clone(),
+            Parameters::new(vec![raf.clone(), buf.clone(), Value::Int(0), Value::Int(3)]),
+        )
+        .await?;
+        assert_eq!(
+            get_file_pointer(thread.clone(), Parameters::new(vec![raf.clone()])).await?,
+            Some(Value::Long(4))
+        );
+        assert_eq!(
+            length(thread.clone(), Parameters::new(vec![raf.clone()])).await?,
+            Some(Value::Long(4))
+        );
+
+        // Seek back to 0 and read0 + readBytes (len=0, slice, EOF)
+        seek_0(
+            thread.clone(),
+            Parameters::new(vec![raf.clone(), Value::Long(0)]),
+        )
+        .await?;
+        assert_eq!(
+            read_0(thread.clone(), Parameters::new(vec![raf.clone()])).await?,
+            Some(Value::Int(i32::from(b'Z')))
+        );
+        let rbuf =
+            Value::try_new_object_async(vm.garbage_collector(), Reference::from(vec![0i8; 8]))
+                .await?;
+        assert_eq!(
+            read_bytes(
+                thread.clone(),
+                Parameters::new(vec![
+                    raf.clone(),
+                    rbuf.clone(),
+                    Value::Int(0),
+                    Value::Int(0)
+                ]),
+            )
+            .await?,
+            Some(Value::Int(0))
+        );
+        assert_eq!(
+            read_bytes(
+                thread.clone(),
+                Parameters::new(vec![
+                    raf.clone(),
+                    rbuf.clone(),
+                    Value::Int(1),
+                    Value::Int(3)
+                ]),
+            )
+            .await?,
+            Some(Value::Int(3))
+        );
+        assert_eq!(
+            read_bytes(
+                thread.clone(),
+                Parameters::new(vec![raf.clone(), rbuf, Value::Int(0), Value::Int(4)]),
+            )
+            .await?,
+            Some(Value::Int(-1))
+        );
+
+        // setLength negative -> error; setLength shrink clamps stream position
+        assert!(
+            set_length_0(
+                thread.clone(),
+                Parameters::new(vec![raf.clone(), Value::Long(-1)]),
+            )
+            .await
+            .is_err()
+        );
+        set_length(
+            thread.clone(),
+            Parameters::new(vec![raf.clone(), Value::Long(2)]),
+        )
+        .await?;
+        assert_eq!(
+            length_0(thread.clone(), Parameters::new(vec![raf.clone()])).await?,
+            Some(Value::Long(2))
+        );
+        assert_eq!(
+            get_file_pointer(thread.clone(), Parameters::new(vec![raf.clone()])).await?,
+            Some(Value::Long(2))
+        );
+
+        // Close via close_0 (Java 8)
+        let fd_val = raf.as_object_ref()?.value("fd")?;
+        close_0(thread.clone(), Parameters::new(vec![fd_val])).await?;
+
+        // Open SYNCHRONIZE_ALL, SYNCHRONIZE_DATA, and READ_ONLY (writing fails)
+        for mode in [
+            FileModeFlags::SYNCHRONIZE_ALL,
+            FileModeFlags::SYNCHRONIZE_DATA,
+            FileModeFlags::READ_ONLY,
+        ] {
+            let r = make_raf().await?;
+            open_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    r.clone(),
+                    j_path.clone(),
+                    Value::Int(i32::from(mode.bits())),
+                ]),
+            )
+            .await?;
+            let wres = write_bytes_0(
+                thread.clone(),
+                Parameters::new(vec![r.clone(), buf.clone(), Value::Int(0), Value::Int(1)]),
+            )
+            .await;
+            if mode == FileModeFlags::READ_ONLY {
+                assert!(wres.is_err());
+            } else {
+                assert!(wres.is_ok());
+            }
+            let fd_v = r.as_object_ref()?.value("fd")?;
+            close_0(thread.clone(), Parameters::new(vec![fd_v])).await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     #[cfg(target_os = "windows")]
     async fn test_writable_random_access_files_share_writes() {
         let directory = tempfile::tempdir().expect("temp directory");

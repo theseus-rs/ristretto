@@ -694,4 +694,282 @@ mod tests {
         let custom_error = std::io::Error::other("custom failure");
         assert_eq!("custom failure", open_error_message(&custom_error));
     }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_filesystem_shared_helpers() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let dir = tempfile::tempdir_in(crate::properties::host_temp_dir())?;
+        let sub_dir = dir.path().join("subdir");
+        let file_path = dir.path().join("alpha.txt");
+        let hidden_path = dir.path().join(".hidden");
+        let renamed_path = dir.path().join("beta.txt");
+
+        let make_jfile = |p: &Path| {
+            let thread = thread.clone();
+            let s = p.to_string_lossy().to_string();
+            async move {
+                let ps = s.as_str().to_object(&thread).await?;
+                thread
+                    .object("java/io/File", "Ljava/lang/String;", &[ps])
+                    .await
+            }
+        };
+
+        // canonicalize_best_effort with non-existent trailing `.` and `..` and relative path
+        let nonexist = dir
+            .path()
+            .join("missing_a")
+            .join(".")
+            .join("..")
+            .join("missing_b");
+        let canon = canonicalize_best_effort(&nonexist);
+        assert!(canon.ends_with("missing_b"));
+        assert_ne!(canonicalize_best_effort(Path::new("rel_missing_file")), "");
+
+        let j_sub = make_jfile(&sub_dir).await?;
+        let j_file = make_jfile(&file_path).await?;
+        let j_hidden = make_jfile(&hidden_path).await?;
+        let j_renamed = make_jfile(&renamed_path).await?;
+        let j_dir = make_jfile(dir.path()).await?;
+
+        // canonicalize & canonicalize_with_prefix
+        let p_str = nonexist
+            .to_string_lossy()
+            .to_string()
+            .to_object(&thread)
+            .await?;
+        assert!(
+            canonicalize(thread.clone(), Parameters::new(vec![p_str]))
+                .await?
+                .is_some()
+        );
+        let pref = dir
+            .path()
+            .to_string_lossy()
+            .to_string()
+            .to_object(&thread)
+            .await?;
+        let child = "child.txt".to_object(&thread).await?;
+        assert!(
+            canonicalize_with_prefix(thread.clone(), Parameters::new(vec![pref, child]))
+                .await?
+                .is_some()
+        );
+
+        // create_directory, create_file_exclusively (true then false)
+        assert_eq!(
+            create_directory(thread.clone(), Parameters::new(vec![j_sub.clone()])).await?,
+            Some(Value::from(true))
+        );
+        let fp_s = file_path
+            .to_string_lossy()
+            .to_string()
+            .to_object(&thread)
+            .await?;
+        assert_eq!(
+            create_file_exclusively(thread.clone(), Parameters::new(vec![fp_s.clone()])).await?,
+            Some(Value::from(true))
+        );
+        assert_eq!(
+            create_file_exclusively(thread.clone(), Parameters::new(vec![fp_s])).await?,
+            Some(Value::from(false))
+        );
+        std::fs::write(&file_path, b"12345")?;
+        std::fs::write(&hidden_path, b"h")?;
+
+        // get_boolean_attributes (file, dir, hidden, missing)
+        let f_attrs =
+            get_boolean_attributes(thread.clone(), Parameters::new(vec![j_file.clone()]))?
+                .expect("attrs")
+                .as_i32()?;
+        assert_eq!(
+            f_attrs,
+            (BooleanAttributeFlags::EXISTS | BooleanAttributeFlags::REGULAR).bits()
+        );
+        let d_attrs = get_boolean_attributes(thread.clone(), Parameters::new(vec![j_sub.clone()]))?
+            .expect("d_attrs")
+            .as_i32()?;
+        assert_eq!(
+            d_attrs,
+            (BooleanAttributeFlags::EXISTS | BooleanAttributeFlags::DIRECTORY).bits()
+        );
+        let h_attrs =
+            get_boolean_attributes(thread.clone(), Parameters::new(vec![j_hidden.clone()]))?
+                .expect("h_attrs")
+                .as_i32()?;
+        assert_ne!(h_attrs & BooleanAttributeFlags::HIDDEN.bits(), 0);
+        let m_attrs =
+            get_boolean_attributes(thread.clone(), Parameters::new(vec![j_renamed.clone()]))?
+                .expect("m_attrs")
+                .as_i32()?;
+        assert_eq!(m_attrs, 0);
+
+        // check_access (READ, WRITE, EXECUTE)
+        for mode in [
+            FileAccessMode::READ,
+            FileAccessMode::WRITE,
+            FileAccessMode::EXECUTE,
+        ] {
+            let _ = check_access(
+                thread.clone(),
+                Parameters::new(vec![j_file.clone(), Value::Int(mode.bits())]),
+            )?;
+        }
+
+        // get_drive_directory, get_name_max, list_roots, get_space (0,1,2,99)
+        let drv0 = get_drive_directory(thread.clone(), Parameters::new(vec![Value::Int(0)]))
+            .await?
+            .expect("drv0");
+        assert_eq!(drv0.as_string()?, "A:\\");
+        assert_eq!(
+            get_drive_directory(thread.clone(), Parameters::new(vec![Value::Int(30)])).await?,
+            Some(Value::Object(None))
+        );
+        let nm_arg = "/tmp".to_object(&thread).await?;
+        assert_eq!(
+            get_name_max(thread.clone(), Parameters::new(vec![nm_arg]))?,
+            Some(Value::Long(255))
+        );
+        let _ = list_roots(thread.clone(), Parameters::default())?;
+        for st in [0, 1, 2, 99] {
+            let sp = get_space(
+                thread.clone(),
+                Parameters::new(vec![j_dir.clone(), Value::Int(st)]),
+            )?
+            .expect("space")
+            .as_i64()?;
+            if st == 99 {
+                assert_eq!(sp, 0);
+            }
+        }
+
+        // get_length & get_last_modified_time (existing & missing) & set_last_modified_time
+        assert_eq!(
+            get_length(thread.clone(), Parameters::new(vec![j_file.clone()])).await?,
+            Some(Value::Long(5))
+        );
+        assert_eq!(
+            get_length(thread.clone(), Parameters::new(vec![j_renamed.clone()])).await?,
+            Some(Value::Long(0))
+        );
+        assert!(
+            get_last_modified_time(thread.clone(), Parameters::new(vec![j_file.clone()]))
+                .await?
+                .expect("mtime")
+                .as_i64()?
+                > 0
+        );
+        assert_eq!(
+            get_last_modified_time(thread.clone(), Parameters::new(vec![j_renamed.clone()]))
+                .await?,
+            Some(Value::Long(0))
+        );
+        assert_eq!(
+            set_last_modified_time(
+                thread.clone(),
+                Parameters::new(vec![j_file.clone(), Value::Long(1_700_000_000_500)]),
+            )?,
+            Some(Value::from(!cfg!(target_family = "wasm")))
+        );
+
+        // list (dir & non-dir)
+        let entries = list(thread.clone(), Parameters::new(vec![j_dir]))
+            .await?
+            .expect("list");
+        assert_ne!(entries.as_class_vec_ref()?.1, [] as [Value; 0]);
+        assert_eq!(
+            list(thread.clone(), Parameters::new(vec![j_file.clone()])).await?,
+            Some(Value::Object(None))
+        );
+
+        // set_permission (READ, WRITE, EXECUTE, owner_only true/false, enable true/false, invalid, missing)
+        for access in [
+            FileAccessMode::READ.bits(),
+            FileAccessMode::WRITE.bits(),
+            FileAccessMode::EXECUTE.bits(),
+        ] {
+            for (enable, owner_only) in [(false, true), (true, false), (true, true)] {
+                let expected = if cfg!(target_family = "unix") {
+                    true
+                } else if cfg!(target_family = "wasm") {
+                    enable && access != FileAccessMode::WRITE.bits()
+                } else {
+                    enable || access == FileAccessMode::WRITE.bits()
+                };
+                assert_eq!(
+                    set_permission(
+                        thread.clone(),
+                        Parameters::new(vec![
+                            j_file.clone(),
+                            Value::Int(access),
+                            Value::from(enable),
+                            Value::from(owner_only),
+                        ]),
+                    )
+                    .await?,
+                    Some(Value::from(expected))
+                );
+            }
+        }
+        assert_eq!(
+            set_permission(
+                thread.clone(),
+                Parameters::new(vec![
+                    j_file.clone(),
+                    Value::Int(999),
+                    Value::from(true),
+                    Value::from(true),
+                ]),
+            )
+            .await?,
+            Some(Value::from(false))
+        );
+        assert_eq!(
+            set_permission(
+                thread.clone(),
+                Parameters::new(vec![
+                    j_renamed.clone(),
+                    Value::Int(FileAccessMode::READ.bits()),
+                    Value::from(true),
+                    Value::from(true),
+                ]),
+            )
+            .await?,
+            Some(Value::from(false))
+        );
+
+        // set_read_only (existing & missing)
+        assert_eq!(
+            set_read_only(thread.clone(), Parameters::new(vec![j_hidden.clone()])).await?,
+            Some(Value::from(!cfg!(target_family = "wasm")))
+        );
+        assert_eq!(
+            set_read_only(thread.clone(), Parameters::new(vec![j_renamed.clone()])).await?,
+            Some(Value::from(false))
+        );
+
+        // rename & delete (file, dir, missing)
+        assert_eq!(
+            rename(
+                thread.clone(),
+                Parameters::new(vec![j_file, j_renamed.clone()]),
+            )
+            .await?,
+            Some(Value::from(true))
+        );
+        assert_eq!(
+            delete(thread.clone(), Parameters::new(vec![j_renamed.clone()])).await?,
+            Some(Value::from(true))
+        );
+        assert_eq!(
+            delete(thread.clone(), Parameters::new(vec![j_sub])).await?,
+            Some(Value::from(true))
+        );
+        assert_eq!(
+            delete(thread, Parameters::new(vec![j_renamed])).await?,
+            Some(Value::from(false))
+        );
+        Ok(())
+    }
 }

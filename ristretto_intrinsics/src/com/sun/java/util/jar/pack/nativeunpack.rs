@@ -795,4 +795,327 @@ mod tests {
         }
         Ok(())
     }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_native_unpack_options_entries_and_errors() -> Result<()> {
+        let (vm, thread) = crate::test::java11_thread().await?;
+
+        assert_eq!(init_ids(thread.clone(), Parameters::default())?, None);
+        assert_eq!(
+            get_unused_input(thread.clone(), Parameters::default())?,
+            Some(Value::Object(None))
+        );
+
+        // modification_time helper
+        assert_eq!(modification_time(None), 0);
+        let dt = zip::DateTime::from_date_and_time(2024, 6, 15, 12, 30, 0).expect("dt");
+        assert_ne!(modification_time(Some(dt)), 0);
+
+        // setOption & getOption edge cases
+        let bad_prop = "unknown.prop".to_object(&thread).await?;
+        let hint_prop = DEFLATE_HINT.to_object(&thread).await?;
+        let val_true = "true".to_object(&thread).await?;
+        let val_bad = "maybe".to_object(&thread).await?;
+        assert_eq!(
+            set_option(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Object(None),
+                    Value::Object(None),
+                    val_true.clone(),
+                ]),
+            )?,
+            Some(Value::from(false))
+        );
+        assert_eq!(
+            set_option(
+                thread.clone(),
+                Parameters::new(vec![Value::Object(None), bad_prop, val_true.clone()]),
+            )?,
+            Some(Value::from(false))
+        );
+        assert_eq!(
+            set_option(
+                thread.clone(),
+                Parameters::new(vec![Value::Object(None), hint_prop.clone(), val_bad]),
+            )?,
+            Some(Value::from(false))
+        );
+        assert_eq!(
+            set_option(
+                thread.clone(),
+                Parameters::new(vec![Value::Object(None), hint_prop.clone(), val_true]),
+            )?,
+            Some(Value::from(true))
+        );
+        assert_eq!(
+            get_option(
+                thread.clone(),
+                Parameters::new(vec![Value::Object(None), Value::Object(None)]),
+            )
+            .await?,
+            Some(Value::Object(None))
+        );
+        let missing = "com.sun.java.util.jar.pack.missing"
+            .to_object(&thread)
+            .await?;
+        assert_eq!(
+            get_option(
+                thread.clone(),
+                Parameters::new(vec![Value::Object(None), missing]),
+            )
+            .await?,
+            Some(Value::Object(None))
+        );
+
+        // Manually inject UnpackContext entries to exercise get_next_file, deflate hint, & finish
+        {
+            let st = state(thread.as_ref())?;
+            let mut map = st
+                .contexts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let ctx = map.entry(0).or_default();
+            ctx.consumed = 99;
+            ctx.entries.push_back(UnpackedEntry {
+                name: "a.class".to_string(),
+                data: b"classdata".to_vec(),
+                modification_time: 1234,
+                deflated: false,
+            });
+            ctx.entries.push_back(UnpackedEntry {
+                name: "b.txt".to_string(),
+                data: b"text".to_vec(),
+                modification_time: 5678,
+                deflated: true,
+            });
+        }
+
+        let gc = vm.garbage_collector();
+        let obj_arr_cls = thread.class("[Ljava/lang/Object;").await?;
+
+        // Error: empty parts array
+        let empty_slots = Value::try_new_object_async(
+            gc,
+            Reference::try_from((obj_arr_cls.clone(), Vec::<Value>::new()))?,
+        )
+        .await?;
+        assert!(
+            get_next_file(
+                thread.clone(),
+                Parameters::new(vec![Value::Object(None), empty_slots]),
+            )
+            .await
+            .is_err()
+        );
+
+        // Re-insert since previous popped entry before failing on empty slots
+        {
+            let st = state(thread.as_ref())?;
+            let mut map = st
+                .contexts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let ctx = map.entry(0).or_default();
+            ctx.entries.push_front(UnpackedEntry {
+                name: "a.class".to_string(),
+                data: b"classdata".to_vec(),
+                modification_time: 1234,
+                deflated: false,
+            });
+        }
+
+        // Error: short int[]
+        let short_meta = Value::try_new_object_async(gc, Reference::from(vec![0i32; 2])).await?;
+        let short_meta_slots = Value::try_new_object_async(
+            gc,
+            Reference::try_from((
+                obj_arr_cls.clone(),
+                vec![
+                    short_meta,
+                    Value::Object(None),
+                    Value::Object(None),
+                    Value::Object(None),
+                ],
+            ))?,
+        )
+        .await?;
+        assert!(
+            get_next_file(
+                thread.clone(),
+                Parameters::new(vec![Value::Object(None), short_meta_slots]),
+            )
+            .await
+            .is_err()
+        );
+
+        // Valid get_next_file with DEFLATE_HINT = "true"
+        let meta = Value::try_new_object_async(gc, Reference::from(vec![0i32; 4])).await?;
+        let slots = Value::try_new_object_async(
+            gc,
+            Reference::try_from((
+                obj_arr_cls,
+                vec![
+                    meta.clone(),
+                    Value::Object(None),
+                    Value::Object(None),
+                    Value::Object(None),
+                ],
+            ))?,
+        )
+        .await?;
+        assert_eq!(
+            get_next_file(
+                thread.clone(),
+                Parameters::new(vec![Value::Object(None), slots.clone()]),
+            )
+            .await?,
+            Some(Value::from(true))
+        );
+        assert_eq!(meta.as_int_vec_ref()?.get(3), Some(&1));
+        assert_eq!(
+            get_next_file(
+                thread.clone(),
+                Parameters::new(vec![Value::Object(None), slots]),
+            )
+            .await?,
+            Some(Value::from(false))
+        );
+        assert_eq!(
+            finish(thread.clone(), Parameters::new(vec![Value::Object(None)]))?,
+            Some(Value::Long(99))
+        );
+
+        // start error paths: offset > len and empty input
+        let small_buf = wrap_byte_buffer(&thread, vec![1, 2]).await?;
+        assert!(
+            start(
+                thread.clone(),
+                Parameters::new(vec![Value::Object(None), small_buf, Value::Long(5)]),
+            )
+            .await
+            .is_err()
+        );
+        let empty_buf = wrap_byte_buffer(&thread, Vec::new()).await?;
+        assert!(
+            start(
+                thread.clone(),
+                Parameters::new(vec![Value::Object(None), empty_buf, Value::Long(0)]),
+            )
+            .await
+            .is_err()
+        );
+
+        // decode_pack200 missing executable path
+        let fake_home = tempfile::tempdir_in(crate::properties::host_temp_dir())?;
+        assert!(decode_pack200(fake_home.path(), b"fake").is_err());
+
+        // stream_bytes with receiver.in == null
+        let unpacker = thread
+            .object(
+                "com/sun/java/util/jar/pack/UnpackerImpl",
+                "",
+                &[] as &[Value],
+            )
+            .await?;
+        let null_in_receiver = thread
+            .object(
+                "com/sun/java/util/jar/pack/NativeUnpack",
+                "Lcom/sun/java/util/jar/pack/UnpackerImpl;",
+                &[unpacker],
+            )
+            .await?;
+        assert_eq!(
+            input_stream_bytes(&thread, &null_in_receiver).await?,
+            Vec::<u8>::new()
+        );
+
+        // get_next_file with 3-element parts array where parts[0] is valid int[4]
+        {
+            let st = state(thread.as_ref())?;
+            let mut map = st
+                .contexts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let ctx = map.entry(0).or_default();
+            ctx.entries.push_front(UnpackedEntry {
+                name: "short.class".to_string(),
+                data: b"x".to_vec(),
+                modification_time: 0,
+                deflated: false,
+            });
+        }
+        let ok_meta = Value::try_new_object_async(gc, Reference::from(vec![0i32; 4])).await?;
+        let three_slots = Value::try_new_object_async(
+            gc,
+            Reference::try_from((
+                thread.class("[Ljava/lang/Object;").await?,
+                vec![ok_meta, Value::Object(None), Value::Object(None)],
+            ))?,
+        )
+        .await?;
+        assert!(
+            get_next_file(
+                thread.clone(),
+                Parameters::new(vec![Value::Object(None), three_slots]),
+            )
+            .await
+            .is_err()
+        );
+
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::PermissionsExt;
+
+            let bin_dir = fake_home.path().join("bin");
+            std::fs::create_dir_all(&bin_dir)?;
+            let script = bin_dir.join("unpack200");
+
+            // Non-executable -> Command::output error
+            std::fs::write(&script, "#!/bin/sh\nexit 0\n")?;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o644))?;
+            assert!(decode_pack200(fake_home.path(), b"fake").is_err());
+
+            // Failing exit code -> status failure error
+            std::fs::write(&script, "#!/bin/sh\necho bad pack >&2\nexit 1\n")?;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+            assert!(decode_pack200(fake_home.path(), b"fake").is_err());
+
+            // Succeeds without creating output jar -> File::open error
+            std::fs::write(&script, "#!/bin/sh\nexit 0\n")?;
+            assert!(decode_pack200(fake_home.path(), b"fake").is_err());
+
+            // Writes invalid zip -> ZipArchive::new error
+            std::fs::write(&script, "#!/bin/sh\nprintf 'not-a-zip' > \"$2\"\nexit 0\n")?;
+            assert!(decode_pack200(fake_home.path(), b"fake").is_err());
+
+            // Writes a valid zip with 1 entry -> decodes entry cleanly
+            let sample_jar = fake_home.path().join("sample.jar");
+            {
+                let file = std::fs::File::create(&sample_jar)?;
+                let mut writer = zip::ZipWriter::new(file);
+                writer
+                    .start_file("ok.txt", zip::write::SimpleFileOptions::default())
+                    .map_err(|e| ristretto_types::Error::InternalError(e.to_string()))?;
+                writer.write_all(b"ok")?;
+                writer
+                    .finish()
+                    .map_err(|e| ristretto_types::Error::InternalError(e.to_string()))?;
+            }
+            std::fs::write(
+                &script,
+                format!("#!/bin/sh\ncp '{}' \"$2\"\nexit 0\n", sample_jar.display()),
+            )?;
+            let decoded = decode_pack200(fake_home.path(), b"fake")?;
+            assert_eq!(decoded.len(), 1);
+        }
+
+        // Invalid zip::DateTime (Feb 30) triggers modification_time fallback (line 176)
+        if let Ok(bad_dt) = zip::DateTime::try_from_msdos((2 << 5) | 0x1E, 0) {
+            assert_eq!(modification_time(Some(bad_dt)), 0);
+        }
+        Ok(())
+    }
 }

@@ -390,3 +390,91 @@ pub(crate) fn derive_key(curve: SupportedCurve, s_raw: &[u8], w: &[u8]) -> Optio
         SupportedCurve::Secp521r1 => derive_key_for::<NistP521>(s_raw, w, 66, 66),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ristretto_types::VM;
+
+    #[test]
+    fn test_ec_curves_keygen_sign_verify_ecdh_and_edge_cases() {
+        assert_eq!(
+            SupportedCurve::from_encoded_params(OID_SECP256R1),
+            Some(SupportedCurve::Secp256r1)
+        );
+        assert_eq!(
+            SupportedCurve::from_encoded_params(OID_SECP384R1),
+            Some(SupportedCurve::Secp384r1)
+        );
+        assert_eq!(
+            SupportedCurve::from_encoded_params(OID_SECP521R1),
+            Some(SupportedCurve::Secp521r1)
+        );
+        assert_eq!(SupportedCurve::from_encoded_params(&[0x06, 0x01]), None);
+
+        for curve in [
+            SupportedCurve::Secp256r1,
+            SupportedCurve::Secp384r1,
+            SupportedCurve::Secp521r1,
+        ] {
+            // Deterministic seed + short/zero seed fallback (getrandom)
+            let seed = vec![0x42u8; 80];
+            let (s1, w1) = generate_key_pair(curve, &seed).expect("kp1");
+            let (s2, w2) = generate_key_pair(curve, &[]).expect("kp2");
+            let _ = generate_key_pair(curve, &[0u8; 80]).expect("kp3");
+
+            // ECDH symmetry
+            let sh1 = derive_key(curve, &s1, &w2).expect("ecdh1");
+            let sh2 = derive_key(curve, &s2, &w1).expect("ecdh2");
+            assert_eq!(sh1, sh2);
+
+            // Sign & verify with normal digest, short digest, and >521-bit digest (hits right-shift)
+            for digest in [vec![0x11u8; 20], vec![0x22u8; 48], vec![0xAAu8; 72]] {
+                // Prepend leading 0x00 to exercise BigInteger sign-byte stripping
+                let mut padded_s = vec![0u8];
+                padded_s.extend_from_slice(&s1);
+                let sig = sign_digest(curve, &digest, &padded_s, &seed).expect("sig");
+                assert!(verify_signed_digest(curve, &sig, &digest, &w1));
+
+                // Tampered digest fails verification
+                let mut bad_digest = digest;
+                if let Some(first) = bad_digest.first_mut() {
+                    *first ^= 0xFF;
+                }
+                assert!(!verify_signed_digest(curve, &sig, &bad_digest, &w1));
+            }
+
+            // Invalid signatures & points & scalars
+            assert!(!verify_signed_digest(curve, &[], b"msg", &w1));
+            assert!(!verify_signed_digest(curve, &[1, 2, 3], b"msg", &w1));
+            assert!(!verify_signed_digest(curve, &[0u8; 200], b"msg", &w1));
+            assert!(!verify_signed_digest(curve, &[0u8; 64], b"msg", &w1));
+            assert!(!verify_signed_digest(
+                curve,
+                &[1u8; 64],
+                b"msg",
+                &[0x02; 33]
+            ));
+            assert!(derive_key(curve, &[], &w1).is_none());
+            assert!(derive_key(curve, &[0u8; 10], &w1).is_none());
+            assert!(derive_key(curve, &[1u8; 80], &w1).is_none());
+            assert!(derive_key(curve, &s1, &[0x03; 10]).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_ec_java_helpers_and_exceptions() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let arr = bytes_to_java_byte_array(vm.garbage_collector(), &[1, 2, 0xFF])?;
+        let Value::Object(Some(gc_obj)) = arr else {
+            panic!("expected byte[]");
+        };
+        assert_eq!(read_java_bytes(&gc_obj)?, vec![1, 2, 0xFF]);
+
+        let err1 = invalid_algorithm_parameter_error(&thread, "bad curve").await;
+        assert!(matches!(err1, Error::Throwable(_)));
+        let err2 = key_exception_error(&thread, "bad key").await;
+        assert!(matches!(err2, Error::Throwable(_)));
+        Ok(())
+    }
+}

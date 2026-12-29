@@ -160,4 +160,77 @@ mod tests {
         let result = send_out_of_band_data(thread, Parameters::default()).await;
         assert!(result.is_err());
     }
+
+    #[tokio::test]
+    async fn test_check_connect_and_oob_on_loopback() -> Result<()> {
+        use crate::java::io::socketfiledescriptor::set_fd;
+        use ristretto_types::handles::{SocketHandle, SocketType};
+        use socket2::{Domain, Protocol, Socket, Type};
+
+        let (vm, thread) = crate::test::thread().await?;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let client = std::net::TcpStream::connect(addr)?;
+        let (_server, _) = listener.accept()?;
+        client.set_nonblocking(true)?;
+
+        let fd = vm.next_nio_fd();
+        vm.socket_handles()
+            .insert(
+                fd,
+                SocketHandle::new(SocketType::TcpStream(Arc::new(
+                    tokio::net::TcpStream::from_std(client)?,
+                ))),
+            )
+            .await?;
+        let fd_obj = thread
+            .object("java/io/FileDescriptor", "", &[] as &[Value])
+            .await?;
+        set_fd(&fd_obj, fd)?;
+
+        assert_eq!(
+            check_connect_0(
+                thread.clone(),
+                Parameters::new(vec![fd_obj.clone(), Value::from(true), Value::from(false),]),
+            )
+            .await?,
+            Some(Value::Int(1))
+        );
+        assert_eq!(
+            check_connect_1(
+                thread.clone(),
+                Parameters::new(vec![fd_obj.clone(), Value::from(false)]),
+            )
+            .await?,
+            Some(Value::Int(1))
+        );
+        assert_eq!(
+            send_out_of_band_data(
+                thread.clone(),
+                Parameters::new(vec![fd_obj, Value::Int(0x42)]),
+            )
+            .await?,
+            Some(Value::Int(1))
+        );
+
+        // Unconnected socket fails OOB send with IoException
+        let raw = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+        let bad_fd = vm.next_nio_fd();
+        vm.socket_handles()
+            .insert(bad_fd, SocketHandle::new(SocketType::Raw(raw)))
+            .await?;
+        let bad_obj = thread
+            .object("java/io/FileDescriptor", "", &[] as &[Value])
+            .await?;
+        set_fd(&bad_obj, bad_fd)?;
+        assert!(
+            send_out_of_band_data(thread, Parameters::new(vec![bad_obj, Value::Int(0x42)]),)
+                .await
+                .is_err()
+        );
+
+        vm.socket_handles().remove(&fd).await;
+        vm.socket_handles().remove(&bad_fd).await;
+        Ok(())
+    }
 }

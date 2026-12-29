@@ -284,3 +284,56 @@ pub(crate) fn descriptor_readable(fd: i32) -> Result<bool> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[expect(unsafe_code)]
+    async fn test_posix_descriptor_read_write_and_poll() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+
+        let mut fds = [0i32; 2];
+        // SAFETY: fds has two writable slots for pipe2.
+        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
+        assert_eq!(rc, 0);
+        let rfd = register_descriptor(&*vm, fds[0])?;
+        let wfd = register_descriptor(&*vm, fds[1])?;
+
+        // Empty non-blocking pipe: not readable, read returns -2 (WouldBlock)
+        assert!(!descriptor_readable(rfd)?);
+        let mut buf = [0u8; 8];
+        assert_eq!(read_descriptor(rfd, &mut buf)?, -2);
+
+        // Poll empty pipe with short timeout returns 0
+        let poll_mem = vm.native_memory().allocate(16).expect("poll mem");
+        let mut record = [0u8; 8];
+        record[0..4].copy_from_slice(&rfd.to_ne_bytes());
+        record[4..6].copy_from_slice(&libc::POLLIN.to_ne_bytes());
+        vm.native_memory().write_bytes(poll_mem, &record);
+        assert_eq!(poll(&thread, poll_mem, 1, 15).await?, 0);
+
+        // Write bytes -> descriptor_readable true, poll returns 1 with POLLIN revents, read returns bytes
+        assert_eq!(write_descriptor(wfd, b"hi")?, 2);
+        assert!(descriptor_readable(rfd)?);
+        assert_eq!(poll(&thread, poll_mem, 1, 100).await?, 1);
+        let revents = vm.native_memory().read_i16(poll_mem + 6).expect("revents");
+        assert_ne!(revents & libc::POLLIN, 0);
+        assert_eq!(read_descriptor(rfd, &mut buf)?, 2);
+        assert_eq!(&buf[..2], b"hi");
+
+        // Error paths: negative num_fds, invalid poll address, bad fd read/write
+        assert!(poll(&thread, poll_mem, -1, 0).await.is_err());
+        assert!(poll(&thread, 0, 1, 0).await.is_err());
+        assert!(read_descriptor(-1, &mut buf).is_err());
+        assert!(write_descriptor(-1, b"x").is_err());
+        let _ = last_io_exception("test");
+
+        vm.native_memory().free(poll_mem);
+        assert!(close_descriptor(&*vm, rfd)?);
+        assert!(!close_descriptor(&*vm, rfd)?);
+        assert!(close_descriptor(&*vm, wfd)?);
+        Ok(())
+    }
+}

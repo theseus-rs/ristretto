@@ -469,4 +469,483 @@ mod tests {
         assert_eq!(result, Some(Value::Object(None)));
         Ok(())
     }
+
+    fn make_synthetic_class(
+        class_name: &str,
+        flags: ristretto_classfile::MethodAccessFlags,
+        instructions: Vec<ristretto_classfile::attributes::Instruction>,
+    ) -> Result<Arc<Class>> {
+        use ristretto_classfile::attributes::Attribute;
+        use ristretto_classfile::{ClassFile, ConstantPool, Method};
+
+        let mut cp = ConstantPool::default();
+        let this_class = cp.add_class(class_name)?;
+        let super_class = cp.add_class("java/lang/Object")?;
+        let code_name = cp.add_utf8("Code")?;
+        let run_name = cp.add_utf8("run")?;
+        let run_desc = cp.add_utf8("()Ljava/lang/Object;")?;
+        let method = Method {
+            access_flags: flags,
+            name_index: run_name,
+            descriptor_index: run_desc,
+            attributes: vec![Attribute::Code {
+                name_index: code_name,
+                max_stack: 4,
+                max_locals: 2,
+                code: instructions,
+                exception_table: Vec::new(),
+                attributes: Vec::new(),
+            }],
+        };
+        let cf = ClassFile {
+            constant_pool: cp,
+            this_class,
+            super_class,
+            methods: vec![method],
+            ..Default::default()
+        };
+        Ok(Class::from(None, cf)?)
+    }
+
+    fn make_throwing_action_class(class_name: &str) -> Result<Arc<Class>> {
+        use ristretto_classfile::attributes::{Attribute, Instruction};
+        use ristretto_classfile::{ClassFile, ConstantPool, Method, MethodAccessFlags};
+
+        let mut cp = ConstantPool::default();
+        let this_class = cp.add_class(class_name)?;
+        let super_class = cp.add_class("java/lang/Object")?;
+        let code_name = cp.add_utf8("Code")?;
+        let run_name = cp.add_utf8("run")?;
+        let run_desc = cp.add_utf8("()Ljava/lang/Object;")?;
+        let io_cls = cp.add_class("java/io/IOException")?;
+        let io_init = cp.add_method_ref(io_cls, "<init>", "()V")?;
+        let method = Method {
+            access_flags: MethodAccessFlags::PUBLIC,
+            name_index: run_name,
+            descriptor_index: run_desc,
+            attributes: vec![Attribute::Code {
+                name_index: code_name,
+                max_stack: 4,
+                max_locals: 2,
+                code: vec![
+                    Instruction::New(io_cls),
+                    Instruction::Dup,
+                    Instruction::Invokespecial(io_init),
+                    Instruction::Athrow,
+                ],
+                exception_table: Vec::new(),
+                attributes: Vec::new(),
+            }],
+        };
+        Ok(Class::from(
+            None,
+            ClassFile {
+                constant_pool: cp,
+                this_class,
+                super_class,
+                methods: vec![method],
+                ..Default::default()
+            },
+        )?)
+    }
+
+    #[test]
+    fn test_is_skipped_reflection_frame_and_push_unique_domain() {
+        assert!(is_skipped_reflection_frame(
+            "jdk/internal/reflect/NativeMethodAccessorImpl"
+        ));
+        assert!(is_skipped_reflection_frame(
+            "sun/reflect/NativeMethodAccessorImpl"
+        ));
+        assert!(is_skipped_reflection_frame("java/lang/reflect/Method"));
+        assert!(!is_skipped_reflection_frame("java/lang/Object"));
+
+        let mut domains = Vec::new();
+        push_unique_domain(&mut domains, Value::Object(None));
+        assert_eq!(domains, [] as [Value; 0]);
+    }
+
+    #[tokio::test]
+    async fn test_materialize_and_wrap_checked_exceptions() -> Result<()> {
+        use ristretto_types::JavaError;
+
+        let (_vm, thread) = crate::test::java11_thread().await?;
+
+        let internal =
+            maybe_wrap_checked_exception(thread.as_ref(), Error::InternalError("boom".to_string()))
+                .await;
+        assert!(matches!(internal, Error::InternalError(_)));
+
+        let null_err =
+            maybe_wrap_checked_exception(thread.as_ref(), Error::Throwable(Value::Object(None)))
+                .await;
+        assert!(matches!(null_err, Error::Throwable(v) if v.is_null()));
+
+        let npe = maybe_wrap_checked_exception(
+            thread.as_ref(),
+            Error::JavaError(JavaError::NullPointerException(None)),
+        )
+        .await;
+        let Error::Throwable(npe_val) = npe else {
+            return Err(Error::InternalError("expected Throwable".to_string()));
+        };
+        assert_eq!(
+            npe_val.as_object_ref()?.class().name(),
+            "java/lang/NullPointerException"
+        );
+
+        let err = maybe_wrap_checked_exception(
+            thread.as_ref(),
+            Error::JavaError(JavaError::AbstractMethodError("missing".to_string())),
+        )
+        .await;
+        let Error::Throwable(err_val) = err else {
+            return Err(Error::InternalError("expected Throwable".to_string()));
+        };
+        assert_eq!(
+            err_val.as_object_ref()?.class().name(),
+            "java/lang/AbstractMethodError"
+        );
+
+        let io = maybe_wrap_checked_exception(
+            thread.as_ref(),
+            Error::JavaError(JavaError::IoException("disk full".to_string())),
+        )
+        .await;
+        let Error::Throwable(pae_val) = io else {
+            return Err(Error::InternalError("expected Throwable".to_string()));
+        };
+        assert_eq!(
+            pae_val.as_object_ref()?.class().name(),
+            "java/security/PrivilegedActionException"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_do_privileged_variants_and_errors() -> Result<()> {
+        use ristretto_classfile::MethodAccessFlags;
+        use ristretto_classfile::attributes::Instruction;
+
+        let (vm, thread) = crate::test::java11_thread().await?;
+
+        let ok_class = make_synthetic_class(
+            "com/test/OkAction",
+            MethodAccessFlags::PUBLIC,
+            vec![Instruction::Aconst_null, Instruction::Areturn],
+        )?;
+        let ok_obj = Value::try_from_object_async(
+            vm.garbage_collector(),
+            Object::new_in_async(vm.garbage_collector(), ok_class).await?,
+        )
+        .await?;
+        let acc = create_innocuous_acc(&thread).await?;
+
+        assert_eq!(
+            do_privileged_1(thread.clone(), Parameters::new(vec![ok_obj.clone()])).await?,
+            Some(Value::Object(None))
+        );
+        assert_eq!(
+            do_privileged_2(
+                thread.clone(),
+                Parameters::new(vec![ok_obj.clone(), acc.clone()]),
+            )
+            .await?,
+            Some(Value::Object(None))
+        );
+        assert_eq!(
+            do_privileged_3(thread.clone(), Parameters::new(vec![ok_obj.clone()])).await?,
+            Some(Value::Object(None))
+        );
+        assert_eq!(
+            do_privileged_4(thread.clone(), Parameters::new(vec![ok_obj, acc])).await?,
+            Some(Value::Object(None))
+        );
+
+        let priv_class = make_synthetic_class(
+            "com/test/PrivateAction",
+            MethodAccessFlags::PRIVATE,
+            vec![Instruction::Aconst_null, Instruction::Areturn],
+        )?;
+        let priv_obj = Value::try_from_object_async(
+            vm.garbage_collector(),
+            Object::new_in_async(vm.garbage_collector(), priv_class).await?,
+        )
+        .await?;
+        assert!(
+            do_privileged_1(thread, Parameters::new(vec![priv_obj]))
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_do_privileged_throwing_action() -> Result<()> {
+        let (vm, thread) = crate::test::java11_thread().await?;
+        let throw_class = make_throwing_action_class("com/test/ThrowAction")?;
+        let throw_obj = Value::try_from_object_async(
+            vm.garbage_collector(),
+            Object::new_in_async(vm.garbage_collector(), throw_class).await?,
+        )
+        .await?;
+        let raw_err = do_privileged_1(thread.clone(), Parameters::new(vec![throw_obj.clone()]))
+            .await
+            .expect_err("raw IOException");
+        assert!(matches!(raw_err, Error::Throwable(_)));
+        let wrapped_err = do_privileged_3(thread, Parameters::new(vec![throw_obj]))
+            .await
+            .expect_err("wrapped PAE");
+        let Error::Throwable(pae) = wrapped_err else {
+            return Err(Error::InternalError("expected PAE".to_string()));
+        };
+        assert_eq!(
+            pae.as_object_ref()?.class().name(),
+            "java/security/PrivilegedActionException"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_check_context_with_security_manager() -> Result<()> {
+        use ristretto_classfile::MethodAccessFlags;
+
+        let (_vm, thread) = crate::test::java11_thread().await?;
+        assert!(!has_security_manager(&thread).await);
+
+        let system_class = thread.class("java/lang/System").await?;
+        let sm = thread.object("java/lang/SecurityManager", "", &[]).await?;
+        system_class.set_static_value("security", sm)?;
+        assert!(has_security_manager(&thread).await);
+
+        assert!(
+            check_context(&thread, Value::Object(None), None)
+                .await?
+                .is_none()
+        );
+
+        let auth_acc = construct_access_control_context(&thread, Vec::new(), false, None).await?;
+        assert!(check_context(&thread, auth_acc, None).await?.is_some());
+
+        let unauth_acc = create_innocuous_acc(&thread).await?;
+        assert!(
+            check_context(&thread, unauth_acc.clone(), None)
+                .await?
+                .is_some()
+        );
+
+        let boot_cls = thread.class("java/lang/Object").await?;
+        assert!(
+            check_context(&thread, unauth_acc.clone(), Some(&boot_cls))
+                .await?
+                .is_some()
+        );
+
+        let empty_pd = thread
+            .object(
+                "java/security/ProtectionDomain",
+                "Ljava/security/CodeSource;Ljava/security/PermissionCollection;",
+                &[Value::Object(None), Value::Object(None)],
+            )
+            .await?;
+        let caller_denied = make_synthetic_class(
+            "com/test/DeniedCaller",
+            MethodAccessFlags::PUBLIC,
+            Vec::new(),
+        )?;
+        caller_denied.set_protection_domain(Some(empty_pd))?;
+        let sanitized = check_context(&thread, unauth_acc.clone(), Some(&caller_denied))
+            .await?
+            .expect("innocuous acc");
+        assert!(!sanitized.is_null());
+
+        let perms = thread.object("java/security/Permissions", "", &[]).await?;
+        let all_perm = thread
+            .object("java/security/AllPermission", "", &[])
+            .await?;
+        let _ = thread
+            .invoke(
+                "java/security/Permissions",
+                "add(Ljava/security/Permission;)V",
+                &[perms.clone(), all_perm],
+            )
+            .await?;
+        let full_pd = thread
+            .object(
+                "java/security/ProtectionDomain",
+                "Ljava/security/CodeSource;Ljava/security/PermissionCollection;",
+                &[Value::Object(None), perms],
+            )
+            .await?;
+        let caller_allowed = make_synthetic_class(
+            "com/test/AllowedCaller",
+            MethodAccessFlags::PUBLIC,
+            Vec::new(),
+        )?;
+        caller_allowed.set_protection_domain(Some(full_pd))?;
+        let allowed = check_context(&thread, unauth_acc, Some(&caller_allowed))
+            .await?
+            .expect("original acc");
+        assert!(!allowed.is_null());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_stack_acc_with_domains_privileged_and_inherited() -> Result<()> {
+        let (_vm, thread) = crate::test::java21_thread().await?;
+
+        // push_unique_domain deduplicates identical ProtectionDomain references
+        let pd = thread
+            .object(
+                "java/security/ProtectionDomain",
+                "Ljava/security/CodeSource;Ljava/security/PermissionCollection;",
+                &[Value::Object(None), Value::Object(None)],
+            )
+            .await?;
+        let mut domains = Vec::new();
+        push_unique_domain(&mut domains, pd.clone());
+        push_unique_domain(&mut domains, pd.clone());
+        assert_eq!(domains.len(), 1);
+
+        let acc_with_domains =
+            construct_access_control_context(&thread, domains, true, None).await?;
+        assert!(!acc_with_domains.is_null());
+
+        // Privileged guard with no context -> None when domains empty
+        {
+            let _guard = PrivilegedFrameGuard::enter(thread.as_ref(), None, None);
+            let res =
+                get_stack_access_control_context(thread.clone(), Parameters::default()).await?;
+            assert_eq!(res, Some(Value::Object(None)));
+        }
+
+        // Privileged guard with explicit privileged_context -> constructs ACC
+        {
+            let _guard =
+                PrivilegedFrameGuard::enter(thread.as_ref(), None, Some(acc_with_domains.clone()));
+            let res =
+                get_stack_access_control_context(thread.clone(), Parameters::default()).await?;
+            assert!(res.is_some_and(|v| !v.is_null()));
+        }
+
+        // Inherited ACC set on thread object
+        let thread_obj = thread.java_object().await;
+        if let Ok(mut obj) = thread_obj.as_object_mut() {
+            let _ = obj.set_value("inheritedAccessControlContext", acc_with_domains);
+        }
+        let inherited =
+            get_inherited_access_control_context(thread.clone(), Parameters::default()).await?;
+        assert!(inherited.is_some_and(|v| !v.is_null()));
+        let stack_with_inherited =
+            get_stack_access_control_context(thread, Parameters::default()).await?;
+        assert!(stack_with_inherited.is_some_and(|v| !v.is_null()));
+        Ok(())
+    }
+
+    struct SingleMethodSpec<'a> {
+        class_name: &'a str,
+        method_name: &'a str,
+        method_desc: &'a str,
+        flags: ristretto_classfile::MethodAccessFlags,
+        target_class: &'a str,
+        target_method: &'a str,
+        target_desc: &'a str,
+        with_arg0: bool,
+    }
+
+    fn make_single_method_class(spec: &SingleMethodSpec<'_>) -> Result<Arc<Class>> {
+        use ristretto_classfile::attributes::{Attribute, Instruction};
+        use ristretto_classfile::{ClassFile, ConstantPool, Method};
+
+        let mut cp = ConstantPool::default();
+        let this_class = cp.add_class(spec.class_name)?;
+        let super_class = cp.add_class("java/lang/Object")?;
+        let code_name = cp.add_utf8("Code")?;
+        let name_index = cp.add_utf8(spec.method_name)?;
+        let descriptor_index = cp.add_utf8(spec.method_desc)?;
+        let target_cls = cp.add_class(spec.target_class)?;
+        let target_ref = cp.add_method_ref(target_cls, spec.target_method, spec.target_desc)?;
+        let mut code = Vec::new();
+        if spec.with_arg0 {
+            code.push(Instruction::Aload_0);
+        }
+        code.push(Instruction::Invokestatic(target_ref));
+        code.push(Instruction::Areturn);
+        let method = Method {
+            access_flags: spec.flags,
+            name_index,
+            descriptor_index,
+            attributes: vec![Attribute::Code {
+                name_index: code_name,
+                max_stack: 2,
+                max_locals: 2,
+                code,
+                exception_table: Vec::new(),
+                attributes: Vec::new(),
+            }],
+        };
+        Ok(Class::from(
+            None,
+            ClassFile {
+                constant_pool: cp,
+                this_class,
+                super_class,
+                methods: vec![method],
+                ..Default::default()
+            },
+        )?)
+    }
+
+    #[tokio::test]
+    async fn test_do_privileged_caller_frame_and_stack_domains() -> Result<()> {
+        use ristretto_classfile::MethodAccessFlags;
+
+        let (vm, thread) = crate::test::java11_thread().await?;
+        let pd = thread
+            .object(
+                "java/security/ProtectionDomain",
+                "Ljava/security/CodeSource;Ljava/security/PermissionCollection;",
+                &[Value::Object(None), Value::Object(None)],
+            )
+            .await?;
+
+        let action_class = make_single_method_class(&SingleMethodSpec {
+            class_name: "com/test/StackAccAction",
+            method_name: "run",
+            method_desc: "()Ljava/lang/Object;",
+            flags: MethodAccessFlags::PUBLIC,
+            target_class: "java/security/AccessController",
+            target_method: "getContext",
+            target_desc: "()Ljava/security/AccessControlContext;",
+            with_arg0: false,
+        })?;
+        action_class.set_protection_domain(Some(pd.clone()))?;
+
+        let caller_class = make_single_method_class(&SingleMethodSpec {
+            class_name: "com/test/PrivilegedCaller",
+            method_name: "call",
+            method_desc: "(Ljava/security/PrivilegedAction;)Ljava/lang/Object;",
+            flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            target_class: "java/security/AccessController",
+            target_method: "doPrivileged",
+            target_desc: "(Ljava/security/PrivilegedAction;)Ljava/lang/Object;",
+            with_arg0: true,
+        })?;
+        caller_class.set_protection_domain(Some(pd))?;
+
+        let action_obj = Value::try_from_object_async(
+            vm.garbage_collector(),
+            Object::new_in_async(vm.garbage_collector(), action_class).await?,
+        )
+        .await?;
+        let call_method = caller_class.try_get_method(
+            "call",
+            "(Ljava/security/PrivilegedAction;)Ljava/lang/Object;",
+        )?;
+        let res = thread
+            .execute(&caller_class, &call_method, &[action_obj])
+            .await?;
+        assert!(res.is_some_and(|v| !v.is_null()));
+        Ok(())
+    }
 }

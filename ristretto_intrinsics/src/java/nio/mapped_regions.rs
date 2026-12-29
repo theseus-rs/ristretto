@@ -529,4 +529,115 @@ mod tests {
         }
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_mapped_regions_default_and_size_limit() -> Result<()> {
+        let regions = MappedRegions::default();
+        assert!(regions.is_empty());
+
+        let (vm, _thread) = crate::test::thread().await?;
+        assert!(
+            regions
+                .map_file(
+                    &*vm,
+                    1,
+                    MapMode::ReadOnly,
+                    0,
+                    MAX_MAPPED_REGION_BYTES + 1,
+                    None,
+                    None,
+                )
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    async fn insert_rw_temp_file<V: VM>(
+        vm: &V,
+        fd: i64,
+    ) -> Result<(tempfile::NamedTempFile, String)> {
+        use ristretto_types::handles::{FileHandle, FileModeFlags};
+
+        let temp =
+            tempfile::NamedTempFile::new().map_err(|e| IoException(format!("tempfile: {e}")))?;
+        std::fs::write(temp.path(), b"0123456789abcdef")
+            .map_err(|e| IoException(format!("write: {e}")))?;
+        let path_str = temp.path().to_string_lossy().into_owned();
+        let rw_file = tokio::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(temp.path())
+            .await
+            .map_err(|e| IoException(format!("open: {e}")))?;
+        vm.file_handles()
+            .insert(
+                fd,
+                FileHandle {
+                    file: rw_file,
+                    append: false,
+                    mode: FileModeFlags::empty(),
+                },
+            )
+            .await?;
+        Ok((temp, path_str))
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_mapped_regions_writable_and_write_back() -> Result<()> {
+        let regions = MappedRegions::new();
+        let (vm, _thread) = crate::test::thread().await?;
+        let fd = 777_777i64;
+        let (_temp, path_str) = insert_rw_temp_file(&*vm, fd).await?;
+
+        let addr = regions
+            .map_file(
+                &*vm,
+                fd,
+                MapMode::ReadWrite,
+                0,
+                16,
+                None,
+                Some(path_str.clone()),
+            )
+            .await?;
+        assert!(!regions.is_empty());
+        assert!(regions.is_path_mapped(&path_str));
+        assert_eq!(regions.writable_entries_for_fd(fd).len(), 1);
+        assert!(regions.writable_entries_for_fd(fd + 1).is_empty());
+
+        let heap_addr = vm
+            .native_memory()
+            .allocate(16)
+            .ok_or_else(|| OutOfMemoryError("alloc".to_string()))?;
+        regions
+            .register(
+                &*vm,
+                heap_addr,
+                MappedRegion {
+                    channel_fd: Some(fd),
+                    position: 0,
+                    length: 16,
+                    mode: MapMode::ReadWrite,
+                    file_key: None,
+                    path: Some(path_str.clone()),
+                },
+            )
+            .await?;
+        regions
+            .write_back(heap_addr, b"ABCD", 4)
+            .await
+            .map_err(|e| IoException(format!("write_back: {e}")))?;
+        assert!(regions.write_back(0xDEAD, b"X", 0).await.is_err());
+
+        regions.detach_fd(fd + 99);
+        regions.detach_fd(fd);
+        regions.unmap(&*vm, heap_addr, 16).await;
+        regions.unmap(&*vm, addr, 16).await;
+        assert!(!regions.is_path_mapped(&path_str));
+        vm.file_handles().remove(&fd).await;
+        Ok(())
+    }
 }

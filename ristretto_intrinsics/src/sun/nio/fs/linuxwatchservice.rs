@@ -380,4 +380,134 @@ mod tests {
         let result = inotify_init(thread, Parameters::default()).await;
         assert!(result.is_err());
     }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_linux_watch_service_inotify_socketpair_and_poll() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let inotify_fd = inotify_init(thread.clone(), Parameters::default())
+            .await?
+            .expect("inotify fd")
+            .as_i32()?;
+        assert!(inotify_fd >= 3);
+
+        // configureBlocking true/false + invalid fd error
+        configure_blocking(
+            thread.clone(),
+            Parameters::new(vec![Value::Int(inotify_fd), Value::from(true)]),
+        )
+        .await?;
+        configure_blocking(
+            thread.clone(),
+            Parameters::new(vec![Value::Int(inotify_fd), Value::from(false)]),
+        )
+        .await?;
+        assert!(
+            configure_blocking(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(-1), Value::from(false)]),
+            )
+            .await
+            .is_err()
+        );
+
+        // Add watch on tempdir, trigger event, then poll & remove watch
+        let dir = tempfile::tempdir()?;
+        let mut path_bytes = dir.path().to_string_lossy().as_bytes().to_vec();
+        path_bytes.push(0);
+        let path_addr = vm
+            .native_memory()
+            .allocate(path_bytes.len())
+            .expect("alloc path");
+        vm.native_memory().write_bytes(path_addr, &path_bytes);
+
+        let wd = inotify_add_watch(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Int(inotify_fd),
+                Value::Long(path_addr),
+                Value::Int(i32::try_from(libc::IN_CREATE | libc::IN_MODIFY).unwrap_or(0x102)),
+            ]),
+        )
+        .await?
+        .expect("wd")
+        .as_i32()?;
+        assert!(wd >= 0);
+
+        // Invalid path address & invalid fd errors for add/rm watch
+        assert!(
+            inotify_add_watch(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(inotify_fd), Value::Long(0), Value::Int(1)]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            inotify_add_watch(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(-1), Value::Long(path_addr), Value::Int(1),]),
+            )
+            .await
+            .is_err()
+        );
+
+        // socketpair error paths (null, int[1]) and success path (int[2])
+        assert!(
+            socketpair(thread.clone(), Parameters::new(vec![Value::Object(None)]))
+                .await
+                .is_err()
+        );
+        let small =
+            Value::try_new_object_async(vm.garbage_collector(), Reference::IntArray(vec![0i32; 1]))
+                .await?;
+        assert!(
+            socketpair(thread.clone(), Parameters::new(vec![small]))
+                .await
+                .is_err()
+        );
+
+        let sv =
+            Value::try_new_object_async(vm.garbage_collector(), Reference::IntArray(vec![0i32; 2]))
+                .await?;
+        socketpair(thread.clone(), Parameters::new(vec![sv.clone()])).await?;
+        let (sv0, sv1) = {
+            let ints = sv.as_int_vec_ref()?;
+            (*ints.first().expect("sv0"), *ints.get(1).expect("sv1"))
+        };
+        assert!(sv0 >= 3 && sv1 >= 3);
+
+        // Create a file in the watched directory so inotify_fd becomes immediately readable
+        std::fs::write(dir.path().join("trigger.txt"), b"x")?;
+        let ready = poll(
+            thread.clone(),
+            Parameters::new(vec![Value::Int(inotify_fd), Value::Int(sv0)]),
+        )
+        .await?
+        .expect("poll")
+        .as_i32()?;
+        assert!(ready >= 1);
+
+        // Remove watch + invalid wd error
+        inotify_rm_watch(
+            thread.clone(),
+            Parameters::new(vec![Value::Int(inotify_fd), Value::Int(wd)]),
+        )
+        .await?;
+        assert!(
+            inotify_rm_watch(
+                thread,
+                Parameters::new(vec![Value::Int(inotify_fd), Value::Int(-999)]),
+            )
+            .await
+            .is_err()
+        );
+
+        vm.native_memory().free(path_addr);
+        super::super::managed_files::close(vm.file_handles(), i64::from(inotify_fd)).await;
+        super::super::managed_files::close(vm.file_handles(), i64::from(sv0)).await;
+        super::super::managed_files::close(vm.file_handles(), i64::from(sv1)).await;
+        Ok(())
+    }
 }

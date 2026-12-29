@@ -144,4 +144,222 @@ mod tests {
         assert_eq!(None, init_ids(thread, Parameters::default())?);
         Ok(())
     }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_accept0_nonblocking_ipv6_and_error_paths() -> Result<()> {
+        use super::super::sctpnet::{
+            bindx, close_0, connect_0, get_local_addresses_0, init, listen_0, socket_0,
+        };
+        use ristretto_classloader::Reference;
+        use std::net::Ipv6Addr;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let _ = init(thread.clone(), Parameters::default())?;
+
+        let server_fd = match socket_0(thread.clone(), Parameters::new(vec![Value::from(true)]))
+            .await
+        {
+            Ok(Some(Value::Int(fd))) => fd,
+            Err(ristretto_types::Error::JavaError(JavaError::UnsupportedOperationException(_))) => {
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+            Ok(other) => return Err(InternalError(format!("unexpected socket_0: {other:?}"))),
+        };
+
+        let server_fd_obj = thread
+            .object("java.io.FileDescriptor", "", &[] as &[Value])
+            .await?;
+        set_fd(&server_fd_obj, server_fd)?;
+        let new_fd_obj = thread
+            .object("java.io.FileDescriptor", "", &[] as &[Value])
+            .await?;
+        let isa_cls = thread.class("[Ljava/net/InetSocketAddress;").await?;
+        let isa_arr = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::try_from((isa_cls.clone(), vec![Value::Object(None)]))?,
+        )
+        .await?;
+
+        // Calling accept0 on a non-listening socket fails with IoException
+        assert!(
+            accept0(
+                thread.clone(),
+                Parameters::new(vec![
+                    server_fd_obj.clone(),
+                    new_fd_obj.clone(),
+                    isa_arr.clone(),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+
+        // Bind to IPv6 loopback ::1 (falls back cleanly if IPv6 is unavailable)
+        let lo6_bytes: Box<[i8]> = Ipv6Addr::LOCALHOST
+            .octets()
+            .iter()
+            .map(|&b| b.cast_signed())
+            .collect();
+        let lo6_arr = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::ByteArray(lo6_bytes.into()),
+        )
+        .await?;
+        let lo6 = thread
+            .try_invoke(
+                "java.net.InetAddress",
+                "getByAddress([B)Ljava/net/InetAddress;",
+                &[lo6_arr],
+            )
+            .await?;
+        let inet_cls = thread.class("[Ljava/net/InetAddress;").await?;
+        let inet_arr = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::try_from((inet_cls, vec![lo6.clone()]))?,
+        )
+        .await?;
+        if bindx(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Int(server_fd),
+                inet_arr,
+                Value::Int(0),
+                Value::Int(1),
+                Value::from(true),
+                Value::from(true),
+            ]),
+        )
+        .await
+        .is_err()
+        {
+            close_0(thread, Parameters::new(vec![Value::Int(server_fd)])).await?;
+            return Ok(());
+        }
+        let local_addrs =
+            get_local_addresses_0(thread.clone(), Parameters::new(vec![Value::Int(server_fd)]))
+                .await?
+                .expect("local addrs");
+        let first_addr = {
+            let guard = local_addrs.as_reference()?;
+            let ristretto_classloader::FlatReference::Array(arr) = &*guard else {
+                return Err(InternalError("expected SocketAddress[]".to_string()));
+            };
+            arr.get(0).expect("first addr")
+        };
+        let port = thread
+            .try_invoke("java.net.InetSocketAddress", "getPort()I", &[first_addr])
+            .await?
+            .as_i32()?;
+        listen_0(
+            thread.clone(),
+            Parameters::new(vec![Value::Int(server_fd), Value::Int(8)]),
+        )
+        .await?;
+
+        // Non-blocking accept with no client returns -2
+        {
+            let mut guard = vm
+                .socket_handles()
+                .get_mut(&server_fd)
+                .await
+                .expect("handle");
+            guard.non_blocking = true;
+            #[expect(unsafe_code)]
+            // SAFETY: `raw` is a valid open socket fd owned by `guard`.
+            unsafe {
+                let raw = guard.socket_type.raw_fd();
+                let flags = libc::fcntl(raw, libc::F_GETFL);
+                libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
+        let nb_res = accept0(
+            thread.clone(),
+            Parameters::new(vec![
+                server_fd_obj.clone(),
+                new_fd_obj.clone(),
+                isa_arr.clone(),
+            ]),
+        )
+        .await?
+        .expect("nonblocking accept")
+        .as_i32()?;
+        assert_eq!(nb_res, -2);
+
+        // Restore blocking mode, connect a client, and accept IPv6 peer
+        {
+            let mut guard = vm
+                .socket_handles()
+                .get_mut(&server_fd)
+                .await
+                .expect("handle");
+            guard.non_blocking = false;
+            #[expect(unsafe_code)]
+            // SAFETY: `raw` is a valid open socket fd owned by `guard`.
+            unsafe {
+                let raw = guard.socket_type.raw_fd();
+                let flags = libc::fcntl(raw, libc::F_GETFL);
+                libc::fcntl(raw, libc::F_SETFL, flags & !libc::O_NONBLOCK);
+            }
+        }
+        let client_fd = socket_0(thread.clone(), Parameters::new(vec![Value::from(true)]))
+            .await?
+            .expect("client fd")
+            .as_i32()?;
+        connect_0(
+            thread.clone(),
+            Parameters::new(vec![Value::Int(client_fd), lo6.clone(), Value::Int(port)]),
+        )
+        .await?;
+
+        // Empty address array fails after accept
+        let empty_arr = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::try_from((isa_cls, Vec::<Value>::new()))?,
+        )
+        .await?;
+        assert!(
+            accept0(
+                thread.clone(),
+                Parameters::new(vec![server_fd_obj.clone(), new_fd_obj.clone(), empty_arr]),
+            )
+            .await
+            .is_err()
+        );
+
+        // Connect second client and accept cleanly with 1-element array
+        let client_fd2 = socket_0(thread.clone(), Parameters::new(vec![Value::from(true)]))
+            .await?
+            .expect("client fd2")
+            .as_i32()?;
+        connect_0(
+            thread.clone(),
+            Parameters::new(vec![Value::Int(client_fd2), lo6, Value::Int(port)]),
+        )
+        .await?;
+        let ok_res = accept0(
+            thread.clone(),
+            Parameters::new(vec![server_fd_obj, new_fd_obj.clone(), isa_arr]),
+        )
+        .await?
+        .expect("accept ipv6")
+        .as_i32()?;
+        assert_eq!(ok_res, 1);
+        let accepted_fd = crate::java::io::socketfiledescriptor::get_fd(&new_fd_obj)?;
+
+        close_0(
+            thread.clone(),
+            Parameters::new(vec![Value::Int(accepted_fd)]),
+        )
+        .await?;
+        close_0(
+            thread.clone(),
+            Parameters::new(vec![Value::Int(client_fd2)]),
+        )
+        .await?;
+        close_0(thread.clone(), Parameters::new(vec![Value::Int(client_fd)])).await?;
+        close_0(thread, Parameters::new(vec![Value::Int(server_fd)])).await?;
+        Ok(())
+    }
 }

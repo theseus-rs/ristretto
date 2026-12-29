@@ -479,4 +479,137 @@ mod tests {
         assert!(!path.exists());
         Ok(())
     }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_path_mknod_renameat_unlinkat_and_errors() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let dir = tempfile::tempdir()?;
+        let missing = write_cstring_to_native(&*vm, "/nonexistent_path_ops_xyz");
+
+        // Error paths
+        assert!(
+            link_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(missing), Value::Long(missing)]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            readlink_0(thread.clone(), Parameters::new(vec![Value::Long(missing)]))
+                .await
+                .is_err()
+        );
+        assert!(
+            realpath_0(thread.clone(), Parameters::new(vec![Value::Long(missing)]))
+                .await
+                .is_err()
+        );
+        assert!(
+            rename_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(missing), Value::Long(missing)]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            symlink_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(missing), Value::Long(missing)]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            unlink_0(thread.clone(), Parameters::new(vec![Value::Long(missing)]))
+                .await
+                .is_err()
+        );
+
+        // mknod_0 (FIFO + error)
+        let fifo_path = dir.path().join("test.fifo");
+        let fifo_addr = write_cstring_to_native(&*vm, fifo_path.to_str().expect("fifo path"));
+        #[expect(clippy::cast_possible_wrap)]
+        let fifo_mode = (libc::S_IFIFO | 0o600) as i32;
+        mknod_0(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Long(fifo_addr),
+                Value::Int(fifo_mode),
+                Value::Long(0),
+            ]),
+        )
+        .await?;
+        assert!(fifo_path.exists());
+        // Creating the same FIFO again fails with EEXIST
+        assert!(
+            mknod_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Long(fifo_addr),
+                    Value::Int(fifo_mode),
+                    Value::Long(0),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+
+        // renameat_0 & unlinkat_0 (success + error)
+        let f1 = dir.path().join("a.txt");
+        let f2 = dir.path().join("b.txt");
+        std::fs::write(&f1, b"abc")?;
+        let f1_addr = write_cstring_to_native(&*vm, f1.to_str().expect("f1"));
+        let f2_addr = write_cstring_to_native(&*vm, f2.to_str().expect("f2"));
+        renameat_0(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Int(libc::AT_FDCWD),
+                Value::Long(f1_addr),
+                Value::Int(libc::AT_FDCWD),
+                Value::Long(f2_addr),
+            ]),
+        )
+        .await?;
+        assert!(!f1.exists() && f2.exists());
+        assert!(
+            renameat_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Int(libc::AT_FDCWD),
+                    Value::Long(missing),
+                    Value::Int(libc::AT_FDCWD),
+                    Value::Long(f2_addr),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+
+        unlinkat_0(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Int(libc::AT_FDCWD),
+                Value::Long(f2_addr),
+                Value::Int(0),
+            ]),
+        )
+        .await?;
+        assert!(!f2.exists());
+        assert!(
+            unlinkat_0(
+                thread,
+                Parameters::new(vec![
+                    Value::Int(libc::AT_FDCWD),
+                    Value::Long(missing),
+                    Value::Int(0),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+        Ok(())
+    }
 }

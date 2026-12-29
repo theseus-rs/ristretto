@@ -1176,6 +1176,37 @@ mod tests {
             Some(())
         );
         assert_eq!(prev8, [1, 2, 3, 4, 5, 6, 7, 8]);
+
+        // Aligned unsupported width (16 divides page size 4096) reaches `_ => None`.
+        let mut prev16 = [0u8; 16];
+        assert_eq!(
+            rw.compare_exchange_atomic(0, &[0; 16], &[1; 16], &mut prev16),
+            None
+        );
+
+        // sync/is_loaded/advise with offset past backed_len hit `page_aligned_span == None`.
+        assert!(rw.sync(rw.backed_len + 16, 16).is_ok());
+        assert!(rw.is_loaded(rw.backed_len + 16, 16));
+        rw.advise(rw.backed_len + 16, 16, true);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_os_mapping_overflow_guards() -> io::Result<()> {
+        let tmp = NamedTempFile::new()?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(tmp.path())?;
+
+        // view_offset + len overflow
+        assert!(OsMapping::map_file(&file, MapMode::ReadOnly, 1, usize::MAX).is_err());
+        // position + len overflow in map_unix
+        assert!(OsMapping::map_file(&file, MapMode::ReadOnly, u64::MAX - 8, 16).is_err());
+        // aligned_pos exceeds libc::off_t (i64::MAX)
+        let huge_pos = u64::try_from(i64::MAX).unwrap_or(0).saturating_add(8192);
+        assert!(OsMapping::map_file(&file, MapMode::ReadOnly, huge_pos, 16).is_err());
         Ok(())
     }
 }

@@ -1172,4 +1172,309 @@ mod tests {
 
         Ok(())
     }
+
+    #[cfg(target_family = "unix")]
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_unix_file_dispatcher_full_regular_file_lifecycle() -> Result<()> {
+        use ristretto_types::handles::FileHandle;
+        use std::os::fd::AsRawFd;
+
+        let (vm, thread) = crate::test::thread().await?;
+
+        // io_status + allocation_granularity_0 + set_direct_0 + force_sync_mode
+        assert_eq!(
+            io_status("op", &std::io::Error::from(std::io::ErrorKind::WouldBlock))?,
+            -2
+        );
+        assert_eq!(
+            io_status("op", &std::io::Error::from(std::io::ErrorKind::Interrupted))?,
+            -3
+        );
+        assert!(io_status("op", &std::io::Error::from(std::io::ErrorKind::Other)).is_err());
+        let gran = allocation_granularity_0(thread.clone(), Parameters::default())?
+            .expect("gran")
+            .as_i64()?;
+        assert!(gran > 0);
+        assert_eq!(
+            set_direct_0(thread.clone(), Parameters::default())?,
+            Some(Value::Int(-1))
+        );
+
+        let temp = tempfile::NamedTempFile::new()?;
+        std::fs::write(temp.path(), b"0123456789abcdef")?;
+        let file = tokio::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(temp.path())
+            .await?;
+        let fd = file.as_raw_fd();
+        vm.file_handles()
+            .insert(i64::from(fd), FileHandle::from((file, false)))
+            .await?;
+        let fd_obj = make_stdio_fd(&thread, fd).await?;
+
+        // available_0, is_other_0, size_0, force_0 (data + metadata)
+        assert_eq!(
+            available_0(thread.clone(), Parameters::new(vec![fd_obj.clone()])).await?,
+            Some(Value::Int(16))
+        );
+        assert_eq!(
+            is_other_0(thread.clone(), Parameters::new(vec![fd_obj.clone()])).await?,
+            Some(Value::Int(0))
+        );
+        assert_eq!(
+            size_0(thread.clone(), Parameters::new(vec![fd_obj.clone()])).await?,
+            Some(Value::Long(16))
+        );
+        assert_eq!(
+            force_0(
+                thread.clone(),
+                Parameters::new(vec![fd_obj.clone(), Value::Int(0)]),
+            )
+            .await?,
+            Some(Value::Int(0))
+        );
+        assert_eq!(
+            force_0(
+                thread.clone(),
+                Parameters::new(vec![fd_obj.clone(), Value::Int(1)]),
+            )
+            .await?,
+            Some(Value::Int(0))
+        );
+
+        // map_0 + unmap_0 + negative length/position error paths
+        let mapped = map_0(
+            thread.clone(),
+            Parameters::new(vec![
+                fd_obj.clone(),
+                Value::Int(1), // READ_WRITE
+                Value::Long(0),
+                Value::Long(16),
+                Value::Int(0),
+            ]),
+        )
+        .await?
+        .expect("mapped")
+        .as_i64()?;
+        assert!(mapped != 0);
+        // Trigger flush_writable_mappings via force_0
+        force_0(
+            thread.clone(),
+            Parameters::new(vec![fd_obj.clone(), Value::Int(0)]),
+        )
+        .await?;
+        assert_eq!(
+            unmap_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(mapped), Value::Long(16)]),
+            )
+            .await?,
+            Some(Value::Int(0))
+        );
+        assert!(
+            map_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    fd_obj.clone(),
+                    Value::Int(0),
+                    Value::Long(-1),
+                    Value::Long(4),
+                    Value::Int(0),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+
+        // pread_0 & pwrite_0 (ok + EOF + negative pos)
+        let buf = vm.native_memory().allocate(16).expect("buf");
+        vm.native_memory().write_bytes(buf, b"WXYZ");
+        assert_eq!(
+            pwrite_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    fd_obj.clone(),
+                    Value::Long(buf),
+                    Value::Int(4),
+                    Value::Long(2),
+                ]),
+            )
+            .await?,
+            Some(Value::Int(4))
+        );
+        assert_eq!(
+            pread_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    fd_obj.clone(),
+                    Value::Long(buf),
+                    Value::Int(4),
+                    Value::Long(2),
+                ]),
+            )
+            .await?,
+            Some(Value::Int(4))
+        );
+        assert_eq!(vm.native_memory().read_bytes(buf, 4), b"WXYZ");
+        assert_eq!(
+            pread_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    fd_obj.clone(),
+                    Value::Long(buf),
+                    Value::Int(4),
+                    Value::Long(100),
+                ]),
+            )
+            .await?,
+            Some(Value::Int(-1))
+        );
+        assert!(
+            pread_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    fd_obj.clone(),
+                    Value::Long(buf),
+                    Value::Int(4),
+                    Value::Long(-1),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            pwrite_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    fd_obj.clone(),
+                    Value::Long(buf),
+                    Value::Int(4),
+                    Value::Long(-1),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+
+        // seek_0 + read_0 + readv_0 (including EOF & empty iov) + truncate_0 + lock/release + close_int_fd
+        assert_eq!(
+            seek_0(
+                thread.clone(),
+                Parameters::new(vec![fd_obj.clone(), Value::Long(0)]),
+            )
+            .await?,
+            Some(Value::Long(0))
+        );
+        assert_eq!(
+            read_0(
+                thread.clone(),
+                Parameters::new(vec![fd_obj.clone(), Value::Long(buf), Value::Int(6)]),
+            )
+            .await?,
+            Some(Value::Int(6))
+        );
+        assert_eq!(
+            seek_0(
+                thread.clone(),
+                Parameters::new(vec![fd_obj.clone(), Value::Long(-1)]),
+            )
+            .await?,
+            Some(Value::Long(6))
+        );
+        assert!(
+            seek_0(
+                thread.clone(),
+                Parameters::new(vec![fd_obj.clone(), Value::Long(-2)]),
+            )
+            .await
+            .is_err()
+        );
+
+        let mut iov_bytes = Vec::new();
+        for w in [usize::try_from(buf)?, 4usize] {
+            iov_bytes.extend_from_slice(&w.to_ne_bytes());
+        }
+        let iov = vm.native_memory().allocate(iov_bytes.len()).expect("iov");
+        vm.native_memory().write_bytes(iov, &iov_bytes);
+        assert_eq!(
+            readv_0(
+                thread.clone(),
+                Parameters::new(vec![fd_obj.clone(), Value::Long(iov), Value::Int(0)]),
+            )
+            .await?,
+            Some(Value::Long(0))
+        );
+        assert_eq!(
+            readv_0(
+                thread.clone(),
+                Parameters::new(vec![fd_obj.clone(), Value::Long(iov), Value::Int(1)]),
+            )
+            .await?,
+            Some(Value::Long(4))
+        );
+        // Seek to end -> EOF (-1) for read_0 and readv_0
+        seek_0(
+            thread.clone(),
+            Parameters::new(vec![fd_obj.clone(), Value::Long(16)]),
+        )
+        .await?;
+        assert_eq!(
+            read_0(
+                thread.clone(),
+                Parameters::new(vec![fd_obj.clone(), Value::Long(buf), Value::Int(4)]),
+            )
+            .await?,
+            Some(Value::Int(-1))
+        );
+        assert_eq!(
+            readv_0(
+                thread.clone(),
+                Parameters::new(vec![fd_obj.clone(), Value::Long(iov), Value::Int(1)]),
+            )
+            .await?,
+            Some(Value::Long(-1))
+        );
+
+        assert_eq!(
+            truncate_0(
+                thread.clone(),
+                Parameters::new(vec![fd_obj.clone(), Value::Long(8)]),
+            )
+            .await?,
+            Some(Value::Int(0))
+        );
+        assert!(
+            truncate_0(
+                thread.clone(),
+                Parameters::new(vec![fd_obj.clone(), Value::Long(-1)]),
+            )
+            .await
+            .is_err()
+        );
+
+        assert_eq!(
+            lock_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    fd_obj.clone(),
+                    Value::Int(0),
+                    Value::Long(0),
+                    Value::Long(8),
+                    Value::Int(0),
+                ]),
+            )
+            .await?,
+            Some(Value::Int(0))
+        );
+        release_0(
+            thread.clone(),
+            Parameters::new(vec![fd_obj, Value::Long(0), Value::Long(8)]),
+        )
+        .await?;
+
+        close_int_fd(thread, Parameters::new(vec![Value::Int(fd)])).await?;
+        Ok(())
+    }
 }

@@ -747,6 +747,24 @@ mod platform {
         .ok()
         .flatten()
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn test_gio_debug_and_env_proxy_helpers() {
+            if let Some(api) = GioProxyApi::load() {
+                let dbg_str = format!("{api:?}");
+                assert!(dbg_str.contains("GioProxyApi"));
+                // NUL byte in host makes CString::new fail and return None
+                assert!(api.lookup_proxies("http", "bad\0host").is_none());
+            }
+            let _ = has_env_proxy();
+            let _ = host_matches_no_proxy("example.com");
+            let _ = parse_env_proxy("http", "example.com");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1191,6 +1209,47 @@ mod tests {
         )
         .await?;
         assert!(res.is_some());
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn test_default_port_for_proto() {
+        assert_eq!(443, default_port_for_proto("https"));
+        assert_eq!(443, default_port_for_proto("HTTPS"));
+        assert_eq!(1080, default_port_for_proto("socks"));
+        assert_eq!(1080, default_port_for_proto("socks4"));
+        assert_eq!(1080, default_port_for_proto("SOCKS5"));
+        assert_eq!(80, default_port_for_proto("http"));
+        assert_eq!(80, default_port_for_proto("ftp"));
+        assert_eq!(80, default_port_for_proto(""));
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[tokio::test]
+    async fn test_unix_proxy_helpers_and_nul_fallback() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+
+        // Passing a host containing NUL causes GIO CString::new to return None,
+        // exercising the fallback into parse_env_proxy and None return in get_system_proxies.
+        let proto = "http".to_object(thread.as_ref()).await?;
+        let nul_host = "bad\0host".to_object(thread.as_ref()).await?;
+        let res = get_system_proxies(
+            Arc::clone(&thread),
+            Parameters::new(vec![Value::Object(None), proto, nul_host]),
+        )
+        .await?;
+        assert!(res.is_some());
+
+        let (_vm8, thread8) = crate::test::java8_thread().await?;
+        let proto8 = "http".to_object(thread8.as_ref()).await?;
+        let nul_host8 = "bad\0host".to_object(thread8.as_ref()).await?;
+        let res8 = get_system_proxy(
+            thread8,
+            Parameters::new(vec![Value::Object(None), proto8, nul_host8]),
+        )
+        .await?;
+        assert!(res8.is_some());
         Ok(())
     }
 }

@@ -513,4 +513,194 @@ mod tests {
         assert_eq!(None, init_proto(thread, Parameters::default())?);
         Ok(())
     }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_plain_socket_impl_full_loopback_lifecycle() -> Result<()> {
+        use ristretto_classloader::Object;
+
+        let (vm, thread) = crate::test::java17_thread().await?;
+        let psi_cls = thread.class("java/net/PlainSocketImpl").await?;
+        let make_impl = || {
+            let thread = thread.clone();
+            let psi_cls = psi_cls.clone();
+            let gc = vm.garbage_collector().clone();
+            async move {
+                let mut obj = Object::new(psi_cls)?;
+                let fd_obj = thread
+                    .object("java/io/FileDescriptor", "", &[] as &[Value])
+                    .await?;
+                obj.set_value("fd", fd_obj)?;
+                Ok::<Value, ristretto_types::Error>(
+                    Value::try_new_object_async(&gc, ristretto_classloader::Reference::Object(obj))
+                        .await?,
+                )
+            }
+        };
+
+        let server = make_impl().await?;
+        let client = make_impl().await?;
+        let accepted = make_impl().await?;
+
+        // socketCreate (Java 11 signature + Java 17 signature with prefer_ipv6=false & true)
+        socket_create_1(
+            thread.clone(),
+            Parameters::new(vec![server.clone(), Value::from(true), Value::from(false)]),
+        )
+        .await?;
+        socket_create_0(
+            thread.clone(),
+            Parameters::new(vec![client.clone(), Value::from(true)]),
+        )
+        .await?;
+
+        let lo_addr = java_inet_address(
+            &thread,
+            crate::net_helpers::InetAddressValue::V4(std::net::Ipv4Addr::LOCALHOST),
+            None,
+        )
+        .await?;
+
+        // Bind & listen on server
+        socket_bind(
+            thread.clone(),
+            Parameters::new(vec![server.clone(), lo_addr.clone(), Value::Int(0)]),
+        )
+        .await?;
+        let port = server.as_object_ref()?.value("localport")?.as_i32()?;
+        assert!(port > 0);
+        socket_listen(
+            thread.clone(),
+            Parameters::new(vec![server.clone(), Value::Int(8)]),
+        )
+        .await?;
+
+        // Options before connect: SO_TIMEOUT, TCP_NODELAY, SO_REUSEADDR, SO_KEEPALIVE, SO_OOBINLINE, SO_LINGER (on/off), SO_SNDBUF, SO_BINDADDR
+        let box_int = |v: i32| {
+            let thread = thread.clone();
+            async move {
+                thread
+                    .try_invoke(
+                        "java/lang/Integer",
+                        "valueOf(I)Ljava/lang/Integer;",
+                        &[Value::Int(v)],
+                    )
+                    .await
+            }
+        };
+        for (opt, enabled, val) in [
+            (SO_TIMEOUT, true, 500),
+            (socket_ops::TCP_NODELAY, true, 1),
+            (socket_ops::SO_REUSEADDR, true, 1),
+            (socket_ops::SO_KEEPALIVE, true, 1),
+            (socket_ops::SO_OOBINLINE, true, 1),
+            (socket_ops::SO_LINGER, true, 2),
+            (socket_ops::SO_LINGER, false, 0),
+            (socket_ops::SO_SNDBUF, true, 16384),
+        ] {
+            let boxed = box_int(val).await?;
+            socket_set_option_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    client.clone(),
+                    Value::Int(opt),
+                    Value::from(enabled),
+                    boxed,
+                ]),
+            )
+            .await?;
+        }
+        assert_eq!(
+            socket_get_option(
+                thread.clone(),
+                Parameters::new(vec![
+                    client.clone(),
+                    Value::Int(SO_TIMEOUT),
+                    Value::Object(None),
+                ]),
+            )
+            .await?,
+            Some(Value::Int(500))
+        );
+        let _ = socket_get_option(
+            thread.clone(),
+            Parameters::new(vec![
+                client.clone(),
+                Value::Int(socket_ops::TCP_NODELAY),
+                Value::Object(None),
+            ]),
+        )
+        .await?;
+
+        let container = thread
+            .object("java/net/InetAddressContainer", "", &[] as &[Value])
+            .await?;
+        assert_eq!(
+            socket_get_option(
+                thread.clone(),
+                Parameters::new(vec![
+                    server.clone(),
+                    Value::Int(SO_BINDADDR),
+                    container.clone(),
+                ]),
+            )
+            .await?,
+            Some(Value::Int(0))
+        );
+        assert!(!container.as_object_ref()?.value("addr")?.is_null());
+
+        // Connect & accept
+        let accept_task = tokio::spawn({
+            let thread = thread.clone();
+            let srv = server.clone();
+            let acc = accepted.clone();
+            async move { socket_accept(thread, Parameters::new(vec![srv, acc])).await }
+        });
+        socket_connect(
+            thread.clone(),
+            Parameters::new(vec![
+                client.clone(),
+                lo_addr,
+                Value::Int(port),
+                Value::Int(2000),
+            ]),
+        )
+        .await?;
+        accept_task.await.expect("accept task")?;
+
+        // available, sendUrgentData, shutdown, close
+        let avail = socket_available(thread.clone(), Parameters::new(vec![accepted.clone()]))
+            .await?
+            .expect("avail")
+            .as_i32()?;
+        assert_eq!(avail, 0);
+        socket_send_urgent_data(
+            thread.clone(),
+            Parameters::new(vec![client.clone(), Value::Int(0x41)]),
+        )
+        .await?;
+        socket_shutdown(
+            thread.clone(),
+            Parameters::new(vec![client.clone(), Value::Int(1)]),
+        )
+        .await?;
+        socket_close_0(
+            thread.clone(),
+            Parameters::new(vec![accepted, Value::from(false)]),
+        )
+        .await?;
+        socket_close_0(
+            thread.clone(),
+            Parameters::new(vec![client.clone(), Value::from(false)]),
+        )
+        .await?;
+        // Double close with fd == -1 is a no-op
+        socket_close_0(
+            thread.clone(),
+            Parameters::new(vec![client, Value::from(false)]),
+        )
+        .await?;
+        socket_close_0(thread, Parameters::new(vec![server, Value::from(false)])).await?;
+        Ok(())
+    }
 }

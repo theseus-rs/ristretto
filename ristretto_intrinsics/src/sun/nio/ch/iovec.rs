@@ -95,6 +95,22 @@ mod tests {
             parse_iovecs(&memory, vectors, 3)?,
             vec![(data, 3), (0, 0), (data + 3, 5)]
         );
+        // Error paths: negative count, invalid base address, negative length, address overflow
+        assert!(parse_iovecs(&memory, vectors, -1).is_err());
+        assert!(parse_iovecs(&memory, 0, 1).is_err());
+        assert!(parse_iovecs(&memory, i64::MAX - 4, 2).is_err());
+        #[cfg(target_pointer_width = "64")]
+        {
+            let neg_vec = memory.allocate(16).expect("neg_vec");
+            let mut bad = Vec::new();
+            bad.extend_from_slice(&0i64.to_ne_bytes());
+            bad.extend_from_slice(&(-5i64).to_ne_bytes());
+            memory.write_bytes(neg_vec, &bad);
+            assert!(parse_iovecs(&memory, neg_vec, 1).is_err());
+            memory.free(neg_vec);
+        }
+        memory.free(vectors);
+        memory.free(data);
         Ok(())
     }
 }

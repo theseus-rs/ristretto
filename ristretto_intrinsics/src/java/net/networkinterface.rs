@@ -728,4 +728,104 @@ mod tests {
             3
         );
     }
+
+    #[tokio::test]
+    async fn test_network_interface_intrinsics() -> Result<()> {
+        use ristretto_types::JavaObject;
+
+        let (_vm, thread) = crate::test::thread().await?;
+        assert_eq!(init(thread.clone(), Parameters::default())?, None);
+
+        // getAll enumerates interfaces and builds Java NetworkInterface objects
+        let all = get_all(thread.clone(), Parameters::default())
+            .await?
+            .expect("all");
+        assert_ne!(all.as_class_vec_ref()?.1, [] as [Value; 0]);
+
+        let all_data = interfaces();
+        let first = all_data.first().expect("at least one interface");
+        let name_val = first.name.as_str().to_object(&thread).await?;
+
+        // getByName0 (found & missing)
+        let by_name = get_by_name_0(thread.clone(), Parameters::new(vec![name_val.clone()]))
+            .await?
+            .expect("by_name");
+        assert!(!by_name.is_null());
+        let missing_name = "no_such_iface_ristretto_99".to_object(&thread).await?;
+        assert_eq!(
+            get_by_name_0(thread.clone(), Parameters::new(vec![missing_name.clone()])).await?,
+            Some(Value::Object(None))
+        );
+
+        // getByIndex0 (found & missing)
+        let by_idx = get_by_index_0(
+            thread.clone(),
+            Parameters::new(vec![Value::Int(first.index)]),
+        )
+        .await?
+        .expect("by_idx");
+        assert!(!by_idx.is_null());
+        assert_eq!(
+            get_by_index_0(thread.clone(), Parameters::new(vec![Value::Int(999_999)])).await?,
+            Some(Value::Object(None))
+        );
+
+        // interface_address_by_index & interface_index_by_address
+        if let Some(addr) = interface_address_by_index(first.index) {
+            assert_eq!(interface_index_by_address(addr), Some(first.index));
+            let j_addr = java_inet_address(&thread, addr, None).await?;
+            assert_eq!(
+                bound_inet_address_0(thread.clone(), Parameters::new(vec![j_addr.clone()]))?,
+                Some(Value::Int(1))
+            );
+            let by_addr = get_by_inet_address_0(thread.clone(), Parameters::new(vec![j_addr]))
+                .await?
+                .expect("by_addr");
+            assert!(!by_addr.is_null());
+        }
+
+        // Unbound address returns false / null
+        let unbound = java_inet_address(
+            &thread,
+            InetAddressValue::V4(Ipv4Addr::new(198, 51, 100, 234)),
+            None,
+        )
+        .await?;
+        assert_eq!(
+            bound_inet_address_0(thread.clone(), Parameters::new(vec![unbound.clone()]))?,
+            Some(Value::Int(0))
+        );
+        assert_eq!(
+            get_by_inet_address_0(thread.clone(), Parameters::new(vec![unbound])).await?,
+            Some(Value::Object(None))
+        );
+
+        // MTU, MAC, flags for all interfaces (covering both mac=Some and mac=None)
+        for iface in &all_data {
+            let n = iface.name.as_str().to_object(&thread).await?;
+            let args = || Parameters::new(vec![n.clone(), Value::Int(iface.index)]);
+            let mtu = get_mtu_0(thread.clone(), args())?.expect("mtu").as_i32()?;
+            assert!(mtu >= 0);
+            let _ = is_loopback_0(thread.clone(), args())?;
+            let _ = is_p2p_0(thread.clone(), args())?;
+            let _ = is_up_0(thread.clone(), args())?;
+            let _ = supports_multicast_0(thread.clone(), args())?;
+            let _ = get_mac_addr_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Object(None), n, Value::Int(iface.index)]),
+            )
+            .await?;
+        }
+
+        // Missing interface errors
+        assert!(
+            get_mtu_0(
+                thread.clone(),
+                Parameters::new(vec![missing_name.clone(), Value::Int(0)]),
+            )
+            .is_err()
+        );
+        assert!(is_up_0(thread, Parameters::new(vec![missing_name, Value::Int(0)])).is_err());
+        Ok(())
+    }
 }
