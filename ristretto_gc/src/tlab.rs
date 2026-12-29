@@ -319,7 +319,7 @@ impl Tlab {
 
     /// Retires the currently held Immix block (marking it `BLOCK_STATE_FULL` so sweep may visit it).
     pub fn retire_block(&mut self, collector: &GarbageCollector, slot: &MutatorSlot) {
-        slot.tlab_epoch.fetch_add(1, Ordering::Relaxed);
+        slot.tlab_epoch.fetch_add(1, Ordering::Release);
         self.flush_counters(collector, slot);
         if !self.block.is_null() {
             // SAFETY: this TLAB exclusively owns `self.block`.
@@ -381,6 +381,7 @@ impl Tlab {
                 self.cursor = unsafe { base.add(start_line * LINE_SIZE) };
                 // SAFETY: `end_line <= LINES_PER_BLOCK`.
                 self.limit = unsafe { base.add(end_line * LINE_SIZE) };
+                slot.tlab_epoch.fetch_add(1, Ordering::Release);
                 return Ok(());
             }
             self.next_hole_line = LINES_PER_BLOCK;
@@ -445,6 +446,7 @@ impl Tlab {
                 self.cursor = unsafe { base.add(start_line * LINE_SIZE) };
                 // SAFETY: `end_line <= LINES_PER_BLOCK`.
                 self.limit = unsafe { base.add(end_line * LINE_SIZE) };
+                slot.tlab_epoch.fetch_add(1, Ordering::Release);
                 return Ok(());
             }
             self.next_hole_line = LINES_PER_BLOCK;
@@ -507,6 +509,7 @@ impl Tlab {
         collector.handshake().record_mutator_ttsp();
         // Re-read after handshake in case mark color flipped.
         self.alloc_mark_word = collector.current_alloc_mark_word();
+        slot.tlab_epoch.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -547,21 +550,27 @@ pub(crate) fn flush_pending_jit_tlab_into(tlab: &mut Tlab, slot: &MutatorSlot) {
         }
         if !pending.flushed {
             pending.flushed = true;
-            let delta = (pending.cursor as usize).saturating_sub(pending.span_start as usize);
-            tlab.cursor = pending.cursor;
             tlab.shadow_frame_top = pending.shadow_frame_top;
-            if delta != 0 {
-                tlab.local_alloc_bytes = tlab.local_alloc_bytes.saturating_add(delta);
+            if pending.cursor != pending.span_start || pending.alloc_objects != 0 {
+                debug_assert_eq!(
+                    tlab.cursor, pending.span_start,
+                    "deferred JIT TLAB flush span_start diverged from slot.tlab.cursor"
+                );
+                let delta = (pending.cursor as usize).saturating_sub(pending.span_start as usize);
+                tlab.cursor = pending.cursor;
+                if delta != 0 {
+                    tlab.local_alloc_bytes = tlab.local_alloc_bytes.saturating_add(delta);
+                }
+                if pending.alloc_objects != 0 {
+                    tlab.local_alloc_objects = tlab
+                        .local_alloc_objects
+                        .saturating_add(pending.alloc_objects);
+                    tlab.local_hits = tlab
+                        .local_hits
+                        .saturating_add(u64::try_from(pending.alloc_objects).unwrap_or(u64::MAX));
+                }
             }
-            if pending.alloc_objects != 0 {
-                tlab.local_alloc_objects = tlab
-                    .local_alloc_objects
-                    .saturating_add(pending.alloc_objects);
-                tlab.local_hits = tlab
-                    .local_hits
-                    .saturating_add(u64::try_from(pending.alloc_objects).unwrap_or(u64::MAX));
-            }
-            slot.tlab_epoch.fetch_add(1, Ordering::Relaxed);
+            slot.tlab_epoch.fetch_add(1, Ordering::Release);
         }
         cell.set(std::ptr::null_mut());
     });
@@ -662,7 +671,7 @@ pub(crate) fn with_current_tlab<R>(
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let tlab = guard.as_mut()?;
             flush_pending_jit_tlab_into(tlab, &inner.slot);
-            inner.slot.tlab_epoch.fetch_add(1, Ordering::Relaxed);
+            inner.slot.tlab_epoch.fetch_add(1, Ordering::Release);
             Some(f(tlab, &inner.slot))
         })
         .ok()
@@ -696,7 +705,7 @@ pub(crate) fn try_with_current_tlab<R>(
             };
             let tlab = guard.as_mut()?;
             flush_pending_jit_tlab_into(tlab, &inner.slot);
-            inner.slot.tlab_epoch.fetch_add(1, Ordering::Relaxed);
+            inner.slot.tlab_epoch.fetch_add(1, Ordering::Release);
             Some(f(tlab, &inner.slot))
         })
         .ok()
@@ -778,8 +787,10 @@ impl Drop for AttachGuard {
         let _ = CURRENT_CONTEXT.try_with(|cell| cell.set(self.prev_ctx));
         // SAFETY: `inner` outlives `AttachGuard` (held by caller's `ExecutionContext`).
         let inner = unsafe { &*self.inner };
-        // Flush local counters on outer-most leave before decrementing attach depth.
-        if self.prev_ctx != self.inner
+        // Flush local counters on outer-most leave before decrementing attach depth (including
+        // JNI upcalls nested inside inline direct-JNI detaches where `CURRENT_CONTEXT` stayed set
+        // while `slot.state` dropped to `0` -> `1`).
+        if (self.prev_ctx != self.inner || inner.slot.state.load(Ordering::Acquire) == 1)
             && let Ok(mut guard) = inner.slot.tlab.try_lock()
             && let Some(tlab) = guard.as_mut()
         {
@@ -863,7 +874,7 @@ impl ExecutionContext {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tlab = guard.as_mut().expect("execution context TLAB initialized");
         flush_pending_jit_tlab_into(tlab, &self.inner.slot);
-        self.inner.slot.tlab_epoch.fetch_add(1, Ordering::Relaxed);
+        self.inner.slot.tlab_epoch.fetch_add(1, Ordering::Release);
         operation(tlab, &self.inner.slot)
     }
 
@@ -1029,13 +1040,13 @@ impl ExecutionContext {
     #[inline]
     #[must_use]
     pub fn jit_tlab_sync_in(&self) -> (*mut u8, *mut u8, u64) {
-        let guard = self
+        let mut guard = self
             .inner
             .slot
             .tlab
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.as_ref().map_or_else(
+        guard.as_mut().map_or_else(
             || {
                 (
                     std::ptr::null_mut(),
@@ -1043,7 +1054,10 @@ impl ExecutionContext {
                     self.inner.collector.current_alloc_mark_word(),
                 )
             },
-            |tlab| (tlab.cursor, tlab.limit, tlab.alloc_mark_word),
+            |tlab| {
+                flush_pending_jit_tlab_into(tlab, &self.inner.slot);
+                (tlab.cursor, tlab.limit, tlab.alloc_mark_word)
+            },
         )
     }
 
@@ -1069,17 +1083,25 @@ impl ExecutionContext {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(tlab) = guard.as_mut() {
             flush_pending_jit_tlab_into(tlab, &self.inner.slot);
-            let delta = (cursor as usize).saturating_sub(span_start as usize);
-            tlab.cursor = cursor;
             tlab.shadow_frame_top = shadow_frame_top;
-            if delta != 0 {
-                tlab.local_alloc_bytes = tlab.local_alloc_bytes.saturating_add(delta);
-            }
-            if alloc_objects != 0 {
-                tlab.local_alloc_objects = tlab.local_alloc_objects.saturating_add(alloc_objects);
-                tlab.local_hits = tlab
-                    .local_hits
-                    .saturating_add(u64::try_from(alloc_objects).unwrap_or(u64::MAX));
+            if cursor != span_start || alloc_objects != 0 {
+                debug_assert_eq!(
+                    tlab.cursor, span_start,
+                    "jit_tlab_sync_out span_start diverged from slot.tlab.cursor"
+                );
+                let delta = (cursor as usize).saturating_sub(span_start as usize);
+                tlab.cursor = cursor;
+                if delta != 0 {
+                    tlab.local_alloc_bytes = tlab.local_alloc_bytes.saturating_add(delta);
+                }
+                if alloc_objects != 0 {
+                    tlab.local_alloc_objects =
+                        tlab.local_alloc_objects.saturating_add(alloc_objects);
+                    tlab.local_hits = tlab
+                        .local_hits
+                        .saturating_add(u64::try_from(alloc_objects).unwrap_or(u64::MAX));
+                }
+                self.inner.slot.tlab_epoch.fetch_add(1, Ordering::Release);
             }
         }
     }
@@ -1105,7 +1127,7 @@ impl ExecutionContext {
     #[inline]
     #[must_use]
     pub fn jit_tlab_epoch(&self) -> u64 {
-        self.inner.slot.tlab_epoch.load(Ordering::Relaxed)
+        self.inner.slot.tlab_epoch.load(Ordering::Acquire)
     }
 
     /// Executes `operation` while publishing `shadow_frame_top` lock-free and deferring the
@@ -1138,8 +1160,12 @@ impl ExecutionContext {
             .slot
             .shadow_frame_top
             .store(shadow_frame_top.cast_mut(), Ordering::Release);
-        let epoch_before = self.inner.slot.tlab_epoch.load(Ordering::Relaxed);
         let needs_flush = cursor != span_start || alloc_objects != 0;
+        if needs_flush {
+            // Never shadow an already-pending flush from an enclosing frame on this same slot.
+            flush_pending_jit_tlab_for_slot(&self.inner.slot);
+        }
+        let epoch_before = self.inner.slot.tlab_epoch.load(Ordering::Acquire);
         let mut pending = PendingJitTlabFlush {
             slot_ptr: Arc::as_ptr(&self.inner.slot),
             cursor,
@@ -1157,7 +1183,7 @@ impl ExecutionContext {
         let out = operation();
         drop(guard);
         let tlab_mutated = (needs_flush && pending.flushed)
-            || self.inner.slot.tlab_epoch.load(Ordering::Relaxed) != epoch_before;
+            || self.inner.slot.tlab_epoch.load(Ordering::Acquire) != epoch_before;
         (out, tlab_mutated)
     }
 
@@ -1185,17 +1211,24 @@ impl ExecutionContext {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let res = if let Some(tlab) = guard.as_mut() {
             flush_pending_jit_tlab_into(tlab, &self.inner.slot);
-            let delta = (cursor as usize).saturating_sub(span_start as usize);
-            tlab.cursor = cursor;
             tlab.shadow_frame_top = shadow_frame_top;
-            if delta != 0 {
-                tlab.local_alloc_bytes = tlab.local_alloc_bytes.saturating_add(delta);
-            }
-            if alloc_objects != 0 {
-                tlab.local_alloc_objects = tlab.local_alloc_objects.saturating_add(alloc_objects);
-                tlab.local_hits = tlab
-                    .local_hits
-                    .saturating_add(u64::try_from(alloc_objects).unwrap_or(u64::MAX));
+            if cursor != span_start || alloc_objects != 0 {
+                debug_assert_eq!(
+                    tlab.cursor, span_start,
+                    "jit_poll_safepoint span_start diverged from slot.tlab.cursor"
+                );
+                let delta = (cursor as usize).saturating_sub(span_start as usize);
+                tlab.cursor = cursor;
+                if delta != 0 {
+                    tlab.local_alloc_bytes = tlab.local_alloc_bytes.saturating_add(delta);
+                }
+                if alloc_objects != 0 {
+                    tlab.local_alloc_objects =
+                        tlab.local_alloc_objects.saturating_add(alloc_objects);
+                    tlab.local_hits = tlab
+                        .local_hits
+                        .saturating_add(u64::try_from(alloc_objects).unwrap_or(u64::MAX));
+                }
             }
             tlab.poll_safepoint(&self.inner.collector, &self.inner.slot);
             (tlab.cursor, tlab.limit, tlab.alloc_mark_word)
@@ -1287,18 +1320,26 @@ impl ExecutionContext {
         let Some(tlab) = guard.as_mut() else {
             return Err(Error::OutOfMemory);
         };
-        let delta = (cursor as usize).saturating_sub(span_start as usize);
-        tlab.cursor = cursor;
+        flush_pending_jit_tlab_into(tlab, &self.inner.slot);
         tlab.shadow_frame_top = shadow_frame_top;
-        if delta != 0 {
-            tlab.local_alloc_bytes = tlab.local_alloc_bytes.saturating_add(delta);
+        if cursor != span_start || alloc_objects != 0 {
+            debug_assert_eq!(
+                tlab.cursor, span_start,
+                "jit_alloc_flat_slow span_start diverged from slot.tlab.cursor"
+            );
+            let delta = (cursor as usize).saturating_sub(span_start as usize);
+            tlab.cursor = cursor;
+            if delta != 0 {
+                tlab.local_alloc_bytes = tlab.local_alloc_bytes.saturating_add(delta);
+            }
+            if alloc_objects != 0 {
+                tlab.local_alloc_objects = tlab.local_alloc_objects.saturating_add(alloc_objects);
+                tlab.local_hits = tlab
+                    .local_hits
+                    .saturating_add(u64::try_from(alloc_objects).unwrap_or(u64::MAX));
+            }
         }
-        if alloc_objects != 0 {
-            tlab.local_alloc_objects = tlab.local_alloc_objects.saturating_add(alloc_objects);
-            tlab.local_hits = tlab
-                .local_hits
-                .saturating_add(u64::try_from(alloc_objects).unwrap_or(u64::MAX));
-        }
+        self.inner.slot.tlab_epoch.fetch_add(1, Ordering::Release);
         let href = tlab.alloc_flat_zeroed(
             &self.inner.collector,
             &self.inner.slot,
@@ -1406,6 +1447,7 @@ impl ExecutionContext {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(tlab) = guard.as_mut() {
+            flush_pending_jit_tlab_into(tlab, &self.inner.slot);
             tlab.poll_safepoint(&self.inner.collector, &self.inner.slot);
         }
     }
@@ -1426,6 +1468,7 @@ impl ExecutionContext {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(tlab) = guard.as_mut() {
+            flush_pending_jit_tlab_into(tlab, &self.inner.slot);
             tlab.retire_block(&self.inner.collector, &self.inner.slot);
         }
         self.inner
@@ -1486,6 +1529,95 @@ mod tests {
                 assert!(allocated);
                 assert!(mutated_alloc);
             }
+        });
+        ctx.flush();
+    }
+
+    #[test]
+    fn nested_jit_tlab_sync_preserves_cursor_and_advances_epoch() {
+        let gc = GarbageCollector::with_config(Configuration::default());
+        let ctx = ExecutionContext::new(gc);
+        ctx.with(|| {
+            ctx.with_tlab(|tlab, slot| {
+                tlab.refill(&ctx.inner.collector, slot, 256, true)
+                    .expect("refill");
+            });
+            let (base_cursor, limit, _mw) = ctx.jit_tlab_sync_in();
+            assert!((limit as usize).saturating_sub(base_cursor as usize) >= 256);
+
+            // 1. Outer frame bumps 32 bytes lazily (`needs_flush == true`); nested `jit_tlab_sync_in`
+            //    must flush the outer pending bump first so it never allocates over outer objects,
+            //    and nested `jit_tlab_sync_out` must advance `tlab_epoch` and preserve both bumps.
+            // SAFETY: remaining span >= 256 bytes.
+            let outer_after = unsafe { base_cursor.add(32) };
+            let epoch_before = ctx.jit_tlab_epoch();
+            let (nested_after, mutated) =
+                ctx.with_lazy_jit_tlab_flush(outer_after, base_cursor, 1, std::ptr::null(), || {
+                    let (nested_cur, _lim, _mw) = ctx.jit_tlab_sync_in();
+                    assert_eq!(
+                        nested_cur, outer_after,
+                        "nested jit_tlab_sync_in must flush outer pending bump"
+                    );
+                    // SAFETY: remaining span >= 224 bytes.
+                    let inner_end = unsafe { nested_cur.add(32) };
+                    ctx.jit_tlab_sync_out(inner_end, nested_cur, 1, std::ptr::null());
+                    inner_end
+                });
+            assert!(mutated);
+            assert_ne!(ctx.jit_tlab_epoch(), epoch_before);
+            let (reloaded, _, _) = ctx.jit_tlab_sync_in();
+            assert_eq!(reloaded, nested_after);
+
+            // 2. Outer frame has zero pending bumps (`needs_flush == false`, matching direct-JNI
+            //    fast paths); nested `jit_tlab_sync_out` must still advance `tlab_epoch` so the
+            //    outer frame reloads the new cursor rather than reusing the stale one.
+            let epoch_before_clean = ctx.jit_tlab_epoch();
+            let (nested_after_clean, mutated_clean) =
+                ctx.with_lazy_jit_tlab_flush(reloaded, reloaded, 0, std::ptr::null(), || {
+                    let (nested_cur, _lim, _mw) = ctx.jit_tlab_sync_in();
+                    assert_eq!(nested_cur, reloaded);
+                    // SAFETY: remaining span >= 192 bytes.
+                    let inner_end = unsafe { nested_cur.add(32) };
+                    ctx.jit_tlab_sync_out(inner_end, nested_cur, 1, std::ptr::null());
+                    inner_end
+                });
+            assert!(
+                mutated_clean,
+                "nested jit_tlab_sync_out must signal TLAB mutation via tlab_epoch"
+            );
+            assert_ne!(ctx.jit_tlab_epoch(), epoch_before_clean);
+            let (reloaded2, _, _) = ctx.jit_tlab_sync_in();
+            assert_eq!(reloaded2, nested_after_clean);
+
+            // 3. Nested `jit_alloc_flat_slow` inside a clean `with_lazy_jit_tlab_flush` must
+            //    also advance `tlab_epoch` and leave `slot.tlab.cursor` ahead of the allocation.
+            let epoch_before_slow = ctx.jit_tlab_epoch();
+            let (slow_cur, mutated_slow) =
+                ctx.with_lazy_jit_tlab_flush(reloaded2, reloaded2, 0, std::ptr::null(), || {
+                    let (nested_cur, _, _) = ctx.jit_tlab_sync_in();
+                    let (_href, new_cur, _new_lim, _new_mw) = ctx
+                        .jit_alloc_flat_slow(
+                            nested_cur,
+                            nested_cur,
+                            0,
+                            std::ptr::null(),
+                            32,
+                            crate::header::TYPE_ID_BYTE_ARRAY,
+                            16,
+                            0,
+                        )
+                        .expect("slow alloc");
+                    new_cur
+                });
+            assert!(mutated_slow);
+            assert_ne!(ctx.jit_tlab_epoch(), epoch_before_slow);
+            let (reloaded3, _, _) = ctx.jit_tlab_sync_in();
+            assert_eq!(reloaded3, slow_cur);
+
+            // 4. `jit_tlab_sync_out` with zero local delta must never rewind `slot.tlab.cursor`.
+            ctx.jit_tlab_sync_out(base_cursor, base_cursor, 0, std::ptr::null());
+            let (reloaded4, _, _) = ctx.jit_tlab_sync_in();
+            assert_eq!(reloaded4, slow_cur);
         });
         ctx.flush();
     }

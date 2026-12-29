@@ -360,11 +360,16 @@ pub(super) extern "C" fn jit_fast_monitorenter_static(
             let class = owner.class.clone();
 
             // Fast synchronous path: class mirror already allocated and monitor uncontended.
+            // Use `try_enter_monitor_raw` (matching `jit_fast_monitorenter`) so a mirror biased
+            // to another thread falls through to `run_async_gc_safe_coop_prologue`, which flushes
+            // JIT TLAB state and publishes `shadow_frame_top` before bias revocation detaches.
             if let Ok(Some(Value::Object(Some(mirror)))) = class.object() {
                 let try_res = {
                     #[cfg(not(target_family = "wasm"))]
                     let _suspend_hooks = ristretto_gc::handshake::SafepointHookGuard::suspend();
-                    vm_ctx.thread.try_enter_monitor(&mirror)
+                    vm_ctx
+                        .thread
+                        .try_enter_monitor_raw(vm_ctx.vm, vm_ctx.gc, mirror.heap_ref())
                 };
                 match try_res {
                     Ok(true) => return mirror.header_ptr() as usize as i64,
@@ -951,6 +956,114 @@ mod tests {
         let shared_bits =
             unsafe { (*obj_shared.header_ptr()).mark_word.load(Ordering::Acquire) } & LOCK_MASK;
         assert_eq!(shared_bits, INFLATED_LOCK_BIT);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn jit_fast_monitorenter_static_syncs_tlab_before_bias_revocation() -> crate::Result<()> {
+        use ristretto_gc::header::{BIAS_OWNER_SHIFT, INFLATED_LOCK_BIT};
+        use std::sync::Arc;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+        let Some(gc_ctx) = thread.gc_context() else {
+            return Err(InternalError("missing gc context".to_owned()));
+        };
+        let obj_class = thread.class("java/lang/Object").await?;
+        let mirror_val = obj_class.to_object(&thread).await?;
+        let Value::Object(Some(mirror)) = &mirror_val else {
+            return Err(InternalError("expected Class mirror".to_owned()));
+        };
+        let foreign_bias = (99u64 << BIAS_OWNER_SHIFT) | THIN_LOCK_BIT;
+        // SAFETY: `mirror` is rooted for the duration of this test.
+        unsafe {
+            (*mirror.header_ptr())
+                .mark_word
+                .fetch_or(foreign_bias, Ordering::AcqRel);
+        }
+
+        let owner = Arc::new(super::super::CompiledClassOwner {
+            class: obj_class.clone(),
+            class_file: Arc::new(obj_class.class_file().clone()),
+            mh_thunk: None,
+        });
+
+        gc_ctx.with(|| -> crate::Result<()> {
+            gc_ctx.with_tlab(|tlab, slot| tlab.refill(gc, slot, 128, true))?;
+            let (cursor, limit, mw) = gc_ctx.jit_tlab_sync_in();
+            assert!((limit as usize).saturating_sub(cursor as usize) >= 64);
+            // Simulate an unflushed inline JIT bump before calling `jit_fast_monitorenter_static`
+            // on a foreign-biased class mirror (which forces bias revocation + mutator detach).
+            // SAFETY: remaining span >= 64 bytes.
+            let bumped = unsafe { cursor.add(32) };
+
+            let mut vm_ctx = FastVmContext {
+                gc,
+                gc_ctx,
+                vm: &vm,
+                thread: &thread,
+                entry_shadow_frame_top: std::ptr::null(),
+                pending_exception_root: None,
+                pending_host_error: None,
+                fast_jni_pin: None,
+            };
+            let mut jit_ctx = FastJitContext {
+                tlab_cursor: bumped,
+                tlab_limit: limit,
+                tlab_span_start: cursor,
+                alloc_mark_word: mw,
+                local_alloc_objects: 1,
+                safepoint_flag: std::ptr::null(),
+                satb_active: std::ptr::null(),
+                card_table_bias: std::ptr::null_mut(),
+                arena_base: 0,
+                arena_len: 0,
+                shadow_frame_top: std::ptr::null(),
+                pending_exception: 0,
+                vm_ctx: (&raw mut vm_ctx).cast::<u8>(),
+                object_array_type_id: 0,
+                call_depth: 0,
+                vector_tids: std::ptr::null(),
+                thin_lock_obj: 0,
+                thin_lock_depth: 0,
+                thin_lock_prev_len: 0,
+                thin_lock_prev_objs: [0; FastJitContext::THIN_LOCK_PREV_SLOTS],
+                thin_lock_prev_depths: [0; FastJitContext::THIN_LOCK_PREV_SLOTS],
+                thin_lock_pad: 0,
+                jit_stack_ptr: std::ptr::null_mut(),
+                coop_budget: 0,
+                coop_yield_pending: 0,
+                bias_mark_pattern: 0,
+                class_mirrors: std::ptr::null(),
+                native_mem_occupancy: std::ptr::null(),
+                cached_jni_env: std::ptr::null_mut(),
+                gc_slot_state: std::ptr::null_mut(),
+                gc_slot_shadow_frame_top: std::ptr::null_mut(),
+                gc_slot_tlab_epoch: std::ptr::null(),
+                instance_meta: std::ptr::null(),
+                primary_displays: std::ptr::null(),
+            };
+
+            let ret = jit_fast_monitorenter_static(&raw mut jit_ctx, Arc::as_ptr(&owner).cast());
+            assert_eq!(ret as usize, mirror.header_ptr() as usize);
+            assert_eq!(jit_ctx.pending_exception, 0);
+            // Bias revocation must have gone through the GC-safe path, flushing the pending
+            // 32-byte bump and reloading fresh synchronized TLAB bounds (`span_start == cursor`).
+            assert_eq!(jit_ctx.tlab_span_start, jit_ctx.tlab_cursor);
+            assert_eq!(jit_ctx.local_alloc_objects, 0);
+            let (slot_cur, _, _) = gc_ctx.jit_tlab_sync_in();
+            assert_eq!(slot_cur, jit_ctx.tlab_cursor);
+            assert_ne!(slot_cur, cursor);
+
+            // SAFETY: `mirror` is rooted.
+            let lock_bits =
+                unsafe { (*mirror.header_ptr()).mark_word.load(Ordering::Acquire) } & LOCK_MASK;
+            assert_eq!(lock_bits, INFLATED_LOCK_BIT);
+
+            jit_fast_monitorexit(&raw mut jit_ctx, 0, ret);
+            assert_eq!(jit_ctx.pending_exception, 0);
+            Ok(())
+        })?;
         Ok(())
     }
 }

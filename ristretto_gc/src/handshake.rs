@@ -1007,8 +1007,8 @@ impl HandshakeCoordinator {
             {
                 crate::tlab::flush_pending_jit_tlab_into(tlab, current);
                 tlab.alloc_mark_word = alloc_mark_word;
-                current.tlab_epoch.fetch_add(1, Ordering::Relaxed);
             }
+            current.tlab_epoch.fetch_add(1, Ordering::Release);
             #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
             current.acknowledge_self_with_epochs_recorded(
                 &self.epoch,
@@ -1045,12 +1045,16 @@ impl HandshakeCoordinator {
                     )
                     .is_ok()
                 {
-                    if let Ok(mut guard) = slot.tlab.try_lock()
-                        && let Some(tlab) = guard.as_mut()
                     {
-                        tlab.alloc_mark_word = alloc_mark_word;
-                        slot.tlab_epoch.fetch_add(1, Ordering::Relaxed);
+                        let mut guard = slot
+                            .tlab
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if let Some(tlab) = guard.as_mut() {
+                            tlab.alloc_mark_word = alloc_mark_word;
+                        }
                     }
+                    slot.tlab_epoch.fetch_add(1, Ordering::Release);
                     if slot.acked_epoch.load(Ordering::Acquire) < target_epoch {
                         // SAFETY: we exclusively hold `MUTATOR_SCANNING` on a detached slot.
                         unsafe {
@@ -1086,8 +1090,8 @@ impl HandshakeCoordinator {
                                 && let Some(tlab) = guard.as_mut()
                             {
                                 tlab.alloc_mark_word = alloc_mark_word;
-                                slot.tlab_epoch.fetch_add(1, Ordering::Relaxed);
                             }
+                            slot.tlab_epoch.fetch_add(1, Ordering::Release);
                             #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
                             let _stall = pause_recorder.map(|recorder| {
                                 recorder.record_stall(
@@ -1169,6 +1173,7 @@ impl HandshakeCoordinator {
             // exposing this slot as `MUTATOR_DETACHED`.
             run_detach_hooks();
             crate::tlab::flush_pending_jit_tlab_for_slot(slot_ref);
+            slot_ref.tlab_epoch.fetch_add(1, Ordering::Release);
             let prev_ctx = crate::tlab::clear_current_context_tls();
             let (saved_depth, prev_tls) = slot_ref.suspend_attach();
             let _guard = RestoreGuard {

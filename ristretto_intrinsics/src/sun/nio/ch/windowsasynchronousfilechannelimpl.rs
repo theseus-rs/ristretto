@@ -37,10 +37,7 @@ async fn validate_file_operation<V: VM + ?Sized>(
     }
     if let Some((address, length)) = address
         && length > 0
-        && vm
-            .native_memory()
-            .read_with(address, length, |_| ())
-            .is_none()
+        && !crate::foreign_memory::is_accessible_range(vm.native_memory(), address, length)
     {
         return Err(io_exception(operation, "invalid native buffer"));
     }
@@ -180,7 +177,8 @@ pub async fn read_file<T: Thread + 'static>(
             }
             Ok((bytes_read, buffer)) => {
                 if let Some(bytes) = buffer.get(..bytes_read) {
-                    vm.native_memory().write_bytes(address, bytes);
+                    let _ =
+                        crate::foreign_memory::try_write_bytes(vm.native_memory(), address, bytes);
                 }
                 post_if_open(vm.as_ref(), target, 0, bytes_read, overlapped);
             }
@@ -213,8 +211,7 @@ pub async fn write_file<T: Thread + 'static>(
     let data = if length == 0 {
         Vec::new()
     } else {
-        vm.native_memory()
-            .try_read_bytes(address, length)
+        crate::foreign_memory::try_read_bytes(vm.native_memory(), address, length)
             .ok_or_else(|| io_exception("WriteFile", "invalid native buffer"))?
     };
     let target = begin_operation(vm.as_ref(), handle)?;

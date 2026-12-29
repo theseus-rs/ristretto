@@ -314,11 +314,7 @@ pub async fn read_0<T: Thread + 'static>(
         return Err(throw_unix_exception(&thread, libc::EINVAL).await);
     };
     let vm = thread.vm()?;
-    if count > 0
-        && vm
-            .native_memory()
-            .remaining_len(address)
-            .is_none_or(|remaining| remaining < count)
+    if count > 0 && !crate::foreign_memory::is_accessible_range(vm.native_memory(), address, count)
     {
         return Err(throw_unix_exception(&thread, libc::EFAULT).await);
     }
@@ -334,7 +330,7 @@ pub async fn read_0<T: Thread + 'static>(
                 let Some(bytes) = buf.get(..n) else {
                     return Err(throw_unix_exception(&thread, 5).await);
                 };
-                if !vm.native_memory().try_write_bytes(address, bytes) {
+                if !crate::foreign_memory::try_write_bytes(vm.native_memory(), address, bytes) {
                     return Err(throw_unix_exception(&thread, libc::EFAULT).await);
                 }
             }
@@ -408,7 +404,8 @@ pub async fn write_0<T: Thread + 'static>(
         return Err(throw_unix_exception(&thread, libc::EINVAL).await);
     };
     let vm = thread.vm()?;
-    let Some(data) = vm.native_memory().try_read_bytes(address, count) else {
+    let Some(data) = crate::foreign_memory::try_read_bytes(vm.native_memory(), address, count)
+    else {
         return Err(throw_unix_exception(&thread, libc::EFAULT).await);
     };
 

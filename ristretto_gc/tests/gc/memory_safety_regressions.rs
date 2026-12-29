@@ -369,3 +369,202 @@ fn concurrent_weak_upgrade_preserves_transitive_children_stress() -> Result<()> 
     gc.stop()?;
     Ok(())
 }
+
+#[test]
+#[expect(
+    unsafe_code,
+    clippy::too_many_lines,
+    reason = "exercises GarbageCollector::compare_exchange_referent_barrier on flat Reference objects"
+)]
+fn concurrent_compare_exchange_referent_barrier_preserves_witness_and_card_mark() -> Result<()> {
+    use ristretto_gc::{FlatObjectKind, HeapRef, ObjectHeader, TypeDescriptor};
+    use std::sync::atomic::AtomicPtr;
+
+    let gc = GarbageCollector::with_config(
+        Configuration::builder()
+            .threads(2)
+            .promotion_age(1)
+            .allocation_threshold(usize::MAX)
+            .verify_heap(true)
+            .build(),
+    );
+
+    // Flat Node: 32 bytes (header 16B, child ref at +16, tag u64 at +24).
+    let node_tid = gc.register_type(TypeDescriptor {
+        kind: FlatObjectKind::Instance,
+        instance_size: 32,
+        ref_offsets: Box::new([16]),
+        reference_kind: None,
+        referent_offset: 0,
+        klass_token: 201,
+        klass_owner: None,
+    });
+    // Flat WeakReference: 32 bytes (header 16B, weak referent at +16, padding 8B).
+    let weak_ref_tid = gc.register_type(TypeDescriptor {
+        kind: FlatObjectKind::Instance,
+        instance_size: 32,
+        ref_offsets: Box::new([]),
+        reference_kind: Some(ReferenceKind::Weak),
+        referent_offset: 16,
+        klass_token: 202,
+        klass_owner: None,
+    });
+
+    let read_u64 = |hdr: *mut ObjectHeader, off: usize| -> u64 {
+        // SAFETY: `hdr` is 8-byte aligned (`ObjectHeader`) and `off` is a multiple of 8 within 32B.
+        unsafe { (*hdr.cast::<AtomicU64>().add(off / 8)).load(Ordering::Acquire) }
+    };
+    let write_u64 = |hdr: *mut ObjectHeader, off: usize, val: u64| {
+        // SAFETY: `hdr` is 8-byte aligned (`ObjectHeader`) and `off` is a multiple of 8 within 32B.
+        unsafe {
+            (*hdr.cast::<AtomicU64>().add(off / 8)).store(val, Ordering::Release);
+        }
+    };
+    let read_ptr = |hdr: *mut ObjectHeader, off: usize| -> *mut ObjectHeader {
+        // SAFETY: `hdr` is pointer-aligned (`ObjectHeader`) and `off` is pointer-aligned within 32B.
+        unsafe {
+            (*hdr
+                .cast::<AtomicPtr<ObjectHeader>>()
+                .add(off / size_of::<*mut ObjectHeader>()))
+            .load(Ordering::Acquire)
+        }
+    };
+    let write_ptr = |hdr: *mut ObjectHeader, off: usize, val: *mut ObjectHeader| {
+        // SAFETY: `hdr` is pointer-aligned (`ObjectHeader`) and `off` is pointer-aligned within 32B.
+        unsafe {
+            (*hdr
+                .cast::<AtomicPtr<ObjectHeader>>()
+                .add(off / size_of::<*mut ObjectHeader>()))
+            .store(val, Ordering::Release);
+        }
+    };
+
+    // 1. Concurrent witness shading on CAS mismatch (`shade_witness_on_fail = true`):
+    //    when CAS fails against an unrooted referent during concurrent marking, shading the
+    //    witness under `reference_lock` must keep both the witness AND its child alive.
+    for round in 0..30u64 {
+        let mut refs = Vec::new();
+        for i in 0..16u64 {
+            let tag = LIVE_MAGIC ^ (round * 100 + i);
+            let (child_hdr, child_root) = gc.alloc_flat_zeroed_rooted(32, node_tid, 0, 0)?;
+            write_u64(child_hdr, 24, tag);
+
+            let (parent_hdr, parent_root) = gc.alloc_flat_zeroed_rooted(32, node_tid, 0, 0)?;
+            write_u64(parent_hdr, 24, tag ^ 0xFF);
+            write_ptr(parent_hdr, 16, child_hdr);
+            gc.write_barrier_ref(
+                HeapRef(parent_hdr),
+                (parent_hdr as usize) + 16,
+                HeapRef::NULL,
+            );
+
+            let (ref_hdr, ref_root) = gc.alloc_flat_zeroed_rooted(32, weak_ref_tid, 0, 0)?;
+            gc.register_flat_reference(ref_hdr);
+            // SAFETY: `ref_hdr` is a live flat WeakReference object in `gc`.
+            let installed = unsafe {
+                gc.compare_exchange_referent_barrier(
+                    ref_hdr,
+                    16,
+                    std::ptr::null_mut(),
+                    parent_hdr,
+                    false,
+                )
+            };
+            assert!(installed.is_ok());
+            gc.unroot_flat_header(child_root, child_hdr);
+            gc.unroot_flat_header(parent_root, parent_hdr);
+            refs.push((ref_hdr, ref_root, tag));
+        }
+
+        let (dummy_hdr, dummy_root) = gc.alloc_flat_zeroed_rooted(32, node_tid, 0, 0)?;
+        let observed = std::thread::scope(|scope| {
+            let gc_ref = &gc;
+            let collector = scope.spawn(move || {
+                gc_ref.collect_full().expect("full GC");
+            });
+            let mut kept = Vec::new();
+            for &(ref_hdr, _, tag) in &refs {
+                // Deliberately pass `dummy_hdr` as expected so CAS fails and returns the current
+                // referent witness shaded under `reference_lock`.
+                // SAFETY: `ref_hdr` is rooted in `refs` for the entire scope.
+                if let Err(witness) = unsafe {
+                    gc_ref.compare_exchange_referent_barrier(
+                        ref_hdr,
+                        16,
+                        dummy_hdr,
+                        std::ptr::null_mut(),
+                        true,
+                    )
+                } && !witness.is_null()
+                {
+                    let root = gc_ref.root_flat_header(witness);
+                    kept.push((ref_hdr, witness, root, tag));
+                }
+            }
+            collector.join().expect("collector joined");
+            kept
+        });
+
+        for (ref_hdr, witness, root, tag) in observed {
+            assert_eq!(read_u64(witness, 24), tag ^ 0xFF);
+            let child = read_ptr(witness, 16);
+            assert!(!child.is_null());
+            assert_eq!(read_u64(child, 24), tag);
+            assert_eq!(
+                read_ptr(ref_hdr, 16),
+                witness,
+                "shaded witness must not be cleared from WeakReference during the same cycle"
+            );
+            gc.unroot_flat_header(root, witness);
+        }
+        gc.unroot_flat_header(dummy_root, dummy_hdr);
+        for (ref_hdr, ref_root, _) in refs {
+            gc.unroot_flat_header(ref_root, ref_hdr);
+        }
+        while let Some((hdr, slot)) = gc.take_pending_flat_reference() {
+            gc.unroot_flat_header(slot, hdr);
+        }
+    }
+
+    // 2. Old-gen WeakReference CAS installing a young referent must record the card mark so the
+    //    reference slot is visited properly and clears once unreachable.
+    let (old_ref_hdr, old_ref_root) = gc.alloc_flat_zeroed_rooted(32, weak_ref_tid, 0, 0)?;
+    gc.register_flat_reference(old_ref_hdr);
+    gc.collect_full()?;
+    gc.collect_full()?;
+
+    let (young_hdr, young_root) = gc.alloc_flat_zeroed_rooted(32, node_tid, 0, 0)?;
+    write_u64(young_hdr, 24, LIVE_MAGIC);
+    // SAFETY: `old_ref_hdr` and `young_hdr` are live rooted flat objects.
+    let installed = unsafe {
+        gc.compare_exchange_referent_barrier(
+            old_ref_hdr,
+            16,
+            std::ptr::null_mut(),
+            young_hdr,
+            false,
+        )
+    };
+    assert!(installed.is_ok());
+
+    gc.collect_young();
+    while !gc.step() {}
+    assert_eq!(read_ptr(old_ref_hdr, 16), young_hdr);
+    assert_eq!(read_u64(young_hdr, 24), LIVE_MAGIC);
+
+    gc.unroot_flat_header(young_root, young_hdr);
+    gc.collect_full()?;
+    assert!(
+        read_ptr(old_ref_hdr, 16).is_null(),
+        "unreachable referent installed via CAS must clear on full GC"
+    );
+
+    gc.unroot_flat_header(old_ref_root, old_ref_hdr);
+    while let Some((hdr, slot)) = gc.take_pending_flat_reference() {
+        gc.unroot_flat_header(slot, hdr);
+    }
+    gc.collect_full()?;
+    assert_eq!(gc.statistics()?.live_objects, 0);
+    gc.stop()?;
+    Ok(())
+}

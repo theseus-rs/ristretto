@@ -80,6 +80,9 @@ fn authorize_foreign_host_address(
     if addr < MIN_FOREIGN_HOST_ADDRESS {
         return Ok(None);
     }
+    if addr.checked_add(len).is_none() {
+        return Err(out_of_bounds_error(address, len));
+    }
     #[cfg(not(target_family = "wasm"))]
     {
         if !native_mem.allows_foreign_host_access()
@@ -521,6 +524,97 @@ pub(crate) fn write_bytes(native_mem: &NativeMemory, address: i64, data: &[u8]) 
     }
 }
 
+/// Returns `true` when `[address, address + len)` is fully contained in a live managed allocation
+/// or is an authorized foreign host memory range.
+#[must_use]
+pub(crate) fn is_accessible_range(native_mem: &NativeMemory, address: i64, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
+    match native_mem.classify_range(address, len) {
+        NativeAccessResult::Managed(()) => true,
+        NativeAccessResult::OutOfBounds | NativeAccessResult::Freed => false,
+        NativeAccessResult::Unmanaged => authorize_foreign_host_address(native_mem, address, len)
+            .ok()
+            .flatten()
+            .is_some(),
+    }
+}
+
+/// Strictly reads `len` bytes from a live managed allocation or an authorized foreign host
+/// pointer. Returns `None` for out-of-bounds, freed, low/null, or unauthorized addresses.
+pub(crate) fn try_read_bytes(
+    native_mem: &NativeMemory,
+    address: i64,
+    len: usize,
+) -> Option<Vec<u8>> {
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    match native_mem.read_bytes_with_status(address, len) {
+        NativeAccessResult::Managed(bytes) => Some(bytes),
+        NativeAccessResult::OutOfBounds | NativeAccessResult::Freed => None,
+        NativeAccessResult::Unmanaged => {
+            let addr = authorize_foreign_host_address(native_mem, address, len)
+                .ok()
+                .flatten()?;
+            #[cfg(not(target_family = "wasm"))]
+            {
+                let mut bytes = Vec::new();
+                bytes.try_reserve_exact(len).ok()?;
+                bytes.resize(len, 0);
+                let src = std::ptr::with_exposed_provenance::<u8>(addr);
+                // SAFETY: Foreign host access is authorized and `bytes` is a freshly allocated
+                // disjoint buffer of `len` bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src, bytes.as_mut_ptr(), len);
+                }
+                Some(bytes)
+            }
+            #[cfg(target_family = "wasm")]
+            {
+                let _ = addr;
+                None
+            }
+        }
+    }
+}
+
+/// Strictly writes `data` to a live managed allocation or an authorized foreign host pointer.
+/// Returns `false` for out-of-bounds, freed, low/null, or unauthorized addresses.
+#[must_use]
+pub(crate) fn try_write_bytes(native_mem: &NativeMemory, address: i64, data: &[u8]) -> bool {
+    if data.is_empty() {
+        return true;
+    }
+    match native_mem.write_bytes_with_status(address, data) {
+        NativeAccessResult::Managed(()) => true,
+        NativeAccessResult::OutOfBounds | NativeAccessResult::Freed => false,
+        NativeAccessResult::Unmanaged => {
+            let Some(addr) = authorize_foreign_host_address(native_mem, address, data.len())
+                .ok()
+                .flatten()
+            else {
+                return false;
+            };
+            #[cfg(not(target_family = "wasm"))]
+            {
+                let dst = std::ptr::with_exposed_provenance_mut::<u8>(addr);
+                // SAFETY: Foreign host access is authorized and `data` is disjoint.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
+                }
+                true
+            }
+            #[cfg(target_family = "wasm")]
+            {
+                let _ = addr;
+                false
+            }
+        }
+    }
+}
+
 /// Fills `len` bytes at `address` with `value` in VM-managed native memory or an authorized
 /// foreign host pointer.
 pub(crate) fn set_bytes(
@@ -933,5 +1027,71 @@ mod tests {
             None
         );
         write_i64_ordered(&memory, 16, 1, Ordering::SeqCst).expect("sentinel write_i64");
+    }
+
+    #[test]
+    fn test_strict_helpers_managed_and_foreign() {
+        let memory = NativeMemory::new();
+        let managed = memory.allocate(8).expect("managed");
+        assert!(is_accessible_range(&memory, managed, 8));
+        assert!(!is_accessible_range(&memory, managed, 9));
+        assert!(try_write_bytes(&memory, managed, b"12345678"));
+        assert_eq!(
+            try_read_bytes(&memory, managed, 8),
+            Some(b"12345678".to_vec())
+        );
+        assert_eq!(try_read_bytes(&memory, managed, 9), None);
+        assert!(!try_write_bytes(&memory, managed, b"123456789"));
+
+        // Freed managed range must be rejected even if global foreign access is enabled later.
+        memory.free(managed);
+        memory.set_allow_foreign_host_access(true);
+        assert!(!is_accessible_range(&memory, managed, 8));
+        assert_eq!(try_read_bytes(&memory, managed, 8), None);
+        assert!(!try_write_bytes(&memory, managed, b"12345678"));
+
+        // Low/null and negative addresses are always rejected by strict helpers.
+        assert!(!is_accessible_range(&memory, 0, 4));
+        assert!(!is_accessible_range(&memory, 16, 4));
+        assert!(!is_accessible_range(&memory, -16, 4));
+        assert_eq!(try_read_bytes(&memory, 0, 4), None);
+        assert!(!try_write_bytes(&memory, 16, b"abcd"));
+
+        // Foreign host buffer requires either registered range or global foreign access.
+        let mut foreign = *b"\x89PNG\r\n\x1a\n";
+        let foreign_usize = foreign.as_mut_ptr().expose_provenance();
+        let foreign_addr = i64::try_from(foreign_usize).expect("host address");
+
+        let restricted = NativeMemory::new();
+        assert!(!is_accessible_range(
+            &restricted,
+            foreign_addr,
+            foreign.len()
+        ));
+        assert_eq!(
+            try_read_bytes(&restricted, foreign_addr, foreign.len()),
+            None
+        );
+        assert!(!try_write_bytes(&restricted, foreign_addr, b"xxxxxxxx"));
+
+        restricted.register_foreign_range(foreign_usize, foreign.len());
+        assert!(is_accessible_range(
+            &restricted,
+            foreign_addr,
+            foreign.len()
+        ));
+        assert!(!is_accessible_range(
+            &restricted,
+            foreign_addr,
+            foreign.len() + 1
+        ));
+        assert_eq!(
+            try_read_bytes(&restricted, foreign_addr, foreign.len()),
+            Some(b"\x89PNG\r\n\x1a\n".to_vec())
+        );
+
+        assert!(is_accessible_range(&memory, foreign_addr, foreign.len()));
+        assert!(try_write_bytes(&memory, foreign_addr, b"ABCDEFGH"));
+        assert_eq!(&foreign, b"ABCDEFGH");
     }
 }

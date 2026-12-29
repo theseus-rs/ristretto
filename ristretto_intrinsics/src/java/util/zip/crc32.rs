@@ -88,7 +88,7 @@ pub fn update_byte_buffer_0<T: Thread + 'static>(
     let vm = thread.vm()?;
     let len = usize::try_from(len)?;
     let start = addr.wrapping_add(i64::from(off));
-    let data = vm.native_memory().read_bytes(start, len);
+    let data = crate::foreign_memory::read_bytes(vm.native_memory(), start, len)?;
     let result = update_crc32_slice(crc, &data);
 
     #[expect(clippy::cast_possible_wrap)]

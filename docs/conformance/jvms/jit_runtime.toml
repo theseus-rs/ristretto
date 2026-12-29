@@ -124,3 +124,13 @@ spec = ["jvms2", "jvms6"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "Speculative JIT null checks, checkcast/aastore guards, conditional escape materialization, and monomorphic-to-megamorphic interface transitions deoptimize with exact semantics."
+
+[[case]]
+id = "JVMS.JIT.TLAB_MONITOR_AND_WRITE_BARRIER_STRESS"
+spec = ["jvms2", "jvms6"]
+java = "$all"
+jvm_args = ["-Xmx32m"]
+contended = true
+timeout_secs = 60
+evidence = ["Test.java#main"]
+expect = "Hot JIT nested allocations interleaved with contended static/instance monitor bias revocation, old-gen AtomicReference/AtomicReferenceArray SATB/card-mark mutations, and concurrent GC cycles preserve exact object graph integrity."

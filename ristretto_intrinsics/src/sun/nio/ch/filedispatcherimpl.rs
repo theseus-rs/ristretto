@@ -442,7 +442,7 @@ async fn pread_internal<T: Thread + 'static>(
 
     if n > 0 {
         let bytes = bounds::range_to(&buf, ..n, "pread0")?;
-        vm.native_memory().write_bytes(address, bytes);
+        crate::foreign_memory::write_bytes(vm.native_memory(), address, bytes)?;
     }
     let result = if n == 0 && count > 0 {
         -1
@@ -487,7 +487,7 @@ async fn pwrite_internal<T: Thread + 'static>(
     let fd = file_descriptor_from_java_object(&vm, &fd_value)?;
 
     let count = usize::try_from(count)?;
-    let data = vm.native_memory().read_bytes(address, count);
+    let data = crate::foreign_memory::read_bytes(vm.native_memory(), address, count)?;
     let offset = u64::try_from(position)
         .map_err(|_| InternalError("pwrite0: negative position".to_string()))?;
     let n = managed_files::write_at(&*vm, fd, &data, offset)
@@ -548,7 +548,7 @@ async fn read_internal<T: Thread + 'static>(
         Ok(n) => {
             if n > 0 {
                 let bytes = bounds::range_to(&buf, ..n, "read0")?;
-                vm.native_memory().write_bytes(address, bytes);
+                crate::foreign_memory::write_bytes(vm.native_memory(), address, bytes)?;
             }
             let result = if n == 0 && count > 0 {
                 -1
@@ -647,7 +647,7 @@ async fn readv_internal<T: Thread + 'static>(
         }
         let chunk_len = std::cmp::min(remaining, chunk.len());
         let bytes = bounds::range_to(&chunk, ..chunk_len, "readv0")?;
-        native_memory.write_bytes(*base, bytes);
+        crate::foreign_memory::write_bytes(native_memory, *base, bytes)?;
         total += i64::try_from(chunk_len)?;
         remaining -= chunk_len;
     }
@@ -926,9 +926,11 @@ pub async fn write_0<T: Thread + 'static>(
     }
 
     let count = usize::try_from(count)?;
-    let data = vm
-        .native_memory()
-        .read_bytes(address, super::write_size(fd, count));
+    let data = crate::foreign_memory::read_bytes(
+        vm.native_memory(),
+        address,
+        super::write_size(fd, count),
+    )?;
 
     match super::channel_io(&*thread, fd, managed_files::write(&*vm, fd, &data)).await {
         Ok(n) => Ok(Some(Value::Int(i32::try_from(n)?))),
@@ -968,11 +970,12 @@ pub async fn writev_0<T: Thread + 'static>(
     let native_memory = vm.native_memory();
     let mut entries = super::iovec::parse_iovecs(native_memory, address, count)?;
     super::limit_write_iovecs(fd, &mut entries);
-    let chunks: Vec<_> = entries
-        .into_iter()
-        .filter(|(_, len)| *len != 0)
-        .map(|(base, len)| native_memory.read_bytes(base, len))
-        .collect();
+    let mut chunks = Vec::with_capacity(entries.len());
+    for (base, len) in entries {
+        if len != 0 {
+            chunks.push(crate::foreign_memory::read_bytes(native_memory, base, len)?);
+        }
+    }
 
     if chunks.is_empty() {
         return Ok(Some(Value::Long(0)));
@@ -1311,9 +1314,11 @@ pub async fn write0<T: Thread + 'static>(
     let fd = file_descriptor_from_java_object(&vm, &fd_value)?;
 
     let count = usize::try_from(count)?;
-    let data = vm
-        .native_memory()
-        .read_bytes(address, super::write_size(fd, count));
+    let data = crate::foreign_memory::read_bytes(
+        vm.native_memory(),
+        address,
+        super::write_size(fd, count),
+    )?;
 
     if append {
         let _ = managed_files::seek(&*vm, fd, SeekFrom::End(0)).await;
@@ -1347,11 +1352,12 @@ pub async fn writev0<T: Thread + 'static>(
     let native_memory = vm.native_memory();
     let mut entries = super::iovec::parse_iovecs(native_memory, address, count)?;
     super::limit_write_iovecs(fd, &mut entries);
-    let chunks: Vec<_> = entries
-        .into_iter()
-        .filter(|(_, len)| *len != 0)
-        .map(|(base, len)| native_memory.read_bytes(base, len))
-        .collect();
+    let mut chunks = Vec::with_capacity(entries.len());
+    for (base, len) in entries {
+        if len != 0 {
+            chunks.push(crate::foreign_memory::read_bytes(native_memory, base, len)?);
+        }
+    }
 
     if chunks.is_empty() {
         return Ok(Some(Value::Long(0)));

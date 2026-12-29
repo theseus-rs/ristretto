@@ -398,13 +398,13 @@ pub fn deflate_buffer_buffer<T: Thread + 'static>(
     let input_bytes = if in_len == 0 {
         Vec::new()
     } else {
-        vm.native_memory().read_bytes(in_addr, in_len)
+        crate::foreign_memory::read_bytes(vm.native_memory(), in_addr, in_len)?
     };
     let (output_buffer, bytes_written, packed) =
         deflate_core(handle, &input_bytes, out_len, flush_mode, params)?;
     if bytes_written > 0 {
         let slice = bounds::range_to(&output_buffer, ..bytes_written, "Deflater direct output")?;
-        vm.native_memory().write_bytes(out_addr, slice);
+        crate::foreign_memory::write_bytes(vm.native_memory(), out_addr, slice)?;
     }
     Ok(Some(Value::Long(packed)))
 }
@@ -446,7 +446,7 @@ pub fn deflate_buffer_bytes<T: Thread + 'static>(
     let input_bytes = if in_len == 0 {
         Vec::new()
     } else {
-        vm.native_memory().read_bytes(in_addr, in_len)
+        crate::foreign_memory::read_bytes(vm.native_memory(), in_addr, in_len)?
     };
     let (output_buffer, bytes_written, packed) =
         deflate_core(handle, &input_bytes, out_len, flush_mode, params)?;
@@ -491,7 +491,7 @@ pub fn deflate_bytes_buffer<T: Thread + 'static>(
     if bytes_written > 0 {
         let vm = thread.vm()?;
         let slice = bounds::range_to(&output_buffer, ..bytes_written, "Deflater direct output")?;
-        vm.native_memory().write_bytes(out_addr, slice);
+        crate::foreign_memory::write_bytes(vm.native_memory(), out_addr, slice)?;
     }
     Ok(Some(Value::Long(packed)))
 }
@@ -740,7 +740,7 @@ pub fn set_dictionary_buffer<T: Thread + 'static>(
     }
     let vm = thread.vm()?;
     let len = usize::try_from(len)?;
-    let dict_bytes = vm.native_memory().read_bytes(addr, len);
+    let dict_bytes = crate::foreign_memory::read_bytes(vm.native_memory(), addr, len)?;
 
     let deflaters = get_or_init_deflaters();
     let mut guard = deflaters.write();

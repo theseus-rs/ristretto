@@ -837,11 +837,12 @@ pub async fn define_class_2_1<T: Thread + 'static>(
             let address = base.checked_add(i64::from(offset)).ok_or_else(|| {
                 ClassFormatError("Invalid direct class buffer address".to_string())
             })?;
-            thread
-                .vm()?
-                .native_memory()
-                .try_read_bytes(address, range.len())
-                .ok_or_else(|| ClassFormatError("Unreadable direct class buffer".to_string()))?
+            crate::foreign_memory::try_read_bytes(
+                thread.vm()?.native_memory(),
+                address,
+                range.len(),
+            )
+            .ok_or_else(|| ClassFormatError("Unreadable direct class buffer".to_string()))?
         } else {
             let base = usize::try_from(buffer.value("offset")?.as_i32()?)?;
             let array = array.as_byte_vec_ref()?;

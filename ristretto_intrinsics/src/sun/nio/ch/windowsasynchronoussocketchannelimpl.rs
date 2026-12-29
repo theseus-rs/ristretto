@@ -50,7 +50,8 @@ fn parse_wsa_buffers(memory: &NativeMemory, address: i64, count: i32) -> Result<
             memory.read_i32(entry + 4).map(i64::from)
         }
         .ok_or_else(|| socket_exception("WSABUF", "invalid buffer address"))?;
-        if length > 0 && memory.read_with(buffer_address, length, |_| ()).is_none() {
+        if length > 0 && !crate::foreign_memory::is_accessible_range(memory, buffer_address, length)
+        {
             return Err(socket_exception("WSABUF", "invalid native buffer"));
         }
         buffers.push((buffer_address, length));
@@ -69,7 +70,7 @@ fn copy_to_wsa_buffers(memory: &NativeMemory, buffers: &[(i64, usize)], data: &[
             continue;
         }
         if let Some(bytes) = data.get(offset..offset + count) {
-            memory.write_bytes(*address, bytes);
+            let _ = crate::foreign_memory::try_write_bytes(memory, *address, bytes);
         }
         offset += count;
     }
@@ -88,8 +89,7 @@ fn collect_wsa_buffers(memory: &NativeMemory, buffers: &[(i64, usize)]) -> Resul
         if *length == 0 {
             continue;
         }
-        let bytes = memory
-            .try_read_bytes(*address, *length)
+        let bytes = crate::foreign_memory::try_read_bytes(memory, *address, *length)
             .ok_or_else(|| socket_exception("WSABUF", "invalid native buffer"))?;
         data.extend_from_slice(&bytes);
     }

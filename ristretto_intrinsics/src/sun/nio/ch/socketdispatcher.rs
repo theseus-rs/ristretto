@@ -96,7 +96,7 @@ pub(super) fn native_bytes(
     if count == 0 {
         return Ok(Vec::new());
     }
-    memory.try_read_bytes(address, count).ok_or_else(|| {
+    crate::foreign_memory::try_read_bytes(memory, address, count).ok_or_else(|| {
         InternalError(format!(
             "{operation}: invalid native memory range at {address} with length {count}"
         ))
@@ -112,7 +112,7 @@ pub(super) fn write_native_bytes(
     if data.is_empty() {
         return Ok(());
     }
-    if memory.try_write_bytes(address, data) {
+    if crate::foreign_memory::try_write_bytes(memory, address, data) {
         Ok(())
     } else {
         Err(InternalError(format!(
@@ -1239,5 +1239,32 @@ mod tests {
         )
         .await;
         assert!(result.is_err());
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn test_native_bytes_foreign_host_buffer() -> Result<()> {
+        let memory = NativeMemory::new();
+        let mut foreign = *b"socket-foreign";
+        let foreign_usize = foreign.as_mut_ptr().expose_provenance();
+        let foreign_addr = i64::try_from(foreign_usize)?;
+
+        // Denied when foreign access is disabled.
+        assert!(native_bytes(&memory, foreign_addr, foreign.len(), "test").is_err());
+        assert!(write_native_bytes(&memory, foreign_addr, b"0123456789abcd", "test").is_err());
+
+        // Low/null addresses remain rejected even with foreign access enabled.
+        memory.set_allow_foreign_host_access(true);
+        assert!(native_bytes(&memory, 0, 4, "test").is_err());
+        assert!(write_native_bytes(&memory, 16, b"test", "test").is_err());
+
+        // Authorized foreign host buffer reads and writes real bytes.
+        assert_eq!(
+            native_bytes(&memory, foreign_addr, foreign.len(), "test")?,
+            b"socket-foreign"
+        );
+        write_native_bytes(&memory, foreign_addr, b"updated-buffer", "test")?;
+        assert_eq!(&foreign, b"updated-buffer");
+        Ok(())
     }
 }

@@ -255,7 +255,7 @@ pub async fn pread_0<T: Thread + 'static>(
 
     if n > 0 {
         let bytes = bounds::range_to(&buf, ..n, "pread0")?;
-        vm.native_memory().write_bytes(address, bytes);
+        crate::foreign_memory::write_bytes(vm.native_memory(), address, bytes)?;
     }
     // Return -1 for EOF per JVM spec
     let result = if n == 0 && count > 0 {
@@ -283,7 +283,7 @@ pub async fn pwrite_0<T: Thread + 'static>(
     let count = usize::try_from(count)?;
     let vm = thread.vm()?;
 
-    let data = vm.native_memory().read_bytes(address, count);
+    let data = crate::foreign_memory::read_bytes(vm.native_memory(), address, count)?;
     // Save current position
     let offset = u64::try_from(position)
         .map_err(|_| InternalError("pwrite0: negative position".to_string()))?;
@@ -316,7 +316,7 @@ pub async fn read_0<T: Thread + 'static>(
         Ok(n) => {
             if n > 0 {
                 let bytes = bounds::range_to(&buf, ..n, "read0")?;
-                vm.native_memory().write_bytes(address, bytes);
+                crate::foreign_memory::write_bytes(vm.native_memory(), address, bytes)?;
             }
             // Return -1 for EOF per JVM spec
             let result = if n == 0 && count > 0 {
@@ -387,7 +387,7 @@ pub async fn readv_0<T: Thread + 'static>(
         }
         let chunk_len = std::cmp::min(remaining, chunk.len());
         let bytes = bounds::range_to(&chunk, ..chunk_len, "readv0")?;
-        native_memory.write_bytes(*base, bytes);
+        crate::foreign_memory::write_bytes(native_memory, *base, bytes)?;
         total += i64::try_from(chunk_len)?;
         remaining -= chunk_len;
     }
@@ -514,9 +514,11 @@ pub async fn write_0<T: Thread + 'static>(
 
     let count = usize::try_from(count)?;
     let vm = thread.vm()?;
-    let data = vm
-        .native_memory()
-        .read_bytes(address, super::write_size(fd, count));
+    let data = crate::foreign_memory::read_bytes(
+        vm.native_memory(),
+        address,
+        super::write_size(fd, count),
+    )?;
 
     match super::channel_io(&*thread, fd, managed_files::write(&*vm, fd, &data)).await {
         Ok(n) => Ok(Some(Value::Int(i32::try_from(n)?))),
@@ -544,11 +546,12 @@ pub async fn writev_0<T: Thread + 'static>(
     let native_memory = vm.native_memory();
     let mut entries = super::iovec::parse_iovecs(native_memory, address, count)?;
     super::limit_write_iovecs(fd, &mut entries);
-    let chunks: Vec<_> = entries
-        .into_iter()
-        .filter(|(_, len)| *len != 0)
-        .map(|(base, len)| native_memory.read_bytes(base, len))
-        .collect();
+    let mut chunks = Vec::with_capacity(entries.len());
+    for (base, len) in entries {
+        if len != 0 {
+            chunks.push(crate::foreign_memory::read_bytes(native_memory, base, len)?);
+        }
+    }
 
     if chunks.is_empty() {
         return Ok(Some(Value::Long(0)));
@@ -983,6 +986,189 @@ mod tests {
             "truncate_0",
             truncate_0(thread, Parameters::new(vec![stdout_fd, Value::Long(0)])).await,
         );
+
+        Ok(())
+    }
+
+    #[cfg(all(target_family = "unix", not(target_family = "wasm")))]
+    async fn open_temp_rw_fd<T: Thread + 'static>(
+        vm: &T::Vm,
+        thread: &Arc<T>,
+    ) -> Result<(tempfile::NamedTempFile, Value)> {
+        use ristretto_classloader::{Object, Reference};
+        use ristretto_types::handles::{FileHandle, FileModeFlags};
+
+        let tmp = tempfile::NamedTempFile::new()?;
+        let std_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(tmp.path())?;
+        let fd = vm.next_nio_fd();
+        vm.file_handles()
+            .insert(
+                i64::from(fd),
+                FileHandle::from((
+                    tokio::fs::File::from_std(std_file),
+                    FileModeFlags::READ_WRITE,
+                )),
+            )
+            .await?;
+
+        let fd_class = thread.class("java/io/FileDescriptor").await?;
+        let mut fd_obj = Object::new(fd_class)?;
+        fd_obj.set_value("fd", Value::Int(fd))?;
+        let fd_val = Value::new_object(vm.garbage_collector(), Reference::Object(fd_obj));
+        Ok((tmp, fd_val))
+    }
+
+    #[cfg(all(target_family = "unix", not(target_family = "wasm")))]
+    #[tokio::test]
+    async fn test_foreign_host_buffer_read_write_and_positioned_io() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let (tmp, fd_val) = open_temp_rw_fd(&*vm, &thread).await?;
+
+        // PNG signature followed by payload (matches LWJGL STBIWriteCallback foreign buffer writes).
+        let src_png = b"\x89PNG\r\n\x1a\nicon-payload".to_vec();
+        let src_usize = src_png.as_ptr().expose_provenance();
+        let src_addr = i64::try_from(src_usize)?;
+        let src_len = i32::try_from(src_png.len())?;
+
+        // Without foreign access enabled, write0 must fail instead of silently writing zeros.
+        let denied = write_0(
+            thread.clone(),
+            Parameters::new(vec![
+                fd_val.clone(),
+                Value::Long(src_addr),
+                Value::Int(src_len),
+            ]),
+        )
+        .await;
+        assert!(denied.is_err());
+        assert_eq!(std::fs::read(tmp.path())?, Vec::<u8>::new());
+
+        // Registered foreign range permits write0 without global foreign access.
+        vm.native_memory()
+            .register_foreign_range(src_usize, src_png.len());
+        let written = write_0(
+            thread.clone(),
+            Parameters::new(vec![
+                fd_val.clone(),
+                Value::Long(src_addr),
+                Value::Int(src_len),
+            ]),
+        )
+        .await?;
+        assert_eq!(written, Some(Value::Int(src_len)));
+        force_0(
+            thread.clone(),
+            Parameters::new(vec![fd_val.clone(), Value::Int(0)]),
+        )
+        .await?;
+        assert_eq!(std::fs::read(tmp.path())?, src_png);
+
+        // Enable global foreign access and exercise read0, pwrite0, and pread0.
+        vm.native_memory().set_allow_foreign_host_access(true);
+
+        let mut dst = vec![0u8; src_png.len()];
+        let dst_addr = i64::try_from(dst.as_mut_ptr().expose_provenance())?;
+        seek_0(
+            thread.clone(),
+            Parameters::new(vec![fd_val.clone(), Value::Long(0)]),
+        )
+        .await?;
+        let read_back = read_0(
+            thread.clone(),
+            Parameters::new(vec![
+                fd_val.clone(),
+                Value::Long(dst_addr),
+                Value::Int(src_len),
+            ]),
+        )
+        .await?;
+        assert_eq!(read_back, Some(Value::Int(src_len)));
+        assert_eq!(dst, src_png);
+
+        let patch = b"PATCHED!";
+        let patch_addr = i64::try_from(patch.as_ptr().expose_provenance())?;
+        let pwritten = pwrite_0(
+            thread.clone(),
+            Parameters::new(vec![
+                fd_val.clone(),
+                Value::Long(patch_addr),
+                Value::Int(i32::try_from(patch.len())?),
+                Value::Long(8),
+            ]),
+        )
+        .await?;
+        assert_eq!(pwritten, Some(Value::Int(8)));
+
+        let mut pread_buf = [0u8; 8];
+        let pread_addr = i64::try_from(pread_buf.as_mut_ptr().expose_provenance())?;
+        let pread_n = pread_0(
+            thread,
+            Parameters::new(vec![
+                fd_val,
+                Value::Long(pread_addr),
+                Value::Int(8),
+                Value::Long(8),
+            ]),
+        )
+        .await?;
+        assert_eq!(pread_n, Some(Value::Int(8)));
+        assert_eq!(&pread_buf, patch);
+
+        Ok(())
+    }
+
+    #[cfg(all(target_family = "unix", not(target_family = "wasm")))]
+    #[tokio::test]
+    async fn test_foreign_host_buffer_vectored_io() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        vm.native_memory().set_allow_foreign_host_access(true);
+        let (_tmp, fd_val) = open_temp_rw_fd(&*vm, &thread).await?;
+
+        let part1 = b"\x89PNG";
+        let part2 = b"\r\n\x1a\n";
+        let mut iov_bytes = Vec::new();
+        for (ptr, len) in [
+            (part1.as_ptr().expose_provenance(), part1.len()),
+            (part2.as_ptr().expose_provenance(), part2.len()),
+        ] {
+            iov_bytes.extend_from_slice(&ptr.to_ne_bytes());
+            iov_bytes.extend_from_slice(&len.to_ne_bytes());
+        }
+        let iov_addr = i64::try_from(iov_bytes.as_ptr().expose_provenance())?;
+        let vwritten = writev_0(
+            thread.clone(),
+            Parameters::new(vec![fd_val.clone(), Value::Long(iov_addr), Value::Int(2)]),
+        )
+        .await?;
+        assert_eq!(vwritten, Some(Value::Long(8)));
+
+        let mut rpart1 = [0u8; 4];
+        let mut rpart2 = [0u8; 4];
+        let mut riov_bytes = Vec::new();
+        for (ptr, len) in [
+            (rpart1.as_mut_ptr().expose_provenance(), rpart1.len()),
+            (rpart2.as_mut_ptr().expose_provenance(), rpart2.len()),
+        ] {
+            riov_bytes.extend_from_slice(&ptr.to_ne_bytes());
+            riov_bytes.extend_from_slice(&len.to_ne_bytes());
+        }
+        let riov_addr = i64::try_from(riov_bytes.as_ptr().expose_provenance())?;
+        seek_0(
+            thread.clone(),
+            Parameters::new(vec![fd_val.clone(), Value::Long(0)]),
+        )
+        .await?;
+        let vread = readv_0(
+            thread,
+            Parameters::new(vec![fd_val, Value::Long(riov_addr), Value::Int(2)]),
+        )
+        .await?;
+        assert_eq!(vread, Some(Value::Long(8)));
+        assert_eq!(&rpart1, part1);
+        assert_eq!(&rpart2, part2);
 
         Ok(())
     }
