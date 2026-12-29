@@ -172,3 +172,12 @@ contended = true
 timeout_secs = 30
 evidence = ["Test.java#main"]
 expect = "Java 25 FFM enforces confined Arena WrongThreadException, shared Arena concurrent access and post-close IllegalStateException, LIFO reinterpret cleanup actions, and Linker.Option.critical(true) on heap primitive arrays."
+
+[[case]]
+id = "API.FOREIGN.FOREIGN_BUFFER_NIO_AND_ZIP"
+spec = ["foreign"]
+java = "$jdk25"
+jvm_args = ["--enable-native-access=ALL-UNNAMED"]
+timeout_secs = 30
+evidence = ["Test.java#main"]
+expect = "DirectByteBuffers backed by raw C malloc foreign MemorySegments work across FileChannel scalar/positioned/vectored I/O, SocketChannel, DatagramChannel, Deflater/Inflater direct-buffer and dictionary modes, CRC32/Adler32, and ClassLoader.defineClass."

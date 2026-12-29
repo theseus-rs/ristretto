@@ -78,3 +78,13 @@ contended = true
 timeout_secs = 30
 evidence = ["Test.java#main"]
 expect = "JNI weak global references (jweak) survive until after finalization (outliving Java WeakReference), clear once finalization completes, and IsSameObject compares jweak without resurrecting referents."
+
+[[case]]
+id = "JNI.RT.DIRECT_BUFFER_NIO_INTEROP"
+spec = ["jni_functions"]
+java = "$all"
+native_libs = ["jni_direct_nio.c"]
+isolated = true
+timeout_secs = 30
+evidence = ["Test.java#main"]
+expect = "C-allocated NewDirectByteBuffer instances interoperate accurately with FileChannel scalar/positioned/vectored I/O (including from native-to-Java callbacks), SocketChannel loopback, DatagramChannel loopback, CRC32/Adler32 checksums, and ClassLoader.defineClass."

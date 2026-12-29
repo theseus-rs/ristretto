@@ -179,3 +179,74 @@ fn stress_concurrent_cha_churn_and_deopt_java21() -> Result<()> {
 fn stress_concurrent_cha_churn_and_deopt_java25() -> Result<()> {
     run_concurrent_cha_churn_and_deopt(JAVA_25_VERSION)
 }
+
+fn run_nested_tlab_monitor_and_ref_barriers(java_version: &str) -> Result<()> {
+    let output = compile_stress_fixture(java_version)?;
+    let output_path = output.path().to_path_buf();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let gc = GarbageCollector::with_config(
+            Configuration::builder()
+                .max_heap_bytes(32 * 1024 * 1024)
+                .allocation_threshold(32 * 1024)
+                .promotion_age(1)
+                .full_collection_interval(1)
+                .verify_heap(true)
+                .threads(2)
+                .build(),
+        );
+        let config = ConfigurationBuilder::new()
+            .garbage_collector(gc)
+            .java_version(java_version)
+            .class_path(ClassPath::from(std::slice::from_ref(&output_path)))
+            .batch_compilation(false)
+            .build()?;
+        let vm = VM::new(config).await?;
+        assert!(vm.is_jit_enabled(), "must run with native fast JIT enabled");
+
+        let total = vm
+            .try_invoke(
+                "Test",
+                "stressNestedTlabMonitorAndRefBarriers(II)J",
+                &[Value::Int(4), Value::Int(120)],
+            )
+            .await?
+            .as_i64()?;
+        assert!(
+            total > 0,
+            "expected positive barrier stress total for Java {java_version}, got {total}"
+        );
+        assert!(
+            vm.statistics().collections_completed > 0,
+            "expected barrier stress to trigger GC collections for Java {java_version}"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn stress_nested_tlab_monitor_and_ref_barriers_java8() -> Result<()> {
+    run_nested_tlab_monitor_and_ref_barriers(JAVA_8_VERSION)
+}
+
+#[test]
+fn stress_nested_tlab_monitor_and_ref_barriers_java11() -> Result<()> {
+    run_nested_tlab_monitor_and_ref_barriers(JAVA_11_VERSION)
+}
+
+#[test]
+fn stress_nested_tlab_monitor_and_ref_barriers_java17() -> Result<()> {
+    run_nested_tlab_monitor_and_ref_barriers(JAVA_17_VERSION)
+}
+
+#[test]
+fn stress_nested_tlab_monitor_and_ref_barriers_java21() -> Result<()> {
+    run_nested_tlab_monitor_and_ref_barriers(JAVA_21_VERSION)
+}
+
+#[test]
+fn stress_nested_tlab_monitor_and_ref_barriers_java25() -> Result<()> {
+    run_nested_tlab_monitor_and_ref_barriers(JAVA_25_VERSION)
+}
