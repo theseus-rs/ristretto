@@ -4,6 +4,7 @@ mod analysis;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod calls_fields_tests;
 mod ir_builder;
+pub(crate) mod jsr_expand;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod loop_if_tests;
 mod precount;
@@ -62,10 +63,10 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 #[cfg(not(target_family = "wasm"))]
-fn build_isa_flags(is_x86_64: bool) -> Result<Flags> {
+fn build_isa_flags(is_x86_64: bool, fast_tier1: bool) -> Result<Flags> {
     let mut flag_builder = settings::builder();
     let settings = [
-        ("opt_level", "speed"),
+        ("opt_level", if fast_tier1 { "none" } else { "speed" }),
         ("enable_verifier", ENABLE_VERIFIER),
         ("enable_probestack", "true"),
         ("probestack_strategy", "inline"),
@@ -160,11 +161,12 @@ impl FastCompiler {
     pub fn new() -> Result<Self> {
         static HOST_TARGET_ISA: std::sync::OnceLock<Arc<dyn TargetIsa>> =
             std::sync::OnceLock::new();
+        static HOST_TIER1_ISA: std::sync::OnceLock<Arc<dyn TargetIsa>> = std::sync::OnceLock::new();
         let target_isa = if let Some(isa) = HOST_TARGET_ISA.get() {
             Arc::clone(isa)
         } else {
             let isa_builder = cranelift::native::builder().map_err(UnsupportedTargetISA)?;
-            let flags = build_isa_flags(cfg!(target_arch = "x86_64"))?;
+            let flags = build_isa_flags(cfg!(target_arch = "x86_64"), false)?;
             let target_isa = isa_builder.finish(flags)?;
             if !matches!(target_isa.name(), "x64" | "aarch64" | "riscv64") {
                 return Err(UnsupportedTargetISA(
@@ -173,8 +175,17 @@ impl FastCompiler {
             }
             Arc::clone(HOST_TARGET_ISA.get_or_init(|| target_isa))
         };
+        let tier1_isa = if let Some(isa) = HOST_TIER1_ISA.get() {
+            Arc::clone(isa)
+        } else {
+            let isa_builder = cranelift::native::builder().map_err(UnsupportedTargetISA)?;
+            let flags = build_isa_flags(cfg!(target_arch = "x86_64"), true)?;
+            let tier1_isa = isa_builder.finish(flags)?;
+            Arc::clone(HOST_TIER1_ISA.get_or_init(|| tier1_isa))
+        };
         Ok(Self {
             target_isa,
+            tier1_isa,
             arena_slot: Arc::new(Mutex::new(None)),
             stats: Arc::new(ArenaStats::default()),
             ic_tables: Arc::new(Mutex::new(Vec::new())),
@@ -330,8 +341,25 @@ impl FastCompiler {
         inliner: &dyn InlineProvider,
     ) -> Result<FastFunction> {
         let arena = self.get_or_init_arena(helper_symbols)?;
+        let code_insns = method
+            .attributes
+            .iter()
+            .find_map(|attr| {
+                if let Attribute::Code { code, .. } = attr {
+                    Some(code.len())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        let isa: &dyn TargetIsa =
+            if inliner.is_tier2() || inliner.use_wide_inline_budget() || code_insns <= 48 {
+                self.target_isa.as_ref()
+            } else {
+                self.tier1_isa.as_ref()
+            };
         let compiled = compile_to_ir_and_code(
-            self.target_isa.as_ref(),
+            isa,
             arena.helper_decls(),
             class_file,
             method,

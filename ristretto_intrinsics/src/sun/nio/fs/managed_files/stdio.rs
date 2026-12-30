@@ -647,6 +647,92 @@ async fn write_bytes<V: VM + ?Sized>(
     with_writer(vm, stream, true, WriterOp::Write(data)).await
 }
 
+#[cfg(unix)]
+pub(super) fn try_write_all_regular_sync<V: VM + ?Sized>(
+    vm: &V,
+    stream: StdioStream,
+    buf: &[u8],
+) -> Option<std::io::Result<()>> {
+    if stream == StdioStream::Stdin
+        || stream.is_redirected(vm)
+        || crate::sun::nio::ch::interruptible::in_channel()
+    {
+        return None;
+    }
+    if let Some(pending) = vm.resource_manager().get::<PendingFlush>() {
+        let has_err = match stream {
+            StdioStream::Stdout => pending.stdout.lock().is_some(),
+            StdioStream::Stderr => pending.stderr.lock().is_some(),
+            StdioStream::Stdin => true,
+        };
+        if has_err {
+            return None;
+        }
+    }
+    let writer_arc = match stream {
+        StdioStream::Stdout => vm.stdout(),
+        StdioStream::Stderr => vm.stderr(),
+        StdioStream::Stdin => return None,
+    };
+    let mut guard = writer_arc.try_lock().ok()?;
+    let raw_fd = stream.raw_fd();
+    #[expect(unsafe_code, reason = "fstat check for regular host stdio file")]
+    let is_reg = {
+        // SAFETY: `libc::stat` is a plain C POD struct valid when zero-initialized.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `raw_fd` is a standard host stdio fd and `&raw mut st` is valid stack storage.
+        unsafe {
+            libc::fstat(raw_fd, &raw mut st) == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+        }
+    };
+    if !is_reg {
+        return None;
+    }
+    if let Err(err) = guard.flush() {
+        return Some(Err(err));
+    }
+    if buf.is_empty() {
+        return Some(Ok(()));
+    }
+    let mut written = 0usize;
+    while written < buf.len() {
+        let Some(remaining) = buf.get(written..) else {
+            break;
+        };
+        #[expect(unsafe_code, reason = "direct POSIX write to regular host stdio fd")]
+        // SAFETY: `raw_fd` is a live host stdio fd and `remaining` is a valid readable slice.
+        let n = unsafe {
+            libc::write(
+                raw_fd,
+                remaining.as_ptr().cast::<libc::c_void>(),
+                remaining.len(),
+            )
+        };
+        match n.cmp(&0) {
+            std::cmp::Ordering::Greater => {
+                #[expect(clippy::cast_sign_loss)]
+                {
+                    written += n as usize;
+                }
+            }
+            std::cmp::Ordering::Equal => {
+                return Some(Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                )));
+            }
+            std::cmp::Ordering::Less => {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Some(Err(err));
+            }
+        }
+    }
+    Some(Ok(()))
+}
+
 pub(super) async fn write_all<V: VM + ?Sized>(
     vm: &V,
     stream: StdioStream,
@@ -1259,11 +1345,11 @@ pub(super) fn clone_file_handle<V: VM + ?Sized>(
     } else {
         FileModeFlags::READ_WRITE
     };
-    Ok(FileHandle {
-        file: tokio::fs::File::from_std(std_file),
-        append: append(vm, stream),
+    Ok(FileHandle::new(
+        tokio::fs::File::from_std(std_file),
+        append(vm, stream),
         mode,
-    })
+    ))
 }
 
 #[cfg(target_os = "windows")]

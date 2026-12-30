@@ -719,7 +719,7 @@ impl Compiler {
         {
             return false;
         }
-        let poll_mask: u32 = if cfg!(target_family = "wasm") { 15 } else { 63 };
+        let poll_mask: u32 = 15;
         if (self
             .reopt_poll_ticks
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)

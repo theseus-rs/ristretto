@@ -425,14 +425,7 @@ async fn test_readv_returns_after_one_partial_socket_read() {
     let (vm, _hold) = test_vm().await;
     let file_handles = vm.file_handles();
     file_handles
-        .insert(
-            fd,
-            FileHandle {
-                file,
-                append: false,
-                mode: FileModeFlags::READ_ONLY,
-            },
-        )
+        .insert(fd, FileHandle::new(file, false, FileModeFlags::READ_ONLY))
         .await
         .expect("insert socket handle");
 
@@ -1374,14 +1367,7 @@ async fn windows_set_file_time_flushes_pending_writes() {
     let handles = vm.file_handles();
     let fd = 42_001i64;
     handles
-        .insert(
-            fd,
-            FileHandle {
-                file,
-                append: false,
-                mode: FileModeFlags::READ_WRITE,
-            },
-        )
+        .insert(fd, FileHandle::new(file, false, FileModeFlags::READ_WRITE))
         .await
         .expect("insert handle");
 

@@ -32,11 +32,7 @@ async fn register_raw_fd<T: Thread + 'static>(thread: &Arc<T>, file: OwnedFd) ->
     let std_file = std::fs::File::from(crate::java::io::filedescriptor::reserve_stdio(file)?);
     let raw_fd = std_file.as_raw_fd();
     let tokio_file = tokio::fs::File::from_std(std_file);
-    let handle = FileHandle {
-        file: tokio_file,
-        append: false,
-        mode: FileModeFlags::READ_WRITE,
-    };
+    let handle = FileHandle::new(tokio_file, false, FileModeFlags::READ_WRITE);
     let vm = thread.vm()?;
     let file_handles = vm.file_handles();
     file_handles

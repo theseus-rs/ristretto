@@ -2,7 +2,7 @@ use super::compile::with_compile_stack;
 use super::inliner::{InlineContext, MegaReoptMode, build_sync_inline_provider};
 use super::policy::{can_redefine_classes, is_jdk_class_name, log_fast_jit_symbol};
 #[cfg(not(target_family = "wasm"))]
-use super::policy::{is_stack_sensitive_method, log_fast_jit_outcome};
+use super::policy::{is_daemon_blocking_method, is_stack_sensitive_method, log_fast_jit_outcome};
 use super::profiling::collect_inlined_class_ptrs;
 use super::{
     ChaCompileGuard, Compiler, FastCacheEntry, InFlightGuard, OsrCacheKey, OuterLoopCaller,
@@ -15,6 +15,67 @@ use ristretto_classloader::{Class, Method};
 use std::sync::Arc;
 
 impl Compiler {
+    /// Returns `true` if `method_ptr` has been marked as having hot throw/catch paths that should
+    /// be compiled inline without `DeoptReason::ColdThrow` uncommon traps.
+    #[inline]
+    pub(crate) fn is_cold_throw_hot(&self, method_ptr: usize) -> bool {
+        self.cold_throw_hot_methods.contains(&method_ptr)
+    }
+
+    /// Marks `root_method` (and any inlined inner methods in the deoptimizing stack) as having hot
+    /// throw/catch paths and enqueues a high-priority background recompilation without `ColdThrow`
+    /// uncommon traps.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn on_hot_cold_throw(
+        &self,
+        vm: &VM,
+        root_class: &Arc<Class>,
+        root_method: &Arc<Method>,
+        inner_methods: &[Arc<Method>],
+    ) {
+        let key = cache_key(root_method);
+        self.cold_throw_hot_methods.insert(key);
+        for inner in inner_methods {
+            self.cold_throw_hot_methods.insert(cache_key(inner));
+        }
+        if self.interpreted
+            || self.shut_down.load(std::sync::atomic::Ordering::Acquire)
+            || !root_class.is_linked()
+            || can_redefine_classes(vm)
+        {
+            return;
+        }
+        let Some(old_fn) = self.fast_cache.get(&key).and_then(|e| e.function.clone()) else {
+            return;
+        };
+        let Some(compiler_arc) = vm.compiler_arc() else {
+            return;
+        };
+        if !self.tier2_in_flight.insert(key) {
+            return;
+        }
+        let generation = self.generation.load(std::sync::atomic::Ordering::Acquire);
+        let job = Tier2Job {
+            compiler: Arc::downgrade(compiler_arc),
+            gc: Arc::downgrade(vm.garbage_collector()),
+            string_pool: Arc::downgrade(vm.string_pool_arc()),
+            method_registry: Arc::clone(vm.method_registry_arc()),
+            reg_vm_cache: Arc::clone(vm.reg_vm_cache_arc()),
+            verify_mode: vm.configuration().verify_mode(),
+            finalization_enabled: ristretto_types::VM::finalization_enabled(vm),
+            jvmti: Arc::downgrade(vm.jvmti_manager()),
+            instrumentation: ristretto_types::InstrumentationManager::for_vm(vm)
+                .ok()
+                .map(|m| Arc::downgrade(&m)),
+            class: root_class.clone(),
+            method: root_method.clone(),
+            old_fn: Some(old_fn),
+            generation,
+            mega_triggered: false,
+        };
+        let _ = self.enqueue_bg_compile_job_with_prio(job, key, true);
+    }
+
     /// Enqueues a background Tier-2 profile-guided recompilation for `method` when called from a
     /// populated `CallIc` slow path (ensuring methods reached via direct JIT-to-JIT calls also
     /// promote to Tier-2).
@@ -79,7 +140,16 @@ impl Compiler {
         pic_miss_reopt: bool,
         t1_hot_promote: bool,
     ) {
-        let max_tier2_attempts = super::MAX_TIER2_ATTEMPTS;
+        // Skip Tier-2+ recompilation on cold startup bytecode generators (`jdk/internal/classfile`)
+        // and cap recompiles on huge methods to avoid wasting 100-160 ms compiling 400+ KiB blocks.
+        if class.name().starts_with("jdk/internal/classfile/") {
+            return;
+        }
+        let max_tier2_attempts = if method.code().len() > 800 {
+            super::MAX_TIER2_ATTEMPTS.min(2)
+        } else {
+            super::MAX_TIER2_ATTEMPTS
+        };
         let key = cache_key(method);
         let attempts_so_far = self.tier2_attempts.get(&key).map_or(0, |a| *a);
         if attempts_so_far >= max_tier2_attempts {
@@ -223,7 +293,17 @@ impl Compiler {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         loop {
-            if let Some(job) = q.high.pop_front().or_else(|| q.low.pop_front()) {
+            let next = if !q.high.is_empty() && (q.low.is_empty() || q.high_streak < 3) {
+                q.high_streak = q.high_streak.saturating_add(1);
+                q.high.pop_front()
+            } else if let Some(low_job) = q.low.pop_front() {
+                q.high_streak = 0;
+                Some(low_job)
+            } else {
+                q.high_streak = 0;
+                q.high.pop_front()
+            };
+            if let Some(job) = next {
                 return Some(job);
             }
             if q.closed {
@@ -339,13 +419,13 @@ impl Compiler {
                     queue: std::sync::Mutex::new(super::BgCompileQueue {
                         high: std::collections::VecDeque::with_capacity(64),
                         low: std::collections::VecDeque::with_capacity(64),
+                        high_streak: 0,
                         closed: false,
                     }),
                     cvar: std::sync::Condvar::new(),
                 });
-                let num_workers = std::thread::available_parallelism()
-                    .map_or(2, usize::from)
-                    .clamp(2, 4);
+                let num_workers =
+                    (std::thread::available_parallelism().map_or(2, usize::from) / 2).clamp(2, 6);
                 let mut handles = Vec::with_capacity(num_workers);
                 for worker_idx in 0..num_workers {
                     let worker_channel = Arc::clone(&channel);
@@ -376,13 +456,21 @@ impl Compiler {
                 false
             } else if is_high_prio {
                 if q.high.len() < MAX_HIGH_QUEUE {
-                    q.high.push_back(job);
+                    if is_tier2 {
+                        q.high.push_front(job);
+                    } else {
+                        q.high.push_back(job);
+                    }
                     true
                 } else {
                     false
                 }
             } else if q.low.len() < MAX_LOW_QUEUE {
-                q.low.push_back(job);
+                if is_tier2 {
+                    q.low.push_front(job);
+                } else {
+                    q.low.push_back(job);
+                }
                 true
             } else {
                 false
@@ -402,7 +490,11 @@ impl Compiler {
     /// a method crosses its tiered invocation threshold.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn enqueue_tier1(&self, vm: &VM, class: &Arc<Class>, method: &Arc<Method>) -> bool {
-        self.enqueue_tier1_background_prio(vm, class, method, !is_jdk_class_name(class.name()))
+        let cname = class.name();
+        let high_prio = !is_jdk_class_name(cname)
+            || cname.starts_with("java/nio/")
+            || ristretto_jit::fast::FastCompiler::has_loop(method.definition());
+        self.enqueue_tier1_background_prio(vm, class, method, high_prio)
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -426,6 +518,9 @@ impl Compiler {
         if self.interpreted
             || self.shut_down.load(std::sync::atomic::Ordering::Acquire)
             || !class.is_linked()
+            || method.name() == "<clinit>"
+            || class.name().starts_with("jdk/internal/classfile/")
+            || is_daemon_blocking_method(class, method)
             || can_redefine_classes(vm)
         {
             return false;
@@ -501,7 +596,8 @@ impl Compiler {
             .class_file()
             .cloned()
             .unwrap_or_else(|| class.current_class_file());
-        if is_stack_sensitive_method(class, method)
+        if is_daemon_blocking_method(class, method)
+            || is_stack_sensitive_method(class, method)
             || !ristretto_jit::fast::FastCompiler::can_compile(&class_file, method.definition())
         {
             #[cfg(feature = "execution-profile")]
@@ -629,7 +725,7 @@ impl Compiler {
         if let Some(func) = &published
             && func.tier() == 1
             && func.ic_table().has_t1_promotion_sites()
-            && method.name() != "<init>"
+            && (method.name() != "<init>" || func.ic_table().has_loops())
         {
             self.register_reopt_candidate(class, method);
         }
@@ -959,6 +1055,7 @@ impl Compiler {
         if old_fn.tier() == 2
             && function.tier() == 2
             && !self.reprofiled_mega.contains_key(&key)
+            && old_fn.ic_table().cold_throw_deopt_count() == 0
             && function.code_bytes().abs_diff(old_fn.code_bytes()) <= 16
         {
             // Guard-miss healing or declined megamorphic bundling produced a functionally

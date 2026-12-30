@@ -126,10 +126,9 @@ pub(super) fn is_daemon_blocking_method(class: &Class, method: &Method) -> bool 
         || (cname == "java/lang/ref/Finalizer" && mname == "runAllFinalizers")
         || cname.starts_with("java/lang/ref/Finalizer$")
         || (cname == "java/lang/ref/ReferenceQueue" && mname == "remove")
-        || cname.starts_with("java/lang/ref/ReferenceQueue$")
         || (cname == "java/lang/ref/NativeReferenceQueue" && mname == "remove")
         || cname.starts_with("java/lang/ref/NativeReferenceQueue$")
-        || cname.starts_with("jdk/internal/ref/CleanerImpl")
+        || (cname == "jdk/internal/ref/CleanerImpl" && mname == "run")
         || (cname == "java/lang/Object" && matches!(mname, "wait" | "wait0"))
         || (cname == "java/lang/Thread" && matches!(mname, "run" | "sleep" | "join"))
         || (cname == "java/util/concurrent/locks/LockSupport"
@@ -148,26 +147,68 @@ pub(crate) fn is_stack_sensitive_method(class: &Class, method: &Method) -> bool 
         return true;
     }
     let cname = class.name();
-    if cname.starts_with("jdk/internal/reflect/")
-        || cname.starts_with("sun/reflect/")
-        || cname == "java/security/AccessController"
+    let mname = method.name();
+    let is_reflect_stack_sensitive = (cname.starts_with("jdk/internal/reflect/")
+        || (cname.starts_with("sun/reflect/") && !cname.starts_with("sun/reflect/generics/")))
+        && !(cname == "jdk/internal/reflect/ReflectionFactory"
+            && matches!(
+                mname,
+                "copyMethod"
+                    | "copyField"
+                    | "copyConstructor"
+                    | "leafCopyMethod"
+                    | "langReflectAccess"
+                    | "getExecutableSharedParameterTypes"
+            ))
+        && !(cname == "jdk/internal/reflect/Reflection"
+            && matches!(mname, "verifyMemberAccess" | "isCallerSensitive"))
+        && cname != "jdk/internal/reflect/DirectConstructorHandleAccessor";
+    let is_fjp_stack_sensitive = (cname.starts_with("java/util/concurrent/ForkJoinPool")
+        || cname.starts_with("java/util/concurrent/ForkJoinWorkerThread"))
+        && !((cname == "java/util/concurrent/ForkJoinPool$WorkQueue"
+            && matches!(
+                mname,
+                "push"
+                    | "pop"
+                    | "nextLocalTask"
+                    | "tryUnpush"
+                    | "tryRemoveAndExec"
+                    | "tryPoll"
+                    | "growArray"
+                    | "unlockPhase"
+                    | "tryLockPhase"
+                    | "lockPhase"
+                    | "getAndClearSlot"
+                    | "setSlotVolatile"
+                    | "casSlotToNull"
+                    | "getSlot"
+            ))
+            || (cname == "java/util/concurrent/ForkJoinPool"
+                && matches!(mname, "helpJoin" | "slotOffset")));
+    let class_file = method
+        .class_file()
+        .cloned()
+        .unwrap_or_else(|| class.current_class_file());
+    // On Java 24+ (JEP 486: permanently disable Security Manager), `AccessController.doPrivileged*`
+    // are pure-Java wrappers that simply invoke `action.run()` with zero stack-walk semantics.
+    let is_access_controller_stack_sensitive = cname == "java/security/AccessController"
+        && (class_file.version.java() < ristretto_classfile::JAVA_24.java()
+            || !matches!(mname, "doPrivileged" | "doPrivilegedWithCombiner"));
+    if is_reflect_stack_sensitive
+        || is_access_controller_stack_sensitive
         || cname == "java/lang/SecurityManager"
         || cname.starts_with("java/lang/StackWalker")
         || cname.starts_with("java/lang/StackStreamFactory")
         || cname.starts_with("jdk/internal/vm/Continuation")
         || cname.starts_with("java/lang/VirtualThread")
         || cname.starts_with("java/lang/ScopedValue")
-        || cname.starts_with("jdk/internal/misc/CarrierThread")
-        || cname.starts_with("java/util/concurrent/ForkJoinPool")
-        || cname.starts_with("java/util/concurrent/ForkJoinWorkerThread")
-        || (cname == "java/lang/Thread" && method.name() == "runWith")
+        || cname == "jdk/internal/misc/CarrierThread"
+        || cname.starts_with("jdk/internal/misc/CarrierThread$")
+        || is_fjp_stack_sensitive
+        || (cname == "java/lang/Thread" && mname == "runWith")
     {
         return true;
     }
-    let class_file = method
-        .class_file()
-        .cloned()
-        .unwrap_or_else(|| class.current_class_file());
     let cp = &class_file.constant_pool;
     for attr in &method.definition().attributes {
         let (ristretto_classfile::attributes::Attribute::RuntimeVisibleAnnotations {

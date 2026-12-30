@@ -1054,7 +1054,7 @@ async fn vm_inline_provider_array_store_type_check_and_direct_virtual_coverage()
     assert!(
         provider
             .resolve_type_check_target(caller_ptr, cp_int_arr)
-            .is_none()
+            .is_some_and(|r| r.is_exact_iff && r.target_type_id == ristretto_gc::TYPE_ID_INT_ARRAY)
     );
     assert!(
         provider

@@ -309,6 +309,9 @@ pub struct Class {
     /// Using `IndexSet` to preserve insertion order, which is required for reflection APIs
     /// like `getDeclaredMethods()` to return methods in a consistent order.
     methods: MethodSet,
+    /// Cached 1D array class (`[L<this>;` or `[<this>`) for lock-free `Array.newArray` fast path.
+    /// Stored as `Weak` so unloadable/weak-hidden array classes are never pinned.
+    cached_array_class_1d: OnceLock<Weak<Self>>,
     /// Raw [`ObjectHeader`] pointer of the `java.lang.Class` mirror for lock-free GC tracing.
     mirror_header: AtomicPtr<ObjectHeader>,
     object: RwLock<Option<ClassHeapValue>>,
@@ -635,6 +638,7 @@ impl Class {
             estimated_method_bytes,
             homogeneous_loader_hierarchy: AtomicBool::new(false),
             methods,
+            cached_array_class_1d: OnceLock::new(),
             mirror_header: AtomicPtr::new(std::ptr::null_mut()),
             object: RwLock::new(None),
             protection_domain: RwLock::new(None),
@@ -917,6 +921,19 @@ impl Class {
             .read()
             .map_err(|error| PoisonedLock(error.to_string()))?;
         Ok(module_name.clone())
+    }
+
+    /// Returns the cached 1D array class for this component class, if already created and live.
+    #[inline]
+    #[must_use]
+    pub fn cached_array_class_1d(&self) -> Option<Arc<Self>> {
+        self.cached_array_class_1d.get().and_then(Weak::upgrade)
+    }
+
+    /// Caches the 1D array class for this component class without extending its lifetime.
+    #[inline]
+    pub fn set_cached_array_class_1d(&self, array_class: &Arc<Self>) {
+        let _ = self.cached_array_class_1d.set(Arc::downgrade(array_class));
     }
 
     /// Returns `true` if `self` and `other` belong to the same module (or both unnamed),

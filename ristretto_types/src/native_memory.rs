@@ -4,6 +4,8 @@ use portable_atomic::AtomicI64;
 use portable_atomic::AtomicU64;
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, VecDeque};
+#[cfg(not(target_family = "wasm"))]
+use std::mem::offset_of;
 use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
@@ -19,6 +21,207 @@ pub const MANAGED_OCCUPANCY_BUCKET_BYTES: usize = 1 << MANAGED_OCCUPANCY_SHIFT;
 pub const MANAGED_OCCUPANCY_BITS: usize = 4096;
 /// Number of `u64` words in the pinned managed-memory occupancy bitmap.
 pub const MANAGED_OCCUPANCY_WORDS: usize = MANAGED_OCCUPANCY_BITS / 64;
+
+/// Number of pinned lock-free managed-memory region slots exposed to Fast-JIT code.
+pub const FAST_NATIVE_REGION_SLOTS: usize = 128;
+/// Flag bit in [`FastNativeRegionSlot::len_and_flags`] indicating direct writes/CAS are allowed.
+pub const FAST_NATIVE_REGION_WRITABLE_BIT: u64 = 1u64 << 63;
+/// Bitmask extracting the safe direct-access byte length from [`FastNativeRegionSlot::len_and_flags`].
+pub const FAST_NATIVE_REGION_LEN_MASK: u64 = !FAST_NATIVE_REGION_WRITABLE_BIT;
+
+/// Single lock-free managed-memory descriptor polled by Fast-JIT off-heap lowering.
+///
+/// Writers publish `base` before storing a non-zero `len_and_flags` with `Release`. Removal stores
+/// `len_and_flags = 0` (`Release`) while leaving `base` non-zero as a draining tombstone until a
+/// thread-local fence handshake completes, preventing ABA reuse and use-after-unmap races.
+#[cfg(not(target_family = "wasm"))]
+#[repr(C)]
+#[derive(Debug)]
+pub struct FastNativeRegionSlot {
+    /// Base host virtual address (`0` when free; non-zero when live or draining).
+    pub base: AtomicU64,
+    /// Direct-access byte length (`0` when free or draining), with bit 63 set iff writable.
+    pub len_and_flags: AtomicU64,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl FastNativeRegionSlot {
+    const fn empty() -> Self {
+        Self {
+            base: AtomicU64::new(0),
+            len_and_flags: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Pinned lock-free table of live VM-managed off-heap buffers and OS `mmap` views.
+#[cfg(not(target_family = "wasm"))]
+#[repr(C)]
+#[derive(Debug)]
+pub struct FastNativeRegionTable {
+    /// Upper bound (`0..=FAST_NATIVE_REGION_SLOTS`) on slot indices that may hold a live region.
+    pub active_slots: AtomicU64,
+    /// Reserved alignment padding (places `slots` at byte offset `16`).
+    pad: u64,
+    /// Fixed-size array of live managed-memory descriptors.
+    pub slots: [FastNativeRegionSlot; FAST_NATIVE_REGION_SLOTS],
+}
+
+#[cfg(not(target_family = "wasm"))]
+const _: () = {
+    assert!(size_of::<FastNativeRegionSlot>() == 16);
+    assert!(offset_of!(FastNativeRegionSlot, base) == 0);
+    assert!(offset_of!(FastNativeRegionSlot, len_and_flags) == 8);
+    assert!(offset_of!(FastNativeRegionTable, active_slots) == 0);
+    assert!(offset_of!(FastNativeRegionTable, slots) == 16);
+};
+
+#[cfg(not(target_family = "wasm"))]
+impl Default for FastNativeRegionTable {
+    fn default() -> Self {
+        Self {
+            active_slots: AtomicU64::new(0),
+            pad: 0,
+            slots: [const { FastNativeRegionSlot::empty() }; FAST_NATIVE_REGION_SLOTS],
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl FastNativeRegionTable {
+    /// Inserts a live managed region into the first free slot (caller must hold `memory.write()`).
+    fn insert(&self, address: i64, direct_len: usize, writable: bool) {
+        if address <= 0 || direct_len == 0 {
+            return;
+        }
+        let Ok(len_u64) = u64::try_from(direct_len) else {
+            return;
+        };
+        if len_u64 > FAST_NATIVE_REGION_LEN_MASK {
+            return;
+        }
+        let base_u64 = address.cast_unsigned();
+        let len_and_flags = if writable {
+            len_u64 | FAST_NATIVE_REGION_WRITABLE_BIT
+        } else {
+            len_u64
+        };
+        for (idx, slot) in self.slots.iter().enumerate() {
+            if slot.base.load(Ordering::Relaxed) == 0 {
+                slot.base.store(base_u64, Ordering::Relaxed);
+                let next_active = (idx + 1) as u64;
+                let cur_active = self.active_slots.load(Ordering::Relaxed);
+                if next_active > cur_active {
+                    self.active_slots.store(next_active, Ordering::Release);
+                }
+                slot.len_and_flags.store(len_and_flags, Ordering::Release);
+                return;
+            }
+        }
+    }
+
+    /// Marks the slot matching `address` as draining (`len_and_flags = 0`) while keeping `base`
+    /// non-zero so no concurrent `insert` can recycle the slot before the unmap barrier finishes.
+    /// Caller must hold `memory.write()`.
+    fn begin_remove(&self, address: i64) -> Option<usize> {
+        if address <= 0 {
+            return None;
+        }
+        let base_u64 = address.cast_unsigned();
+        let limit = usize::try_from(self.active_slots.load(Ordering::Relaxed))
+            .unwrap_or(FAST_NATIVE_REGION_SLOTS)
+            .min(FAST_NATIVE_REGION_SLOTS);
+        for (idx, slot) in self.slots.iter().take(limit).enumerate() {
+            if slot.base.load(Ordering::Relaxed) == base_u64
+                && slot.len_and_flags.load(Ordering::Relaxed) != 0
+            {
+                slot.len_and_flags.store(0, Ordering::Release);
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    /// Completes slot removal after the unmap barrier has drained all in-flight JIT readers.
+    /// Caller must hold `memory.write()`.
+    fn finish_remove(&self, idx: usize) {
+        if let Some(slot) = self.slots.get(idx) {
+            slot.base.store(0, Ordering::Release);
+        }
+    }
+
+    /// Lock-free lookup checking whether `[address, address + len)` lies completely within a live
+    /// fast region (and is writable when `need_write` is `true`). Updates `last_slot` on hit.
+    #[inline]
+    #[must_use]
+    pub fn contains(
+        &self,
+        address: i64,
+        len: usize,
+        need_write: bool,
+        last_slot: &mut u64,
+    ) -> bool {
+        if address <= 0 || len == 0 {
+            return false;
+        }
+        let Ok(len_u64) = u64::try_from(len) else {
+            return false;
+        };
+        if len_u64 > FAST_NATIVE_REGION_LEN_MASK {
+            return false;
+        }
+        let active = usize::try_from(self.active_slots.load(Ordering::Acquire))
+            .unwrap_or(FAST_NATIVE_REGION_SLOTS)
+            .min(FAST_NATIVE_REGION_SLOTS);
+        if active == 0 {
+            return false;
+        }
+        let addr_u64 = address.cast_unsigned();
+        let check_slot = |slot: &FastNativeRegionSlot| -> bool {
+            let laf = slot.len_and_flags.load(Ordering::Acquire);
+            if need_write && (laf & FAST_NATIVE_REGION_WRITABLE_BIT) == 0 {
+                return false;
+            }
+            let reg_len = laf & FAST_NATIVE_REGION_LEN_MASK;
+            if reg_len < len_u64 {
+                return false;
+            }
+            let base = slot.base.load(Ordering::Relaxed);
+            addr_u64.wrapping_sub(base) <= reg_len - len_u64
+        };
+        if let Ok(last_idx) = usize::try_from(*last_slot)
+            && last_idx < active
+            && let Some(slot) = self.slots.get(last_idx)
+            && check_slot(slot)
+        {
+            return true;
+        }
+        for (idx, slot) in self.slots.iter().take(active).enumerate() {
+            if check_slot(slot) {
+                *last_slot = idx as u64;
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+struct UnmapBarrierSlot(RwLock<Option<Arc<dyn Fn() + Send + Sync>>>);
+
+#[cfg(not(target_family = "wasm"))]
+impl Default for UnmapBarrierSlot {
+    fn default() -> Self {
+        Self(RwLock::new(None))
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl std::fmt::Debug for UnmapBarrierSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UnmapBarrierSlot").finish_non_exhaustive()
+    }
+}
 
 #[cfg(not(target_family = "wasm"))]
 const _: () = assert!(
@@ -112,6 +315,16 @@ pub trait NativeBacking: std::fmt::Debug + Send + Sync {
 
     /// Backing span length used for out-of-bounds classification.
     fn backing_len(&self) -> usize {
+        self.len()
+    }
+
+    /// Returns `true` when direct writes/CAS to the backing host pages are permitted.
+    fn is_writable(&self) -> bool {
+        false
+    }
+
+    /// Byte length safely backed for direct hardware load/store without risking `SIGBUS`.
+    fn fast_direct_len(&self) -> usize {
         self.len()
     }
 
@@ -1019,6 +1232,10 @@ pub struct NativeMemory {
     freed: RwLock<FreedRanges>,
     #[cfg(not(target_family = "wasm"))]
     occupancy: ManagedOccupancy,
+    #[cfg(not(target_family = "wasm"))]
+    fast_regions: Box<FastNativeRegionTable>,
+    #[cfg(not(target_family = "wasm"))]
+    unmap_barrier: UnmapBarrierSlot,
     allow_foreign_host_access: AtomicBool,
     /// Host pointer ranges explicitly authorized by trusted native bridges (such as JNI
     /// `NewDirectByteBuffer`), stored as sorted, merged `[start, end)` intervals (`start -> end`).
@@ -1052,6 +1269,10 @@ impl NativeMemory {
             freed: RwLock::new(FreedRanges::default()),
             #[cfg(not(target_family = "wasm"))]
             occupancy: ManagedOccupancy::default(),
+            #[cfg(not(target_family = "wasm"))]
+            fast_regions: Box::default(),
+            #[cfg(not(target_family = "wasm"))]
+            unmap_barrier: UnmapBarrierSlot::default(),
             allow_foreign_host_access: AtomicBool::new(allow_foreign_host_access),
             foreign_ranges: RwLock::new(BTreeMap::new()),
             scoped_accesses: Mutex::new(Vec::new()),
@@ -1065,6 +1286,42 @@ impl NativeMemory {
     #[must_use]
     pub fn managed_occupancy_ptr(&self) -> *const u64 {
         self.occupancy.as_ptr()
+    }
+
+    /// Returns a pinned pointer to the lock-free [`FastNativeRegionTable`], valid for the
+    /// lifetime of this [`NativeMemory`].
+    #[cfg(not(target_family = "wasm"))]
+    #[inline]
+    #[must_use]
+    pub fn fast_regions_ptr(&self) -> *const u8 {
+        std::ptr::from_ref(self.fast_regions.as_ref()).cast::<u8>()
+    }
+
+    /// Returns a shared reference to the pinned lock-free [`FastNativeRegionTable`].
+    #[cfg(not(target_family = "wasm"))]
+    #[inline]
+    #[must_use]
+    pub fn fast_regions(&self) -> &FastNativeRegionTable {
+        self.fast_regions.as_ref()
+    }
+
+    /// Installs a thread-local fence handshake callback invoked before unmapping or recycling a
+    /// removed [`FastNativeRegionSlot`] (and on `ScopedMemoryAccess.closeScope0`).
+    #[cfg(not(target_family = "wasm"))]
+    pub fn set_unmap_barrier(&self, barrier: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.unmap_barrier.0.write() = barrier;
+    }
+
+    /// Executes the installed unmap/scope fence barrier, if any, draining all in-flight lock-free
+    /// JIT readers on attached mutator threads.
+    pub fn run_unmap_barrier(&self) {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let barrier = self.unmap_barrier.0.read().clone();
+            if let Some(barrier) = barrier {
+                barrier();
+            }
+        }
     }
 
     /// Lock-free check returning `true` only when `[address, address + len)` is guaranteed disjoint
@@ -1190,6 +1447,7 @@ impl NativeMemory {
             let backing_len = buffer.backing_len();
             let mut memory = self.memory.write();
             self.occupancy.add_range(address, backing_len);
+            self.fast_regions.insert(address, size, true);
             memory.insert(address, RwLock::new(buffer));
             Some(address)
         }
@@ -1267,8 +1525,11 @@ impl NativeMemory {
             return None;
         }
         let backing_len = backing.backing_len();
+        let direct_len = backing.fast_direct_len();
+        let writable = backing.is_writable();
         let mut memory = self.memory.write();
         self.occupancy.add_range(address, backing_len);
+        self.fast_regions.insert(address, direct_len, writable);
         memory.insert(address, RwLock::new(ManagedBuffer::External(backing)));
         Some(address)
     }
@@ -1345,14 +1606,15 @@ impl NativeMemory {
     /// Windows file handles are not held open after `unmap0`.
     pub fn free(&self, address: i64) {
         #[cfg(not(target_family = "wasm"))]
-        let evicted = {
+        let (evicted, removed_slot) = {
             let mut memory = self.memory.write();
             if let Some(buf_lock) = memory.remove(&address) {
+                let removed_slot = self.fast_regions.begin_remove(address);
                 let (is_external, backing_len) = {
                     let buf = buf_lock.read();
                     (buf.is_external(), buf.backing_len())
                 };
-                if is_external {
+                let buffers = if is_external {
                     self.occupancy.remove_range(address, backing_len);
                     vec![buf_lock]
                 } else {
@@ -1371,13 +1633,23 @@ impl NativeMemory {
                         buffers.push(ev_buf);
                     }
                     buffers
-                }
+                };
+                (buffers, removed_slot)
             } else {
-                Vec::new()
+                (Vec::new(), None)
             }
         };
         #[cfg(not(target_family = "wasm"))]
-        drop(evicted);
+        {
+            if removed_slot.is_some() {
+                self.run_unmap_barrier();
+            }
+            drop(evicted);
+            if let Some(slot_idx) = removed_slot {
+                let _memory = self.memory.write();
+                self.fast_regions.finish_remove(slot_idx);
+            }
+        }
 
         #[cfg(target_family = "wasm")]
         {

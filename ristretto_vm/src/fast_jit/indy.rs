@@ -7,7 +7,6 @@ use super::{
     with_fast_jit_stack,
 };
 use crate::JavaError::NullPointerException;
-#[cfg(all(test, not(target_family = "wasm")))]
 use crate::Thread;
 use crate::VM;
 use crate::call_site_cache::ResolvedCallSite;
@@ -27,6 +26,19 @@ use ristretto_jit::fast::{FastFunction, FastIcTable, FastJitContext, FastValueKi
 use ristretto_types::Assignable;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+
+async fn compile_or_lookup_fast(
+    vm: &Arc<VM>,
+    thread: &Arc<Thread>,
+    compiler: &crate::jit::Compiler,
+    target_class: &Arc<Class>,
+    target_method: &Arc<Method>,
+) -> Option<Arc<FastFunction>> {
+    compiler
+        .compile_fast_eager(vm, thread, target_class, target_method)
+        .await
+        .or_else(|| compiler.lookup_fast_compiled(target_method))
+}
 
 #[expect(
     clippy::too_many_lines,
@@ -183,6 +195,7 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                         p
                     };
 
+                    let mut transient_compile_miss = false;
                     let call_site = match resolved_site {
                         ResolvedCallSite::ConstantValue { value, .. } => {
                             return Ok::<_, crate::Error>(IndySlowOutcome::Constant {
@@ -201,7 +214,7 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                                     thread
                                         .verify_class_if_needed(&vm, &plan.target_class)
                                         .await?;
-                                    if let Some(ctor_fn) = compiler
+                                    let ctor_fn_opt = match compiler
                                         .compile_fast_eager(
                                             &vm,
                                             &thread,
@@ -209,6 +222,11 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                                             &plan.ctor_method,
                                         )
                                         .await
+                                    {
+                                        Some(f) => Some(f),
+                                        None => compiler.lookup_fast_compiled(&plan.ctor_method),
+                                    };
+                                    if let Some(ctor_fn) = ctor_fn_opt
                                         && ctor_fn.return_kind() == FastValueKind::Void
                                         && ctor_fn.arg_kinds().len() == param_types.len() + 1
                                         && ctor_fn.arg_kinds().first()
@@ -228,6 +246,12 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                                             ctor_fn,
                                             parameters,
                                         });
+                                    }
+                                    if (plan.ctor_method.jit_gate_flags()
+                                        & Method::JIT_GATE_FAST_REJECTED)
+                                        == 0
+                                    {
+                                        transient_compile_miss = true;
                                     }
                                 }
                             }
@@ -296,14 +320,15 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                                     ) && let Some(compiler) = vm.compiler()
                                     {
                                         thread.verify_class_if_needed(&vm, &target_class).await?;
-                                        if let Some(ctor_fn) = compiler
-                                            .compile_fast_eager(
-                                                &vm,
-                                                &thread,
-                                                &target_class,
-                                                &ctor_method,
-                                            )
-                                            .await
+                                        let ctor_fn_opt = compile_or_lookup_fast(
+                                            &vm,
+                                            &thread,
+                                            compiler,
+                                            &target_class,
+                                            &ctor_method,
+                                        )
+                                        .await;
+                                        if let Some(ctor_fn) = ctor_fn_opt
                                             && ctor_fn.return_kind() == FastValueKind::Void
                                             && ctor_fn.arg_kinds().len() == param_types.len() + 1
                                             && ctor_fn.arg_kinds().first()
@@ -323,6 +348,12 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                                                 ctor_fn,
                                                 parameters,
                                             });
+                                        }
+                                        if (ctor_method.jit_gate_flags()
+                                            & Method::JIT_GATE_FAST_REJECTED)
+                                            == 0
+                                        {
+                                            transient_compile_miss = true;
                                         }
                                     }
                                 }
@@ -346,14 +377,19 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                                             thread
                                                 .verify_class_if_needed(&vm, &target_class)
                                                 .await?;
-                                            compiler
-                                                .compile_fast_eager(
-                                                    &vm,
-                                                    &thread,
-                                                    &target_class,
-                                                    &target_method,
-                                                )
-                                                .await
+                                            let found = compile_or_lookup_fast(
+                                                &vm,
+                                                &thread,
+                                                compiler,
+                                                &target_class,
+                                                &target_method,
+                                            )
+                                            .await;
+                                            transient_compile_miss |= found.is_none()
+                                                && (target_method.jit_gate_flags()
+                                                    & Method::JIT_GATE_FAST_REJECTED)
+                                                    == 0;
+                                            found
                                         };
                                         let expected_ret_kind = ret_type
                                             .as_ref()
@@ -368,6 +404,7 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                                                 .all(|(&ak, ft)| ak == field_type_to_fast_kind(ft))
                                         {
                                             let inline_owner = direct_inline_owner(
+                                                &caller_class,
                                                 &target_class,
                                                 &target_method,
                                                 is_intrinsic.is_some(),
@@ -389,18 +426,16 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                                     owner: thunk_owner,
                                     method: thunk_method,
                                 } => {
-                                    // Unloadable callers must not pin strong `GcObject` constants
-                                    // inside `FastIcTable::owners`, which would self-pin the
-                                    // caller's `ClassLoader` across Full GC.
-                                    let thunk_pins_const_roots = caller_unloadable
-                                        && thunk_owner
-                                            .mh_thunk
-                                            .as_ref()
-                                            .is_some_and(|t| !t.const_objects.is_empty());
                                     // Defer Cranelift compilation of complex synthetic thunks on
                                     // the very first execution so 1-shot cold sites never pay
                                     // compile latency; call #2 compiles and populates IndyIc.
-                                    if thunk_pins_const_roots
+                                    let thunk_cross_loader_unsafe = caller_unloadable
+                                        && thunk_owner.mh_thunk.as_ref().is_some_and(|t| {
+                                            t.referenced_classes.iter().any(|c| {
+                                                !super::target_safe_for_caller_ic(&caller_class, c)
+                                            })
+                                        });
+                                    if thunk_cross_loader_unsafe
                                         || (cold_indy_call_count < 2
                                             && vm.configuration().batch_compilation())
                                     {
@@ -413,7 +448,7 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                                         return Ok(IndySlowOutcome::Executed {
                                             result,
                                             ret_type,
-                                            mark_slow_only: thunk_pins_const_roots,
+                                            mark_slow_only: thunk_cross_loader_unsafe,
                                         });
                                     }
                                     let expected_ret_kind = ret_type
@@ -451,8 +486,8 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                                             .zip(param_types.iter())
                                             .all(|(&ak, ft)| ak == field_type_to_fast_kind(ft))
                                     {
-                                        let record_inline = !caller_unloadable
-                                            && thunk_owner_can_inline(&thunk_owner);
+                                        let record_inline =
+                                            thunk_owner_can_inline(&caller_class, &thunk_owner);
                                         return Ok(IndySlowOutcome::FastDirect {
                                             target_class: thunk_owner.class.clone(),
                                             target_method: thunk_method,
@@ -475,7 +510,7 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                     Ok(IndySlowOutcome::Executed {
                         result,
                         ret_type,
-                        mark_slow_only: ic_state == IndyIc::UNRESOLVED,
+                        mark_slow_only: ic_state == IndyIc::UNRESOLVED && !transient_compile_miss,
                     })
                 },
                 move |out| async move {
@@ -539,6 +574,15 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                 return 0;
             };
 
+            let ic_owner_class_ptr = if root_caller_class_ptr != 0 {
+                // SAFETY: `root_caller_class_ptr` lives in the active `FastShadowFrame` and is
+                // retained by `ic_table.owners`.
+                let root_owner = unsafe { arc_owner_from_ptr(root_caller_class_ptr as *const u8) };
+                Arc::as_ptr(&root_owner.class) as usize
+            } else {
+                Arc::as_ptr(&caller_class_notify) as usize
+            };
+
             match outcome {
                 Ok(IndySlowOutcome::Constant { value, ret_type }) => {
                     let encoded = encode_opt_value(Some(value.clone()), ret_type.as_ref());
@@ -546,32 +590,44 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                         Value::Object(Some(obj)) => Some(obj),
                         _ => None,
                     };
-                    let skip_strong_owner = object_owner.as_ref().is_some_and(|obj| {
-                        caller_unloadable || obj.object_class().is_ok_and(|c| c.is_unloadable())
+                    let can_cache_const = object_owner.as_ref().is_none_or(|obj| {
+                        obj.object_class().is_ok_and(|c| {
+                            super::target_safe_for_caller_ic(&caller_class_notify, &c)
+                        })
                     });
-                    if skip_strong_owner {
-                        if let Some(obj) = &object_owner {
-                            vm_ctx.gc.shade_flat_header(obj.header_ptr());
-                        }
-                        populate_indy_slow_only(ic, ic_table, call_epoch);
-                    } else {
+                    if can_cache_const {
+                        let unrooted_const = caller_unloadable && object_owner.is_some();
                         if let Some(obj) = &object_owner
-                            && let Ok(target_class) = obj.object_class()
-                            && !target_class.is_unloadable()
-                            && let Ok(type_id) = target_class.gc_type_id(vm_ctx.gc)
-                            && type_id != 0
                             && let Some(compiler) = vm_ctx.vm.compiler()
                         {
-                            compiler.record_indy_constant_object(
-                                method_ptr as usize,
-                                site_bci,
-                                target_class,
-                                type_id,
-                                obj.clone(),
-                                encoded,
-                            );
+                            if unrooted_const {
+                                compiler.register_unloadable_ic_ref(
+                                    ic_owner_class_ptr,
+                                    Value::Object(Some(obj.clone())),
+                                );
+                            }
+                            if let Ok(target_class) = obj.object_class()
+                                && super::target_safe_for_caller_ic(
+                                    &caller_class_notify,
+                                    &target_class,
+                                )
+                                && let Ok(type_id) = target_class.gc_type_id(vm_ctx.gc)
+                                && type_id != 0
+                            {
+                                compiler.record_indy_constant_object(
+                                    method_ptr as usize,
+                                    site_bci,
+                                    target_class,
+                                    type_id,
+                                    obj.clone(),
+                                    encoded,
+                                    unrooted_const,
+                                    ic_owner_class_ptr,
+                                );
+                            }
                         }
-                        populate_indy_constant(ic, ic_table, call_epoch, encoded, object_owner);
+                        let ic_strong_owner = if unrooted_const { None } else { object_owner };
+                        populate_indy_constant(ic, ic_table, call_epoch, encoded, ic_strong_owner);
                         notify_indy_ic_population(
                             vm_ctx.vm,
                             ic_table,
@@ -580,6 +636,11 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                             root_caller_class_ptr,
                             root_caller_method_ptr,
                         );
+                    } else {
+                        if let Some(obj) = &object_owner {
+                            vm_ctx.gc.shade_flat_header(obj.header_ptr());
+                        }
+                        populate_indy_slow_only(ic, ic_table, call_epoch);
                     }
                     encoded as i64
                 }
@@ -591,8 +652,7 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                     ctor_fn,
                     ..
                 }) => {
-                    if !caller_unloadable
-                        && !target_class.is_unloadable()
+                    if super::target_safe_for_caller_ic(&caller_class_notify, &target_class)
                         && let Some(compiler) = vm_ctx.vm.compiler()
                     {
                         compiler.record_indy_construct(
@@ -645,10 +705,15 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                     has_receiver_null_check,
                     ..
                 }) => {
-                    if !caller_unloadable
-                        && let Some(target_owner) = inline_owner
+                    if let Some(target_owner) = inline_owner
                         && let Some(compiler) = vm_ctx.vm.compiler()
                     {
+                        if caller_unloadable && let Some(thunk) = &target_owner.mh_thunk {
+                            for (chv, _) in thunk.const_objects.values() {
+                                compiler
+                                    .register_unloadable_ic_chv(ic_owner_class_ptr, chv.clone());
+                            }
+                        }
                         compiler.record_indy_direct_call(
                             method_ptr as usize,
                             site_bci,
@@ -706,13 +771,15 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
 }
 
 fn direct_inline_owner(
+    caller_class: &Arc<Class>,
     target_class: &Arc<Class>,
     target_method: &Arc<Method>,
     is_intrinsic: bool,
 ) -> Option<Arc<CompiledClassOwner>> {
     if is_intrinsic
         || target_method.is_native()
-        || (target_class.is_unloadable() && !target_class.is_hidden())
+        || (!super::target_safe_for_caller_ic(caller_class, target_class)
+            && !target_class.is_hidden())
     {
         return None;
     }
@@ -726,7 +793,7 @@ fn direct_inline_owner(
     }))
 }
 
-fn thunk_owner_can_inline(thunk_owner: &CompiledClassOwner) -> bool {
+fn thunk_owner_can_inline(caller_class: &Arc<Class>, thunk_owner: &CompiledClassOwner) -> bool {
     let Some(thunk) = thunk_owner.mh_thunk.as_ref() else {
         return true;
     };
@@ -734,7 +801,7 @@ fn thunk_owner_can_inline(thunk_owner: &CompiledClassOwner) -> bool {
         || thunk
             .referenced_classes
             .iter()
-            .all(|c| !c.is_unloadable() || c.is_hidden())
+            .all(|c| super::target_safe_for_caller_ic(caller_class, c) || c.is_hidden())
 }
 
 fn notify_indy_ic_population(
@@ -756,9 +823,15 @@ fn notify_indy_ic_population(
         if root_owner.mh_thunk.is_none() {
             // SAFETY: retained by `ic_table.owners`.
             let root_method = unsafe { arc_method_from_ptr(root_caller_method_ptr) };
-            if ic_table.has_loops()
+            let root_has_loop = ic_table.has_loops()
                 || caller_has_loop
-                || ristretto_jit::fast::FastCompiler::has_loop(root_method.definition())
+                || ristretto_jit::fast::FastCompiler::has_loop(root_method.definition());
+            let promote_compact_loop_now = !cfg!(target_family = "wasm")
+                && root_has_loop
+                && root_method.code().len() <= 200
+                && !crate::jit::is_jdk_class_name(root_owner.class.name());
+            if (!vm.configuration().batch_compilation() && root_has_loop)
+                || promote_compact_loop_now
             {
                 compiler.maybe_enqueue_tier2_from_ic(vm, &root_owner.class, &root_method);
             } else {
@@ -767,7 +840,11 @@ fn notify_indy_ic_population(
         }
     }
     if root_caller_method_ptr != Arc::as_ptr(caller_method) as usize {
-        if caller_has_loop {
+        let promote_compact_caller = !cfg!(target_family = "wasm")
+            && caller_has_loop
+            && caller_method.code().len() <= 200
+            && !crate::jit::is_jdk_class_name(caller_class.name());
+        if (!vm.configuration().batch_compilation() && caller_has_loop) || promote_compact_caller {
             compiler.maybe_enqueue_tier2_from_ic(vm, caller_class, caller_method);
         } else {
             compiler.register_reopt_candidate(caller_class, caller_method);

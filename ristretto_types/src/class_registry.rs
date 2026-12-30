@@ -3,7 +3,8 @@ use ahash::{AHashMap, AHashSet};
 use portable_atomic::{AtomicBool, AtomicU64, Ordering};
 use ristretto_classfile::{JAVA_8, JavaStr};
 use ristretto_classloader::{
-    Class, ClassHeapValue, ClassLoader, ClassLoaderType, ClassPath, GcObjectWeak, Value,
+    BorrowedObject, Class, ClassHeapValue, ClassLoader, ClassLoaderType, ClassPath, GcObjectWeak,
+    Value,
 };
 use ristretto_gc::sync::{Mutex as SyncMutex, RwLock};
 use ristretto_gc::{GarbageCollector, HeapRef, ObjectHeader, ObjectId};
@@ -15,17 +16,30 @@ use tokio::sync::Notify;
 /// owned by a live unloadable class (identified by `Arc::as_ptr(&class) as usize`).
 pub type ClassCacheTracer<'a> = dyn FnMut(usize, &mut dyn FnMut(*mut ObjectHeader)) + 'a;
 
+const SHUTDOWN_NOTIFY_SHARDS: usize = 32;
+
 /// Per-VM exit state and cooperative shutdown notifier.
 ///
 /// Records exit status from `Shutdown.halt0(I)V` so embedded VMs terminate cleanly without calling
 /// `std::process::exit`, and wakes threads executing synchronous JIT slow paths so they unwind
 /// promptly on halt or teardown.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct VmExitState {
     exit_code: OnceLock<i32>,
     shutting_down: AtomicBool,
     shutdown_exempt_thread: AtomicU64,
-    shutdown_notify: Notify,
+    shutdown_notifies: [Notify; SHUTDOWN_NOTIFY_SHARDS],
+}
+
+impl Default for VmExitState {
+    fn default() -> Self {
+        Self {
+            exit_code: OnceLock::new(),
+            shutting_down: AtomicBool::new(false),
+            shutdown_exempt_thread: AtomicU64::new(0),
+            shutdown_notifies: std::array::from_fn(|_| Notify::new()),
+        }
+    }
 }
 
 impl VmExitState {
@@ -61,7 +75,9 @@ impl VmExitState {
             Ordering::Acquire,
         );
         self.shutting_down.store(true, Ordering::Release);
-        self.shutdown_notify.notify_waiters();
+        for shard in &self.shutdown_notifies {
+            shard.notify_waiters();
+        }
         exit_code
     }
 
@@ -70,7 +86,9 @@ impl VmExitState {
     pub fn begin_shutdown(&self) {
         self.shutdown_exempt_thread.store(0, Ordering::Release);
         self.shutting_down.store(true, Ordering::Release);
-        self.shutdown_notify.notify_waiters();
+        for shard in &self.shutdown_notifies {
+            shard.notify_waiters();
+        }
     }
 
     /// Return whether `thread_id` should unwind immediately because the VM is halting
@@ -83,8 +101,14 @@ impl VmExitState {
 
     /// Wait until the VM begins shutting down for `thread_id`.
     pub async fn notified_shutdown_for(&self, thread_id: u64) {
+        let idx = usize::try_from(thread_id & ((SHUTDOWN_NOTIFY_SHARDS as u64) - 1)).unwrap_or(0);
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "idx is masked to 0..SHUTDOWN_NOTIFY_SHARDS"
+        )]
+        let shard = &self.shutdown_notifies[idx];
         loop {
-            let notified = self.shutdown_notify.notified();
+            let notified = shard.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             if self.is_shutting_down_for(thread_id) {
@@ -582,14 +606,51 @@ impl ClassRegistry {
         let Value::Object(Some(loader)) = loader else {
             return None;
         };
+        self.initiated_class_by_id(loader.identity(), name)
+    }
+
+    /// Synchronously find a successful resolution by initiating loader `ObjectId` and binary name.
+    #[inline]
+    pub fn initiated_class_by_id(&self, loader_id: ObjectId, name: &str) -> Option<Value> {
         let entry = self
             .initiated_classes
             .read()
-            .get(&loader.identity())?
+            .get(&loader_id)?
             .classes
             .get(name)
             .cloned()?;
         entry.to_value()
+    }
+
+    /// Synchronously resolves the [`ClassLoader`] associated with `java_loader` (`None` for the
+    /// bootstrap loader) if already registered, returning `None` when async initialization is
+    /// required.
+    #[inline]
+    pub fn try_loader_sync<V: VM>(
+        vm: &V,
+        java_loader: Option<BorrowedObject<'_>>,
+    ) -> Option<Arc<ClassLoader>> {
+        let root = vm.class_loader().try_read().ok()?.clone();
+        if let Some(borrowed) = java_loader {
+            let target_hdr = borrowed.header_ptr();
+            let mut current = Some(root);
+            while let Some(loader) = current {
+                if loader.object_header_sync() == Some(target_hdr) {
+                    return Some(loader);
+                }
+                current = loader.parent_sync();
+            }
+            let registry = Self::for_vm(vm).ok()?;
+            return registry.loaders.read().get(&borrowed.identity()).cloned();
+        }
+        let mut current = Some(root);
+        while let Some(loader) = current {
+            if loader.loader_type() == Some(ClassLoaderType::Bootstrap) {
+                return Some(loader);
+            }
+            current = loader.parent_sync();
+        }
+        None
     }
 
     /// Record a successful resolution using its binary class name before initialization.

@@ -30,7 +30,7 @@ const MIN_BOUNDED_TRIGGER_BYTES: usize = 256 * 1024;
 /// Default DATAS headroom multiplier (`1.0` == 2x live set, matching `GOGC=100`).
 const DEFAULT_HEADROOM_MULTIPLIER: f64 = 1.0;
 const MIN_HEADROOM_MULTIPLIER: f64 = 0.35;
-const MAX_HEADROOM_MULTIPLIER: f64 = 3.0;
+const MAX_HEADROOM_MULTIPLIER: f64 = 4.0;
 
 /// EWMA smoothing coefficients.
 const ALPHA_ALLOC_RATE: f64 = 0.30;
@@ -444,7 +444,10 @@ impl PacingController {
 
         // 4. DATAS headroom-multiplier feedback controller steering GC CPU toward target band.
         let target_cpu = f64::from(config.target_gc_cpu_percent.clamp(1, 50)) / 100.0;
-        if input.assist_steps > 0 || self.gc_cpu_ratio > target_cpu * 1.25 {
+        if input.assist_steps > 0 || self.gc_cpu_ratio > target_cpu * 1.50 {
+            self.headroom_multiplier = (self.headroom_multiplier + 0.40)
+                .clamp(MIN_HEADROOM_MULTIPLIER, MAX_HEADROOM_MULTIPLIER);
+        } else if self.gc_cpu_ratio > target_cpu * 1.25 {
             self.headroom_multiplier = (self.headroom_multiplier + 0.15)
                 .clamp(MIN_HEADROOM_MULTIPLIER, MAX_HEADROOM_MULTIPLIER);
         } else if self.gc_cpu_ratio < target_cpu * 0.50 && input.assist_steps == 0 {
@@ -781,7 +784,29 @@ impl PacingController {
             } else {
                 soft_cap
             };
-            let min_target = (effective_cap / 4)
+            // When GC CPU overhead pushes `headroom_multiplier` above default (high temporary
+            // allocation rate with a small live set, e.g. ForkJoin/stream workloads in `-Xmx1024m`),
+            // expand the bounded young nursery floor smoothly from 25% up toward 65% of
+            // `effective_cap` (like OpenJDK G1's `G1MaxNewSizePercent=60%`) so the collector uses
+            // available heap headroom instead of thrashing Young GCs every ~130 MiB.
+            let base_floor = effective_cap / 4;
+            let adaptive_floor = if self.headroom_multiplier > DEFAULT_HEADROOM_MULTIPLIER {
+                let frac = ((self.headroom_multiplier - DEFAULT_HEADROOM_MULTIPLIER)
+                    / (MAX_HEADROOM_MULTIPLIER - DEFAULT_HEADROOM_MULTIPLIER))
+                    .clamp(0.0, 1.0);
+                let high_floor = mul_percent(effective_cap, 65);
+                #[expect(
+                    clippy::cast_precision_loss,
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "interpolates bounded floor between 25% and 65% of effective_cap"
+                )]
+                let extra = ((high_floor.saturating_sub(base_floor) as f64) * frac) as usize;
+                base_floor.saturating_add(extra)
+            } else {
+                base_floor
+            };
+            let min_target = adaptive_floor
                 .max(config.initial_heap_bytes.min(effective_cap))
                 .max(MIN_BOUNDED_TRIGGER_BYTES)
                 .min(effective_cap);
@@ -854,8 +879,14 @@ impl PacingController {
             .max(target / 3)
             .max(floor_above_live);
         if soft_cap < usize::MAX {
-            // Never delay proactive trigger past 85% of the effective cap.
-            occupancy_trigger = occupancy_trigger.min(mul_percent(soft_cap, 85));
+            // In bounded high-throughput heaps, allow young allocations to fill at least half
+            // of the current soft target headroom before triggering a new young cycle, while
+            // never delaying proactive trigger past 88% of the effective cap.
+            let half_headroom_floor =
+                live_bytes.saturating_add(target.saturating_sub(live_bytes) / 2);
+            occupancy_trigger = occupancy_trigger
+                .max(half_headroom_floor)
+                .min(mul_percent(soft_cap, 88));
         }
 
         // Adaptive young debt trigger scales with DATAS headroom (`target - live`) so large

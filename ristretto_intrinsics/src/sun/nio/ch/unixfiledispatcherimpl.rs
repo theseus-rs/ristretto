@@ -4,7 +4,7 @@ use crate::java::nio::mapped_regions::{MapMode, MappedRegions};
 use crate::sun::nio::fs::managed_files;
 use ristretto_classfile::VersionSpecification::GreaterThanOrEqual;
 use ristretto_classfile::{JAVA_21, JAVA_25};
-use ristretto_classloader::Value;
+use ristretto_classloader::{BorrowedObject, BorrowedReturn, BorrowedValue, Value};
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Error::InternalError;
 use ristretto_types::JavaError;
@@ -45,22 +45,46 @@ async fn file_key<V: VM>(vm: &V, fd: i64) -> Option<(u64, u64)> {
 }
 
 async fn flush_writable_mappings<V: VM>(vm: &V, fd: i64) {
-    let current_file_key = file_key(vm, fd).await;
-    if let Ok(regions) = vm.resource_manager().get_or_init(MappedRegions::new) {
-        for (address, region) in regions.writable_entries_for_fd(fd) {
-            // Real OS `mmap` mappings are coherent with the OS page cache directly; only flush
-            // heap-emulated (WebAssembly / synthetic) mappings back to the file.
-            #[cfg(not(target_family = "wasm"))]
-            if vm.native_memory().is_external_backing(address) {
-                continue;
-            }
-            if region.file_key.is_some() && region.file_key != current_file_key {
-                continue;
-            }
-            let bytes = vm.native_memory().read_bytes(address, region.length);
-            let _ = regions.write_back(address, &bytes, region.position).await;
-        }
+    let Ok(regions) = vm.resource_manager().get_or_init(MappedRegions::new) else {
+        return;
+    };
+    if !regions.has_emulated_writable_mappings() {
+        return;
     }
+    let current_file_key = file_key(vm, fd).await;
+    for (address, region) in regions.writable_entries_for_fd(fd) {
+        // Real OS `mmap` mappings are coherent with the OS page cache directly; only flush
+        // heap-emulated (WebAssembly / synthetic) mappings back to the file.
+        #[cfg(not(target_family = "wasm"))]
+        if vm.native_memory().is_external_backing(address) {
+            continue;
+        }
+        if region.file_key.is_some() && region.file_key != current_file_key {
+            continue;
+        }
+        let bytes = vm.native_memory().read_bytes(address, region.length);
+        let _ = regions.write_back(address, &bytes, region.position).await;
+    }
+}
+
+#[inline]
+fn fd_from_descriptor_borrowed(fd_obj: BorrowedObject<'_>) -> Option<i64> {
+    #[cfg(unix)]
+    {
+        fd_obj.field_i32_fast("fd").map(i64::from)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = fd_obj;
+        None
+    }
+}
+
+#[inline]
+fn no_emulated_writable_mappings<V: VM + ?Sized>(vm: &V) -> bool {
+    vm.resource_manager()
+        .get::<MappedRegions>()
+        .is_none_or(|r| !r.has_emulated_writable_mappings())
 }
 
 #[intrinsic_method(
@@ -227,9 +251,76 @@ pub async fn map_0<T: Thread + 'static>(
     Ok(Some(Value::Long(address)))
 }
 
+/// Zero-copy synchronous fast path for `UnixFileDispatcherImpl.pread0(FileDescriptor, long, int, long)I`.
+///
+/// # Errors
+/// Returns an `IoException` if the underlying `pread` syscall fails.
+pub fn pread_0_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [
+        BorrowedValue::Object(Some(fd_obj)),
+        BorrowedValue::Long(address),
+        BorrowedValue::Int(count_i32),
+        BorrowedValue::Long(position),
+    ] = args
+    else {
+        return Ok(None);
+    };
+    if *count_i32 < 0 || *position < 0 || thread.is_interrupted(false) {
+        return Ok(None);
+    }
+    let Some(fd) = fd_from_descriptor_borrowed(*fd_obj) else {
+        return Ok(None);
+    };
+    if fd < 0 {
+        return Ok(None);
+    }
+    #[expect(clippy::cast_sign_loss)]
+    let count = *count_i32 as usize;
+    #[expect(clippy::cast_sign_loss)]
+    let offset = *position as u64;
+    let vm = thread.vm()?;
+    if !no_emulated_writable_mappings(&*vm) {
+        return Ok(None);
+    }
+    if count == 0 {
+        return Ok(Some(BorrowedReturn::Int(0)));
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = (vm, fd, address, count, offset);
+        Ok(None)
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let mut last_slot = 0u64;
+        if !vm
+            .native_memory()
+            .fast_regions()
+            .contains(*address, count, true, &mut last_slot)
+        {
+            return Ok(None);
+        }
+        // SAFETY: `[address, address + count)` is validated writable in `fast_regions()` while on an
+        // attached mutator (unmap barrier cannot complete until this synchronous call returns).
+        #[expect(unsafe_code, reason = "validated native buffer direct pread")]
+        let Some(res) =
+            (unsafe { managed_files::try_pread_raw_ptr_sync(&*vm, fd, *address, count, offset) })
+        else {
+            return Ok(None);
+        };
+        let n = res.map_err(|e| JavaError::IoException(format!("pread0: {e}")))?;
+        let result = if n == 0 { -1 } else { i32::try_from(n)? };
+        Ok(Some(BorrowedReturn::Int(result)))
+    }
+}
+
 #[intrinsic_method(
     "sun/nio/ch/UnixFileDispatcherImpl.pread0(Ljava/io/FileDescriptor;JIJ)I",
-    GreaterThanOrEqual(JAVA_21)
+    GreaterThanOrEqual(JAVA_21),
+    fast_sync = pread_0_fast
 )]
 pub async fn pread_0<T: Thread + 'static>(
     thread: Arc<T>,
@@ -266,9 +357,72 @@ pub async fn pread_0<T: Thread + 'static>(
     Ok(Some(Value::Int(result)))
 }
 
+/// Zero-copy synchronous fast path for `UnixFileDispatcherImpl.pwrite0(FileDescriptor, long, int, long)I`.
+///
+/// # Errors
+/// Returns an `IoException` if the underlying `pwrite` syscall fails.
+pub fn pwrite_0_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [
+        BorrowedValue::Object(Some(fd_obj)),
+        BorrowedValue::Long(address),
+        BorrowedValue::Int(count_i32),
+        BorrowedValue::Long(position),
+    ] = args
+    else {
+        return Ok(None);
+    };
+    if *count_i32 < 0 || *position < 0 || thread.is_interrupted(false) {
+        return Ok(None);
+    }
+    let Some(fd) = fd_from_descriptor_borrowed(*fd_obj) else {
+        return Ok(None);
+    };
+    if fd < 0 {
+        return Ok(None);
+    }
+    #[expect(clippy::cast_sign_loss)]
+    let count = *count_i32 as usize;
+    #[expect(clippy::cast_sign_loss)]
+    let offset = *position as u64;
+    if count == 0 {
+        return Ok(Some(BorrowedReturn::Int(0)));
+    }
+    let vm = thread.vm()?;
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = (vm, fd, address, count, offset);
+        Ok(None)
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let mut last_slot = 0u64;
+        if !vm
+            .native_memory()
+            .fast_regions()
+            .contains(*address, count, false, &mut last_slot)
+        {
+            return Ok(None);
+        }
+        // SAFETY: `[address, address + count)` is validated readable in `fast_regions()` while on an
+        // attached mutator.
+        #[expect(unsafe_code, reason = "validated native buffer direct pwrite")]
+        let Some(res) =
+            (unsafe { managed_files::try_pwrite_raw_ptr_sync(&*vm, fd, *address, count, offset) })
+        else {
+            return Ok(None);
+        };
+        let n = res.map_err(|e| JavaError::IoException(format!("pwrite0: {e}")))?;
+        Ok(Some(BorrowedReturn::Int(i32::try_from(n)?)))
+    }
+}
+
 #[intrinsic_method(
     "sun/nio/ch/UnixFileDispatcherImpl.pwrite0(Ljava/io/FileDescriptor;JIJ)I",
-    GreaterThanOrEqual(JAVA_21)
+    GreaterThanOrEqual(JAVA_21),
+    fast_sync = pwrite_0_fast
 )]
 pub async fn pwrite_0<T: Thread + 'static>(
     thread: Arc<T>,
@@ -294,9 +448,80 @@ pub async fn pwrite_0<T: Thread + 'static>(
     Ok(Some(Value::Int(i32::try_from(n)?)))
 }
 
+/// Zero-copy synchronous fast path for `UnixFileDispatcherImpl.read0(FileDescriptor, long, int)I`.
+///
+/// # Errors
+/// Returns an `IoException` if the underlying `read` syscall fails.
+pub fn read_0_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [
+        BorrowedValue::Object(Some(fd_obj)),
+        BorrowedValue::Long(address),
+        BorrowedValue::Int(count_i32),
+    ] = args
+    else {
+        return Ok(None);
+    };
+    if *count_i32 < 0 || thread.is_interrupted(false) {
+        return Ok(None);
+    }
+    let Some(fd) = fd_from_descriptor_borrowed(*fd_obj) else {
+        return Ok(None);
+    };
+    if fd < 0 {
+        return Ok(None);
+    }
+    #[expect(clippy::cast_sign_loss)]
+    let count = *count_i32 as usize;
+    let vm = thread.vm()?;
+    if !no_emulated_writable_mappings(&*vm) {
+        return Ok(None);
+    }
+    if count == 0 {
+        return Ok(Some(BorrowedReturn::Int(0)));
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = (vm, fd, address, count);
+        Ok(None)
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let mut last_slot = 0u64;
+        if !vm
+            .native_memory()
+            .fast_regions()
+            .contains(*address, count, true, &mut last_slot)
+        {
+            return Ok(None);
+        }
+        // SAFETY: `[address, address + count)` is validated writable in `fast_regions()` while on an
+        // attached mutator.
+        #[expect(unsafe_code, reason = "validated native buffer direct read")]
+        let Some(res) =
+            (unsafe { managed_files::try_read_raw_ptr_sync(&*vm, fd, *address, count) })
+        else {
+            return Ok(None);
+        };
+        match res {
+            Ok(n) => {
+                let result = if n == 0 { -1 } else { i32::try_from(n)? };
+                Ok(Some(BorrowedReturn::Int(result)))
+            }
+            Err(error) => Ok(Some(BorrowedReturn::Int(i32::try_from(io_status(
+                "UnixFileDispatcherImpl.read0",
+                &error,
+            )?)?))),
+        }
+    }
+}
+
 #[intrinsic_method(
     "sun/nio/ch/UnixFileDispatcherImpl.read0(Ljava/io/FileDescriptor;JI)I",
-    GreaterThanOrEqual(JAVA_21)
+    GreaterThanOrEqual(JAVA_21),
+    fast_sync = read_0_fast
 )]
 pub async fn read_0<T: Thread + 'static>(
     thread: Arc<T>,
@@ -406,9 +631,39 @@ pub async fn release_0<T: Thread + 'static>(
     super::filedispatcherimpl::release_0(thread, parameters).await
 }
 
+/// Zero-allocation synchronous fast path for `UnixFileDispatcherImpl.seek0(FileDescriptor, long)J`.
+///
+/// # Errors
+/// Returns an `IoException` if the underlying `lseek` syscall fails.
+pub fn seek_0_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [
+        BorrowedValue::Object(Some(fd_obj)),
+        BorrowedValue::Long(pos),
+    ] = args
+    else {
+        return Ok(None);
+    };
+    if *pos < -1 {
+        return Ok(None);
+    }
+    let Some(fd) = fd_from_descriptor_borrowed(*fd_obj) else {
+        return Ok(None);
+    };
+    let vm = thread.vm()?;
+    let Some(res) = managed_files::try_seek_offset_sync(&*vm, fd, *pos) else {
+        return Ok(None);
+    };
+    let result = res.map_err(|e| JavaError::IoException(format!("seek0: {e}")))?;
+    Ok(Some(BorrowedReturn::Long(result)))
+}
+
 #[intrinsic_method(
     "sun/nio/ch/UnixFileDispatcherImpl.seek0(Ljava/io/FileDescriptor;J)J",
-    GreaterThanOrEqual(JAVA_21)
+    GreaterThanOrEqual(JAVA_21),
+    fast_sync = seek_0_fast
 )]
 pub async fn seek_0<T: Thread + 'static>(
     thread: Arc<T>,
@@ -499,9 +754,74 @@ pub async fn unmap_0<T: Thread + 'static>(
     Ok(Some(Value::Int(0)))
 }
 
+/// Zero-copy synchronous fast path for `UnixFileDispatcherImpl.write0(FileDescriptor, long, int)I`.
+///
+/// # Errors
+/// Returns an `IoException` if the underlying `write` syscall fails.
+pub fn write_0_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [
+        BorrowedValue::Object(Some(fd_obj)),
+        BorrowedValue::Long(address),
+        BorrowedValue::Int(count_i32),
+    ] = args
+    else {
+        return Ok(None);
+    };
+    if *count_i32 < 0 || thread.is_interrupted(false) {
+        return Ok(None);
+    }
+    let Some(fd) = fd_from_descriptor_borrowed(*fd_obj) else {
+        return Ok(None);
+    };
+    if fd < 0 {
+        return Ok(None);
+    }
+    #[expect(clippy::cast_sign_loss)]
+    let count = super::write_size(fd, *count_i32 as usize);
+    if count == 0 {
+        return Ok(Some(BorrowedReturn::Int(0)));
+    }
+    let vm = thread.vm()?;
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = (vm, fd, address, count);
+        Ok(None)
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let mut last_slot = 0u64;
+        if !vm
+            .native_memory()
+            .fast_regions()
+            .contains(*address, count, false, &mut last_slot)
+        {
+            return Ok(None);
+        }
+        // SAFETY: `[address, address + count)` is validated readable in `fast_regions()` while on an
+        // attached mutator.
+        #[expect(unsafe_code, reason = "validated native buffer direct write")]
+        let Some(res) =
+            (unsafe { managed_files::try_write_raw_ptr_sync(&*vm, fd, *address, count) })
+        else {
+            return Ok(None);
+        };
+        match res {
+            Ok(n) => Ok(Some(BorrowedReturn::Int(i32::try_from(n)?))),
+            Err(error) => Ok(Some(BorrowedReturn::Int(i32::try_from(io_status(
+                "UnixFileDispatcherImpl.write0",
+                &error,
+            )?)?))),
+        }
+    }
+}
+
 #[intrinsic_method(
     "sun/nio/ch/UnixFileDispatcherImpl.write0(Ljava/io/FileDescriptor;JI)I",
-    GreaterThanOrEqual(JAVA_21)
+    GreaterThanOrEqual(JAVA_21),
+    fast_sync = write_0_fast
 )]
 pub async fn write_0<T: Thread + 'static>(
     thread: Arc<T>,

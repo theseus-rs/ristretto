@@ -142,12 +142,32 @@ pub(super) extern "C" fn jit_fast_deopt_trap(
 
             // Notify compiler to evict the deoptimized compiled function so subsequent calls either
             // recompile with updated profiles or stay on the Register VM if deopts repeat.
-            // `DeoptReason::ColdThrow` intentionally skips invalidation so rare `athrow`-only tails
-            // run synchronously in the Register VM without discarding hot compiled Wasm code.
-            if site.reason != DeoptReason::ColdThrow
-                && let Some(compiler) = vm_ctx.vm.compiler()
-            {
-                compiler.on_deopt(&root_frame.class, &root_frame.method);
+            // For `DeoptReason::ColdThrow`, keep the existing compiled function active on the
+            // first few hits (rare error tails), and once a native method crosses the hot-throw
+            // threshold (4 hits) recompile it in the background with `ColdThrow` cutting disabled
+            // so exception-driven control flow stays inside compiled native code.
+            if let Some(compiler) = vm_ctx.vm.compiler() {
+                if site.reason == DeoptReason::ColdThrow {
+                    #[cfg(not(target_family = "wasm"))]
+                    {
+                        let hits = ic_table.record_cold_throw_deopt();
+                        if hits == 1 || hits == 32 {
+                            let inner_methods: Vec<Arc<ristretto_classloader::Method>> = frames
+                                .iter()
+                                .skip(1)
+                                .map(|f| Arc::clone(&f.method))
+                                .collect();
+                            compiler.on_hot_cold_throw(
+                                vm_ctx.vm,
+                                &root_frame.class,
+                                &root_frame.method,
+                                &inner_methods,
+                            );
+                        }
+                    }
+                } else {
+                    compiler.on_deopt(&root_frame.class, &root_frame.method);
+                }
             }
 
             // Detect whether this deoptimizing frame is the top-level `execute_fast` frame (in which

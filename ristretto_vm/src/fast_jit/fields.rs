@@ -905,15 +905,23 @@ pub(super) extern "C" fn jit_fast_ldc_slow(
             let owner = unsafe { arc_owner_from_ptr(class_ptr) };
             if let Some(thunk) = &owner.mh_thunk
                 && let Ok(cp_index) = u16::try_from(cp_idx)
-                && let Some((obj, _)) = thunk.const_objects.get(&cp_index)
+                && let Some((chv, _)) = thunk.const_objects.get(&cp_index)
             {
-                let addr = obj.header_ptr() as usize as u64;
+                let addr = chv.raw_header() as usize as u64;
                 if addr != 0 && !ic_ptr.is_null() && !ic_table_ptr.is_null() {
                     // SAFETY: `ic_ptr` and `ic_table_ptr` point to the caller's pinned `FastIcTable`.
                     let (ic, ic_table) = unsafe { (&*ic_ptr, &*ic_table_ptr) };
                     if ic.value.load(Ordering::Acquire) == 0 {
-                        ic_table.retain_owner(Arc::new(obj.clone()));
-                        ic.value.store(addr, Ordering::Release);
+                        if owner.class.is_unloadable() {
+                            if let Some(compiler) = vm_ctx.vm.compiler() {
+                                let owner_cls_ptr = Arc::as_ptr(&owner.class) as usize;
+                                compiler.register_unloadable_ic_chv(owner_cls_ptr, chv.clone());
+                                ic.value.store(addr, Ordering::Release);
+                            }
+                        } else if let Some(Value::Object(Some(obj))) = chv.to_value() {
+                            ic_table.retain_owner(Arc::new(obj));
+                            ic.value.store(addr, Ordering::Release);
+                        }
                     }
                 }
                 return addr as i64;
@@ -945,8 +953,40 @@ pub(super) extern "C" fn jit_fast_ldc_slow(
                         // SAFETY: `ic_ptr` and `ic_table_ptr` point to the caller's pinned `FastIcTable`.
                         let (ic, ic_table) = unsafe { (&*ic_ptr, &*ic_table_ptr) };
                         if ic.value.load(Ordering::Acquire) == 0 {
-                            ic_table.retain_owner(Arc::new(obj));
-                            ic.value.store(addr, Ordering::Release);
+                            if owner.class.is_unloadable() {
+                                if let Some(compiler) = vm_ctx.vm.compiler() {
+                                    let top_class_ptr = (!jit_ctx.shadow_frame_top.is_null()
+                                        && jit_ctx.shadow_frame_top
+                                            != vm_ctx.entry_shadow_frame_top)
+                                        .then(|| {
+                                            // SAFETY: `shadow_frame_top` points to the live top `FastShadowFrame`.
+                                            unsafe {
+                                                (*jit_ctx
+                                                    .shadow_frame_top
+                                                    .cast::<ristretto_jit::fast::FastShadowFrame>())
+                                                .class_ptr
+                                            }
+                                        })
+                                        .filter(|&ptr| ptr != 0);
+                                    let owner_cls_ptr = top_class_ptr.map_or_else(
+                                        || Arc::as_ptr(&owner.class) as usize,
+                                        |ptr| {
+                                            // SAFETY: `ptr` is retained by `ic_table.owners`.
+                                            let root_owner =
+                                                unsafe { arc_owner_from_ptr(ptr as *const u8) };
+                                            Arc::as_ptr(&root_owner.class) as usize
+                                        },
+                                    );
+                                    compiler.register_unloadable_ic_ref(
+                                        owner_cls_ptr,
+                                        Value::Object(Some(obj)),
+                                    );
+                                    ic.value.store(addr, Ordering::Release);
+                                }
+                            } else {
+                                ic_table.retain_owner(Arc::new(obj));
+                                ic.value.store(addr, Ordering::Release);
+                            }
                         }
                     }
                     addr as i64

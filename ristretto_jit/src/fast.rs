@@ -13,7 +13,8 @@ pub(crate) mod wasm_backend;
 pub use abi::{
     AastoreIc, AbiLayout, AllocIc, CallIc, CallIcMega, CallIcPopulateGuard, CallIcTarget,
     DeoptFrameDesc, DeoptReason, DeoptSite, DeoptTrapSite, FAST_INVOKE_INTERFACE,
-    FAST_INVOKE_SPECIAL, FAST_INVOKE_STATIC, FAST_INVOKE_VIRTUAL, FastFieldKind, FastFunction,
+    FAST_INVOKE_SPECIAL, FAST_INVOKE_STATIC, FAST_INVOKE_VIRTUAL, FAST_NATIVE_REGION_LEN_MASK,
+    FAST_NATIVE_REGION_SLOTS, FAST_NATIVE_REGION_WRITABLE_BIT, FastFieldKind, FastFunction,
     FastIcTable, FastJitContext, FastShadowFrame, FastValueKind, FastVectorTypeIds, FieldIc,
     FlatHeapAbi, IndyIc, InlineFrameEntry, InvokeSlowSite, JNI_DIRECT_STATE_SIZE,
     JniDirectEnvLayout, JniPrimitiveKind, LdcIc, MANAGED_OCCUPANCY_BITS,
@@ -21,6 +22,8 @@ pub use abi::{
     MH_DISPATCH_ENTRIES, MhDispatchEntry, MhDispatchTable, PIC_ENTRIES, StaticIc,
     TYPE_CHECK_CACHE_LEN, TypeCheckIc, WasmJitHost, header_bits, symbols,
 };
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use compiler::expand_jsr_subroutines;
 pub use compiler::{
     BundledCalleeCallback, FastCompiler, InlineCalleeCallback, InlineCalleeKind, InlineProvider,
     IntegerLayout, ResolvedAllocInfo, ResolvedFieldLayout, ResolvedIndyTarget,

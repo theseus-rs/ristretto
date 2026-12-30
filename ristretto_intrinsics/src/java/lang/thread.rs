@@ -50,6 +50,24 @@ pub(crate) fn clear_thread_interrupted_flag(thread_object: &Value) {
 /// # Errors
 /// if the thread object does not have a `threadStatus` field.
 pub fn set_thread_status(thread_object: &Value, status: ThreadState) -> Result<()> {
+    // Zero-allocation fast path: avoid `Arc<Field>` cloning and string-map lookup on hot
+    // `Object.wait0` / `Unsafe.park` transitions.
+    if let Value::Object(Some(gc_obj)) = thread_object {
+        let borrowed = ristretto_classloader::BorrowedObject::from_gc_object(gc_obj);
+        if let Some(Some(holder)) = borrowed.field_object_fast("holder")
+            && holder
+                .set_field_i32_fast("threadStatus", status.bits())
+                .is_some()
+        {
+            return Ok(());
+        }
+        if borrowed
+            .set_field_i32_fast("threadStatus", status.bits())
+            .is_some()
+        {
+            return Ok(());
+        }
+    }
     let mut thread_object = thread_object.as_object_mut()?;
     // Try to set via holder (Java 19+), fall back to direct field (older versions)
     if let Ok(holder_value) = thread_object.value("holder")

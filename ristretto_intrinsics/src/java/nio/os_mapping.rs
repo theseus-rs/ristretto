@@ -643,6 +643,14 @@ impl NativeBacking for OsMapping {
             .max(self.view_len)
     }
 
+    fn is_writable(&self) -> bool {
+        Self::is_writable(self)
+    }
+
+    fn fast_direct_len(&self) -> usize {
+        self.backed_len.min(self.view_len)
+    }
+
     fn host_ptr(&self) -> *const u8 {
         self.view_ptr().cast_const()
     }

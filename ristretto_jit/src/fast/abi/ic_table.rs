@@ -33,6 +33,9 @@ pub struct FastIcTable {
     deopt_sites: OnceLock<Box<[DeoptSite]>>,
     /// Number of times a deoptimization trap has fired on this compiled function.
     deopt_count: AtomicU32,
+    /// Number of times a non-invalidating `DeoptReason::ColdThrow` trap has fired on this
+    /// compiled function (triggers trap-free recompilation on native hosts once hot).
+    cold_throw_deopts: AtomicU32,
     /// Per-function Class Hierarchy Analysis validity flag (`1` = valid, `0` = invalidated).
     /// Checked by speculative CHA-inlined sites and cleared by [`Self::reset_calls`].
     cha_valid: AtomicU32,
@@ -58,6 +61,10 @@ pub struct FastIcTable {
     /// inline budgets with calls/indys, or wide-budget Tier-1 with speculatable virtual/interface
     /// or `invokedynamic` sites).
     needs_t1_promotion: AtomicBool,
+    /// `true` when this native Tier-1 function was compiled with the fast unoptimized Tier-1 ISA
+    /// (`opt_level = "none"` / `single_pass` regalloc), guaranteeing promotion to full
+    /// `opt_level = "speed"` Tier-2 once hot even for 0-call leaf/loop methods.
+    compiled_fast_t1: AtomicBool,
     /// `true` when this compiled function contains any loop (either in the root method or in an
     /// inlined callee), allowing immediate Tier-2 promotion when nested IC/IndyIc sites populate.
     has_loops: AtomicBool,
@@ -190,6 +197,7 @@ impl FastIcTable {
             call_site_locations: OnceLock::new(),
             deopt_sites: OnceLock::new(),
             deopt_count: AtomicU32::new(0),
+            cold_throw_deopts: AtomicU32::new(0),
             cha_valid: AtomicU32::new(1),
             mega_profile_ready: AtomicU32::new(0),
             pic_miss_reopt_ready: AtomicU32::new(0),
@@ -198,6 +206,7 @@ impl FastIcTable {
             t1_promote_ready: AtomicU32::new(0),
             safepoint_tier2_checked: AtomicU32::new(0),
             needs_t1_promotion: AtomicBool::new(true),
+            compiled_fast_t1: AtomicBool::new(false),
             has_loops: AtomicBool::new(false),
             call_epoch: AtomicU64::new(0),
             megamorphic: RwLock::new(AHashMap::default()),
@@ -208,6 +217,19 @@ impl FastIcTable {
             deopt_trap_sites: Mutex::new(Vec::new()),
             owners: Mutex::new((AHashSet::default(), Vec::new())),
         }
+    }
+
+    /// Increments and returns the runtime `ColdThrow` uncommon-trap hit count on this function.
+    #[inline]
+    pub fn record_cold_throw_deopt(&self) -> u32 {
+        self.cold_throw_deopts.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Returns the runtime `ColdThrow` uncommon-trap hit count on this function.
+    #[inline]
+    #[must_use]
+    pub fn cold_throw_deopt_count(&self) -> u32 {
+        self.cold_throw_deopts.load(Ordering::Relaxed)
     }
 
     /// Allocates a pinned [`InvokeSlowSite`] descriptor owned by this IC table and returns its
@@ -651,12 +673,12 @@ impl FastIcTable {
     /// newly observed receiver subclasses (prevents cold misses from triggering recompiles).
     pub const GUARDED_MISS_REOPT_THRESHOLD: u32 = 65_536;
     /// Tier-1 runtime invocation threshold before promoting a loop-free method to Tier-2 on
-    /// native hosts (promotes hot leaf and per-frame methods during warmup before steady state
-    /// while keeping 1-shot cold methods in compact Tier-1).
-    pub const T1_PROMOTE_THRESHOLD: u32 = 64;
+    /// native hosts (promotes genuinely hot leaf/per-frame methods to full `opt_level = "speed"`
+    /// Tier-2 without flooding background JIT workers on warm parser/layout methods).
+    pub const T1_PROMOTE_THRESHOLD: u32 = 256;
     /// Higher Tier-1 promotion threshold on native hosts for larger loop-free methods (`> 80`
     /// instructions) so hot switch-heavy methods promote promptly without compiling cold factories.
-    pub const T1_PROMOTE_LARGE_THRESHOLD: u32 = 128;
+    pub const T1_PROMOTE_LARGE_THRESHOLD: u32 = 512;
     /// Tier-1 runtime invocation threshold before promoting a looping method to Tier-2 on native.
     pub const T1_PROMOTE_LOOP_THRESHOLD: u32 = 4;
     /// Native loop-backedge threshold before a looping Tier-1 method triggers background Tier-2.
@@ -735,6 +757,19 @@ impl FastIcTable {
         self.needs_t1_promotion.load(Ordering::Relaxed)
     }
 
+    /// Records whether this function was compiled with the fast native Tier-1 ISA (`opt_level = none`).
+    #[inline]
+    pub fn set_compiled_fast_t1(&self, fast_t1: bool) {
+        self.compiled_fast_t1.store(fast_t1, Ordering::Relaxed);
+    }
+
+    /// Returns `true` if this function was compiled with the fast native Tier-1 ISA (`opt_level = none`).
+    #[inline]
+    #[must_use]
+    pub fn compiled_fast_t1(&self) -> bool {
+        self.compiled_fast_t1.load(Ordering::Relaxed)
+    }
+
     /// Records whether this compiled function (including any inlined callees) contains a loop.
     #[inline]
     pub fn set_has_loops(&self, has_loops: bool) {
@@ -749,12 +784,14 @@ impl FastIcTable {
     }
 
     /// Returns `true` if this table has any call/indy IC sites that benefit from Tier-2 deeper
-    /// inlining or profile-guided specialization (matching the `wasm32` Tier-1 prologue counter
-    /// guard; 0-call methods already fold field/static layouts at Tier-1 compile time).
+    /// inlining or profile-guided specialization, or was compiled with the fast Tier-1 ISA and
+    /// needs promotion to `opt_level = speed` Tier-2 once hot.
     #[inline]
     #[must_use]
     pub fn has_t1_promotion_sites(&self) -> bool {
-        !self.calls.is_empty() || !self.indys.is_empty()
+        self.compiled_fast_t1.load(Ordering::Relaxed)
+            || !self.calls.is_empty()
+            || !self.indys.is_empty()
     }
 
     /// Atomically consumes and returns whether a `wasm32` Tier-1 function crossed

@@ -192,6 +192,18 @@ const _: () = assert!(
     ristretto_jit::fast::MANAGED_OCCUPANCY_BITS
         == ristretto_types::native_memory::MANAGED_OCCUPANCY_BITS
 );
+const _: () = assert!(
+    ristretto_jit::fast::FAST_NATIVE_REGION_SLOTS
+        == ristretto_types::native_memory::FAST_NATIVE_REGION_SLOTS
+);
+const _: () = assert!(
+    ristretto_jit::fast::FAST_NATIVE_REGION_WRITABLE_BIT
+        == ristretto_types::native_memory::FAST_NATIVE_REGION_WRITABLE_BIT
+);
+const _: () = assert!(
+    ristretto_jit::fast::FAST_NATIVE_REGION_LEN_MASK
+        == ristretto_types::native_memory::FAST_NATIVE_REGION_LEN_MASK
+);
 
 #[must_use]
 pub(crate) const fn flat_heap_abi(
@@ -339,6 +351,40 @@ pub(crate) fn fast_helper_symbols() -> Vec<(&'static str, *const u8)> {
         ),
         (symbols::DEOPT_TRAP, deopt::jit_fast_deopt_trap as *const u8),
     ]
+}
+
+/// Returns `true` when `a` and `b` share the exact same defining `ClassLoader` (or both are
+/// bootstrap-loaded).
+#[inline]
+pub(super) fn same_class_loader(a: &Class, b: &Class) -> bool {
+    match (a.class_loader(), b.class_loader()) {
+        (Ok(Some(la)), Ok(Some(lb))) => Arc::ptr_eq(&la, &lb),
+        (Ok(None), Ok(None)) => true,
+        _ => false,
+    }
+}
+
+#[inline]
+fn is_bootstrap_loader(class: &Class) -> bool {
+    match class.class_loader() {
+        Ok(None) => true,
+        Ok(Some(loader)) => {
+            loader.loader_type() == Some(ristretto_classloader::ClassLoaderType::Bootstrap)
+        }
+        Err(_) => false,
+    }
+}
+
+/// Returns `true` when `target` is permanent (`!is_unloadable()`), a hidden helper class in
+/// bootstrap or the caller's own loader (such as `String$$StringConcat` or `LambdaForm$MH`), or
+/// belongs to the exact same unloadable defining `ClassLoader` as `caller`, ensuring class-traced
+/// IC caches on `caller` can never pin an unrelated loader across Full GC.
+#[inline]
+pub(super) fn target_safe_for_caller_ic(caller: &Class, target: &Class) -> bool {
+    !target.is_unloadable()
+        || (target.is_hidden()
+            && (is_bootstrap_loader(target) || same_class_loader(caller, target)))
+        || (caller.is_unloadable() && same_class_loader(caller, target))
 }
 
 /// Converts a JVM [`FieldType`] into its corresponding fast-JIT ABI [`FastValueKind`].
@@ -714,6 +760,15 @@ pub(crate) async fn execute_fast(
         gc_slot_tlab_epoch: gc_ctx.slot_tlab_epoch_ptr().cast::<u64>(),
         instance_meta: gc.types().fast_instance_meta_ptr().cast::<u8>(),
         primary_displays: gc.types().fast_primary_displays_ptr(),
+        #[cfg(not(target_family = "wasm"))]
+        native_mem_regions: vm.native_memory().fast_regions_ptr(),
+        #[cfg(target_family = "wasm")]
+        native_mem_regions: std::ptr::null(),
+        #[cfg(not(target_family = "wasm"))]
+        copy_memory_fast: intrinsics::jit_fast_copy_memory as *const u8,
+        #[cfg(target_family = "wasm")]
+        copy_memory_fast: std::ptr::null(),
+        native_mem_last_slot: 0,
     };
 
     let entry_monitor_checkpoint = thread.explicit_monitors_checkpoint();
@@ -996,6 +1051,15 @@ pub(crate) async fn execute_fast_osr_outcome(
         gc_slot_tlab_epoch: gc_ctx.slot_tlab_epoch_ptr().cast::<u64>(),
         instance_meta: gc.types().fast_instance_meta_ptr().cast::<u8>(),
         primary_displays: gc.types().fast_primary_displays_ptr(),
+        #[cfg(not(target_family = "wasm"))]
+        native_mem_regions: vm.native_memory().fast_regions_ptr(),
+        #[cfg(target_family = "wasm")]
+        native_mem_regions: std::ptr::null(),
+        #[cfg(not(target_family = "wasm"))]
+        copy_memory_fast: intrinsics::jit_fast_copy_memory as *const u8,
+        #[cfg(target_family = "wasm")]
+        copy_memory_fast: std::ptr::null(),
+        native_mem_last_slot: 0,
     };
 
     let entry_monitor_checkpoint = thread.explicit_monitors_checkpoint();
@@ -1758,6 +1822,9 @@ mod tests {
             gc_slot_tlab_epoch: std::ptr::null(),
             instance_meta: std::ptr::null(),
             primary_displays: std::ptr::null(),
+            native_mem_regions: std::ptr::null(),
+            copy_memory_fast: std::ptr::null(),
+            native_mem_last_slot: 0,
         };
         let ctx_ptr: *mut FastJitContext = &raw mut jit_ctx;
 

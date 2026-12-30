@@ -801,6 +801,74 @@ impl JavaStack {
             .collect()
     }
 
+    /// Captures raw `(Class, Method, program_counter)` tuples starting at `entries[start_depth..]`,
+    /// interleaving any active native lazy Fast-JIT shadow segments in exact outermost-to-innermost
+    /// order without allocating [`Frame`] wrappers.
+    pub(super) fn frames_raw_from(
+        &self,
+        start_depth: usize,
+    ) -> Vec<(Arc<Class>, Arc<Method>, usize)> {
+        let entries = self.entries.get(start_depth..).unwrap_or(&[]);
+        #[cfg(all(
+            not(target_family = "wasm"),
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        ))]
+        if !self.lazy_shadows.is_empty() {
+            debug_assert!(
+                self.lazy_shadows.is_sorted_by_key(|seg| seg.base_entry_len),
+                "lazy_shadows must be ordered by non-decreasing base_entry_len"
+            );
+            let mut out = Vec::with_capacity(entries.len() + self.lazy_shadows.len() * 4);
+            let mut seg_idx = self
+                .lazy_shadows
+                .partition_point(|seg| seg.base_entry_len <= start_depth);
+            for (offset, entry) in entries.iter().enumerate() {
+                let base_idx = out.len();
+                out.push((
+                    entry.frame.class().clone(),
+                    entry.frame.method().clone(),
+                    entry.frame.program_counter(),
+                ));
+                let depth_after = start_depth + offset + 1;
+                while let Some(seg) = self.lazy_shadows.get(seg_idx) {
+                    if seg.base_entry_len < depth_after {
+                        seg_idx += 1;
+                        continue;
+                    }
+                    if seg.base_entry_len > depth_after {
+                        break;
+                    }
+                    seg_idx += 1;
+                    let (entry_bci, extra) = crate::fast_jit::expand_lazy_shadow_segment(seg);
+                    if let Some(bci) = entry_bci
+                        && let Some(base_slot) = out.get_mut(base_idx)
+                    {
+                        base_slot.2 = bci;
+                    }
+                    out.extend(extra);
+                }
+            }
+            return out;
+        }
+        entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry.frame.class().clone(),
+                    entry.frame.method().clone(),
+                    entry.frame.program_counter(),
+                )
+            })
+            .collect()
+    }
+
     /// Returns the logical innermost frame, materializing the top lazy shadow frame if active.
     pub(super) fn current_frame_materialized(&self, thread: &Weak<Thread>) -> Result<Arc<Frame>> {
         #[cfg(all(

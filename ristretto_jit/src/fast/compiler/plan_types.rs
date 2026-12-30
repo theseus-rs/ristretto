@@ -461,7 +461,7 @@ impl PrecountState {
                     MAX_INLINE_DEPTH
                 }
             } else {
-                3
+                2
             },
             max_total_inline_instructions: if is_bundled_callee {
                 if root_has_loop && is_mega_specialized {

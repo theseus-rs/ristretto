@@ -7,6 +7,8 @@ use ristretto_classfile::VersionSpecification::{Any, GreaterThan, LessThanOrEqua
 #[cfg(windows)]
 use ristretto_classfile::{JAVA_21, VersionSpecification::Equal};
 use ristretto_classloader::Value;
+#[cfg(unix)]
+use ristretto_classloader::{BorrowedReturn, BorrowedValue};
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Thread;
 use ristretto_types::{Error::InternalError, Parameters, Result, VM};
@@ -71,8 +73,28 @@ async fn registering_file_thread<T: Thread>(thread: &T) -> Result<bool> {
         .any(|frame| frame.class().name() == "sun/nio/ch/NativeThreadSet"))
 }
 
+/// Zero-allocation synchronous fast path for `sun/nio/ch/NativeThread.current()J` on platform
+/// threads (`logical_thread_id() == id()`).
+///
+/// # Errors
+/// Never returns an error on the fast path.
 #[cfg(unix)]
-#[intrinsic_method("sun/nio/ch/NativeThread.current()J", GreaterThanOrEqual(JAVA_25))]
+pub fn current_unix_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    _args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    if thread.logical_thread_id() != thread.id() {
+        return Ok(None);
+    }
+    Ok(i64::try_from(thread.id()).ok().map(BorrowedReturn::Long))
+}
+
+#[cfg(unix)]
+#[intrinsic_method(
+    "sun/nio/ch/NativeThread.current()J",
+    GreaterThanOrEqual(JAVA_25),
+    fast_sync = current_unix_fast
+)]
 pub async fn current_unix<T: Thread + 'static>(
     thread: Arc<T>,
     _parameters: Parameters,

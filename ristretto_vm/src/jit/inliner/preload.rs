@@ -160,14 +160,6 @@ fn is_bootstrap_loader(class: &Class) -> bool {
     }
 }
 
-fn is_builtin_loader(class: &Class) -> bool {
-    match class.class_loader() {
-        Ok(None) => true,
-        Ok(Some(loader)) => loader.loader_type().is_some() || loader.name() == "jar",
-        Err(_) => false,
-    }
-}
-
 pub(super) fn compatible_inline_loader(caller: &Class, target: &Class) -> bool {
     // JVMS §5.3.2 / `ClassLoader.preDefineClass` prohibits user class loaders from defining any
     // class in package `java.*`, so every class loader delegates `java/*` to the permanent
@@ -339,7 +331,10 @@ pub(super) fn can_inline_target_method(
     if !same_caller_loader {
         let bootstrap_target_ok = method.is_public()
             && method_descriptor_is_bootstrap_only(method)
-            && declaring.module_name().ok().flatten().as_deref() == Some("java.base");
+            && matches!(
+                declaring.module_name().ok().flatten().as_deref(),
+                Some("java.base" | "java.xml" | "java.desktop" | "java.sql" | "java.logging")
+            );
         let bootstrap_higher_order_callback_ok = is_bootstrap_loader(caller_class)
             && same_class_loader(root_class, declaring)
             && method.is_public();
@@ -363,6 +358,10 @@ pub(super) fn can_inline_target_method(
                 ins,
                 ristretto_classfile::attributes::Instruction::Monitorenter
                     | ristretto_classfile::attributes::Instruction::Monitorexit
+                    | ristretto_classfile::attributes::Instruction::Jsr(_)
+                    | ristretto_classfile::attributes::Instruction::Jsr_w(_)
+                    | ristretto_classfile::attributes::Instruction::Ret(_)
+                    | ristretto_classfile::attributes::Instruction::Ret_w(_)
             )
         })
     {
@@ -405,6 +404,10 @@ pub(super) fn can_inline_mh_thunk_target(
                 ins,
                 ristretto_classfile::attributes::Instruction::Monitorenter
                     | ristretto_classfile::attributes::Instruction::Monitorexit
+                    | ristretto_classfile::attributes::Instruction::Jsr(_)
+                    | ristretto_classfile::attributes::Instruction::Jsr_w(_)
+                    | ristretto_classfile::attributes::Instruction::Ret(_)
+                    | ristretto_classfile::attributes::Instruction::Ret_w(_)
             )
         })
     {
@@ -926,11 +929,15 @@ fn preload_speculative_and_cha_targets(
                 stabilized_loop_callees.insert(Arc::as_ptr(cur_method) as usize);
                 *has_bundled_mega_callee = true;
                 (sel_targets, sel_distinct > 2)
-            } else if !grouped_targets.is_empty() && all_tids.len() <= 8 {
+            } else if !grouped_targets.is_empty()
+                && all_tids.len() <= 8
+                && old_fn.is_none_or(|o| o.tier() < 2)
+            {
                 // Modestly polymorphic site (5..=8 observed subclasses across the VM, e.g. memory
                 // regions or segment types): preserve guarded inline specialization for the top 3
-                // distinct target methods rather than de-specializing the entire hot site back to
-                // an unspecialized megamorphic CallIc whenever a 5th cold subclass appears.
+                // distinct target methods on initial Tier-2 compile, but if a Tier-2 method still
+                // hits guarded misses, let it transition to `CallIcMega` so Tier-3 specializes the
+                // genuinely hottest receivers by runtime frequency.
                 let capped = take_first_n_distinct_methods(grouped_targets, 3);
                 if capped.is_empty() {
                     return;
@@ -982,13 +989,19 @@ fn preload_speculative_and_cha_targets(
                 );
                 if !local_targets.is_empty() && local_distinct <= 3 {
                     (local_targets, false)
-                } else if tids.len() <= 8 && !sel_targets.is_empty() {
+                } else if tids.len() <= 8
+                    && !sel_targets.is_empty()
+                    && old_fn.is_none_or(|o| o.tier() < 2)
+                {
                     (take_first_n_distinct_methods(sel_targets, 3), false)
                 } else {
                     megamorphic_sites.insert((Arc::as_ptr(cur_owner) as usize, bci));
                     return;
                 }
-            } else if tids.len() <= 8 && !sel_targets.is_empty() {
+            } else if tids.len() <= 8
+                && !sel_targets.is_empty()
+                && old_fn.is_none_or(|o| o.tier() < 2)
+            {
                 (take_first_n_distinct_methods(sel_targets, 3), false)
             } else {
                 megamorphic_sites.insert((Arc::as_ptr(cur_owner) as usize, bci));
@@ -1199,6 +1212,7 @@ pub(in crate::jit) async fn preload_inline_provider<'a>(
     root_owner: &Arc<crate::fast_jit::CompiledClassOwner>,
     root_method: &Arc<Method>,
     root_compile_id: u64,
+    wide_inline_budget: bool,
 ) -> VmInlineProvider<'a> {
     let root_is_jdk = is_jdk_class_name(root_owner.class.name());
     let wasm_app_spec = cfg!(target_family = "wasm") && !root_is_jdk;
@@ -1218,13 +1232,12 @@ pub(in crate::jit) async fn preload_inline_provider<'a>(
     register_inline_owner(root_owner, &mut by_ptr, &mut by_name);
     methods_by_ptr.insert(Arc::as_ptr(root_method) as usize, root_method.clone());
 
-    let root_is_builtin = is_builtin_loader(&root_owner.class);
     let allow_speculative_preload =
-        !root_is_jdk && thread.active_security_manager().await.is_none() && root_is_builtin;
+        !root_is_jdk && thread.active_security_manager().await.is_none();
     let root_loader = root_owner.class.class_loader().ok().flatten();
     let ctx = InlineContext::from_vm(vm);
 
-    if root_is_builtin {
+    {
         let mut visited_methods = ahash::AHashSet::default();
         visited_methods.insert(cache_key(root_method));
         let mut worklist = VecDeque::from([(root_owner.clone(), root_method.clone(), 0usize)]);
@@ -1483,7 +1496,7 @@ pub(in crate::jit) async fn preload_inline_provider<'a>(
         ctx,
         allow_inlining: !ctx.can_redefine_classes,
         is_tier2: false,
-        wide_inline_budget: false,
+        wide_inline_budget: wide_inline_budget && !cfg!(target_family = "wasm"),
         is_mega_specialized: false,
         mega_profile_threshold: Some(if cfg!(target_family = "wasm") {
             let root_has_loop = root_method
@@ -1618,7 +1631,8 @@ fn preload_recorded_indy_site(
             object,
             encoded,
         } => {
-            if !compatible_inline_loader(root_class, &target_class) {
+            if object.raw_header().is_null() || !compatible_inline_loader(root_class, &target_class)
+            {
                 return;
             }
             register_inline_class(&target_class, by_ptr, by_name);
@@ -1954,7 +1968,7 @@ pub(in crate::jit) fn build_sync_inline_provider<'a>(
     register_inline_owner(root_owner, &mut by_ptr, &mut by_name);
     methods_by_ptr.insert(Arc::as_ptr(root_method) as usize, root_method.clone());
 
-    if is_builtin_loader(&root_owner.class) {
+    {
         let mut visited_methods = ahash::AHashSet::default();
         visited_methods.insert(cache_key(root_method));
         let mut worklist = VecDeque::from([(root_owner.clone(), root_method.clone(), 0usize)]);
@@ -2192,7 +2206,7 @@ pub(in crate::jit) fn build_sync_inline_provider<'a>(
     // referenced by any preloaded or speculative target class (e.g. outer enclosing classes for
     // synthetic `access$NNN` field accessors or helper value classes reached near the BFS depth
     // boundary) is present in `by_name` so `with_direct_callee` never misses trivial inlines.
-    if is_builtin_loader(&root_owner.class) {
+    {
         let initial_owners: Vec<Arc<crate::fast_jit::CompiledClassOwner>> =
             by_ptr.values().cloned().collect();
         let mut extra_classes: Vec<Arc<Class>> = Vec::new();

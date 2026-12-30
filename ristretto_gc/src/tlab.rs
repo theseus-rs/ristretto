@@ -7,7 +7,7 @@
 
 use crate::arena::{
     BLOCK_STATE_FULL, BlockHeader, FIRST_USABLE_LINE, LINE_SIZE, LINES_PER_BLOCK,
-    MAX_IMMIX_OBJECT_SIZE,
+    MAX_IMMIX_OBJECT_SIZE, MIN_PREFERRED_HOLE_BYTES,
 };
 use crate::collector::GarbageCollector;
 use crate::error::{Error, Result};
@@ -20,6 +20,10 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::task::{Context, Poll};
+
+/// Number of fresh empty 64 KiB Immix blocks cached per mutator TLAB to amortize global
+/// `Arena::contiguous` lock acquisitions under heavy multi-threaded allocation.
+const TLAB_EMPTY_CACHE_CAP: usize = 4;
 
 /// JIT-accessible Thread-Local Allocation Buffer and barrier/safepoint state.
 ///
@@ -58,6 +62,10 @@ pub struct Tlab {
     pub local_hits: u64,
     /// Local slow-path refill counter (diagnostics).
     pub local_refills: u64,
+    /// Per-TLAB batch cache of empty 64 KiB blocks (placed after all JIT ABI fields).
+    cached_empty_blocks: [*mut BlockHeader; TLAB_EMPTY_CACHE_CAP],
+    /// Number of live entries in `cached_empty_blocks[..cached_empty_len]`.
+    cached_empty_len: usize,
 }
 
 // SAFETY: `Tlab` is owned exclusively by one mutator (protected by `Mutex` inside `ExecutionContext`
@@ -99,6 +107,8 @@ impl Tlab {
             local_alloc_objects: 0,
             local_hits: 0,
             local_refills: 0,
+            cached_empty_blocks: [std::ptr::null_mut(); TLAB_EMPTY_CACHE_CAP],
+            cached_empty_len: 0,
         }
     }
 
@@ -317,6 +327,35 @@ impl Tlab {
         let _ = slot;
     }
 
+    /// Retires any unused empty blocks held in this TLAB's local cache so the next GC sweep
+    /// returns them cleanly to the arena's free pool.
+    pub(crate) fn retire_cached_blocks(&mut self) {
+        let count = self.cached_empty_len.min(self.cached_empty_blocks.len());
+        if let Some(slots) = self.cached_empty_blocks.get_mut(..count) {
+            for slot in slots {
+                let blk = std::mem::replace(slot, std::ptr::null_mut());
+                if !blk.is_null() {
+                    // SAFETY: this TLAB exclusively owns every block in `cached_empty_blocks`.
+                    unsafe {
+                        (&*blk).state.store(BLOCK_STATE_FULL, Ordering::Release);
+                    }
+                }
+            }
+        }
+        self.cached_empty_len = 0;
+    }
+
+    /// Retires the active block AND any locally cached empty blocks (used on thread detach,
+    /// teardown, and GC pre-sweep retirement).
+    pub(crate) fn retire_block_and_cache(
+        &mut self,
+        collector: &GarbageCollector,
+        slot: &MutatorSlot,
+    ) {
+        self.retire_block(collector, slot);
+        self.retire_cached_blocks();
+    }
+
     /// Retires the currently held Immix block (marking it `BLOCK_STATE_FULL` so sweep may visit it).
     pub fn retire_block(&mut self, collector: &GarbageCollector, slot: &MutatorSlot) {
         slot.tlab_epoch.fetch_add(1, Ordering::Release);
@@ -369,11 +408,13 @@ impl Tlab {
         }
         self.alloc_mark_word = collector.current_alloc_mark_word();
 
+        let hole_min = min_bytes.max(MIN_PREFERRED_HOLE_BYTES);
+
         // 1. If we currently hold a recyclable block, try advancing to its next free-line hole!
         if self.recycling && !self.block.is_null() {
             // SAFETY: `self.block` is exclusively owned by this TLAB.
             let hole =
-                unsafe { (&*self.block).find_free_hole_at_least(self.next_hole_line, min_bytes) };
+                unsafe { (&*self.block).find_free_hole_at_least(self.next_hole_line, hole_min) };
             if let Some((start_line, end_line)) = hole {
                 self.next_hole_line = end_line;
                 let base = self.block.cast::<u8>();
@@ -392,11 +433,38 @@ impl Tlab {
         collector.prepare_tlab_refill(min_bytes, check_budget)?;
         self.alloc_mark_word = collector.current_alloc_mark_word();
 
-        // 3. Prefer a recyclable young or sparse old block first (Immix space reuse), else
-        //    claim a fresh empty block.
+        // 3. Fast lock-free path: if this TLAB already holds a locally cached empty 64 KiB block,
+        //    use it immediately (0 mutex locks). Cached blocks are always retired at GC safepoints,
+        //    so immediately after sweep `cached_empty_len == 0` and recyclable blocks are still
+        //    consumed first before refilling the empty-block batch cache.
+        if self.cached_empty_len > 0 {
+            self.cached_empty_len -= 1;
+            let Some(slot_ref) = self.cached_empty_blocks.get_mut(self.cached_empty_len) else {
+                return Err(Error::OutOfMemory);
+            };
+            let cached = std::mem::replace(slot_ref, std::ptr::null_mut());
+            // Refresh post-RootScan TAMS cycle stamp so concurrent marking treats it as black.
+            // SAFETY: this TLAB exclusively owns `cached`.
+            unsafe {
+                (&*cached)
+                    .tams_cycle_id
+                    .store(collector.current_tams_cycle_id(), Ordering::Release);
+            }
+            self.block = cached;
+            self.recycling = false;
+            self.next_hole_line = LINES_PER_BLOCK;
+            // Invariant: `cached` is a valid 64 KiB Immix block.
+            self.cursor = BlockHeader::payload_start(cached);
+            self.limit = BlockHeader::payload_end(cached);
+            slot.active_tlab_block.store(cached, Ordering::Release);
+            return Ok(());
+        }
+
+        // 4. Prefer a recyclable young or sparse old block with a reasonably large contiguous hole,
+        //    else claim a fresh batch of empty 64 KiB blocks.
         if let Some((blk, start_line, end_line)) = collector
             .arena()
-            .acquire_recyclable_block_for_size(min_bytes, collector.current_tams_cycle_id())
+            .acquire_recyclable_block_for_size(hole_min, collector.current_tams_cycle_id())
         {
             self.block = blk;
             self.recycling = true;
@@ -410,8 +478,45 @@ impl Tlab {
             return Ok(());
         }
 
-        // 4. Acquire a fresh empty 64 KiB Immix block (64,000 bytes straight bump span!).
-        let blk = collector.acquire_empty_block_with_recovery()?;
+        // 5. Acquire a fresh batch of empty 64 KiB Immix blocks under one lock acquisition.
+        let mut batch = [std::ptr::null_mut(); TLAB_EMPTY_CACHE_CAP];
+        let blk = match collector.acquire_empty_block_batch_with_recovery(&mut batch) {
+            Ok(n) if n >= 1 => {
+                let count = n.min(batch.len());
+                if let Some(extras) = batch.get(1..count) {
+                    for &extra in extras {
+                        if let Some(dst) = self.cached_empty_blocks.get_mut(self.cached_empty_len) {
+                            *dst = extra;
+                            self.cached_empty_len += 1;
+                        }
+                    }
+                }
+                batch[0]
+            }
+            Ok(_) => return Err(Error::OutOfMemory),
+            Err(err) => {
+                // Tight bounded heap fallback: accept any smaller hole >= min_bytes before OOM.
+                if hole_min > min_bytes
+                    && let Some((blk, start_line, end_line)) =
+                        collector.arena().acquire_recyclable_block_for_size(
+                            min_bytes,
+                            collector.current_tams_cycle_id(),
+                        )
+                {
+                    self.block = blk;
+                    self.recycling = true;
+                    self.next_hole_line = end_line;
+                    let base = blk.cast::<u8>();
+                    // SAFETY: valid line bounds inside the 64 KiB block.
+                    self.cursor = unsafe { base.add(start_line * LINE_SIZE) };
+                    // SAFETY: valid line bounds inside the 64 KiB block.
+                    self.limit = unsafe { base.add(end_line * LINE_SIZE) };
+                    slot.active_tlab_block.store(blk, Ordering::Release);
+                    return Ok(());
+                }
+                return Err(err);
+            }
+        };
         self.block = blk;
         self.recycling = false;
         self.next_hole_line = LINES_PER_BLOCK;
@@ -434,11 +539,12 @@ impl Tlab {
         self.local_refills = self.local_refills.saturating_add(1);
         self.flush_counters(collector, slot);
         self.alloc_mark_word = collector.current_alloc_mark_word();
+        let hole_min = min_bytes.max(MIN_PREFERRED_HOLE_BYTES);
 
         if self.recycling && !self.block.is_null() {
             // SAFETY: `self.block` is exclusively owned by this TLAB.
             let hole =
-                unsafe { (&*self.block).find_free_hole_at_least(self.next_hole_line, min_bytes) };
+                unsafe { (&*self.block).find_free_hole_at_least(self.next_hole_line, hole_min) };
             if let Some((start_line, end_line)) = hole {
                 self.next_hole_line = end_line;
                 let base = self.block.cast::<u8>();
@@ -453,9 +559,30 @@ impl Tlab {
         }
 
         self.retire_block(collector, slot);
+        if self.cached_empty_len > 0 {
+            self.cached_empty_len -= 1;
+            let Some(slot_ref) = self.cached_empty_blocks.get_mut(self.cached_empty_len) else {
+                return Err(Error::OutOfMemory);
+            };
+            let cached = std::mem::replace(slot_ref, std::ptr::null_mut());
+            // SAFETY: this TLAB exclusively owns `cached`.
+            unsafe {
+                (&*cached)
+                    .tams_cycle_id
+                    .store(collector.current_tams_cycle_id(), Ordering::Release);
+            }
+            self.block = cached;
+            self.recycling = false;
+            self.next_hole_line = LINES_PER_BLOCK;
+            self.cursor = BlockHeader::payload_start(cached);
+            self.limit = BlockHeader::payload_end(cached);
+            slot.active_tlab_block.store(cached, Ordering::Release);
+            return Ok(());
+        }
+
         if let Some((blk, start_line, end_line)) = collector
             .arena()
-            .acquire_recyclable_block_for_size(min_bytes, collector.current_tams_cycle_id())
+            .acquire_recyclable_block_for_size(hole_min, collector.current_tams_cycle_id())
         {
             self.block = blk;
             self.recycling = true;
@@ -469,9 +596,33 @@ impl Tlab {
             return Ok(());
         }
 
-        let blk = collector
+        let blk = match collector
             .arena()
-            .acquire_empty_block(collector.current_tams_cycle_id())?;
+            .acquire_empty_block(collector.current_tams_cycle_id())
+        {
+            Ok(blk) => blk,
+            Err(err) => {
+                if hole_min > min_bytes
+                    && let Some((blk, start_line, end_line)) =
+                        collector.arena().acquire_recyclable_block_for_size(
+                            min_bytes,
+                            collector.current_tams_cycle_id(),
+                        )
+                {
+                    self.block = blk;
+                    self.recycling = true;
+                    self.next_hole_line = end_line;
+                    let base = blk.cast::<u8>();
+                    // SAFETY: valid line bounds inside the 64 KiB block.
+                    self.cursor = unsafe { base.add(start_line * LINE_SIZE) };
+                    // SAFETY: valid line bounds inside the 64 KiB block.
+                    self.limit = unsafe { base.add(end_line * LINE_SIZE) };
+                    slot.active_tlab_block.store(blk, Ordering::Release);
+                    return Ok(());
+                }
+                return Err(err);
+            }
+        };
         self.block = blk;
         self.recycling = false;
         self.next_hole_line = LINES_PER_BLOCK;
@@ -486,6 +637,7 @@ impl Tlab {
     #[inline(never)]
     pub fn poll_safepoint(&mut self, collector: &GarbageCollector, slot: &MutatorSlot) {
         self.flush_counters(collector, slot);
+        self.retire_cached_blocks();
         // Retire active block before a root handshake if collector needs sweepable blocks,
         // and always refresh `alloc_mark_word` so allocate-black matches the new phase!
         self.alloc_mark_word = collector.current_alloc_mark_word();
@@ -726,7 +878,7 @@ impl Drop for ExecutionContextInner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(tlab) = guard.as_mut() {
-            tlab.retire_block(&self.collector, &self.slot);
+            tlab.retire_block_and_cache(&self.collector, &self.slot);
         }
         drop(guard);
         self.slot
@@ -1469,7 +1621,7 @@ impl ExecutionContext {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(tlab) = guard.as_mut() {
             flush_pending_jit_tlab_into(tlab, &self.inner.slot);
-            tlab.retire_block(&self.inner.collector, &self.inner.slot);
+            tlab.retire_block_and_cache(&self.inner.collector, &self.inner.slot);
         }
         self.inner
             .slot

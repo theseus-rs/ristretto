@@ -202,6 +202,23 @@ pub(super) fn emit_invoke(
                 emit.barrier_elision.record_non_null(recv);
                 return Ok(());
             }
+            KnownIntrinsic::ReferenceReachabilityFence => {
+                // `Reference.reachabilityFence(Object)` is a static no-op that keeps its operand
+                // live through prior safepoints (guaranteed because liveness treats this call's
+                // operand as a use at `bci`).
+                let _ = stack.pop_object(builder)?;
+                return Ok(());
+            }
+            KnownIntrinsic::VarHandleAcquireOrReleaseFence => {
+                if emit.isa.name() != "x64" {
+                    builder.ins().fence();
+                }
+                return Ok(());
+            }
+            KnownIntrinsic::VarHandleFullFence => {
+                builder.ins().fence();
+                return Ok(());
+            }
             KnownIntrinsic::UnsafeLoadFence | KnownIntrinsic::UnsafeStoreFence => {
                 let recv = stack.pop_object(builder)?;
                 let refs = stack_live_refs(stack);
@@ -406,8 +423,11 @@ pub(super) fn emit_invoke(
 
     // `athrow`-only error tails (`!reaches_return`) emit a compact ~35-byte direct slow call with
     // a null `CallIc` instead of ~750 bytes of `DIRECT`/`PIC`/`MEGA` inline-cache machinery, while
-    // recoverable `catch` handlers keep full `CallIc` dispatch with cold block layout.
-    if emit.in_throw_only_bytecode {
+    // recoverable `catch` handlers keep full `CallIc` dispatch with cold block layout. Keep normal
+    // `CallIc` dispatch for `invokestatic` calls (such as singleton exception factories like
+    // `NotFoundException.getNotFoundInstance()`) so exception-driven control flow dispatches
+    // directly without trapping to async `jit_fast_invoke_slow`.
+    if emit.in_throw_only_bytecode && !matches!(target, CallTarget::Static(_)) {
         let call_state = emit.spill_and_link_for_call(builder, locals, &refs, &ref_args, bci)?;
         emit.begin_coop_site(builder);
         let slow_ret = emit_slow_invoke(emit, builder, bci, target, 0, &raw_args, call_state);

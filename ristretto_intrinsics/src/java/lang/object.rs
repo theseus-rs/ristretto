@@ -27,7 +27,7 @@ pub fn init_fast<T: Thread + 'static>(
     let [BorrowedValue::Object(Some(object))] = args else {
         return Ok(None);
     };
-    if !thread.vm()?.finalization_enabled() || object.has_finalizer_fast() == Some(false) {
+    if !thread.finalization_enabled() || object.has_finalizer_fast() == Some(false) {
         return Ok(Some(BorrowedReturn::Void));
     }
     Ok(None)
@@ -46,7 +46,7 @@ pub async fn init<T: Thread + 'static>(
 }
 
 async fn register_finalizer<T: Thread + 'static>(thread: &Arc<T>, value: &Value) -> Result<()> {
-    if !thread.vm()?.finalization_enabled() {
+    if !thread.finalization_enabled() {
         return Ok(());
     }
     let class = value.as_object_ref()?.class().clone();
@@ -84,7 +84,7 @@ pub fn clone_fast<T: Thread + 'static>(
     let [BorrowedValue::Object(Some(object))] = args else {
         return Ok(None);
     };
-    let finalization_enabled = thread.vm()?.finalization_enabled();
+    let finalization_enabled = thread.finalization_enabled();
     Ok(object
         .try_clone_fast(finalization_enabled)
         .map(BorrowedReturn::Object))
@@ -213,7 +213,32 @@ pub fn hash_code<T: Thread + 'static>(
     Ok(Some(Value::Int(hash_code)))
 }
 
-#[intrinsic_method("java/lang/Object.notify()V", Any)]
+/// Zero-refcount fast path for `java/lang/Object.notify()V`.
+///
+/// # Errors
+/// Returns an error if the current thread does not own the monitor.
+pub fn notify_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [BorrowedValue::Object(Some(reference))] = *args else {
+        return Ok(None);
+    };
+    let id = reference.identity().to_i64();
+    if id != 0 {
+        if let Some(reg) = thread.monitor_registry() {
+            reg.monitor(id).notify(thread.logical_thread_id())?;
+        } else {
+            let vm = thread.vm()?;
+            vm.monitor_registry()
+                .monitor(id)
+                .notify(thread.logical_thread_id())?;
+        }
+    }
+    Ok(Some(BorrowedReturn::Void))
+}
+
+#[intrinsic_method("java/lang/Object.notify()V", Any, fast_sync = notify_fast)]
 pub fn notify<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
@@ -225,15 +250,45 @@ pub fn notify<T: Thread + 'static>(
     };
 
     if let Some(id) = get_monitor_id(&reference) {
-        let vm = thread.vm()?;
-        let monitor = vm.monitor_registry().monitor(id);
-        monitor.notify(thread.logical_thread_id())?;
+        if let Some(reg) = thread.monitor_registry() {
+            reg.monitor(id).notify(thread.logical_thread_id())?;
+        } else {
+            let vm = thread.vm()?;
+            vm.monitor_registry()
+                .monitor(id)
+                .notify(thread.logical_thread_id())?;
+        }
     }
 
     Ok(None)
 }
 
-#[intrinsic_method("java/lang/Object.notifyAll()V", Any)]
+/// Zero-refcount fast path for `java/lang/Object.notifyAll()V`.
+///
+/// # Errors
+/// Returns an error if the current thread does not own the monitor.
+pub fn notify_all_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [BorrowedValue::Object(Some(reference))] = *args else {
+        return Ok(None);
+    };
+    let id = reference.identity().to_i64();
+    if id != 0 {
+        if let Some(reg) = thread.monitor_registry() {
+            reg.monitor(id).notify_all(thread.logical_thread_id())?;
+        } else {
+            let vm = thread.vm()?;
+            vm.monitor_registry()
+                .monitor(id)
+                .notify_all(thread.logical_thread_id())?;
+        }
+    }
+    Ok(Some(BorrowedReturn::Void))
+}
+
+#[intrinsic_method("java/lang/Object.notifyAll()V", Any, fast_sync = notify_all_fast)]
 pub fn notify_all<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
@@ -245,9 +300,14 @@ pub fn notify_all<T: Thread + 'static>(
     };
 
     if let Some(id) = get_monitor_id(&reference) {
-        let vm = thread.vm()?;
-        let monitor = vm.monitor_registry().monitor(id);
-        monitor.notify_all(thread.logical_thread_id())?;
+        if let Some(reg) = thread.monitor_registry() {
+            reg.monitor(id).notify_all(thread.logical_thread_id())?;
+        } else {
+            let vm = thread.vm()?;
+            vm.monitor_registry()
+                .monitor(id)
+                .notify_all(thread.logical_thread_id())?;
+        }
     }
 
     Ok(None)
@@ -269,16 +329,23 @@ pub async fn wait<T: Thread + 'static>(
     wait_0(thread, parameters).await
 }
 
-struct WaitGuard<'a> {
-    carrier: Value,
+struct WaitGuard<'a, T: Thread + 'static> {
+    thread: &'a T,
+    carrier: Option<&'a Value>,
     metrics: &'a ristretto_types::ThreadMetrics,
     track_time: bool,
     started_at: Option<std::time::Instant>,
 }
 
-impl Drop for WaitGuard<'_> {
+impl<T: Thread + 'static> Drop for WaitGuard<'_, T> {
     fn drop(&mut self) {
-        let _ = set_thread_status(&self.carrier, ThreadState::RUNNABLE);
+        if !self
+            .thread
+            .set_carrier_thread_status_fast(ThreadState::RUNNABLE.bits())
+            && let Some(carrier) = self.carrier
+        {
+            let _ = set_thread_status(carrier, ThreadState::RUNNABLE);
+        }
         self.metrics.clear_waiting_monitor();
         let elapsed_ns = self.started_at.map_or(0, |s| {
             u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX)
@@ -288,6 +355,10 @@ impl Drop for WaitGuard<'_> {
 }
 
 #[intrinsic_method("java/lang/Object.wait0(J)V", GreaterThan(JAVA_17))]
+#[expect(
+    clippy::too_many_lines,
+    reason = "handles fast/fallback wait setup, virtual thread unmount, shutdown select, and interrupt clearing"
+)]
 pub async fn wait_0<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
@@ -305,37 +376,67 @@ pub async fn wait_0<T: Thread + 'static>(
     // Use standard monitor wait / notify for all objects including Thread objects. Thread
     // termination calls notifyAll() on the Thread object's monitor, so Thread.join() works
     // correctly via the monitor mechanism.
-    let vm = thread.vm()?;
-    let monitor_id = { get_monitor_id(&reference) };
+    let monitor_id = get_monitor_id(&reference);
     if let Some(id) = monitor_id {
-        let monitor = vm.monitor_registry().monitor(id);
-        let track_time = vm
-            .metrics()
-            .thread_contention_monitoring_enabled
-            .load(std::sync::atomic::Ordering::Relaxed);
-        drop(vm);
-        // On JDK 25+ (JEP 491), an unpinned virtual thread unmounts instead of pinning the carrier.
-        let _ = thread.try_unmount_for_wait(monitor.clone(), millis).await?;
-        let thread_clone = thread.clone();
-        let is_interrupted =
-            move || thread_clone.is_interrupted(false) || thread_clone.has_pending_stop();
+        let monitor = if let Some(reg) = thread.monitor_registry() {
+            reg.monitor(id)
+        } else {
+            thread.vm()?.monitor_registry().monitor(id)
+        };
+        let track_time = if let Some(vm_metrics) = thread.vm_metrics() {
+            vm_metrics
+                .thread_contention_monitoring_enabled
+                .load(std::sync::atomic::Ordering::Relaxed)
+        } else {
+            thread
+                .vm()?
+                .metrics()
+                .thread_contention_monitoring_enabled
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        #[cfg(not(target_family = "wasm"))]
+        let exit_state_fallback = if thread.vm_exit_state().is_some() {
+            None
+        } else {
+            thread
+                .vm()
+                .ok()
+                .and_then(|vm| ristretto_types::VmExitState::for_vm(&*vm).ok())
+        };
+        #[cfg(not(target_family = "wasm"))]
+        let exit_state = thread.vm_exit_state().or(exit_state_fallback.as_deref());
 
         let logical_id = thread.logical_thread_id();
-        let carrier_object = thread.carrier_object().await;
-        let current_object = thread.java_object().await;
-        thread.metrics().set_waiting_monitor(
-            id,
-            Value::Object(Some(reference.rooted_clone())),
-            false,
-        );
+        let thread_id = thread.id();
+        // On JDK 25+ (JEP 491), an unpinned virtual thread unmounts instead of pinning the carrier.
+        if logical_id != thread_id {
+            let _ = thread.try_unmount_for_wait(monitor.clone(), millis).await?;
+        }
+        let thread_ref = &*thread;
+        let is_interrupted = || thread_ref.is_interrupted(false) || thread_ref.has_pending_stop();
+
+        thread
+            .metrics()
+            .set_waiting_monitor(id, Value::Object(Some(reference)), false);
         let state = if millis == 0 {
             ThreadState::WAITING
         } else {
             ThreadState::TIMED_WAITING
         };
-        let _ = set_thread_status(&carrier_object, state);
+        let carrier_fallback = if thread.set_carrier_thread_status_fast(state.bits()) {
+            None
+        } else {
+            let carrier = if logical_id == thread_id {
+                thread.java_object().await
+            } else {
+                thread.carrier_object().await
+            };
+            let _ = set_thread_status(&carrier, state);
+            Some(carrier)
+        };
         let wait_guard = WaitGuard {
-            carrier: carrier_object,
+            thread: &*thread,
+            carrier: carrier_fallback.as_ref(),
             metrics: thread.metrics(),
             track_time,
             started_at: if track_time {
@@ -344,16 +445,12 @@ pub async fn wait_0<T: Thread + 'static>(
                 None
             },
         };
-        #[cfg(not(target_family = "wasm"))]
-        let exit_state = thread
-            .vm()
-            .ok()
-            .and_then(|vm| ristretto_types::VmExitState::for_vm(&*vm).ok());
-        #[cfg(not(target_family = "wasm"))]
-        let thread_id = thread.id();
+        let interrupt_notify = thread.interrupt_notify();
         let wait_future = async {
             if millis == 0 {
-                monitor.wait_interruptibly(logical_id, is_interrupted).await
+                monitor
+                    .wait_interruptibly_with_notify(logical_id, is_interrupted, interrupt_notify)
+                    .await
             } else {
                 let duration = Duration::from_millis(u64::try_from(millis)?);
                 monitor
@@ -377,11 +474,14 @@ pub async fn wait_0<T: Thread + 'static>(
         let interrupted = wait_future.await?;
         drop(wait_guard);
 
-        thread.poll_thread_control().await?;
+        if thread.needs_thread_control_poll() {
+            thread.poll_thread_control().await?;
+        }
 
         if interrupted {
             // Clear the interrupt flag (consumed by InterruptedException)
             thread.is_interrupted(true);
+            let current_object = thread.java_object().await;
             clear_thread_interrupted_flag(&current_object);
             return Err(InterruptedException("Thread interrupted while waiting".into()).into());
         }

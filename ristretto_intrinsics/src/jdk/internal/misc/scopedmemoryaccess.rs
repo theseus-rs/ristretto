@@ -18,11 +18,13 @@ fn try_close<T: Thread + 'static>(
     thread: &T,
     parameters: &mut Parameters,
 ) -> Result<Option<Value>> {
-    let active = thread
-        .vm()?
-        .native_memory()
-        .scope_accesses(session_id(parameters)?);
-    Ok(Some(Value::from(active.is_empty())))
+    let vm = thread.vm()?;
+    let active = vm.native_memory().scope_accesses(session_id(parameters)?);
+    let closed = active.is_empty();
+    if closed {
+        vm.native_memory().run_unmap_barrier();
+    }
+    Ok(Some(Value::from(closed)))
 }
 
 #[intrinsic_method(
@@ -57,14 +59,17 @@ pub async fn close_scope_0_2<T: Thread + 'static>(
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     parameters.pop_reference()?; // scoped-access error supplied by the JDK
-    let active = thread
-        .vm()?
+    let vm = thread.vm()?;
+    let active = vm
         .native_memory()
         .scope_accesses(session_id(&mut parameters)?);
     // SharedSession publishes CLOSED before this call. Later accesses fail their Java check.
     for mut frame in active {
         let _ = frame.changed().await;
     }
+    // Drain any in-flight lock-free JIT ScopedMemoryAccess reads/writes that passed `state >= 0`
+    // before `SharedSession` published `CLOSED`.
+    vm.native_memory().run_unmap_barrier();
     Ok(None)
 }
 

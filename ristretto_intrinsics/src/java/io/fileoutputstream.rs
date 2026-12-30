@@ -1,14 +1,14 @@
 use crate::bounds;
 use crate::java::io::filedescriptor;
-use crate::java::io::filedescriptor::file_descriptor_from_java_object;
 #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 use crate::java::io::filedescriptor::raw_file_descriptor;
+use crate::java::io::filedescriptor::{fd_from_stream_borrowed, file_descriptor_from_java_object};
 use crate::sun::nio::fs::managed_files;
 use ristretto_classfile::JAVA_8;
 #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 use ristretto_classfile::JAVA_11;
 use ristretto_classfile::VersionSpecification::{Any, LessThanOrEqual};
-use ristretto_classloader::{Reference, Value};
+use ristretto_classloader::{BorrowedReturn, BorrowedValue, Value};
 use ristretto_macros::intrinsic_method;
 #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
 use ristretto_types::JavaError::RuntimeException;
@@ -19,6 +19,7 @@ use ristretto_types::JavaError::RuntimeException;
 use ristretto_types::JavaError::{AccessControlException, IllegalArgumentException};
 use ristretto_types::JavaError::{FileNotFoundException, IoException, NullPointerException};
 use ristretto_types::Thread;
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 use ristretto_types::VM;
 #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 use ristretto_types::handles::FileHandle;
@@ -207,29 +208,113 @@ pub async fn open_0<T: Thread + 'static>(
     }
 }
 
-#[intrinsic_method("java/io/FileOutputStream.write(IZ)V", Any)]
+const SYNC_WRITE_STACK_BUF: usize = 8192;
+
+/// Zero-allocation synchronous fast path for `FileOutputStream.write(IZ)V` on regular files.
+///
+/// # Errors
+/// Returns an `IoException` if the underlying write syscall fails.
+pub fn write_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [
+        BorrowedValue::Object(Some(stream)),
+        BorrowedValue::Int(byte_i32),
+        BorrowedValue::Int(_append),
+    ] = args
+    else {
+        return Ok(None);
+    };
+    let Some(fd) = fd_from_stream_borrowed(*stream) else {
+        return Ok(None);
+    };
+    let vm = thread.vm()?;
+    let byte = [byte_i32.to_le_bytes()[0]];
+    let Some(res) = managed_files::try_write_all_sync(&*vm, fd, &byte) else {
+        return Ok(None);
+    };
+    res.map_err(|error| IoException(error.to_string()))?;
+    Ok(Some(BorrowedReturn::Void))
+}
+
+#[intrinsic_method("java/io/FileOutputStream.write(IZ)V", Any, fast_sync = write_fast)]
 pub async fn write<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let append = parameters.pop_bool()?;
-    let byte = i8::from_ne_bytes([parameters.pop_int()?.to_le_bytes()[0]]);
+    let _append = parameters.pop_bool()?;
+    let byte = [parameters.pop_int()?.to_le_bytes()[0]];
     let file_output_stream = parameters.pop()?;
-    let bytes = Value::try_new_object_async(
-        thread.vm()?.garbage_collector(),
-        Reference::from(vec![byte]),
-    )
-    .await?;
-    let mut parameters = Parameters::default();
-    parameters.push(file_output_stream);
-    parameters.push(bytes);
-    parameters.push_int(0); // offset
-    parameters.push_int(1); // length
-    parameters.push_bool(append);
-    write_bytes(thread, parameters).await
+    let file_descriptor = {
+        let file_output_stream = file_output_stream.as_object_ref()?;
+        file_output_stream.value("fd")?
+    };
+    let vm = thread.vm()?;
+    let fd = file_descriptor_from_java_object(&vm, &file_descriptor)?;
+    managed_files::write_all(&*vm, fd, &byte)
+        .await
+        .map_err(|error| IoException(error.to_string()))?;
+    Ok(None)
 }
 
-#[intrinsic_method("java/io/FileOutputStream.writeBytes([BIIZ)V", Any)]
+/// Zero-allocation synchronous fast path for `FileOutputStream.writeBytes([BIIZ)V` on regular files.
+///
+/// # Errors
+/// Returns an `IoException` if the underlying write syscall fails.
+pub fn write_bytes_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [
+        BorrowedValue::Object(Some(stream)),
+        BorrowedValue::Object(Some(bytes)),
+        BorrowedValue::Int(raw_offset),
+        BorrowedValue::Int(raw_length),
+        BorrowedValue::Int(_append),
+    ] = args
+    else {
+        return Ok(None);
+    };
+    let Some(byte_len) = bytes.byte_array_len_fast() else {
+        return Ok(None);
+    };
+    let Ok((offset, length)) = bounds::check_slice_bounds(*raw_offset, *raw_length, byte_len)
+    else {
+        return Ok(None);
+    };
+    if length > SYNC_WRITE_STACK_BUF {
+        return Ok(None);
+    }
+    let Some(fd) = fd_from_stream_borrowed(*stream) else {
+        return Ok(None);
+    };
+    if fd < 0 {
+        return Ok(None);
+    }
+    if length == 0 {
+        return Ok(Some(BorrowedReturn::Void));
+    }
+    let mut stack_buf = [0u8; SYNC_WRITE_STACK_BUF];
+    let Some(slice) = stack_buf.get_mut(..length) else {
+        return Ok(None);
+    };
+    if bytes.read_byte_array_slice(offset, slice).is_none() {
+        return Ok(None);
+    }
+    let vm = thread.vm()?;
+    let Some(res) = managed_files::try_write_all_sync(&*vm, fd, slice) else {
+        return Ok(None);
+    };
+    res.map_err(|error| IoException(error.to_string()))?;
+    Ok(Some(BorrowedReturn::Void))
+}
+
+#[intrinsic_method(
+    "java/io/FileOutputStream.writeBytes([BIIZ)V",
+    Any,
+    fast_sync = write_bytes_fast
+)]
 pub async fn write_bytes<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
@@ -271,6 +356,7 @@ pub async fn write_bytes<T: Thread + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ristretto_classloader::Reference;
 
     #[tokio::test]
     async fn test_init_ids() -> Result<()> {
