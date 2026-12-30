@@ -7,7 +7,503 @@ use std::io::Read;
 #[cfg(target_os = "wasi")]
 use std::io::{Seek, Write};
 #[cfg(not(target_family = "wasm"))]
+use std::sync::atomic::Ordering;
+#[cfg(not(target_family = "wasm"))]
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+
+#[cfg(unix)]
+#[expect(unsafe_code, reason = "fstat probe for regular-file sync fast path")]
+fn is_regular_handle_sync(handle: &ristretto_types::handles::FileHandle) -> bool {
+    use std::os::fd::AsRawFd;
+    match handle.regular_file_cache.load(Ordering::Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    let raw_fd = handle.file.as_raw_fd();
+    // SAFETY: `libc::stat` is a plain C POD struct valid when zero-initialized.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `raw_fd` is owned by the live `FileHandle` while locked; `&raw mut st` is valid.
+    let is_reg = unsafe { libc::fstat(raw_fd, &raw mut st) == 0 }
+        && (st.st_mode & libc::S_IFMT) == libc::S_IFREG;
+    handle
+        .regular_file_cache
+        .store(if is_reg { 1 } else { 2 }, Ordering::Relaxed);
+    is_reg
+}
+
+#[cfg(unix)]
+#[expect(unsafe_code, reason = "direct POSIX write loop on regular file fd")]
+fn write_all_raw_fd(raw_fd: std::os::fd::RawFd, buf: &[u8]) -> std::io::Result<()> {
+    let mut written = 0usize;
+    while written < buf.len() {
+        let Some(remaining) = buf.get(written..) else {
+            break;
+        };
+        // SAFETY: `raw_fd` is a live owned file descriptor and `remaining` is a valid readable slice.
+        let n = unsafe {
+            libc::write(
+                raw_fd,
+                remaining.as_ptr().cast::<libc::c_void>(),
+                remaining.len(),
+            )
+        };
+        match n.cmp(&0) {
+            std::cmp::Ordering::Greater => {
+                #[expect(clippy::cast_sign_loss)]
+                {
+                    written += n as usize;
+                }
+            }
+            std::cmp::Ordering::Equal => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                ));
+            }
+            std::cmp::Ordering::Less => {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Non-blocking synchronous `write_all` for regular managed files (and regular unredirected host
+/// stdio). Returns `None` when the handle is busy, non-regular, or has an un-flushed Tokio write.
+pub(crate) fn try_write_all_sync<V: VM + ?Sized>(
+    vm: &V,
+    fd: i64,
+    buf: &[u8],
+) -> Option<std::io::Result<()>> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        if fd < 0 {
+            return None;
+        }
+        let lookup = vm.file_handles().try_with_sync(&fd, |handle| {
+            if handle.tokio_write_pending.load(Ordering::Acquire) || !is_regular_handle_sync(handle)
+            {
+                return None;
+            }
+            Some(write_all_raw_fd(handle.file.as_raw_fd(), buf))
+        })?;
+        if let Some(res) = lookup {
+            res
+        } else {
+            let stream = StdioStream::from_fd(fd)?;
+            stdio::try_write_all_regular_sync(vm, stream, buf)
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (vm, fd, buf);
+        None
+    }
+}
+
+/// Synchronous `write_all` for `RandomAccessFile` regular files without `READ_ONLY` or sync flags.
+pub(crate) fn try_write_all_random_access_sync<V: VM + ?Sized>(
+    vm: &V,
+    fd: i64,
+    buf: &[u8],
+) -> Option<std::io::Result<()>> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        if fd < 0 {
+            return None;
+        }
+        vm.file_handles()
+            .try_with_sync(&fd, |handle| {
+                if handle.tokio_write_pending.load(Ordering::Acquire)
+                    || handle.mode.intersects(
+                        FileModeFlags::READ_ONLY
+                            | FileModeFlags::SYNCHRONIZE_ALL
+                            | FileModeFlags::SYNCHRONIZE_DATA,
+                    )
+                    || !is_regular_handle_sync(handle)
+                {
+                    return None;
+                }
+                Some(write_all_raw_fd(handle.file.as_raw_fd(), buf))
+            })?
+            .flatten()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (vm, fd, buf);
+        None
+    }
+}
+
+/// Non-blocking synchronous `read` for regular managed files.
+pub(crate) fn try_read_sync<V: VM + ?Sized>(
+    vm: &V,
+    fd: i64,
+    buf: &mut [u8],
+) -> Option<std::io::Result<usize>> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        if fd < 0 {
+            return None;
+        }
+        vm.file_handles()
+            .try_with_sync(&fd, |handle| {
+                if handle.tokio_write_pending.load(Ordering::Acquire)
+                    || !is_regular_handle_sync(handle)
+                {
+                    return None;
+                }
+                let raw_fd = handle.file.as_raw_fd();
+                loop {
+                    #[expect(unsafe_code, reason = "direct POSIX read on regular file fd")]
+                    // SAFETY: `raw_fd` is owned by the locked `FileHandle` and `buf` is a valid writable slice.
+                    let n = unsafe {
+                        libc::read(raw_fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len())
+                    };
+                    if n >= 0 {
+                        #[expect(clippy::cast_sign_loss)]
+                        return Some(Ok(n as usize));
+                    }
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Some(Err(err));
+                }
+            })?
+            .flatten()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (vm, fd, buf);
+        None
+    }
+}
+
+/// Non-blocking synchronous `available` for regular managed files.
+pub(crate) fn try_available_sync<V: VM + ?Sized>(vm: &V, fd: i64) -> Option<std::io::Result<i32>> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        if fd < 0 {
+            return None;
+        }
+        vm.file_handles()
+            .try_with_sync(&fd, |handle| {
+                if handle.tokio_write_pending.load(Ordering::Acquire)
+                    || !is_regular_handle_sync(handle)
+                {
+                    return None;
+                }
+                let raw_fd = handle.file.as_raw_fd();
+                #[expect(unsafe_code, reason = "lseek + fstat for regular file remaining bytes")]
+                // SAFETY: `raw_fd` is owned by the locked `FileHandle` and `st` is valid stack storage.
+                let res = unsafe {
+                    let pos = libc::lseek(raw_fd, 0, libc::SEEK_CUR);
+                    let mut st: libc::stat = std::mem::zeroed();
+                    if pos >= 0 && libc::fstat(raw_fd, &raw mut st) == 0 && st.st_size >= 0 {
+                        #[expect(clippy::cast_sign_loss)]
+                        let remaining = (st.st_size as u64).saturating_sub(pos as u64);
+                        Ok(i32::try_from(remaining).unwrap_or(i32::MAX))
+                    } else {
+                        Ok(0)
+                    }
+                };
+                Some(res)
+            })?
+            .flatten()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (vm, fd);
+        None
+    }
+}
+
+/// Non-blocking synchronous `seek(SeekFrom::Start(pos))` for regular managed files.
+pub(crate) fn try_seek_sync<V: VM + ?Sized>(
+    vm: &V,
+    fd: i64,
+    pos: u64,
+) -> Option<std::io::Result<()>> {
+    try_seek_offset_sync(vm, fd, i64::try_from(pos).ok()?).map(|r| r.map(|_| ()))
+}
+
+/// Non-blocking synchronous `lseek` for regular managed files (`pos == -1` queries `SEEK_CUR`,
+/// `pos >= 0` seeks to `SEEK_SET`), returning the new file offset.
+pub(crate) fn try_seek_offset_sync<V: VM + ?Sized>(
+    vm: &V,
+    fd: i64,
+    pos: i64,
+) -> Option<std::io::Result<i64>> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        if fd < 0 {
+            return None;
+        }
+        let (off, whence) = if pos == -1 {
+            (0 as libc::off_t, libc::SEEK_CUR)
+        } else {
+            (libc::off_t::try_from(pos).ok()?, libc::SEEK_SET)
+        };
+        vm.file_handles()
+            .try_with_sync(&fd, |handle| {
+                if handle.tokio_write_pending.load(Ordering::Acquire)
+                    || !is_regular_handle_sync(handle)
+                {
+                    return None;
+                }
+                let raw_fd = handle.file.as_raw_fd();
+                #[expect(unsafe_code, reason = "lseek on regular file fd")]
+                // SAFETY: `raw_fd` is owned by the locked `FileHandle`.
+                let rc = unsafe { libc::lseek(raw_fd, off, whence) };
+                if rc < 0 {
+                    Some(Err(std::io::Error::last_os_error()))
+                } else {
+                    #[expect(
+                        clippy::useless_conversion,
+                        reason = "libc::off_t is i32 on 32-bit targets and i64 on 64-bit targets"
+                    )]
+                    Some(Ok(i64::from(rc)))
+                }
+            })?
+            .flatten()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (vm, fd, pos);
+        None
+    }
+}
+
+/// Direct zero-copy synchronous `read` from a regular managed file into a validated writable
+/// native-memory address `[address, address + count)`.
+///
+/// # Safety
+/// Caller must have verified `[address, address + count)` in `vm.native_memory().fast_regions()`
+/// with `need_write == true` while executing on an attached mutator (preventing unmap barrier
+/// completion until this function returns).
+#[expect(unsafe_code, reason = "direct POSIX read into validated native buffer")]
+#[cfg(all(not(target_family = "wasm"), not(target_os = "windows")))]
+pub(crate) unsafe fn try_read_raw_ptr_sync<V: VM + ?Sized>(
+    vm: &V,
+    fd: i64,
+    address: i64,
+    count: usize,
+) -> Option<std::io::Result<usize>> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        if fd < 0 {
+            return None;
+        }
+        let ptr = usize::try_from(address).ok()? as *mut libc::c_void;
+        vm.file_handles()
+            .try_with_sync(&fd, |handle| {
+                if handle.tokio_write_pending.load(Ordering::Acquire)
+                    || !is_regular_handle_sync(handle)
+                {
+                    return None;
+                }
+                let raw_fd = handle.file.as_raw_fd();
+                loop {
+                    // SAFETY: caller verified `[ptr, ptr + count)` is writable and stays mapped during this call.
+                    let n = unsafe { libc::read(raw_fd, ptr, count) };
+                    if n >= 0 {
+                        #[expect(clippy::cast_sign_loss)]
+                        return Some(Ok(n as usize));
+                    }
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Some(Err(err));
+                }
+            })?
+            .flatten()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (vm, fd, address, count);
+        None
+    }
+}
+
+/// Direct zero-copy synchronous `pread` from a regular managed file into a validated writable
+/// native-memory address `[address, address + count)`.
+///
+/// # Safety
+/// Same invariants as [`try_read_raw_ptr_sync`].
+#[expect(
+    unsafe_code,
+    reason = "direct POSIX pread into validated native buffer"
+)]
+#[cfg(all(not(target_family = "wasm"), not(target_os = "windows")))]
+pub(crate) unsafe fn try_pread_raw_ptr_sync<V: VM + ?Sized>(
+    vm: &V,
+    fd: i64,
+    address: i64,
+    count: usize,
+    offset: u64,
+) -> Option<std::io::Result<usize>> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        if fd < 0 {
+            return None;
+        }
+        let off = libc::off_t::try_from(offset).ok()?;
+        let ptr = usize::try_from(address).ok()? as *mut libc::c_void;
+        vm.file_handles()
+            .try_with_sync(&fd, |handle| {
+                if handle.tokio_write_pending.load(Ordering::Acquire)
+                    || !is_regular_handle_sync(handle)
+                {
+                    return None;
+                }
+                let raw_fd = handle.file.as_raw_fd();
+                loop {
+                    // SAFETY: caller verified `[ptr, ptr + count)` is writable and stays mapped during this call.
+                    let n = unsafe { libc::pread(raw_fd, ptr, count, off) };
+                    if n >= 0 {
+                        #[expect(clippy::cast_sign_loss)]
+                        return Some(Ok(n as usize));
+                    }
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Some(Err(err));
+                }
+            })?
+            .flatten()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (vm, fd, address, count, offset);
+        None
+    }
+}
+
+/// Direct zero-copy synchronous `write` to a regular managed file from a validated readable
+/// native-memory address `[address, address + count)`.
+///
+/// # Safety
+/// Caller must have verified `[address, address + count)` in `vm.native_memory().fast_regions()`
+/// while executing on an attached mutator.
+#[expect(
+    unsafe_code,
+    reason = "direct POSIX write from validated native buffer"
+)]
+#[cfg(all(not(target_family = "wasm"), not(target_os = "windows")))]
+pub(crate) unsafe fn try_write_raw_ptr_sync<V: VM + ?Sized>(
+    vm: &V,
+    fd: i64,
+    address: i64,
+    count: usize,
+) -> Option<std::io::Result<usize>> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        if fd < 0 {
+            return None;
+        }
+        let ptr = usize::try_from(address).ok()? as *const libc::c_void;
+        vm.file_handles()
+            .try_with_sync(&fd, |handle| {
+                if handle.tokio_write_pending.load(Ordering::Acquire)
+                    || !is_regular_handle_sync(handle)
+                {
+                    return None;
+                }
+                let raw_fd = handle.file.as_raw_fd();
+                loop {
+                    // SAFETY: caller verified `[ptr, ptr + count)` is readable and stays mapped during this call.
+                    let n = unsafe { libc::write(raw_fd, ptr, count) };
+                    if n >= 0 {
+                        #[expect(clippy::cast_sign_loss)]
+                        return Some(Ok(n as usize));
+                    }
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Some(Err(err));
+                }
+            })?
+            .flatten()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (vm, fd, address, count);
+        None
+    }
+}
+
+/// Direct zero-copy synchronous `pwrite` to a regular managed file from a validated readable
+/// native-memory address `[address, address + count)`.
+///
+/// # Safety
+/// Same invariants as [`try_write_raw_ptr_sync`].
+#[expect(
+    unsafe_code,
+    reason = "direct POSIX pwrite from validated native buffer"
+)]
+#[cfg(all(not(target_family = "wasm"), not(target_os = "windows")))]
+pub(crate) unsafe fn try_pwrite_raw_ptr_sync<V: VM + ?Sized>(
+    vm: &V,
+    fd: i64,
+    address: i64,
+    count: usize,
+    offset: u64,
+) -> Option<std::io::Result<usize>> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        if fd < 0 {
+            return None;
+        }
+        let off = libc::off_t::try_from(offset).ok()?;
+        let ptr = usize::try_from(address).ok()? as *const libc::c_void;
+        vm.file_handles()
+            .try_with_sync(&fd, |handle| {
+                if handle.tokio_write_pending.load(Ordering::Acquire)
+                    || !is_regular_handle_sync(handle)
+                {
+                    return None;
+                }
+                let raw_fd = handle.file.as_raw_fd();
+                loop {
+                    // SAFETY: caller verified `[ptr, ptr + count)` is readable and stays mapped during this call.
+                    let n = unsafe { libc::pwrite(raw_fd, ptr, count, off) };
+                    if n >= 0 {
+                        #[expect(clippy::cast_sign_loss)]
+                        return Some(Ok(n as usize));
+                    }
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Some(Err(err));
+                }
+            })?
+            .flatten()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (vm, fd, address, count, offset);
+        None
+    }
+}
 
 pub(crate) async fn read<V: VM + ?Sized>(
     vm: &V,
@@ -60,6 +556,9 @@ pub(crate) async fn write<V: VM + ?Sized>(vm: &V, fd: i64, buf: &[u8]) -> std::i
 
     #[cfg(not(target_family = "wasm"))]
     {
+        file_handle
+            .tokio_write_pending
+            .store(true, Ordering::Release);
         file_handle.file.write(buf).await
     }
 
@@ -88,6 +587,9 @@ pub(crate) async fn write_entry(entry: &FileEntry, buf: &[u8]) -> Option<std::io
 
     #[cfg(not(target_family = "wasm"))]
     {
+        file_handle
+            .tokio_write_pending
+            .store(true, Ordering::Release);
         Some(file_handle.file.write(buf).await)
     }
 
@@ -122,7 +624,11 @@ pub(crate) async fn write_all<V: VM + ?Sized>(vm: &V, fd: i64, buf: &[u8]) -> st
     #[cfg(not(target_family = "wasm"))]
     {
         file_handle.file.write_all(buf).await?;
-        file_handle.file.flush().await
+        file_handle.file.flush().await?;
+        file_handle
+            .tokio_write_pending
+            .store(false, Ordering::Release);
+        Ok(())
     }
 
     #[cfg(target_os = "wasi")]
@@ -160,6 +666,9 @@ pub(crate) async fn metadata<V: VM + ?Sized>(
         // observe all writes completed through this managed handle.
         if file_handle.mode != FileModeFlags::READ_ONLY {
             file_handle.file.flush().await?;
+            file_handle
+                .tokio_write_pending
+                .store(false, Ordering::Release);
         }
         file_handle.file.metadata().await
     }
@@ -198,6 +707,9 @@ pub(crate) async fn size<V: VM + ?Sized>(vm: &V, fd: i64) -> std::io::Result<u64
     {
         if file_handle.mode != FileModeFlags::READ_ONLY {
             file_handle.file.flush().await?;
+            file_handle
+                .tokio_write_pending
+                .store(false, Ordering::Release);
         }
         Ok(file_handle.file.metadata().await?.len())
     }
@@ -259,6 +771,9 @@ pub(crate) async fn is_other<V: VM + ?Sized>(vm: &V, fd: i64) -> std::io::Result
     {
         if file_handle.mode != FileModeFlags::READ_ONLY {
             file_handle.file.flush().await?;
+            file_handle
+                .tokio_write_pending
+                .store(false, Ordering::Release);
         }
         let metadata = file_handle.file.metadata().await?;
         Ok(!metadata.is_file() && !metadata.is_dir() && !metadata.is_symlink())
@@ -640,6 +1155,7 @@ pub(crate) async fn transfer_regular<V: VM + ?Sized>(
             .await
             .ok_or_else(stdio::bad_file_descriptor)?;
         handle.file.flush().await?;
+        handle.tokio_write_pending.store(false, Ordering::Release);
         Ok::<_, std::io::Error>(Some(handle))
     };
     let (source, destination) = if src <= dst {
@@ -713,6 +1229,9 @@ pub(crate) async fn read_at<V: VM + ?Sized>(
         // Tokio can return a sequential write count while the syscall is
         // still queued. Complete it before accessing the descriptor directly.
         file_handle.file.flush().await?;
+        file_handle
+            .tokio_write_pending
+            .store(false, Ordering::Release);
         let mut buf_clone = vec![0u8; buf.len()];
         let result = tokio::task::spawn_blocking(move || {
             #[cfg(target_family = "unix")]
@@ -797,6 +1316,9 @@ pub(crate) async fn write_at_handle(
         // Tokio can return a sequential write count while the syscall is
         // still queued. Complete it before accessing the descriptor directly.
         file_handle.file.flush().await?;
+        file_handle
+            .tokio_write_pending
+            .store(false, Ordering::Release);
         let buf_clone = buf.to_vec();
         tokio::task::spawn_blocking(move || {
             #[cfg(target_family = "unix")]
@@ -936,6 +1458,9 @@ pub(crate) async fn readv<V: VM + ?Sized>(
         };
         if file_handle.mode != FileModeFlags::READ_ONLY {
             file_handle.file.flush().await?;
+            file_handle
+                .tokio_write_pending
+                .store(false, Ordering::Release);
         }
         tokio::task::spawn_blocking(move || {
             positioned_file(&file_handle.file, |file| readv_borrowed_file(file, chunks))
@@ -999,6 +1524,9 @@ pub(crate) async fn writev<V: VM + ?Sized>(
         };
         if file_handle.mode != FileModeFlags::READ_ONLY {
             file_handle.file.flush().await?;
+            file_handle
+                .tokio_write_pending
+                .store(false, Ordering::Release);
         }
         tokio::task::spawn_blocking(move || {
             use std::io::Write;

@@ -821,6 +821,18 @@ mod tests {
                 "java/lang/ClassLoader.initSystemClassLoader()Ljava/lang/ClassLoader;".to_string(),
             );
         }
+        // HotSpot `@IntrinsicCandidate` pure-Java methods accelerated by Ristretto native intrinsics.
+        if version_major >= JAVA_11.java() {
+            required_methods.push(
+                "jdk/internal/util/ArraysSupport.vectorizedMismatch(Ljava/lang/Object;JLjava/lang/Object;JII)I"
+                    .to_string(),
+            );
+        }
+        if version_major <= JAVA_11.java() {
+            required_methods.push("sun/security/provider/MD5.implCompress([BI)V".to_string());
+        } else {
+            required_methods.push("sun/security/provider/MD5.implCompress0([BI)V".to_string());
+        }
         // Ristretto-specific LiveConnect, AppletViewer, and JNLP bridge intrinsics.
         required_methods.extend([
             "netscape/javascript/JSObject.jsCall(JLjava/lang/String;[Ljava/lang/Object;)Ljava/lang/Object;".to_string(),

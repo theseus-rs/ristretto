@@ -1,3 +1,4 @@
+use super::introspection::with_mirror_class_fast;
 use super::{get_class_no_init, resolve_referenced_class};
 use byteorder::{BigEndian, WriteBytesExt};
 use ristretto_classfile::VersionSpecification::Any;
@@ -5,7 +6,7 @@ use ristretto_classfile::attributes::{Attribute, InnerClass};
 use ristretto_classfile::{
     CLASS_INITIALIZER_NAME, CONSTRUCTOR_NAME, FieldAccessFlags, JAVA_11, JavaStr, MethodAccessFlags,
 };
-use ristretto_classloader::{Class, Method, Reference, Value};
+use ristretto_classloader::{BorrowedReturn, BorrowedValue, Class, Method, Reference, Value};
 use ristretto_macros::intrinsic_method;
 use ristretto_types::{JavaObject, Parameters, Result, Thread, VM};
 use std::sync::Arc;
@@ -473,7 +474,39 @@ pub async fn get_declaring_class_0<T: Thread + 'static>(
     Ok(Some(Value::Object(None)))
 }
 
-#[intrinsic_method("java/lang/Class.getEnclosingMethod0()[Ljava/lang/Object;", Any)]
+/// Zero-allocation fast path for `Class.getEnclosingMethod0()[Ljava/lang/Object;`.
+///
+/// The vast majority of classes have no `EnclosingMethod` attribute; checking the class file
+/// synchronously and returning `null` directly avoids async dispatch on reflection-heavy code.
+/// Falls back to [`get_enclosing_method_0`] only when an `EnclosingMethod` attribute is present.
+///
+/// # Errors
+/// Never returns an error; delegates exceptional paths to [`get_enclosing_method_0`].
+pub fn get_enclosing_method_0_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [BorrowedValue::Object(Some(this_mirror))] = args else {
+        return Ok(None);
+    };
+    let has_enclosing = with_mirror_class_fast(thread, *this_mirror, |class| {
+        let class_file = class.current_class_file();
+        class_file
+            .attributes
+            .iter()
+            .any(|attr| matches!(attr, Attribute::EnclosingMethod { .. }))
+    });
+    match has_enclosing {
+        Some(false) => Ok(Some(BorrowedReturn::Null)),
+        _ => Ok(None),
+    }
+}
+
+#[intrinsic_method(
+    "java/lang/Class.getEnclosingMethod0()[Ljava/lang/Object;",
+    Any,
+    fast_sync = get_enclosing_method_0_fast
+)]
 pub async fn get_enclosing_method_0<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,

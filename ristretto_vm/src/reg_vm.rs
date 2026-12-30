@@ -774,8 +774,10 @@ fn compute_jit_meta(class: &Class, method: &Method, program: &RegProgram) -> (u3
         }
     } else if program.has_loop {
         1
+    } else if program.ops.len() > 400 {
+        128
     } else {
-        16
+        64
     };
     (threshold, flags)
 }

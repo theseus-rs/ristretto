@@ -36,7 +36,7 @@ fn windows_target_isa(triple: &str) -> Result<isa::OwnedTargetIsa> {
     let is_x86_64 = triple.starts_with("x86_64");
     let isa_builder = isa::lookup_by_name(triple)
         .map_err(|e| InternalError(format!("target {triple} unavailable: {e}")))?;
-    let flags = build_isa_flags(is_x86_64)?;
+    let flags = build_isa_flags(is_x86_64, false)?;
     Ok(isa_builder.finish(flags)?)
 }
 

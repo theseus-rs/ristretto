@@ -311,6 +311,13 @@ impl VM {
 
                 #[cfg(not(target_family = "wasm"))]
                 {
+                    let weak_gc = Arc::downgrade(&vm.garbage_collector);
+                    vm.native_memory
+                        .set_unmap_barrier(Some(Arc::new(move || {
+                            if let Some(gc) = weak_gc.upgrade() {
+                                gc.execute_fence_handshake();
+                            }
+                        })));
                     let libs = ristretto_intrinsics::native_library::libraries(&*vm)?;
                     libs.set_jni_hook(vm.jni_runtime().library_hook(&libs));
                 }

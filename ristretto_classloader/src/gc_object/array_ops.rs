@@ -23,6 +23,10 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 /// - `src` and `dst` must point to valid shared heap memory of at least `byte_len` bytes.
 /// - `src`, `dst`, and `byte_len` must all be multiples of `elem_size` (`1`, `2`, `4`, or `8`).
 /// - If `src` and `dst` overlap with `dst > src`, `copy_backward` must be `true`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "handles aligned forward/backward word copies, unaligned byte shift-copy, and tail loops inline"
+)]
 unsafe fn atomic_copy_prim_bytes_relaxed(
     src: *const u8,
     dst: *mut u8,
@@ -74,6 +78,66 @@ unsafe fn atomic_copy_prim_bytes_relaxed(
 
     let src_addr = src as usize;
     let dst_addr = dst as usize;
+
+    // Fast path for unaligned forward byte[]/boolean[] copies (common in LZ4 decompression and
+    // ByteBuffer reads): align `dst` to 8 bytes, then stream naturally-aligned `AtomicU64` loads
+    // from `src` shifted and merged into naturally-aligned `AtomicU64` stores into `dst`.
+    #[cfg(target_endian = "little")]
+    if elem_size == 1 && !copy_backward && byte_len >= 24 && (src_addr & 7) != (dst_addr & 7) {
+        let mut pos = 0usize;
+        while (dst_addr.wrapping_add(pos) & 7) != 0 {
+            // SAFETY: `pos < 8 < byte_len`.
+            unsafe {
+                copy_unit(src.add(pos), dst.add(pos), 1);
+            }
+            pos += 1;
+        }
+        // Now `dst + pos` is 8-byte aligned and `src + pos` has non-zero alignment `skew` in 1..=7.
+        let skew = src_addr.wrapping_add(pos) & 7;
+        #[expect(clippy::cast_possible_truncation, reason = "skew is in 1..=7")]
+        let shift_lo = (skew * 8) as u32;
+        let shift_hi = 64 - shift_lo;
+        // Advance 8 bytes if `pos < skew` so `src + pos - skew >= src` without underflow.
+        if pos < skew && pos + 8 <= byte_len {
+            for _ in 0..8 {
+                // SAFETY: `pos < byte_len`.
+                unsafe {
+                    copy_unit(src.add(pos), dst.add(pos), 1);
+                }
+                pos += 1;
+            }
+        }
+        let max_pos = byte_len.saturating_sub(8 - skew);
+        if pos >= skew && pos + 8 <= max_pos {
+            // SAFETY: `pos >= skew`, so `src + (pos - skew) >= src` and is 8-byte aligned.
+            let mut s_aligned = unsafe { src.add(pos - skew) };
+            // SAFETY: `s_aligned >= src` and `s_aligned + 8 <= src + byte_len`, 8-byte aligned.
+            let mut prev = unsafe { (&*s_aligned.cast::<AtomicU64>()).load(Ordering::Relaxed) };
+            while pos + 8 <= max_pos {
+                // SAFETY: `s_aligned + 8` is 8-byte aligned and `<= src + byte_len - 8`.
+                let next =
+                    unsafe { (&*s_aligned.add(8).cast::<AtomicU64>()).load(Ordering::Relaxed) };
+                let merged = (prev >> shift_lo) | (next << shift_hi);
+                // SAFETY: `dst + pos` is 8-byte aligned and `pos + 8 <= byte_len`.
+                unsafe {
+                    (&*dst.add(pos).cast::<AtomicU64>()).store(merged, Ordering::Relaxed);
+                }
+                prev = next;
+                // SAFETY: stays within `src..=src + byte_len`.
+                s_aligned = unsafe { s_aligned.add(8) };
+                pos += 8;
+            }
+        }
+        while pos < byte_len {
+            // SAFETY: `pos < byte_len`.
+            unsafe {
+                copy_unit(src.add(pos), dst.add(pos), 1);
+            }
+            pos += 1;
+        }
+        return;
+    }
+
     let bulk_width = if byte_len >= 8 && (src_addr & 7) == (dst_addr & 7) {
         8
     } else if byte_len >= 4 && elem_size <= 4 && (src_addr & 3) == (dst_addr & 3) {

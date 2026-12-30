@@ -7,7 +7,7 @@ use ristretto_classfile::VersionSpecification::{
     Any, GreaterThan, GreaterThanOrEqual, LessThanOrEqual,
 };
 use ristretto_classfile::{JAVA_11, JAVA_17};
-use ristretto_classloader::{FlatObjectView, Value};
+use ristretto_classloader::{BorrowedObject, FlatObjectView, Value};
 use ristretto_macros::intrinsic_method;
 use ristretto_types::JavaError::{IoException, SyncFailedException};
 use ristretto_types::Parameters;
@@ -18,6 +18,24 @@ use std::sync::Arc;
 use tokio::fs::File;
 #[cfg(not(target_family = "wasm"))]
 use tokio::io::AsyncWriteExt;
+
+/// Zero-allocation synchronous descriptor lookup from a `FileInputStream`, `FileOutputStream`, or
+/// `RandomAccessFile` receiver via its `fd` field. Returns `None` on Windows, null `fd`, or
+/// unlinked layouts so callers fall back to the async path.
+#[inline]
+pub(crate) fn fd_from_stream_borrowed(stream_obj: BorrowedObject<'_>) -> Option<i64> {
+    #[cfg(unix)]
+    {
+        let fd_obj = stream_obj.field_object_fast("fd")??;
+        let fd = fd_obj.field_i32_fast("fd")?;
+        Some(i64::from(fd))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = stream_obj;
+        None
+    }
+}
 
 /// Returns the file descriptor for a given Java `java.io.FileDescriptor` object taking into account
 /// the Java version. For Java 11 and later, it uses the `handle` field for windows, while for

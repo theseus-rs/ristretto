@@ -564,6 +564,9 @@ impl VM {
                 entry.visit_heap_refs(visit);
             }
         });
+        if let Some(compiler) = &self.compiler {
+            compiler.trace_caches_for_young(visit);
+        }
     }
 
     fn trace_caches_for_class(&self, class_ptr: usize, visit: &mut dyn FnMut(*mut ObjectHeader)) {
@@ -586,6 +589,9 @@ impl VM {
                 entry.visit_heap_refs(visit);
             }
         });
+        if let Some(compiler) = &self.compiler {
+            compiler.trace_caches_for_class(class_ptr, visit);
+        }
     }
 
     fn on_full_sweep_complete(&self, collector: &GarbageCollector) {
@@ -925,19 +931,6 @@ impl VM {
         &self.alloc_ref_cache
     }
 
-    #[cfg(any(
-        target_family = "wasm",
-        all(
-            target_endian = "little",
-            target_pointer_width = "64",
-            not(any(
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_os = "dragonfly",
-                target_os = "solaris"
-            ))
-        )
-    ))]
     #[inline]
     pub(crate) fn cached_object_array_type_id(&self) -> u32 {
         self.object_array_type_id.load(Ordering::Acquire)
@@ -1104,6 +1097,16 @@ impl VM {
     /// Get the monitor registry.
     pub(crate) fn monitor_registry(&self) -> &MonitorRegistry {
         &self.monitor_registry
+    }
+
+    /// Get a shared handle to the monitor registry for lock-free caching on `Thread`.
+    pub(crate) fn monitor_registry_arc(&self) -> &Arc<MonitorRegistry> {
+        &self.monitor_registry
+    }
+
+    /// Get a shared handle to the VM metrics for lock-free caching on `Thread`.
+    pub(crate) fn metrics_arc(&self) -> &Arc<ristretto_types::VmMetrics> {
+        &self.metrics
     }
 
     /// Fast lock-free check indicating whether any JVMTI or JDWP debugging agent is active.
@@ -1642,6 +1645,18 @@ impl ristretto_types::VM for VM {
 
     fn cache_primitive_array_mirror(&self, type_id: u32, mirror: &GcObject) {
         Self::cache_primitive_array_mirror(self, type_id, mirror);
+    }
+
+    fn cached_object_array_type_id(&self) -> u32 {
+        Self::cached_object_array_type_id(self)
+    }
+
+    fn try_intern_string_object_sync(
+        &self,
+        key: &ristretto_classfile::JavaStr,
+        candidate: ristretto_classloader::BorrowedObject<'_>,
+    ) -> Option<GcObject> {
+        self.string_pool.try_intern_borrowed_sync(key, candidate)
     }
 
     #[cfg(not(target_family = "wasm"))]

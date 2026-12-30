@@ -12,6 +12,7 @@ use super::super::{
     i64_to_ptr, method_inline_key, ptr_to_i64,
 };
 use super::analysis::{analyze_bytecode_from, has_branch_to_zero, written_local_slots};
+use super::jsr_expand::{contains_jsr_or_ret, expand_jsr_subroutines};
 use super::precount::precount_method;
 use super::{BuiltFastIr, BundleEntryFacts, emit_exception_dispatches, frame_depth_cost};
 use crate::Error::{InternalError, InvalidBlockAddress, UnsupportedMethod};
@@ -69,6 +70,58 @@ pub(crate) fn build_fast_ir(
             "OSR not supported on synchronized methods".to_owned(),
         ));
     }
+
+    // Expand legacy Java 1.4/1.5 `jsr`/`ret` subroutines into per-call-site copies on native
+    // targets so all downstream passes operate on standard CFG bytecode.
+    let expanded_method_storage: Option<Method> = if contains_jsr_or_ret(
+        method
+            .attributes
+            .iter()
+            .find_map(|attr| match attr {
+                Attribute::Code { code, .. } => Some(code.as_slice()),
+                _ => None,
+            })
+            .unwrap_or(&[]),
+    ) {
+        if matches!(target_isa, CompileTarget::Wasm32(_)) || osr_entry.is_some() {
+            return Err(UnsupportedMethod(
+                "jsr/ret expansion not supported for wasm32 or OSR".to_owned(),
+            ));
+        }
+        let Some((orig_code, orig_ex)) = method.attributes.iter().find_map(|attr| match attr {
+            Attribute::Code {
+                code,
+                exception_table,
+                ..
+            } => Some((code.as_slice(), exception_table.as_slice())),
+            _ => None,
+        }) else {
+            return Err(InternalError("No Code attribute found".to_owned()));
+        };
+        let Some((expanded_code, expanded_ex)) = expand_jsr_subroutines(orig_code, orig_ex) else {
+            return Err(UnsupportedMethod(
+                "unsupported jsr/ret subroutine structure".to_owned(),
+            ));
+        };
+        let mut cloned = method.clone();
+        for attr in &mut cloned.attributes {
+            if let Attribute::Code {
+                code,
+                exception_table,
+                ..
+            } = attr
+            {
+                *code = expanded_code;
+                *exception_table = expanded_ex;
+                break;
+            }
+        }
+        Some(cloned)
+    } else {
+        None
+    };
+    let jsr_expanded = expanded_method_storage.is_some();
+    let method: &Method = expanded_method_storage.as_ref().unwrap_or(method);
 
     let Some((max_stack, max_locals, instructions, exception_table)) =
         method.attributes.iter().find_map(|attr| {
@@ -245,12 +298,16 @@ pub(crate) fn build_fast_ir(
         precount.inline_frames,
     ));
     ic_table.set_has_loops(precount.has_loops);
-    let needs_t1_promotion = !inliner.is_tier2()
-        && if inliner.use_wide_inline_budget() {
-            precount.has_speculatable_call_sites || precount.indy_count > 0
-        } else {
-            precount.call_count > 0 || precount.indy_count > 0
-        };
+    let compiled_fast_t1 =
+        target_isa.is_fast_tier1_opt_none() && !inliner.is_tier2() && osr_entry.is_none();
+    ic_table.set_compiled_fast_t1(compiled_fast_t1);
+    let needs_t1_promotion = compiled_fast_t1
+        || (!inliner.is_tier2()
+            && if inliner.use_wide_inline_budget() {
+                precount.has_speculatable_call_sites || precount.indy_count > 0
+            } else {
+                precount.call_count > 0 || precount.indy_count > 0
+            });
     ic_table.set_needs_t1_promotion(needs_t1_promotion);
     for owner in precount.retained_owners {
         ic_table.retain_owner(owner);
@@ -1327,7 +1384,7 @@ pub(crate) fn build_fast_ir(
             return_val_fact: None,
             in_cold_bytecode: false,
             in_throw_only_bytecode: false,
-            in_synthetic_thunk: inliner.is_synthetic_thunk(declaring_class_ptr),
+            in_synthetic_thunk: jsr_expanded || inliner.is_synthetic_thunk(declaring_class_ptr),
         };
         emit_bytecode_loop(
             &mut emit,
@@ -1341,6 +1398,11 @@ pub(crate) fn build_fast_ir(
     }
     ic_table.set_call_site_locations(call_site_locations);
     if !deopt_sites.is_empty() {
+        if jsr_expanded {
+            return Err(UnsupportedMethod(
+                "jsr-expanded method cannot emit deopt sites".to_owned(),
+            ));
+        }
         ic_table.set_deopt_sites(deopt_sites);
     }
 

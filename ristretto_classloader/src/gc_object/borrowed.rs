@@ -15,7 +15,7 @@ use ristretto_gc::{
 use std::fmt::{self, Debug};
 use std::marker::PhantomData;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU8, Ordering};
 
 /// Non-owning, `Copy` view of a live flat Immix object or array already rooted by an active caller
 /// frame (`FastShadowFrame`, interpreter `OperandStack`, or owning `GcObject`).
@@ -82,6 +82,13 @@ impl<'a> BorrowedObject<'a> {
     #[must_use]
     pub const fn header_ptr(self) -> *mut ObjectHeader {
         self.header
+    }
+
+    /// Promotes this borrowed reference into an owning rooted [`GcObject`].
+    #[inline]
+    #[must_use]
+    pub fn to_gc_object(self) -> GcObject {
+        GcObject::from_live_header_rooted(self.collector, self.header)
     }
 
     /// Pointer equality check against another borrowed object.
@@ -347,6 +354,301 @@ impl<'a> BorrowedObject<'a> {
         unsafe { flat_header_class_ref(self.collector, self.header) }
     }
 
+    /// Reads an inline `int` instance field by name from a linked flat heap object without
+    /// allocating or updating `GlobalRoots`. Returns `None` for arrays, unlinked classes, or
+    /// missing/non-`int` fields.
+    #[inline]
+    #[must_use]
+    pub fn field_i32_fast(self, name: &str) -> Option<i32> {
+        let tid = self.type_id();
+        if tid <= TYPE_ID_DOUBLE_ARRAY {
+            return None;
+        }
+        // SAFETY: `self.header` is live for `'a`.
+        let class = unsafe { flat_header_class_ref(self.collector, self.header) }?;
+        let (byte_offset, kind) = class.instance_field_offset_fast(name)?;
+        if kind != FlatFieldKind::Int {
+            return None;
+        }
+        // SAFETY: `byte_offset` is a verified 4-byte-aligned `i32` slot within `self.header`'s
+        // flat layout.
+        let val = unsafe {
+            let ptr = self
+                .header
+                .cast::<u8>()
+                .add(byte_offset as usize)
+                .cast::<AtomicI32>();
+            (*ptr).load(Ordering::Acquire)
+        };
+        Some(val)
+    }
+
+    /// Writes an inline `int` instance field by name on a linked flat heap object without
+    /// allocating or updating `GlobalRoots`. Returns `None` for arrays, unlinked classes, or
+    /// missing/non-`int` fields.
+    #[inline]
+    #[must_use]
+    pub fn set_field_i32_fast(self, name: &str, value: i32) -> Option<()> {
+        let tid = self.type_id();
+        if tid <= TYPE_ID_DOUBLE_ARRAY {
+            return None;
+        }
+        // SAFETY: `self.header` is live for `'a`.
+        let class = unsafe { flat_header_class_ref(self.collector, self.header) }?;
+        let (byte_offset, kind) = class.instance_field_offset_fast(name)?;
+        if kind != FlatFieldKind::Int {
+            return None;
+        }
+        // SAFETY: `byte_offset` is a verified 4-byte-aligned `i32` slot within `self.header`'s
+        // flat layout.
+        unsafe {
+            let ptr = self
+                .header
+                .cast::<u8>()
+                .add(byte_offset as usize)
+                .cast::<AtomicI32>();
+            (*ptr).store(value, Ordering::Release);
+        }
+        Some(())
+    }
+
+    /// Writes an inline reference instance field by name on a linked flat heap object with full
+    /// GC SATB and card-table write barriers. Returns `None` for arrays, unlinked classes, or
+    /// missing/non-reference fields.
+    #[inline]
+    #[must_use]
+    pub fn set_field_object_fast(self, name: &str, value: Option<&GcObject>) -> Option<()> {
+        let tid = self.type_id();
+        if tid <= TYPE_ID_DOUBLE_ARRAY {
+            return None;
+        }
+        // SAFETY: `self.header` is live for `'a`.
+        let class = unsafe { flat_header_class_ref(self.collector, self.header) }?;
+        let (byte_offset, kind) = class.instance_field_offset_fast(name)?;
+        if kind != FlatFieldKind::Reference {
+            return None;
+        }
+        let href = match value {
+            Some(obj) => {
+                if !obj.belongs_to(self.collector) {
+                    return None;
+                }
+                obj.heap_ref()
+            }
+            None => HeapRef(std::ptr::null_mut()),
+        };
+        // SAFETY: `byte_offset` is a verified pointer-aligned reference slot within `self.header`'s
+        // flat layout and `href` belongs to `self.collector`.
+        unsafe {
+            super::flat_write_field_raw(
+                self.collector,
+                self.header,
+                byte_offset,
+                FlatFieldKind::Reference,
+                super::RawFieldValue::Object(href),
+                false,
+                false,
+            )
+            .ok()?;
+        }
+        Some(())
+    }
+
+    /// Reads an inline reference instance field by name from a linked flat heap object without
+    /// allocating or updating `GlobalRoots`. Returns `Some(None)` for a null field, `Some(Some(obj))`
+    /// for a non-null target (valid while `self` remains rooted with no safepoints), or `None` if
+    /// the class/field is unlinked or not a reference field.
+    #[inline]
+    #[must_use]
+    pub fn field_object_fast(self, name: &str) -> Option<Option<Self>> {
+        let tid = self.type_id();
+        if tid <= TYPE_ID_DOUBLE_ARRAY {
+            return None;
+        }
+        // SAFETY: `self.header` is live for `'a`.
+        let class = unsafe { flat_header_class_ref(self.collector, self.header) }?;
+        let (byte_offset, kind) = class.instance_field_offset_fast(name)?;
+        if kind != FlatFieldKind::Reference {
+            return None;
+        }
+        // SAFETY: `byte_offset` is a verified pointer-aligned reference slot within `self.header`'s
+        // flat layout.
+        let ptr = unsafe {
+            let slot_ptr = self
+                .header
+                .cast::<u8>()
+                .add(byte_offset as usize)
+                .cast::<AtomicPtr<ObjectHeader>>();
+            (*slot_ptr).load(Ordering::Acquire)
+        };
+        if ptr.is_null() {
+            Some(None)
+        } else {
+            Some(Some(Self {
+                header: ptr,
+                collector: self.collector,
+            }))
+        }
+    }
+
+    /// Returns the element length if this object is a flat `byte[]` array, or `None` otherwise.
+    #[inline]
+    #[must_use]
+    pub fn byte_array_len_fast(self) -> Option<usize> {
+        (self.type_id() == TYPE_ID_BYTE_ARRAY).then(|| self.array_length())
+    }
+
+    /// Copies `dst.len()` bytes starting at `offset` from a flat `byte[]` array into `dst` using
+    /// atomic byte loads. Returns `None` if `self` is not a `byte[]` or out of bounds.
+    #[inline]
+    #[must_use]
+    pub fn read_byte_array_slice(self, offset: usize, dst: &mut [u8]) -> Option<()> {
+        let len = self.byte_array_len_fast()?;
+        let end = offset.checked_add(dst.len())?;
+        if end > len {
+            return None;
+        }
+        let base = ObjectHeader::payload_ptr(self.header);
+        for (i, slot) in dst.iter_mut().enumerate() {
+            // SAFETY: `offset + i < len` within this live `byte[]` payload.
+            *slot = unsafe { (*base.add(offset + i).cast::<AtomicU8>()).load(Ordering::Relaxed) };
+        }
+        Some(())
+    }
+
+    /// Reads an inline `byte` instance field by name from a linked flat heap object without
+    /// allocating or updating `GlobalRoots`. Returns `None` for arrays, unlinked classes, or
+    /// missing/non-`byte` fields.
+    #[inline]
+    #[must_use]
+    pub fn field_byte_fast(self, name: &str) -> Option<i8> {
+        let tid = self.type_id();
+        if tid <= TYPE_ID_DOUBLE_ARRAY {
+            return None;
+        }
+        // SAFETY: `self.header` is live for `'a`.
+        let class = unsafe { flat_header_class_ref(self.collector, self.header) }?;
+        let (byte_offset, kind) = class.instance_field_offset_fast(name)?;
+        if kind != FlatFieldKind::Byte {
+            return None;
+        }
+        // SAFETY: `byte_offset` is a verified byte slot within `self.header`'s flat layout.
+        let val = unsafe {
+            let ptr = self
+                .header
+                .cast::<u8>()
+                .add(byte_offset as usize)
+                .cast::<AtomicU8>();
+            (*ptr).load(Ordering::Acquire).cast_signed()
+        };
+        Some(val)
+    }
+
+    /// Reads a flat compact Latin-1 `java.lang.String` instance and invokes `f` with its borrowed
+    /// MUTF-8 [`ristretto_classfile::JavaStr`] view. Uses a stack buffer with zero heap allocation
+    /// for ASCII Latin-1 strings up to 256 bytes, falling back to `None` for UTF-16 or Java 8
+    /// `char[]` strings so the caller can use the full async decoder.
+    #[inline]
+    pub fn with_java_str_fast<R>(
+        self,
+        f: impl FnOnce(&ristretto_classfile::JavaStr) -> R,
+    ) -> Option<R> {
+        let backing = self.field_object_fast("value")??;
+        if backing.type_id() != TYPE_ID_BYTE_ARRAY {
+            return None;
+        }
+        let coder = self.field_byte_fast("coder")?;
+        if coder != 0 {
+            return None;
+        }
+        let len = backing.array_length();
+        if len <= 256 {
+            let mut buf = [0u8; 256];
+            let slice = buf.get_mut(..len)?;
+            backing.read_byte_array_slice(0, slice)?;
+            if slice.iter().all(|&b| b.wrapping_sub(1) < 0x7f) {
+                let jstr = ristretto_classfile::JavaStr::from_mutf8(slice).ok()?;
+                return Some(f(jstr));
+            }
+            let s: String = slice.iter().map(|&b| char::from(b)).collect();
+            let js = ristretto_classfile::JavaString::from(s.as_str());
+            return Some(f(js.as_java_str()));
+        }
+        let mut bytes = vec![0u8; len];
+        backing.read_byte_array_slice(0, &mut bytes)?;
+        if bytes.iter().all(|&b| b.wrapping_sub(1) < 0x7f) {
+            let jstr = ristretto_classfile::JavaStr::from_mutf8(&bytes).ok()?;
+            return Some(f(jstr));
+        }
+        let s: String = bytes.iter().map(|&b| char::from(b)).collect();
+        let js = ristretto_classfile::JavaString::from(s.as_str());
+        Some(f(js.as_java_str()))
+    }
+
+    /// Copies `src` into a flat `byte[]` array starting at `offset` using atomic byte stores.
+    /// Returns `None` if `self` is not a `byte[]` or out of bounds.
+    #[inline]
+    #[must_use]
+    pub fn write_byte_array_slice(self, offset: usize, src: &[u8]) -> Option<()> {
+        let len = self.byte_array_len_fast()?;
+        let end = offset.checked_add(src.len())?;
+        if end > len {
+            return None;
+        }
+        let base = ObjectHeader::payload_ptr(self.header);
+        for (i, &byte) in src.iter().enumerate() {
+            // SAFETY: `offset + i < len` within this live `byte[]` payload.
+            unsafe {
+                (*base.add(offset + i).cast::<AtomicU8>()).store(byte, Ordering::Relaxed);
+            }
+        }
+        Some(())
+    }
+
+    /// Copies `dst.len()` `int` elements starting at `offset` from a flat `int[]` array into
+    /// `dst` using atomic 32-bit loads. Returns `None` if `self` is not an `int[]` or out of bounds.
+    #[inline]
+    #[must_use]
+    pub fn read_int_array_slice(self, offset: usize, dst: &mut [i32]) -> Option<()> {
+        if self.type_id() != TYPE_ID_INT_ARRAY {
+            return None;
+        }
+        let len = self.array_length();
+        let end = offset.checked_add(dst.len())?;
+        if end > len {
+            return None;
+        }
+        let base = ObjectHeader::payload_ptr(self.header).cast::<AtomicI32>();
+        for (i, slot) in dst.iter_mut().enumerate() {
+            // SAFETY: `offset + i < len` within this live 4-byte-aligned `int[]` payload.
+            *slot = unsafe { (*base.add(offset + i)).load(Ordering::Relaxed) };
+        }
+        Some(())
+    }
+
+    /// Copies `src` into a flat `int[]` array starting at `offset` using atomic 32-bit stores.
+    /// Returns `None` if `self` is not an `int[]` or out of bounds.
+    #[inline]
+    #[must_use]
+    pub fn write_int_array_slice(self, offset: usize, src: &[i32]) -> Option<()> {
+        if self.type_id() != TYPE_ID_INT_ARRAY {
+            return None;
+        }
+        let len = self.array_length();
+        let end = offset.checked_add(src.len())?;
+        if end > len {
+            return None;
+        }
+        let base = ObjectHeader::payload_ptr(self.header).cast::<AtomicI32>();
+        for (i, &val) in src.iter().enumerate() {
+            // SAFETY: `offset + i < len` within this live 4-byte-aligned `int[]` payload.
+            unsafe {
+                (*base.add(offset + i)).store(val, Ordering::Relaxed);
+            }
+        }
+        Some(())
+    }
+
     /// Reads an inline `long` instance field by name from a linked flat heap object without
     /// allocating or updating `GlobalRoots`. Returns `None` for arrays, unlinked classes, or
     /// missing/non-`long` fields.
@@ -359,8 +661,7 @@ impl<'a> BorrowedObject<'a> {
         }
         // SAFETY: `self.header` is live for `'a`.
         let class = unsafe { flat_header_class_ref(self.collector, self.header) }?;
-        let slot = class.field_offset(name).ok()?;
-        let (byte_offset, kind) = class.field_byte_offset(slot).ok()?;
+        let (byte_offset, kind) = class.instance_field_offset_fast(name)?;
         if kind != FlatFieldKind::Long {
             return None;
         }
@@ -386,6 +687,91 @@ impl<'a> BorrowedObject<'a> {
     pub fn primitive_array_byte_len(self) -> Option<usize> {
         let elem_size = primitive_array_element_size(self.type_id())?;
         Some(self.array_length().saturating_mul(elem_size))
+    }
+
+    /// Compares `total_bytes` starting at `self_offset` in `self` and `other_offset` in `other`
+    /// (both flat primitive arrays), returning:
+    /// - `None` if either object is not a primitive array or the slice exceeds bounds,
+    /// - `Some(None)` if all `total_bytes` are equal,
+    /// - `Some(Some(byte_idx))` for the first differing byte index in `0..total_bytes`.
+    #[inline]
+    #[must_use]
+    pub fn compare_primitive_bytes_mismatch(
+        self,
+        self_offset: usize,
+        other: Self,
+        other_offset: usize,
+        total_bytes: usize,
+    ) -> Option<Option<usize>> {
+        let a_len = self.primitive_array_byte_len()?;
+        let b_len = other.primitive_array_byte_len()?;
+        if self_offset.checked_add(total_bytes)? > a_len
+            || other_offset.checked_add(total_bytes)? > b_len
+        {
+            return None;
+        }
+        if total_bytes == 0 || (self.header == other.header && self_offset == other_offset) {
+            return Some(None);
+        }
+        // SAFETY: bounds verified above against both live rooted primitive array payloads.
+        let (a_base, b_base) = unsafe {
+            (
+                ObjectHeader::payload_ptr(self.header).add(self_offset),
+                ObjectHeader::payload_ptr(other.header).add(other_offset),
+            )
+        };
+        let mut i = 0usize;
+        while i + 8 <= total_bytes {
+            // SAFETY: `i + 8 <= total_bytes` within both verified payload ranges.
+            let wa = u64::from_ne_bytes(std::array::from_fn(|k| unsafe {
+                (*a_base.add(i + k).cast::<AtomicU8>()).load(Ordering::Relaxed)
+            }));
+            // SAFETY: `i + 8 <= total_bytes` within both verified payload ranges.
+            let wb = u64::from_ne_bytes(std::array::from_fn(|k| unsafe {
+                (*b_base.add(i + k).cast::<AtomicU8>()).load(Ordering::Relaxed)
+            }));
+            if wa != wb {
+                let diff = wa ^ wb;
+                let byte_delta = if cfg!(target_endian = "big") {
+                    (diff.leading_zeros() / 8) as usize
+                } else {
+                    (diff.trailing_zeros() / 8) as usize
+                };
+                return Some(Some(i + byte_delta));
+            }
+            i += 8;
+        }
+        while i < total_bytes {
+            // SAFETY: `i < total_bytes` within both verified payload ranges.
+            let ba = unsafe { (*a_base.add(i).cast::<AtomicU8>()).load(Ordering::Relaxed) };
+            // SAFETY: `i < total_bytes` within both verified payload ranges.
+            let bb = unsafe { (*b_base.add(i).cast::<AtomicU8>()).load(Ordering::Relaxed) };
+            if ba != bb {
+                return Some(Some(i));
+            }
+            i += 1;
+        }
+        Some(None)
+    }
+
+    /// Reads `total_bytes` starting at `offset` from a flat primitive array into a `Vec<u8>`.
+    /// Returns `None` if `self` is not a primitive array or `[offset, offset + total_bytes)` is
+    /// out of bounds.
+    #[inline]
+    #[must_use]
+    pub fn read_primitive_bytes_vec(self, offset: usize, total_bytes: usize) -> Option<Vec<u8>> {
+        let len = self.primitive_array_byte_len()?;
+        if offset.checked_add(total_bytes)? > len {
+            return None;
+        }
+        let mut out = vec![0u8; total_bytes];
+        // SAFETY: bounds verified above against this live rooted primitive array payload.
+        let base = unsafe { ObjectHeader::payload_ptr(self.header).add(offset) };
+        for (i, slot) in out.iter_mut().enumerate() {
+            // SAFETY: `i < total_bytes` within verified payload bounds.
+            *slot = unsafe { (*base.add(i).cast::<AtomicU8>()).load(Ordering::Relaxed) };
+        }
+        Some(out)
     }
 
     /// Lock-free hardware atomic byte-range CAS on a flat primitive array (`offset` relative to

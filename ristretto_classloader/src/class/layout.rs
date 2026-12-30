@@ -1403,6 +1403,19 @@ impl Class {
         Ok((offset, kind))
     }
 
+    /// Zero-allocation lookup of `(byte_offset, field_kind)` for an instance field by name on a
+    /// linked class (searching from most-derived class upward to match JVMS field shadowing).
+    #[inline]
+    #[must_use]
+    pub fn instance_field_offset_fast(&self, name: &str) -> Option<(u32, FlatFieldKind)> {
+        let layout = self.field_layout.get()?;
+        let slot = layout.fields.iter().rposition(|f| f.name() == name)?;
+        Some((
+            *layout.slot_offsets.get(slot)?,
+            *layout.slot_kinds.get(slot)?,
+        ))
+    }
+
     /// Returns true if this class subclasses `java.lang.ref.Reference`.
     ///
     /// # Errors

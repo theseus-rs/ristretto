@@ -1986,11 +1986,13 @@ pub(super) fn precount_method(
                                 })
                         );
                     if !is_direct_inlined {
-                        // Only `athrow`-only tails (`!reaches_return`) lower directly to
-                        // `emit_slow_invoke` with a null `CallIc`; recoverable `catch` handlers
-                        // keep full `CallIc` slots (with cold block layout) so TLB/cache misses
-                        // dispatch natively without trapping to async `jit_fast_invoke_slow`.
-                        if analysis.reaches_return[ins_idx] {
+                        // Only non-static `athrow`-only tails (`!reaches_return`) lower directly
+                        // to `emit_slow_invoke` with a null `CallIc`; `invokestatic` calls (e.g.,
+                        // singleton exception factories) and recoverable `catch` handlers keep
+                        // full `CallIc` slots so they dispatch natively without trapping.
+                        if analysis.reaches_return[ins_idx]
+                            || matches!(target, CallTarget::Static(_))
+                        {
                             let is_direct_self = plan_entry.is_none()
                                 && inliner.is_statically_bound_self_call(
                                     declaring_class_ptr,

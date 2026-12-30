@@ -685,6 +685,36 @@ impl Thread {
         let stack = self.stack.read();
         stack.frames_materialized_from(&self.thread, start_depth)
     }
+
+    /// Synchronously captures raw `(Class, Method, program_counter)` frames bounded by the
+    /// innermost virtual-thread continuation without allocating `Arc<Frame>` wrappers.
+    ///
+    /// Uses `try_read()` on `self.stack` so it can never self-deadlock if invoked while the
+    /// current thread already holds a write guard on `self.stack`.
+    #[expect(
+        clippy::type_complexity,
+        reason = "compact raw (Class, Method, pc) frame tuple for zero-Arc backtrace capture"
+    )]
+    pub(super) fn capture_backtrace_frames_sync(
+        &self,
+    ) -> Option<
+        Vec<(
+            Arc<ristretto_classloader::Class>,
+            Arc<ristretto_classloader::Method>,
+            usize,
+        )>,
+    > {
+        let start_depth = {
+            let mounted = self.mounted_continuations.read();
+            mounted
+                .iter()
+                .rev()
+                .find(|entry| entry.is_virtual_thread)
+                .map_or(0, |entry| entry.entry_depth)
+        };
+        let stack = self.stack.try_read()?;
+        Some(stack.frames_raw_from(start_depth))
+    }
 }
 
 #[cfg(test)]

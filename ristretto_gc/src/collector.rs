@@ -1556,7 +1556,7 @@ impl GarbageCollector {
         if let Ok(mut fb_guard) = self.fallback.try_lock()
             && let Some(fb) = fb_guard.as_mut()
         {
-            fb.tlab.retire_block(self, &fb.slot);
+            fb.tlab.retire_block_and_cache(self, &fb.slot);
         }
         if let Ok(mut old_guard) = self.old_tlab.try_lock() {
             old_guard.retire();

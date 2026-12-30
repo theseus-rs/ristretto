@@ -62,6 +62,18 @@ pub const MANAGED_OCCUPANCY_BUCKET_BYTES: usize = 1 << MANAGED_OCCUPANCY_SHIFT;
 /// Number of 2 MiB buckets in `NativeMemory`'s pinned occupancy bitmap (`4096` bits = `512` B).
 pub const MANAGED_OCCUPANCY_BITS: usize = 4096;
 
+/// Number of lock-free managed-memory region slots in `FastNativeRegionTable`
+/// (verified at compile time against `ristretto_types::native_memory::FAST_NATIVE_REGION_SLOTS`).
+pub const FAST_NATIVE_REGION_SLOTS: usize = 128;
+/// Writable flag bit (bit 63) in `FastNativeRegionSlot::len_and_flags`.
+pub const FAST_NATIVE_REGION_WRITABLE_BIT: u64 = 1u64 << 63;
+/// Byte-length mask in `FastNativeRegionSlot::len_and_flags`.
+pub const FAST_NATIVE_REGION_LEN_MASK: u64 = !FAST_NATIVE_REGION_WRITABLE_BIT;
+/// Byte offset of `FastNativeRegionTable::slots` from the table base pointer.
+pub const FAST_NATIVE_REGION_SLOTS_OFFSET: i32 = 16;
+/// Byte stride of a single `FastNativeRegionSlot` (`base: u64`, `len_and_flags: u64`).
+pub const FAST_NATIVE_REGION_SLOT_SIZE: i32 = 16;
+
 /// `ObjectHeader::mark_word` bit positions shared with `ristretto_gc::header` and verified at
 /// compile time in `ristretto_vm`.
 pub mod header_bits {
@@ -325,6 +337,14 @@ pub struct FastJitContext {
     /// `[u32; FAST_PRIMARY_DISPLAY_DEPTH]` Cohen primary superclass display table for O(1) inline
     /// `checkcast` / `instanceof` checks (32 bytes per `type_id`).
     pub primary_displays: *const u32,
+    /// Pinned pointer to `NativeMemory`'s lock-free `FastNativeRegionTable` for direct hardware
+    /// access to VM-managed off-heap buffers and OS `mmap` views (null on `wasm32` / unit tests).
+    pub native_mem_regions: *const u8,
+    /// Direct C-ABI fast-copy helper (`jit_fast_copy_memory`) for lock-free `Unsafe.copyMemory`
+    /// and `ScopedMemoryAccess.copyMemory` (null on `wasm32` / unit tests).
+    pub copy_memory_fast: *const u8,
+    /// Thread-local MRU slot index cached inside `native_mem_regions` to avoid scanning on hit.
+    pub native_mem_last_slot: u64,
 }
 
 impl FastJitContext {
@@ -371,6 +391,9 @@ impl FastJitContext {
     pub const GC_SLOT_TLAB_EPOCH_OFFSET: i32 = offset_of!(Self, gc_slot_tlab_epoch) as i32;
     pub const INSTANCE_META_OFFSET: i32 = offset_of!(Self, instance_meta) as i32;
     pub const PRIMARY_DISPLAYS_OFFSET: i32 = offset_of!(Self, primary_displays) as i32;
+    pub const NATIVE_MEM_REGIONS_OFFSET: i32 = offset_of!(Self, native_mem_regions) as i32;
+    pub const COPY_MEMORY_FAST_OFFSET: i32 = offset_of!(Self, copy_memory_fast) as i32;
+    pub const NATIVE_MEM_LAST_SLOT_OFFSET: i32 = offset_of!(Self, native_mem_last_slot) as i32;
 }
 
 /// Native stack-allocated shadow frame for Fast-JIT GC root scanning and stack walking.
@@ -445,6 +468,9 @@ pub struct AbiLayout {
     pub ctx_gc_slot_tlab_epoch: i32,
     pub ctx_instance_meta: i32,
     pub ctx_primary_displays: i32,
+    pub ctx_native_mem_regions: i32,
+    pub ctx_copy_memory_fast: i32,
+    pub ctx_native_mem_last_slot: i32,
     // FastShadowFrame layout
     pub sf_size: u32,
     pub sf_prev: i32,
@@ -507,6 +533,9 @@ impl AbiLayout {
         ctx_gc_slot_tlab_epoch: 288,
         ctx_instance_meta: 296,
         ctx_primary_displays: 304,
+        ctx_native_mem_regions: 312,
+        ctx_copy_memory_fast: 320,
+        ctx_native_mem_last_slot: 328,
         sf_size: 56,
         sf_prev: 0,
         sf_count: 8,
@@ -566,6 +595,9 @@ impl AbiLayout {
         ctx_gc_slot_tlab_epoch: 228,
         ctx_instance_meta: 232,
         ctx_primary_displays: 236,
+        ctx_native_mem_regions: 240,
+        ctx_copy_memory_fast: 244,
+        ctx_native_mem_last_slot: 248,
         sf_size: 32,
         sf_prev: 0,
         sf_count: 4,
@@ -642,6 +674,9 @@ const _: () = {
     assert!(a.ctx_gc_slot_tlab_epoch == FastJitContext::GC_SLOT_TLAB_EPOCH_OFFSET);
     assert!(a.ctx_instance_meta == FastJitContext::INSTANCE_META_OFFSET);
     assert!(a.ctx_primary_displays == FastJitContext::PRIMARY_DISPLAYS_OFFSET);
+    assert!(a.ctx_native_mem_regions == FastJitContext::NATIVE_MEM_REGIONS_OFFSET);
+    assert!(a.ctx_copy_memory_fast == FastJitContext::COPY_MEMORY_FAST_OFFSET);
+    assert!(a.ctx_native_mem_last_slot == FastJitContext::NATIVE_MEM_LAST_SLOT_OFFSET);
     assert!(a.sf_size == FastShadowFrame::SIZE);
     assert!(a.sf_prev == FastShadowFrame::PREV_OFFSET);
     assert!(a.sf_count == FastShadowFrame::COUNT_OFFSET);
@@ -700,6 +735,9 @@ const _: () = {
     assert!(a.ctx_gc_slot_tlab_epoch == FastJitContext::GC_SLOT_TLAB_EPOCH_OFFSET);
     assert!(a.ctx_instance_meta == FastJitContext::INSTANCE_META_OFFSET);
     assert!(a.ctx_primary_displays == FastJitContext::PRIMARY_DISPLAYS_OFFSET);
+    assert!(a.ctx_native_mem_regions == FastJitContext::NATIVE_MEM_REGIONS_OFFSET);
+    assert!(a.ctx_copy_memory_fast == FastJitContext::COPY_MEMORY_FAST_OFFSET);
+    assert!(a.ctx_native_mem_last_slot == FastJitContext::NATIVE_MEM_LAST_SLOT_OFFSET);
     assert!(a.sf_size == FastShadowFrame::SIZE);
     assert!(a.sf_prev == FastShadowFrame::PREV_OFFSET);
     assert!(a.sf_count == FastShadowFrame::COUNT_OFFSET);

@@ -28,7 +28,7 @@ pub(super) fn with_compile_stack<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-fn sync_intrinsic_flags(class_name: &str, method_name: &str) -> (bool, bool, bool) {
+fn sync_intrinsic_flags(class_name: &str, method_name: &str) -> (bool, bool, bool, bool) {
     let is_unsafe = matches!(class_name, "jdk/internal/misc/Unsafe" | "sun/misc/Unsafe");
     let may_touch_monitors = (class_name == "java/lang/Object"
         && matches!(method_name, "wait" | "notify" | "notifyAll"))
@@ -43,7 +43,8 @@ fn sync_intrinsic_flags(class_name: &str, method_name: &str) -> (bool, bool, boo
     let is_identity_hash = (class_name == "java/lang/Object" && method_name == "hashCode")
         || (class_name == "java/lang/System" && method_name == "identityHashCode");
     let pure_no_gc = is_identity_hash
-        || (class_name == "java/lang/Object" && method_name == "getClass")
+        || (class_name == "java/lang/Object"
+            && matches!(method_name, "<init>" | "getClass" | "notify" | "notifyAll"))
         || (class_name == "java/lang/Thread"
             && matches!(
                 method_name,
@@ -60,6 +61,7 @@ fn sync_intrinsic_flags(class_name: &str, method_name: &str) -> (bool, bool, boo
                     | "isAssignableFrom"
                     | "getSuperclass"
                     | "getModifiers"
+                    | "getEnclosingMethod0"
             ))
         || (is_unsafe
             && (method_name.starts_with("get")
@@ -84,11 +86,21 @@ fn sync_intrinsic_flags(class_name: &str, method_name: &str) -> (bool, bool, boo
         || (class_name == "java/lang/ref/Reference" && matches!(method_name, "get0" | "refersTo0"))
         || (class_name == "java/lang/System"
             && matches!(method_name, "currentTimeMillis" | "nanoTime"))
+        || (class_name == "sun/security/provider/MD5"
+            && matches!(method_name, "implCompress" | "implCompress0"))
+        || (class_name == "jdk/internal/util/ArraysSupport" && method_name == "vectorizedMismatch")
+        || (class_name == "java/lang/reflect/Array" && method_name == "getLength")
         || matches!(
             class_name,
             "java/lang/Math" | "java/lang/StrictMath" | "java/lang/Float" | "java/lang/Double"
         );
-    (may_touch_monitors, is_identity_hash, pure_no_gc)
+    let needs_stack_sync = class_name == "java/lang/Throwable" && method_name == "fillInStackTrace";
+    (
+        may_touch_monitors,
+        is_identity_hash,
+        pure_no_gc,
+        needs_stack_sync,
+    )
 }
 
 impl Compiler {
@@ -118,6 +130,7 @@ impl Compiler {
                 .contains(ristretto_classfile::MethodAccessFlags::SYNCHRONIZED)
             || is_daemon_blocking_method(class, method)
             || is_stack_sensitive_method(class, method)
+            || class.name().starts_with("jdk/internal/classfile/")
         {
             return None;
         }
@@ -161,7 +174,7 @@ impl Compiler {
         let mut cha_guard = ChaCompileGuard::begin(&self.cha);
         self.ensure_core_layouts(vm.garbage_collector());
         let inliner =
-            preload_inline_provider(vm, thread, &root_owner, method, cha_guard.id()).await;
+            preload_inline_provider(vm, thread, &root_owner, method, cha_guard.id(), true).await;
         let class_ptr = Arc::as_ptr(&root_owner) as usize;
         let method_ptr = Arc::as_ptr(method) as usize;
         let symbols = crate::fast_jit::fast_helper_symbols();
@@ -264,6 +277,7 @@ impl Compiler {
             || method.is_abstract()
             || method.name() == "<clinit>"
             || is_daemon_blocking_method(class, method)
+            || class.name().starts_with("jdk/internal/classfile/")
         {
             return None;
         }
@@ -382,18 +396,24 @@ impl Compiler {
                     } else {
                         next_count >= 256
                     }
-                } else if method.code().len() <= 24 {
-                    next_count >= 1024
                 } else {
                     next_count >= 256
                 }
             } else {
                 // Warm user methods compile on repeated invocation; loop-bearing user methods
-                // enqueue on their second call so benchmark/server hot loops transition cleanly
-                // from OSR to full Tier-1/Tier-2 well within warmup without spawning the compiler
-                // thread on single-call cold startups.
-                next_count >= 16
-                    || (next_count >= 2
+                // enqueue early so benchmark/server hot loops transition cleanly from OSR to
+                // Tier-1/Tier-2 without flooding background workers with cold parser/setup helpers.
+                let code_len = method.code().len();
+                let min_calls = if code_len > 400 {
+                    192
+                } else if code_len > 200 {
+                    64
+                } else {
+                    32
+                };
+                let loop_min_calls = if code_len > 400 { 4 } else { 2 };
+                next_count >= min_calls
+                    || (next_count >= loop_min_calls
                         && ristretto_jit::fast::FastCompiler::has_loop(method.definition()))
             };
             if should_enqueue {
@@ -480,7 +500,8 @@ impl Compiler {
             .class_file()
             .cloned()
             .unwrap_or_else(|| class.current_class_file());
-        if is_stack_sensitive_method(class, method)
+        if is_daemon_blocking_method(class, method)
+            || is_stack_sensitive_method(class, method)
             || !ristretto_jit::fast::FastCompiler::can_compile(&class_file, method.definition())
         {
             #[cfg(feature = "execution-profile")]
@@ -741,7 +762,8 @@ impl Compiler {
             .class_file()
             .cloned()
             .unwrap_or_else(|| class.current_class_file());
-        if is_stack_sensitive_method(class, method)
+        if is_daemon_blocking_method(class, method)
+            || is_stack_sensitive_method(class, method)
             || !ristretto_jit::fast::FastCompiler::can_compile(&class_file, method.definition())
         {
             #[cfg(feature = "execution-profile")]
@@ -757,7 +779,7 @@ impl Compiler {
         let mut cha_guard = ChaCompileGuard::begin(&self.cha);
         self.ensure_core_layouts(vm.garbage_collector());
         let inliner =
-            preload_inline_provider(vm, thread, &root_owner, method, cha_guard.id()).await;
+            preload_inline_provider(vm, thread, &root_owner, method, cha_guard.id(), false).await;
         let class_ptr = Arc::as_ptr(&root_owner) as usize;
         let method_ptr = Arc::as_ptr(method) as usize;
         let compile_started = ristretto_types::metrics::monotonic_now();
@@ -858,7 +880,7 @@ impl Compiler {
         if let Some(func) = &published
             && func.tier() == 1
             && func.ic_table().has_t1_promotion_sites()
-            && method.name() != "<init>"
+            && (method.name() != "<init>" || func.ic_table().has_loops())
             && (!cfg!(target_family = "wasm")
                 || (!is_jdk_class_name(class.name())
                     && (method.code().len() <= 640
@@ -891,7 +913,6 @@ impl Compiler {
         class: &Arc<Class>,
         method: &Arc<Method>,
     ) -> bool {
-        const JIT_SLOW_BG_THRESHOLD: u32 = 16;
         if self.interpreted
             || self
                 .bootstrapping
@@ -929,7 +950,9 @@ impl Compiler {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                 + 1
         };
-        let eager_threshold = if is_jdk_class_name(class.name()) {
+        let is_jdk = is_jdk_class_name(class.name());
+        let bg_threshold = if is_jdk { 32 } else { 16 };
+        let eager_threshold = if is_jdk {
             512
         } else if self.batch_compilation_enabled {
             128
@@ -937,10 +960,8 @@ impl Compiler {
             32
         };
         if self.batch_compilation_enabled
-            && (hits == JIT_SLOW_BG_THRESHOLD
-                || (hits > JIT_SLOW_BG_THRESHOLD
-                    && hits < eager_threshold
-                    && hits.is_multiple_of(64)))
+            && (hits == bg_threshold
+                || (hits > bg_threshold && hits < eager_threshold && hits.is_multiple_of(64)))
         {
             self.enqueue_tier1_background_prio(vm, class, method, true);
             return false;
@@ -1134,17 +1155,23 @@ impl Compiler {
         }
         let cname = class.name();
         let mname = method.name();
-        let (builtin_may_touch_monitors, builtin_is_identity_hash, builtin_pure_no_gc) =
-            sync_intrinsic_flags(cname, mname);
+        let (
+            builtin_may_touch_monitors,
+            builtin_is_identity_hash,
+            builtin_pure_no_gc,
+            builtin_needs_stack_sync,
+        ) = sync_intrinsic_flags(cname, mname);
         let may_touch_monitors = custom || builtin_may_touch_monitors;
         let is_identity_hash = !custom && builtin_is_identity_hash;
         let pure_no_gc = !custom && builtin_pure_no_gc;
+        let needs_stack_sync = !custom && builtin_needs_stack_sync;
         let trampoline_desc = Arc::new(crate::fast_jit::SyncIntrinsicDesc {
             intrinsic: trampoline_intrinsic,
             arg_kinds: arg_kinds.clone().into_boxed_slice(),
             ret_type,
             may_touch_monitors,
             pure_no_gc,
+            needs_stack_sync,
             #[cfg(target_family = "wasm")]
             debug_name: format!("{cname}.{mname}"),
         });
@@ -1378,6 +1405,7 @@ impl Compiler {
                 ret_type,
                 may_touch_monitors: true,
                 pure_no_gc: false,
+                needs_stack_sync: false,
             });
             let trampoline_ptr = Arc::as_ptr(&trampoline_desc) as usize;
             let compile = || {

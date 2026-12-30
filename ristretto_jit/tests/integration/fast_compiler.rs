@@ -138,6 +138,9 @@ pub(crate) fn test_jit_context(flag: &u8) -> FastJitContext {
         gc_slot_tlab_epoch: std::ptr::null(),
         instance_meta: std::ptr::null(),
         primary_displays: std::ptr::null(),
+        native_mem_regions: std::ptr::null(),
+        copy_memory_fast: std::ptr::null(),
+        native_mem_last_slot: 0,
     }
 }
 

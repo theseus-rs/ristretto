@@ -97,7 +97,7 @@ const _: () = assert!(MARK_WORDS_PER_PAGE == 8);
 pub const MAX_IMMIX_OBJECT_SIZE: usize = 16_384;
 
 /// Blocks with at most this many marked lines (out of 248 usable) are recycled for hole allocation.
-pub const RECYCLE_LINE_LIMIT: usize = 232;
+pub const RECYCLE_LINE_LIMIT: usize = 224;
 
 /// Post-Full-GC old blocks with at most this many live lines (out of 248 usable)
 /// transition to `GEN_MIXED` so their free lines are recycled by young TLABs.
@@ -105,6 +105,12 @@ pub const RECYCLE_LINE_LIMIT: usize = 232;
 /// Denser old blocks (`201..=RECYCLE_LINE_LIMIT`) enter `old_recyclable_blocks` for
 /// pretenured old-space allocation while staying invisible to Young GC sweeps.
 pub const OLD_RECYCLE_LINE_LIMIT: usize = 200;
+
+/// Minimum contiguous free-line hole size (8 × 256 B lines = 2 KiB) for Immix block recycling.
+///
+/// Prevents hyper-fragmented blocks with only tiny 256 B cracks from being repeatedly probed on
+/// every TLAB refill while preserving compact block reuse on tight heaps.
+pub const MIN_PREFERRED_HOLE_BYTES: usize = 2048;
 
 /// Block lifecycle states.
 pub const BLOCK_STATE_FREE: u8 = 0;
@@ -344,6 +350,9 @@ pub struct Arena {
     slabs: Mutex<SlabState>,
     /// Recyclable Immix blocks ready for hole-allocation TLABs (`GEN_YOUNG` and sparse `GEN_MIXED`).
     recyclable_blocks: Mutex<Vec<*mut BlockHeader>>,
+    /// Lock-free approximate length of `recyclable_blocks` (exact under its mutex) so mutators
+    /// skip locking `recyclable_blocks` on every TLAB refill when the recyclable pool is empty.
+    recyclable_count: AtomicUsize,
     /// Moderately sparse `GEN_OLD` blocks (`OLD_RECYCLE_LINE_LIMIT < live_lines <= RECYCLE_LINE_LIMIT`)
     /// retained for pretenured old-space allocation without incurring Young GC sweep overhead.
     old_recyclable_blocks: Mutex<Vec<*mut BlockHeader>>,
@@ -460,6 +469,7 @@ impl Arena {
             Ok(Self {
                 slabs: Mutex::new(SlabState::new()),
                 recyclable_blocks: Mutex::new(Vec::new()),
+                recyclable_count: AtomicUsize::new(0),
                 old_recyclable_blocks: Mutex::new(Vec::new()),
                 external_los: Mutex::new(Vec::new()),
                 max_heap_bytes,
@@ -516,6 +526,7 @@ impl Arena {
             has_overflow_slabs: AtomicBool::new(false),
             overflow_slabs: Mutex::new(SlabState::new()),
             recyclable_blocks: Mutex::new(Vec::new()),
+            recyclable_count: AtomicUsize::new(0),
             old_recyclable_blocks: Mutex::new(Vec::new()),
             external_los: Mutex::new(Vec::new()),
             max_heap_bytes,
@@ -598,6 +609,135 @@ impl Arena {
     #[must_use]
     pub fn committed_blocks(&self) -> usize {
         self.committed_blocks.load(Ordering::Relaxed)
+    }
+
+    /// Acquires up to `out.len()` fresh empty 64 KiB Immix blocks in a single arena lock
+    /// acquisition, drastically reducing multi-threaded TLAB refill lock contention.
+    ///
+    /// Returns the number of blocks placed into `out[..n]` (`>= 1` on `Ok`).
+    ///
+    /// # Errors
+    /// Returns [`Error::OutOfMemory`] if zero empty blocks are available.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "batch empty-block acquisition initializes block headers, bitmaps, and card slices under one arena lock"
+    )]
+    pub fn acquire_empty_block_batch(
+        &self,
+        tams_cycle_id: u64,
+        out: &mut [*mut BlockHeader],
+    ) -> Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
+        {
+            let mut state = self
+                .contiguous
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut count = 0usize;
+            while count < out.len() {
+                let block_idx = if let Some(idx) = state.free_singles.pop() {
+                    idx
+                } else if let Some(idx) = state.free_singles_zeroed.pop() {
+                    idx
+                } else if let Some((&start, &len)) = state.free_spans.iter().next() {
+                    state.free_spans.remove(&start);
+                    if len > 1 {
+                        state.free_spans.insert(start + 1, len - 1);
+                    }
+                    start
+                } else {
+                    break;
+                };
+                // SAFETY: `block_idx < state.num_blocks` within our `mmap` arena.
+                let ptr = unsafe {
+                    state
+                        .base
+                        .as_ptr()
+                        .add(block_idx * BLOCK_SIZE)
+                        .cast::<BlockHeader>()
+                };
+                if block_idx >= state.initialized_blocks {
+                    for idx in state.initialized_blocks..=block_idx {
+                        // SAFETY: `idx < state.num_blocks`.
+                        let init_ptr = unsafe {
+                            state
+                                .base
+                                .as_ptr()
+                                .add(idx * BLOCK_SIZE)
+                                .cast::<BlockHeader>()
+                        };
+                        let st = if idx == block_idx {
+                            BLOCK_STATE_ALLOCATING
+                        } else {
+                            BLOCK_STATE_FREE
+                        };
+                        // SAFETY: freshly touched zeroed mmap page; exclusive under mutex.
+                        unsafe {
+                            (&mut *init_ptr).init(u32::try_from(idx).unwrap_or(u32::MAX), 1, st);
+                        }
+                    }
+                    state.initialized_blocks = block_idx + 1;
+                    self.initialized_blocks
+                        .store(state.initialized_blocks, Ordering::Release);
+                } else {
+                    // SAFETY: previously initialized block owned exclusively by free pool.
+                    unsafe {
+                        (&mut *ptr).block_index = u32::try_from(block_idx).unwrap_or(u32::MAX);
+                        (&mut *ptr).span_blocks = 1;
+                        (&*ptr).reset_for_immix_alloc();
+                    }
+                }
+                // SAFETY: exclusive ownership of `ptr`.
+                unsafe {
+                    (&*ptr)
+                        .tams_cycle_id
+                        .store(tams_cycle_id, Ordering::Release);
+                    (&*ptr).dirty_payload_end.store(
+                        u32::try_from(USABLE_BLOCK_BYTES).unwrap_or(u32::MAX),
+                        Ordering::Relaxed,
+                    );
+                }
+                let first_card = block_idx * CARDS_PER_BLOCK;
+                if first_card + CARDS_PER_BLOCK <= state.card_table.len() {
+                    // SAFETY: exclusive ownership of free block's card slice under `&mut state`.
+                    unsafe {
+                        std::ptr::write_bytes(
+                            state.card_table.as_mut_ptr().add(first_card).cast::<u8>(),
+                            CARD_CLEAN,
+                            CARDS_PER_BLOCK,
+                        );
+                    }
+                }
+                state.active_blocks.push(block_idx);
+                if let Some(slot) = out.get_mut(count) {
+                    *slot = ptr;
+                    count += 1;
+                }
+            }
+            drop(state);
+            if count > 0 {
+                self.committed_blocks.fetch_add(count, Ordering::Relaxed);
+                return Ok(count);
+            }
+            let blk = self.acquire_empty_block(tams_cycle_id)?;
+            if let Some(slot) = out.first_mut() {
+                *slot = blk;
+                return Ok(1);
+            }
+            Ok(0)
+        }
+        #[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
+        {
+            let blk = self.acquire_empty_block(tams_cycle_id)?;
+            if let Some(slot) = out.first_mut() {
+                *slot = blk;
+                return Ok(1);
+            }
+            Ok(0)
+        }
     }
 
     /// Acquires a fresh empty 64 KiB Immix block for a TLAB (state = `BLOCK_STATE_ALLOCATING`),
@@ -768,11 +908,16 @@ impl Arena {
         min_bytes: usize,
         tams_cycle_id: u64,
     ) -> Option<(*mut BlockHeader, usize, usize)> {
+        if self.recyclable_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         let mut list = self
             .recyclable_blocks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        pop_recyclable_matching(&mut list, min_bytes, tams_cycle_id)
+        let result = pop_recyclable_matching(&mut list, min_bytes, tams_cycle_id);
+        self.recyclable_count.store(list.len(), Ordering::Release);
+        result
     }
 
     /// Pushes a batch of recyclable young or `GEN_MIXED` blocks onto the recyclable pool under a
@@ -789,10 +934,12 @@ impl Arena {
                     .store(BLOCK_STATE_RECYCLABLE, Ordering::Release);
             }
         }
-        self.recyclable_blocks
+        let mut list = self
+            .recyclable_blocks
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extend_from_slice(blocks);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        list.extend_from_slice(blocks);
+        self.recyclable_count.store(list.len(), Ordering::Release);
     }
 
     /// Snapshots all currently active Immix blocks for sweeping or card-scanning.
@@ -845,7 +992,7 @@ impl Arena {
         if self.max_heap_bytes == usize::MAX {
             512
         } else {
-            (self.max_heap_bytes / BLOCK_SIZE / 4).clamp(64, 1024)
+            (self.max_heap_bytes / BLOCK_SIZE / 4).clamp(64, 4096)
         }
     }
 
@@ -968,7 +1115,7 @@ impl Arena {
                     for idx in freed_indices {
                         if state.free_singles.len() < max_cached_singles && !do_decommit {
                             state.free_singles.push(idx);
-                        } else if above_keep {
+                        } else if do_decommit {
                             to_decommit.push(idx);
                         } else {
                             state.free_spans_dirty = true;
@@ -1444,6 +1591,7 @@ impl Arena {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
+        self.recyclable_count.store(0, Ordering::Release);
     }
 
     /// Clears both young/mixed and pure old recyclable pools (called before full sweep).
@@ -1452,6 +1600,7 @@ impl Arena {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
+        self.recyclable_count.store(0, Ordering::Release);
         self.old_recyclable_blocks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1485,8 +1634,10 @@ fn pop_recyclable_matching(
             hdr.state.store(BLOCK_STATE_ALLOCATING, Ordering::Release);
             return Some((blk, start_line, end_line));
         }
-        // Discard blocks that have zero remaining free lines so future probes stay fast.
-        if hdr.next_free_hole(FIRST_USABLE_LINE).is_none() {
+        // Discard blocks that cannot satisfy a normal preferred-hole refill (or have zero
+        // remaining free lines) so fragmented blocks cannot cause repeated O(N) probing.
+        if min_bytes <= MIN_PREFERRED_HOLE_BYTES || hdr.next_free_hole(FIRST_USABLE_LINE).is_none()
+        {
             list.swap_remove(idx);
             hdr.state.store(BLOCK_STATE_FULL, Ordering::Release);
         }

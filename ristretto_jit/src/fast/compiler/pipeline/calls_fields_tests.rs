@@ -112,7 +112,7 @@ fn make_method(
 fn aarch64_isa() -> Result<isa::OwnedTargetIsa> {
     let isa_builder = isa::lookup_by_name("aarch64-unknown-linux-gnu")
         .map_err(|e| InternalError(format!("aarch64 target unavailable: {e}")))?;
-    let flags = build_isa_flags(false)?;
+    let flags = build_isa_flags(false, false)?;
     Ok(isa_builder.finish(flags)?)
 }
 

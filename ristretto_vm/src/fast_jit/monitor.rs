@@ -597,6 +597,9 @@ mod tests {
             gc_slot_tlab_epoch: std::ptr::null(),
             instance_meta: std::ptr::null(),
             primary_displays: std::ptr::null(),
+            native_mem_regions: std::ptr::null(),
+            copy_memory_fast: std::ptr::null(),
+            native_mem_last_slot: 0,
         };
         let ctx_ptr: *mut FastJitContext = &raw mut jit_ctx;
 
@@ -888,6 +891,9 @@ mod tests {
             gc_slot_tlab_epoch: std::ptr::null(),
             instance_meta: std::ptr::null(),
             primary_displays: std::ptr::null(),
+            native_mem_regions: std::ptr::null(),
+            copy_memory_fast: std::ptr::null(),
+            native_mem_last_slot: 0,
         };
         jit_fast_monitorexit(&raw mut jit_ctx, 0, raw_inf);
         assert_eq!(jit_ctx.pending_exception, 0);
@@ -1042,6 +1048,9 @@ mod tests {
                 gc_slot_tlab_epoch: std::ptr::null(),
                 instance_meta: std::ptr::null(),
                 primary_displays: std::ptr::null(),
+                native_mem_regions: std::ptr::null(),
+                copy_memory_fast: std::ptr::null(),
+                native_mem_last_slot: 0,
             };
 
             let ret = jit_fast_monitorenter_static(&raw mut jit_ctx, Arc::as_ptr(&owner).cast());
@@ -1170,6 +1179,9 @@ mod tests {
             gc_slot_tlab_epoch: std::ptr::null(),
             instance_meta: std::ptr::null(),
             primary_displays: std::ptr::null(),
+            native_mem_regions: std::ptr::null(),
+            copy_memory_fast: std::ptr::null(),
+            native_mem_last_slot: 0,
         };
         let ctx_ptr: *mut FastJitContext = &raw mut jit_ctx;
 

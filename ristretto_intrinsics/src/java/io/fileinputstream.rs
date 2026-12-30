@@ -1,12 +1,12 @@
 use crate::bounds;
-use crate::java::io::filedescriptor::file_descriptor_from_java_object;
 #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 use crate::java::io::filedescriptor::raw_file_descriptor;
+use crate::java::io::filedescriptor::{fd_from_stream_borrowed, file_descriptor_from_java_object};
 use crate::java::io::{filedescriptor, randomaccessfile};
 use crate::sun::nio::fs::managed_files;
 use ristretto_classfile::VersionSpecification::{Any, GreaterThanOrEqual, LessThanOrEqual};
 use ristretto_classfile::{JAVA_8, JAVA_17, JAVA_25};
-use ristretto_classloader::{GcObject, Reference, Value};
+use ristretto_classloader::{BorrowedReturn, BorrowedValue, GcObject, Value};
 use ristretto_macros::intrinsic_method;
 #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
 use ristretto_types::JavaError::RuntimeException;
@@ -88,7 +88,31 @@ fn resolve_path<T: Thread + 'static>(thread: &Arc<T>, path: &str) -> Result<Path
     }
 }
 
-#[intrinsic_method("java/io/FileInputStream.available0()I", Any)]
+const SYNC_READ_STACK_BUF: usize = 8192;
+
+/// Zero-allocation synchronous fast path for `FileInputStream.available0()I` on regular files.
+///
+/// # Errors
+/// Returns an `IoException` if the underlying `lseek`/`fstat` fails.
+pub fn available_0_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [BorrowedValue::Object(Some(stream))] = args else {
+        return Ok(None);
+    };
+    let Some(fd) = fd_from_stream_borrowed(*stream) else {
+        return Ok(None);
+    };
+    let vm = thread.vm()?;
+    let Some(res) = managed_files::try_available_sync(&*vm, fd) else {
+        return Ok(None);
+    };
+    let available = res.map_err(|error| IoException(error.to_string()))?;
+    Ok(Some(BorrowedReturn::Int(available)))
+}
+
+#[intrinsic_method("java/io/FileInputStream.available0()I", Any, fast_sync = available_0_fast)]
 pub async fn available_0<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
@@ -284,40 +308,134 @@ pub async fn position_0<T: Thread + 'static>(
     randomaccessfile::get_file_pointer(thread, parameters).await
 }
 
-#[intrinsic_method("java/io/FileInputStream.read0()I", Any)]
+/// Zero-allocation synchronous fast path for `FileInputStream.read0()I` on regular files.
+///
+/// # Errors
+/// Returns an `IoException` if the underlying read syscall fails.
+pub fn read_0_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [BorrowedValue::Object(Some(stream))] = args else {
+        return Ok(None);
+    };
+    let Some(fd) = fd_from_stream_borrowed(*stream) else {
+        return Ok(None);
+    };
+    let vm = thread.vm()?;
+    let mut byte = [0u8; 1];
+    let Some(res) = managed_files::try_read_sync(&*vm, fd, &mut byte) else {
+        return Ok(None);
+    };
+    let bytes_read = res.map_err(|error| IoException(error.to_string()))?;
+    let val = if bytes_read == 0 {
+        -1
+    } else {
+        i32::from(byte[0])
+    };
+    Ok(Some(BorrowedReturn::Int(val)))
+}
+
+#[intrinsic_method("java/io/FileInputStream.read0()I", Any, fast_sync = read_0_fast)]
 pub async fn read_0<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let file_input_stream = parameters.pop()?;
-    let bytes = Value::try_new_object_async(
-        thread.vm()?.garbage_collector(),
-        Reference::from(vec![0i8; 1]),
-    )
-    .await?;
-    let mut parameters = Parameters::default();
-    parameters.push(file_input_stream);
-    parameters.push(bytes.clone());
-    parameters.push_int(0); // offset
-    parameters.push_int(1); // length
-
-    let mut result = if let Some(Value::Int(read_result)) = read_bytes(thread, parameters).await? {
-        read_result
-    } else {
-        -1 // Default to -1 if no byte is read
+    let file_descriptor = {
+        let file_input_stream = file_input_stream.as_object_ref()?;
+        file_input_stream.value("fd")?
     };
-    if result > 0 {
-        let bytes = bytes.as_byte_vec_ref()?;
-        let byte = bytes.first().copied().unwrap_or_default();
-        #[expect(clippy::cast_sign_loss)]
-        let byte = byte as u8;
-        result = i32::from(byte);
-    }
+    let vm = thread.vm()?;
+    let fd = file_descriptor_from_java_object(&vm, &file_descriptor)?;
+    let mut byte = [0u8; 1];
+    let bytes_read = {
+        #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
+        if vm.file_handles().get(&fd).await.is_some() {
+            0
+        } else {
+            managed_files::read(&*vm, fd, &mut byte)
+                .await
+                .map_err(|error| IoException(error.to_string()))?
+        }
 
+        #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
+        {
+            managed_files::read(&*vm, fd, &mut byte)
+                .await
+                .map_err(|error| IoException(error.to_string()))?
+        }
+    };
+    let result = if bytes_read == 0 {
+        -1
+    } else {
+        i32::from(byte[0])
+    };
     Ok(Some(Value::Int(result)))
 }
 
-#[intrinsic_method("java/io/FileInputStream.readBytes([BII)I", Any)]
+/// Zero-allocation synchronous fast path for `FileInputStream.readBytes([BII)I` on regular files.
+///
+/// # Errors
+/// Returns an `IoException` if the underlying read syscall fails.
+pub fn read_bytes_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [
+        BorrowedValue::Object(Some(stream)),
+        BorrowedValue::Object(Some(bytes)),
+        BorrowedValue::Int(raw_offset),
+        BorrowedValue::Int(raw_length),
+    ] = args
+    else {
+        return Ok(None);
+    };
+    let Some(byte_len) = bytes.byte_array_len_fast() else {
+        return Ok(None);
+    };
+    let Ok((offset, length)) = bounds::check_slice_bounds(*raw_offset, *raw_length, byte_len)
+    else {
+        return Ok(None);
+    };
+    if length > SYNC_READ_STACK_BUF {
+        return Ok(None);
+    }
+    let Some(fd) = fd_from_stream_borrowed(*stream) else {
+        return Ok(None);
+    };
+    if fd < 0 {
+        return Ok(None);
+    }
+    if length == 0 {
+        return Ok(Some(BorrowedReturn::Int(0)));
+    }
+    let vm = thread.vm()?;
+    let mut stack_buf = [0u8; SYNC_READ_STACK_BUF];
+    let Some(slice) = stack_buf.get_mut(..length) else {
+        return Ok(None);
+    };
+    let Some(res) = managed_files::try_read_sync(&*vm, fd, slice) else {
+        return Ok(None);
+    };
+    let bytes_read = res.map_err(|error| IoException(error.to_string()))?;
+    if bytes_read == 0 {
+        return Ok(Some(BorrowedReturn::Int(-1)));
+    }
+    let Some(read_slice) = slice.get(..bytes_read) else {
+        return Err(IoException("Read destination range overflow".to_string()).into());
+    };
+    if bytes.write_byte_array_slice(offset, read_slice).is_none() {
+        return Err(IoException("Read destination range overflow".to_string()).into());
+    }
+    Ok(Some(BorrowedReturn::Int(i32::try_from(bytes_read)?)))
+}
+
+#[intrinsic_method(
+    "java/io/FileInputStream.readBytes([BII)I",
+    Any,
+    fast_sync = read_bytes_fast
+)]
 pub async fn read_bytes<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,

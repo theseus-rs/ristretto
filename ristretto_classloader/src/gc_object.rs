@@ -815,6 +815,181 @@ impl GcObject {
     }
 
     /// Allocates a zero-initialized flat instance directly in the current thread's TLAB without
+    /// blocking or triggering GC. Returns `None` if `class` is not a linked concrete non-reference
+    /// class with a registered `TypeTable` ID, exceeds Immix limits, or the current TLAB lacks space.
+    #[inline]
+    #[must_use]
+    pub fn try_new_instance_tlab_for_class(
+        gc: &Arc<GarbageCollector>,
+        class: &Arc<Class>,
+    ) -> Option<Self> {
+        if class.is_interface()
+            || class
+                .class_file()
+                .access_flags
+                .contains(ristretto_classfile::ClassAccessFlags::ABSTRACT)
+            || class.is_array()
+            || class.is_primitive()
+        {
+            return None;
+        }
+        let layout = class.instance_layout().ok()?;
+        if layout.reference_kind.is_some() {
+            return None;
+        }
+        let size = layout.instance_size as usize;
+        if size > ristretto_gc::arena::MAX_IMMIX_OBJECT_SIZE {
+            return None;
+        }
+        let type_id = class.registered_type_id(gc)?;
+        let href = gc.try_alloc_flat_fast_unrooted(size, type_id, 0, 0)?;
+        Some(Self::from_live_header_rooted(gc, href.0))
+    }
+
+    /// Allocates a zero-initialized flat primitive array directly in the current thread's TLAB
+    /// without blocking or triggering GC.
+    #[inline]
+    #[must_use]
+    pub fn try_new_primitive_array_tlab(
+        gc: &Arc<GarbageCollector>,
+        base_type: &BaseType,
+        len: usize,
+    ) -> Option<Self> {
+        let (type_id, elem_size) = primitive_array_type_info(base_type);
+        let (total_size, aux) = flat_array_alloc_size(len, elem_size).ok()?;
+        if total_size > ristretto_gc::arena::MAX_IMMIX_OBJECT_SIZE {
+            return None;
+        }
+        let href = gc.try_alloc_flat_fast_unrooted(total_size, type_id, aux, 0)?;
+        Some(Self::from_live_header_rooted(gc, href.0))
+    }
+
+    /// Allocates and populates a flat `int[]` directly in the current thread's TLAB without
+    /// blocking or triggering GC.
+    #[inline]
+    #[must_use]
+    pub fn try_new_int_array_from_slice_tlab(
+        gc: &Arc<GarbageCollector>,
+        values: &[i32],
+    ) -> Option<Self> {
+        let (total_size, aux) = flat_array_alloc_size(values.len(), size_of::<i32>()).ok()?;
+        if total_size > ristretto_gc::arena::MAX_IMMIX_OBJECT_SIZE {
+            return None;
+        }
+        let href =
+            gc.try_alloc_flat_fast_unrooted(total_size, ristretto_gc::TYPE_ID_INT_ARRAY, aux, 0)?;
+        if !values.is_empty() {
+            // SAFETY: `href` is a newly allocated, unaliased TLAB `int[]` with capacity
+            // `values.len()` and `ObjectHeader::payload_ptr` is 8-byte aligned (`>= align_of::<i32>()`).
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    values.as_ptr(),
+                    ObjectHeader::payload_ptr(href.0).cast::<i32>(),
+                    values.len(),
+                );
+            }
+        }
+        Some(Self::from_live_header_rooted(gc, href.0))
+    }
+
+    /// Allocates and populates a flat `Object[]` of cached `java.lang.Class` mirrors directly in
+    /// the current thread's TLAB. Returns `None` if any class mirror is not yet cached, belongs to
+    /// an unloadable loader (caller falls back so SATB/liveness is handled uniformly), `type_id` is
+    /// invalid, or TLAB space is unavailable.
+    #[inline]
+    #[must_use]
+    pub fn try_new_class_mirror_array_tlab(
+        gc: &Arc<GarbageCollector>,
+        object_array_type_id: u32,
+        classes: &[&Arc<Class>],
+    ) -> Option<Self> {
+        if object_array_type_id <= TYPE_ID_DOUBLE_ARRAY {
+            return None;
+        }
+        let (total_size, aux) = flat_array_alloc_size(classes.len(), size_of::<HeapRef>()).ok()?;
+        if total_size > ristretto_gc::arena::MAX_IMMIX_OBJECT_SIZE {
+            return None;
+        }
+        // Validate every class mirror before allocating so we never leave a half-filled array.
+        let mut unloadable_roots: Vec<Self> = Vec::new();
+        for cls in classes {
+            if cls.is_unloadable() {
+                let Value::Object(Some(obj)) = cls.object().ok()?? else {
+                    return None;
+                };
+                if !obj.belongs_to(gc) {
+                    return None;
+                }
+                unloadable_roots.push(obj);
+            } else if cls.cached_object_header().is_null() {
+                return None;
+            }
+        }
+        let arr_href = gc.try_alloc_flat_fast_unrooted(total_size, object_array_type_id, aux, 0)?;
+        let mut unloadable_idx = 0usize;
+        for (idx, cls) in classes.iter().enumerate() {
+            let hdr = if cls.is_unloadable() {
+                let obj = unloadable_roots.get(unloadable_idx)?;
+                unloadable_idx += 1;
+                obj.heap_ref()
+            } else {
+                HeapRef(cls.cached_object_header())
+            };
+            // SAFETY: `arr_href` is a live TLAB reference array of length `classes.len()`; each
+            // `hdr` is either permanently rooted by a built-in `Class` or rooted in
+            // `unloadable_roots` across this store; no safepoint occurs before rooting below.
+            unsafe {
+                flat_write_ref_elem(gc, arr_href.0, idx, hdr);
+            }
+        }
+        Some(Self::from_live_header_rooted(gc, arr_href.0))
+    }
+
+    /// Allocates and populates a 2-element flat `Object[]` directly in the current thread's TLAB.
+    #[inline]
+    #[must_use]
+    pub fn try_new_ref_array_pair_tlab(
+        gc: &Arc<GarbageCollector>,
+        object_array_type_id: u32,
+        first: &Self,
+        second: &Self,
+    ) -> Option<Self> {
+        if object_array_type_id <= TYPE_ID_DOUBLE_ARRAY
+            || !first.belongs_to(gc)
+            || !second.belongs_to(gc)
+        {
+            return None;
+        }
+        let (total_size, aux) = flat_array_alloc_size(2, size_of::<HeapRef>()).ok()?;
+        let arr_href = gc.try_alloc_flat_fast_unrooted(total_size, object_array_type_id, aux, 0)?;
+        // SAFETY: `arr_href` is a live 2-element TLAB reference array and `first`/`second` are
+        // rooted `GcObject`s belonging to `gc`; no safepoint occurs before rooting below.
+        unsafe {
+            flat_write_ref_elem(gc, arr_href.0, 0, first.heap_ref());
+            flat_write_ref_elem(gc, arr_href.0, 1, second.heap_ref());
+        }
+        Some(Self::from_live_header_rooted(gc, arr_href.0))
+    }
+
+    /// Allocates an all-null flat reference array directly in the current thread's TLAB without
+    /// blocking or triggering GC when `class` already has a registered `TypeTable` ID.
+    #[inline]
+    #[must_use]
+    pub fn try_new_null_ref_array_tlab(
+        gc: &Arc<GarbageCollector>,
+        class: &Arc<Class>,
+        len: usize,
+    ) -> Option<Self> {
+        let type_id = class.registered_type_id(gc)?;
+        let (total_size, aux) = flat_array_alloc_size(len, size_of::<HeapRef>()).ok()?;
+        if total_size > ristretto_gc::arena::MAX_IMMIX_OBJECT_SIZE {
+            return None;
+        }
+        let href = gc.try_alloc_flat_fast_unrooted(total_size, type_id, aux, 0)?;
+        Some(Self::from_live_header_rooted(gc, href.0))
+    }
+
+    /// Allocates a zero-initialized flat instance directly in the current thread's TLAB without
     /// blocking or triggering GC. Returns `None` if `layout` belongs to a different collector,
     /// requires special reference flags, exceeds Immix TLAB limits, no TLAB is attached, a
     /// safepoint is pending, or the current TLAB lacks space.

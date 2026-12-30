@@ -8,13 +8,20 @@ mod tests;
 pub(crate) use io::metadata;
 #[cfg(any(target_os = "linux", all(test, unix)))]
 pub(crate) use io::transfer_regular;
+#[cfg(not(target_os = "windows"))]
+pub(crate) use io::try_seek_offset_sync;
 pub(crate) use io::{
     available, is_other, is_regular_file, read, read_at, readv, seek, set_len, size, skip,
-    sync_all, sync_data, sync_data_handle, write, write_all, write_at, write_at_handle,
-    write_entry, writev,
+    sync_all, sync_data, sync_data_handle, try_available_sync, try_read_sync, try_seek_sync,
+    try_write_all_random_access_sync, try_write_all_sync, write, write_all, write_at,
+    write_at_handle, write_entry, writev,
 };
 #[cfg(target_os = "windows")]
 pub(crate) use io::{read_at_file, write_at_file};
+#[cfg(all(not(target_family = "wasm"), not(target_os = "windows")))]
+pub(crate) use io::{
+    try_pread_raw_ptr_sync, try_pwrite_raw_ptr_sync, try_read_raw_ptr_sync, try_write_raw_ptr_sync,
+};
 #[cfg(target_os = "windows")]
 pub(crate) use locking::lock_range_file;
 #[cfg(any(
@@ -180,15 +187,15 @@ async fn open_inner(
         fd = raw_file_descriptor(&file).map_err(|e| std::io::Error::other(e.to_string()))?;
     }
 
-    let file_handle = FileHandle {
+    let file_handle = FileHandle::new(
         file,
         append,
-        mode: if access_mode == 0 {
+        if access_mode == 0 {
             FileModeFlags::READ_ONLY
         } else {
             FileModeFlags::READ_WRITE
         },
-    };
+    );
     file_handles
         .insert(fd, file_handle)
         .await
@@ -277,15 +284,15 @@ pub(crate) async fn adopt_raw_fd(
     let file = reserve_stdio(tokio::fs::File::from_std(file))?;
     let fd = file.as_raw_fd();
     let access_mode = flags & libc::O_ACCMODE;
-    let file_handle = FileHandle {
+    let file_handle = FileHandle::new(
         file,
-        append: flags & libc::O_APPEND != 0,
-        mode: if access_mode == libc::O_RDONLY {
+        flags & libc::O_APPEND != 0,
+        if access_mode == libc::O_RDONLY {
             FileModeFlags::READ_ONLY
         } else {
             FileModeFlags::READ_WRITE
         },
-    };
+    );
     let fd = i64::from(fd);
     file_handles
         .insert(fd, file_handle)
@@ -322,15 +329,15 @@ pub(crate) async fn adopt_raw_handle(
     file_handles
         .insert(
             handle,
-            FileHandle {
+            FileHandle::new(
                 file,
-                append: false,
-                mode: if writable {
+                false,
+                if writable {
                     FileModeFlags::READ_WRITE
                 } else {
                     FileModeFlags::READ_ONLY
                 },
-            },
+            ),
         )
         .await
         .map_err(|error| std::io::Error::other(error.to_string()))?;
@@ -349,11 +356,11 @@ pub(crate) async fn clone_file_handle<V: VM + ?Sized>(
         #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
         let cloned_file = file_handle.file.clone();
 
-        return Ok(FileHandle {
-            file: cloned_file,
-            append: file_handle.append,
-            mode: file_handle.mode,
-        });
+        return Ok(FileHandle::new(
+            cloned_file,
+            file_handle.append,
+            file_handle.mode,
+        ));
     }
 
     if let Some(stream) = StdioStream::from_fd(fd) {

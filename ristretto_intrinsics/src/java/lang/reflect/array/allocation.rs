@@ -1,7 +1,7 @@
 use crate::java::lang::class::get_class_no_init;
 use ristretto_classfile::BaseType;
 use ristretto_classfile::VersionSpecification::Any;
-use ristretto_classloader::{Class, Value};
+use ristretto_classloader::{BorrowedReturn, BorrowedValue, Class, GcObject, Value};
 use ristretto_gc::GarbageCollector;
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Error::InternalError;
@@ -171,9 +171,66 @@ async fn allocate_array_nodes(
     Ok(parent)
 }
 
+/// Zero-refcount synchronous fast path for `java/lang/reflect/Array.newArray(Class, int)` using
+/// direct TLAB allocation for primitive arrays and already-resolved 1D reference arrays.
+///
+/// # Errors
+/// Returns an error if the VM or class registry cannot be accessed.
+pub fn new_array_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [
+        BorrowedValue::Object(Some(mirror)),
+        BorrowedValue::Int(length_i32),
+    ] = args
+    else {
+        return Ok(None);
+    };
+    if *length_i32 < 0 {
+        return Ok(None);
+    }
+    #[expect(clippy::cast_sign_loss)]
+    let length = *length_i32 as usize;
+    let vm = thread.vm()?;
+    let reg = ristretto_types::ClassRegistry::for_vm(&*vm)?;
+    let Some(component) = reg.class_by_identity(mirror.identity()) else {
+        return Ok(None);
+    };
+    if component.name() == "void" || component.array_dimensions() == 255 {
+        return Ok(None);
+    }
+    let collector = vm.garbage_collector();
+    let primitive = match component.name() {
+        "boolean" => Some(BaseType::Boolean),
+        "byte" => Some(BaseType::Byte),
+        "char" => Some(BaseType::Char),
+        "float" => Some(BaseType::Float),
+        "double" => Some(BaseType::Double),
+        "int" => Some(BaseType::Int),
+        "long" => Some(BaseType::Long),
+        "short" => Some(BaseType::Short),
+        _ => None,
+    };
+    if let Some(base_type) = primitive {
+        return Ok(
+            GcObject::try_new_primitive_array_tlab(collector, &base_type, length)
+                .map(BorrowedReturn::Object),
+        );
+    }
+    let Some(array_class) = component.cached_array_class_1d() else {
+        return Ok(None);
+    };
+    Ok(
+        GcObject::try_new_null_ref_array_tlab(collector, &array_class, length)
+            .map(BorrowedReturn::Object),
+    )
+}
+
 #[intrinsic_method(
     "java/lang/reflect/Array.newArray(Ljava/lang/Class;I)Ljava/lang/Object;",
-    Any
+    Any,
+    fast_sync = new_array_fast
 )]
 pub async fn new_array<T: Thread + 'static>(
     thread: Arc<T>,

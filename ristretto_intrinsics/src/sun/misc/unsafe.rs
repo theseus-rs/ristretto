@@ -17,9 +17,12 @@ pub fn address_size<T: Thread + 'static>(
     jdk::internal::misc::r#unsafe::address_size_0(thread, parameters)
 }
 
+pub use jdk::internal::misc::r#unsafe::allocate_instance_fast;
+
 #[intrinsic_method(
     "sun/misc/Unsafe.allocateInstance(Ljava/lang/Class;)Ljava/lang/Object;",
-    LessThanOrEqual(JAVA_8)
+    LessThanOrEqual(JAVA_8),
+    fast_sync = allocate_instance_fast
 )]
 pub async fn allocate_instance<T: Thread + 'static>(
     thread: Arc<T>,

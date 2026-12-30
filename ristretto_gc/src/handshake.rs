@@ -902,7 +902,7 @@ impl HandshakeCoordinator {
                 if let Ok(mut guard) = slot.tlab.try_lock()
                     && let Some(tlab) = guard.as_mut()
                 {
-                    tlab.retire_block(collector, slot);
+                    tlab.retire_block_and_cache(collector, slot);
                 }
                 slot.state.store(MUTATOR_DETACHED, Ordering::Release);
             }
@@ -912,7 +912,7 @@ impl HandshakeCoordinator {
             && let Some(tlab) = guard.as_mut()
         {
             crate::tlab::flush_pending_jit_tlab_into(tlab, current);
-            tlab.retire_block(collector, current);
+            tlab.retire_block_and_cache(collector, current);
         }
     }
 

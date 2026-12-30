@@ -490,6 +490,7 @@ pub(super) fn try_exec_inline_fast_intrinsic(
         || method
             .access_flags()
             .contains(MethodAccessFlags::SYNCHRONIZED)
+        || (class.name() == "java/lang/Throwable" && method.name() == "fillInStackTrace")
     {
         return None;
     }

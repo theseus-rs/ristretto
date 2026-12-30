@@ -20,21 +20,15 @@ use cranelift::codegen::ir::MemFlagsData;
 use cranelift::prelude::*;
 use ristretto_classfile::attributes::Instruction;
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "hoisted field loader threads builder, locals, dominator facts, and fallback target"
-)]
-fn load_hoisted_instance_field(
+fn load_hoisted_field_on_value(
     emit: &EmitCtx<'_>,
     builder: &mut FunctionBuilder<'_>,
-    locals: &LocalVariables,
     fast_dom_facts: &mut ImmutableFacts,
-    obj_local: usize,
+    obj: Value,
     byte_offset: i32,
     kind: FastFieldKind,
     checked_header: Block,
-) -> Result<Value> {
-    let obj = locals.get_object(builder, obj_local)?;
+) -> Value {
     if !fast_dom_facts.known_non_null.contains(&obj) {
         let non_null_blk = builder.create_block();
         builder
@@ -44,7 +38,7 @@ fn load_hoisted_instance_field(
         fast_dom_facts.known_non_null.insert(obj);
     }
     if let Some(&cached) = fast_dom_facts.immutable_fields.get(&(obj, byte_offset)) {
-        return Ok(cached);
+        return cached;
     }
     let flags = MemFlagsData::trusted();
     let loaded = match kind {
@@ -62,7 +56,33 @@ fn load_hoisted_instance_field(
     fast_dom_facts
         .immutable_fields
         .insert((obj, byte_offset), loaded);
-    Ok(loaded)
+    loaded
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "hoisted field loader threads builder, locals, dominator facts, and fallback target"
+)]
+fn load_hoisted_instance_field(
+    emit: &EmitCtx<'_>,
+    builder: &mut FunctionBuilder<'_>,
+    locals: &LocalVariables,
+    fast_dom_facts: &mut ImmutableFacts,
+    obj_local: usize,
+    byte_offset: i32,
+    kind: FastFieldKind,
+    checked_header: Block,
+) -> Result<Value> {
+    let obj = locals.get_object(builder, obj_local)?;
+    Ok(load_hoisted_field_on_value(
+        emit,
+        builder,
+        fast_dom_facts,
+        obj,
+        byte_offset,
+        kind,
+        checked_header,
+    ))
 }
 
 fn load_array_source(
@@ -151,6 +171,31 @@ pub(super) fn emit_versioned_loop_guard(
             FastFieldKind::Int,
             checked_header,
         )?,
+        LoopBound::NestedInstanceField {
+            obj_local,
+            outer_offset,
+            inner_offset,
+        } => {
+            let outer = load_hoisted_instance_field(
+                emit,
+                builder,
+                locals,
+                &mut fast_dom_facts,
+                obj_local,
+                outer_offset,
+                FastFieldKind::Reference,
+                checked_header,
+            )?;
+            load_hoisted_field_on_value(
+                emit,
+                builder,
+                &mut fast_dom_facts,
+                outer,
+                inner_offset,
+                FastFieldKind::Int,
+                checked_header,
+            )
+        }
     };
 
     // Empty loop executes 0 iterations: jump straight to `checked_header` which exits immediately.

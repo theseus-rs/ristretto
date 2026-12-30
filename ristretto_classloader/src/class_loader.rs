@@ -465,7 +465,8 @@ impl ClassLoader {
     }
 
     #[inline]
-    fn parent_sync(&self) -> Option<Arc<Self>> {
+    /// Synchronously get the parent class loader.
+    pub fn parent_sync(&self) -> Option<Arc<Self>> {
         self.parent.read().clone()
     }
 
@@ -606,7 +607,9 @@ impl ClassLoader {
         self.find_loaded_local_internal(class_name_internal)
     }
 
-    fn find_loaded_sync(&self, class_name_internal: &JavaStr) -> Option<Arc<Class>> {
+    /// Synchronously look up a class cached in this loader or any parent loader.
+    #[inline]
+    pub fn find_loaded_sync(&self, class_name_internal: &JavaStr) -> Option<Arc<Class>> {
         if let Some(class) = self.find_loaded_local_internal(class_name_internal) {
             return Some(class);
         }
@@ -922,6 +925,9 @@ impl ClassLoader {
         let defining_loader = self.array_defining_loader(base.as_ref())?;
         let defining_loader = defining_loader.as_deref().unwrap_or(self);
         let (class, _) = defining_loader.create_array_class(&name, base)?;
+        if dimensions == 1 {
+            component.set_cached_array_class_1d(&class);
+        }
         Ok(class)
     }
 
@@ -1037,6 +1043,25 @@ impl ClassLoader {
         }
         let object_guard = self.object.read();
         object_guard.as_ref().cloned()
+    }
+
+    /// Synchronously returns the raw `ObjectHeader` pointer of the Java `ClassLoader` mirror
+    /// associated with this loader, if already bound and live.
+    #[inline]
+    #[must_use]
+    pub fn object_header_sync(&self) -> Option<*mut ObjectHeader> {
+        if self.unloadable {
+            let ptr = self
+                .weak_object
+                .read()
+                .as_ref()
+                .map_or(std::ptr::null_mut(), GcObjectWeak::target_header_raw);
+            return (!ptr.is_null()).then_some(ptr);
+        }
+        match self.object.read().as_ref() {
+            Some(Value::Object(Some(obj))) => Some(obj.header_ptr()),
+            _ => None,
+        }
     }
 
     fn set_object_unloadable(&self, object: Option<&Value>) {

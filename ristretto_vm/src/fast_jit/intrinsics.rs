@@ -9,6 +9,8 @@ use ristretto_classloader::{BorrowedObject, BorrowedReturn, BorrowedValue, GcObj
 use ristretto_gc::{GarbageCollector, HeapRef, ObjectHeader};
 use ristretto_jit::fast::{FastJitContext, FastShadowFrame, FastValueKind};
 use ristretto_types::Parameters;
+#[cfg(not(target_family = "wasm"))]
+use ristretto_types::VM as _;
 use std::sync::Arc;
 
 /// Resolved intrinsic or native JNI target pinned inside a compiled Fast-JIT sync trampoline.
@@ -39,6 +41,10 @@ pub(crate) struct SyncIntrinsicDesc {
     /// `Float.*`, `Double.*`) that never allocate, never touch GC/TLAB state, and never call back
     /// into Java, allowing direct invocation without lazy TLAB flush or mark-word reload checks.
     pub(crate) pure_no_gc: bool,
+    /// True for synchronous fast-path intrinsics that inspect the calling thread's Java call stack
+    /// (e.g. `Throwable.fillInStackTrace`), requiring an active [`FastStackSyncGuard`] before
+    /// invoking `try_fast`.
+    pub(crate) needs_stack_sync: bool,
     #[cfg(target_family = "wasm")]
     pub(crate) debug_name: String,
 }
@@ -334,10 +340,16 @@ pub(super) extern "C" fn jit_fast_call_sync_intrinsic(
                 ) && let Some(borrowed_args) = borrowed_buf.get(..n)
                 {
                     let thread = vm_ctx_ref.thread;
+                    let stack_sync = desc.needs_stack_sync.then(|| {
+                        // SAFETY: `ctx` is live and no mutable borrow of `ctx` or `vm_ctx` is
+                        // active during `try_fast`; guard is dropped before inspecting `fast_res`.
+                        unsafe { FastStackSyncGuard::enter(&*ctx, vm_ctx_ref) }
+                    });
                     // SAFETY: no `&mut FastJitContext` or `&mut FastVmContext` is active.
                     let fast_res = unsafe {
                         run_with_lazy_tlab_flush_raw(ctx, || try_fast(thread, borrowed_args))
                     };
+                    drop(stack_sync);
                     match fast_res {
                         Ok(Some(ret)) => return BorrowedReturn::into_raw_bits(ret) as i64,
                         Err(err) => {
@@ -366,4 +378,102 @@ pub(super) extern "C" fn jit_fast_call_sync_intrinsic(
             }
         }),
     )
+}
+
+/// Lock-free C-ABI fast path for `Unsafe.copyMemory` and `ScopedMemoryAccess.copyMemory`
+/// (with verified sessions), handling native-to-native, native-to-primitive-array,
+/// primitive-array-to-native, and primitive-array-to-primitive-array copies without allocating,
+/// locking `NativeMemory`, or touching GC roots. Returns `1` if handled, or `0` to fall back
+/// cleanly to `CallIc`.
+#[cfg(not(target_family = "wasm"))]
+pub(super) extern "C" fn jit_fast_copy_memory(
+    ctx: *mut FastJitContext,
+    src_base: u64,
+    src_off: i64,
+    dst_base: u64,
+    dst_off: i64,
+    bytes: i64,
+) -> i32 {
+    const MAX_FAST_COPY_BYTES: i64 = 1 << 20;
+    const MIN_FOREIGN_HOST_ADDRESS: i64 = 0x1_0000;
+    const PRIM_SHIFTS: [u32; 9] = [0, 0, 0, 1, 1, 2, 3, 2, 3];
+
+    if bytes == 0 {
+        return 1;
+    }
+    if !(0..=MAX_FAST_COPY_BYTES).contains(&bytes) || ctx.is_null() {
+        return 0;
+    }
+    let Ok(len) = usize::try_from(bytes) else {
+        return 0;
+    };
+
+    // SAFETY: `ctx` is a valid live `FastJitContext` pinned on `execute_fast`'s stack; this leaf
+    // helper never allocates, never polls safepoints, and never calls back into the VM.
+    let jit_ctx = unsafe { &mut *ctx };
+    if jit_ctx.vm_ctx.is_null() {
+        return 0;
+    }
+    // SAFETY: `vm_ctx` outlives `jit_ctx`.
+    let vm_ctx = unsafe { &*jit_ctx.vm_ctx.cast::<FastVmContext<'_>>() };
+    let native_mem = vm_ctx.vm.native_memory();
+
+    let resolve_endpoint =
+        |base: u64, off: i64, need_write: bool, last_slot: &mut u64| -> Option<*const u8> {
+            if base != 0 {
+                if off < 0 {
+                    return None;
+                }
+                let off_usize = usize::try_from(off).ok()?;
+                let end = off_usize.checked_add(len)?;
+                let hdr_ptr = base as usize as *const ObjectHeader;
+                // SAFETY: non-null `base` is a live managed `HeapRef` rooted by the JIT caller.
+                let (tid, aux) = unsafe { ((*hdr_ptr).type_id, (*hdr_ptr).aux) };
+                let &shift = PRIM_SHIFTS.get(usize::try_from(tid).ok()?)?;
+                if tid == 0 || tid > 8 {
+                    return None;
+                }
+                let byte_len = (aux as usize).checked_shl(shift)?;
+                if end > byte_len {
+                    return None;
+                }
+                Some(
+                    hdr_ptr
+                        .cast::<u8>()
+                        .wrapping_add(ristretto_gc::HEADER_SIZE + off_usize),
+                )
+            } else if native_mem
+                .fast_regions()
+                .contains(off, len, need_write, last_slot)
+                || (!jit_ctx.native_mem_occupancy.is_null()
+                    && off >= MIN_FOREIGN_HOST_ADDRESS
+                    && native_mem.is_definitely_unmanaged(off, len))
+            {
+                Some(usize::try_from(off).ok()? as *const u8)
+            } else {
+                None
+            }
+        };
+
+    let Some(src_ptr) =
+        resolve_endpoint(src_base, src_off, false, &mut jit_ctx.native_mem_last_slot)
+    else {
+        return 0;
+    };
+    let Some(dst_ptr) =
+        resolve_endpoint(dst_base, dst_off, true, &mut jit_ctx.native_mem_last_slot)
+    else {
+        return 0;
+    };
+
+    // SAFETY: Both `[src_ptr, src_ptr + len)` and `[dst_ptr, dst_ptr + len)` are bounds-checked
+    // against live primitive heap arrays or live `FastNativeRegionTable` / authorized foreign host
+    // ranges, with `dst_ptr` verified writable; `ptr::copy` handles overlapping ranges safely, and
+    // this thread remains attached (`MUTATOR_ATTACHED`) without polling safepoints so concurrent
+    // `NativeMemory::free` / `closeScope0` fence handshakes cannot unmap either endpoint before
+    // this copy completes.
+    unsafe {
+        std::ptr::copy(src_ptr, dst_ptr.cast_mut(), len);
+    }
+    1
 }
