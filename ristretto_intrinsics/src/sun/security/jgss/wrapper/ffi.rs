@@ -978,10 +978,16 @@ mod tests {
             application_data: Vec::new(),
         };
         let ffi_empty = empty_cb.as_ffi();
-        assert_eq!(ffi_empty.initiator_address.length, 0);
+        // Copy lengths before asserting because Intel macOS packs GSS fields.
+        assert_eq!(
+            [
+                ffi_empty.initiator_address.length,
+                ffi_empty.acceptor_address.length,
+                ffi_empty.application_data.length,
+            ],
+            [0, 0, 0]
+        );
         assert!(ffi_empty.initiator_address.value.is_null());
-        assert_eq!(ffi_empty.acceptor_address.length, 0);
-        assert_eq!(ffi_empty.application_data.length, 0);
 
         let full_cb = ChannelBindingData {
             initiator_addrtype: GSS_C_AF_INET,
@@ -991,9 +997,14 @@ mod tests {
             application_data: b"tls-server-end-point:abc".to_vec(),
         };
         let ffi_full = full_cb.as_ffi();
-        assert_eq!(ffi_full.initiator_address.length, 4);
-        assert_eq!(ffi_full.acceptor_address.length, 4);
-        assert_eq!(ffi_full.application_data.length, 24);
+        assert_eq!(
+            [
+                ffi_full.initiator_address.length,
+                ffi_full.acceptor_address.length,
+                ffi_full.application_data.length,
+            ],
+            [4, 4, 24]
+        );
 
         // DER edge cases: indefinite length (0x80), too many length octets, truncated body
         assert_eq!(der_to_gss_oid_bytes(&[0x06, 0x80]), None);

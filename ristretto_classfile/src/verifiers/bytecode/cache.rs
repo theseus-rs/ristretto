@@ -480,7 +480,7 @@ mod tests {
     }
 
     #[test]
-    fn covers_method_key_into_owned_disabled_put_and_poisoned_locks() {
+    fn test_method_key_into_owned_and_disabled_put() {
         let key = MethodKey::new("Test", "m", "()V");
         let owned = key.into_owned();
         assert_eq!(owned.class_name.as_ref(), "Test");
@@ -491,8 +491,11 @@ mod tests {
         let scope: CacheScope = vec![1u8].into();
         disabled.put_result_scoped(&owned, &scope, CachedResult::Success);
         assert_eq!(disabled.result_count(), 0);
+    }
 
-        // Poison scopes lock -> intern_scope falls back cleanly, clear skips poisoned locks
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn test_intern_scope_and_clear_with_poisoned_locks() {
         let cache = VerificationCache::new(true);
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _g = cache.scopes.write().unwrap();

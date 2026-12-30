@@ -288,18 +288,19 @@ pub(crate) fn descriptor_readable(fd: i32) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::fd::IntoRawFd;
 
     #[tokio::test]
     #[expect(unsafe_code)]
     async fn test_posix_descriptor_read_write_and_poll() -> Result<()> {
         let (vm, thread) = crate::test::thread().await?;
 
-        let mut fds = [0i32; 2];
-        // SAFETY: fds has two writable slots for pipe2.
-        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
+        let (reader, writer) = std::io::pipe()?;
+        let rfd = register_descriptor(&*vm, reader.into_raw_fd())?;
+        let wfd = register_descriptor(&*vm, writer.into_raw_fd())?;
+        // SAFETY: rfd is the live read end of the pipe and F_SETFL takes integer flags.
+        let rc = unsafe { libc::fcntl(rfd, libc::F_SETFL, libc::O_NONBLOCK) };
         assert_eq!(rc, 0);
-        let rfd = register_descriptor(&*vm, fds[0])?;
-        let wfd = register_descriptor(&*vm, fds[1])?;
 
         // Empty non-blocking pipe: not readable, read returns -2 (WouldBlock)
         assert!(!descriptor_readable(rfd)?);

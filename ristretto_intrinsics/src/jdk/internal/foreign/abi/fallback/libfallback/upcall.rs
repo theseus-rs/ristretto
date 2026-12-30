@@ -596,11 +596,19 @@ mod tests {
             FfiTypeDesc::Pointer,
             FfiTypeDesc::F32,
             FfiTypeDesc::F64,
-            mixed,
         ] {
             write_fallback_upcall_return(&ty, &src, &mut frame);
         }
+        assert_eq!(frame.vec_out[0].get(..8), src.get(..8));
+
+        let mut frame = UpcallFrame::default();
+        write_fallback_upcall_return(&mixed, &src, &mut frame);
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        assert_eq!(frame.gpr_out[0].to_ne_bytes(), src[..8]);
+        #[cfg(all(target_arch = "x86_64", not(windows)))]
         assert_eq!(frame.vec_out[0].get(..8), src.get(8..16));
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(frame.gpr_out[1].to_ne_bytes(), src[8..]);
     }
 
     #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]

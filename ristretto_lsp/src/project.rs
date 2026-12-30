@@ -469,6 +469,9 @@ mod tests {
 
     #[test]
     fn covers_project_discovery_custom_dirs_duplicates_m2_and_online_invalid_coords() {
+        #[cfg(target_family = "wasm")]
+        let dir = tempfile::tempdir_in("/tmp").expect("preopened temporary directory");
+        #[cfg(not(target_family = "wasm"))]
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path();
 

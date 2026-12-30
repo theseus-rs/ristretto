@@ -613,15 +613,11 @@ mod tests {
     fn test_sandbox_modes_fonts_properties_and_print() -> Result<()> {
         let default_policy = SandboxPolicy::default();
         assert_eq!(default_policy.mode(), SandboxMode::Unrestricted);
-        assert!(
-            default_policy
-                .check_file_delete(Path::new("/tmp/x"))
-                .is_ok()
-        );
-        assert!(default_policy.check_network_listen(8080).is_ok());
-        assert!(default_policy.check_property_read("user.home").is_ok());
-        assert!(default_policy.check_property_write("user.home").is_ok());
-        assert!(default_policy.check_print().is_ok());
+        default_policy.check_file_delete(Path::new("/tmp/x"))?;
+        default_policy.check_network_listen(8080)?;
+        default_policy.check_property_read("user.home")?;
+        default_policy.check_property_write("user.home")?;
+        default_policy.check_print()?;
 
         let trusted_no_exit = SandboxPolicy::trusted(false);
         assert_eq!(trusted_no_exit.mode(), SandboxMode::Trusted);
@@ -655,9 +651,11 @@ mod tests {
         #[cfg(unix)]
         {
             let dir = tempfile::tempdir()?;
-            let real_dir = dir.path().join("real");
+            // macOS temporary directories can be under /var, an alias of /private/var.
+            let root = dir.path().canonicalize()?;
+            let real_dir = root.join("real");
             std::fs::create_dir_all(&real_dir)?;
-            let link_dir = dir.path().join("link");
+            let link_dir = root.join("link");
             std::os::unix::fs::symlink(&real_dir, &link_dir)?;
             strict.allow_read_path(&link_dir);
             assert!(strict.check_file_read(&real_dir.join("a.txt")).is_ok());

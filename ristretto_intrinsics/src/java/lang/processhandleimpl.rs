@@ -599,8 +599,10 @@ mod tests {
                 Value::from(false),
             ]),
         )?;
-        assert_eq!(res, Some(Value::from(true)));
-        let _ = child.wait().await;
+        let supports_term = sysinfo::SUPPORTED_SIGNALS.contains(&Signal::Term);
+        assert_eq!(res, Some(Value::from(supports_term)));
+        // Waiting closes stdin, letting the child exit even without SIGTERM on Windows.
+        child.wait().await?;
         Ok(())
     }
 }

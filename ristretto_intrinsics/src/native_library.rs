@@ -1554,18 +1554,24 @@ mod tests {
 
         // 2. Loading with needs_onload=true and NO jni_hook transitions to Ready with V1_6.
         let libs_no_hook = NativeLibraries::default();
+        // Windows only resolves exports of the selected module, not its dependencies.
+        let (library, is_static, symbol) = if cfg!(windows) {
+            ("kernel32.dll", false, "GetCurrentProcessId")
+        } else {
+            ("libnohook.a", true, "malloc")
+        };
         let (h_nohook, v_nohook) = libs_no_hook
-            .load_for_loader("libnohook.a", false, true, true, Some(11), None)
+            .load_for_loader(library, false, is_static, true, Some(11), None)
             .map_err(NativeLoadError::into_error)?;
         assert_eq!(v_nohook, JniVersion::V1_6);
         assert!(
             libs_no_hook
-                .resolve_for_loader(Some(11), &["malloc".to_string()])
+                .resolve_for_loader(Some(11), &[symbol.to_string()])
                 .is_some()
         );
         assert!(
             libs_no_hook
-                .resolve_for_loader(Some(22), &["malloc".to_string()])
+                .resolve_for_loader(Some(22), &[symbol.to_string()])
                 .is_none()
         );
         libs_no_hook.unload(h_nohook);

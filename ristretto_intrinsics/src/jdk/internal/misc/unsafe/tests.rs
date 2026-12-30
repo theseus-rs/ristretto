@@ -2380,7 +2380,7 @@ async fn test_system_ops_load_average_park_and_unpark_paths() -> Result<()> {
     let (vm, thread) = crate::test::thread().await?;
     let gc = vm.garbage_collector();
 
-    // get_load_average_0: null array => -1, non-double array => -1, negative nelems => 0
+    // Load averages are unavailable on Windows, even for a negative element count.
     assert_eq!(
         get_load_average_0(
             thread.clone(),
@@ -2402,7 +2402,7 @@ async fn test_system_ops_load_average_park_and_unpark_paths() -> Result<()> {
             thread.clone(),
             Parameters::new(vec![dbl_arr, Value::Int(-1)]),
         )?,
-        Some(Value::Int(0))
+        Some(Value::Int(if cfg!(windows) { -1 } else { 0 }))
     );
 
     // park with negative raw_time => immediate return; with contention monitoring enabled + 1ns timed park

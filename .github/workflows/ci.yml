@@ -336,6 +336,14 @@ jobs:
               | test(=tests::test_sqlite_jdbc_in_memory_crud)
               | test(=tests::test_spring_boot_crud_showcase)'
 
+          # Capture the executable before setup-python changes PKG_CONFIG_PATH and invalidates
+          # the native dependencies. Rebuilding the VM can exhaust the runner's time or disk.
+          ENTERPRISE_BIN=$(cargo nextest list --cargo-profile release-tests --workspace \
+            --list-type binaries-only --message-format json \
+            | jq -er '.["rust-binaries"]["ristretto_vm::enterprise_security"]["binary-path"]')
+          test -x "$ENTERPRISE_BIN"
+          echo "ENTERPRISE_BIN=$ENTERPRISE_BIN" >> "$GITHUB_ENV"
+
       - name: Export baseline workspace coverage to lcov (linux-x64)
         if: ${{ matrix.platform == 'linux-x64' }}
         run: cargo llvm-cov report --profile release-tests --lcov --output-path lcov.info
@@ -399,15 +407,12 @@ jobs:
         env:
           CARGO_TERM_COLOR: always
           DEBIAN_FRONTEND: noninteractive
+          LLVM_PROFILE_FILE: ${{ runner.temp }}/enterprise-%p-%m.profraw
           RUST_BACKTRACE: 1
         run: |
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y -qq krb5-kdc krb5-admin-server krb5-user softhsm2 libnss3
-          ENTERPRISE_BIN=$(cargo test --no-run --profile release-tests -p ristretto_vm --test enterprise_security --message-format=json \
-            | jq -r 'select(.reason == "compiler-artifact" and .target.name == "enterprise_security" and .executable != null) | .executable' \
-            | tail -n 1)
-          test -n "$ENTERPRISE_BIN"
           export RISTRETTO_TEST_GSS_LIBRARY="$(ldconfig -p | awk '/libgssapi_krb5\.so\.2/{print $NF; exit}')"
           ristretto_vm/tests/fixtures/security/with-kerberos-realm.sh \
             "$ENTERPRISE_BIN" --ignored --exact test_authenticated_kerberos_exchange
@@ -644,7 +649,8 @@ jobs:
         include:
           - platform: macos-x64
             os: macos-26-intel
-            timeout: 180
+            # Cold Intel builds can take 150 minutes before the full test suite starts.
+            timeout: 270
             target: x86_64-apple-darwin
           - platform: windows-arm
             os: windows-11-arm
