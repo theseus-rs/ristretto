@@ -61,7 +61,6 @@ pub fn compiler_arguments(cli: &Arguments) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::Parser;
     use ristretto_vm::ConfigurationBuilder;
     use std::path::PathBuf;
 
@@ -77,7 +76,7 @@ mod tests {
         } else {
             "/module files:/other modules"
         };
-        let mut cli = Arguments::try_parse_from([
+        let mut cli = Arguments::try_parse_args([
             OsStr::new("java"),
             OsStr::new("--module-path"),
             OsStr::new(joined),
@@ -101,7 +100,7 @@ mod tests {
 
     #[test]
     fn preserve_module_option_values_for_compiler_and_runtime() {
-        let mut cli = Arguments::try_parse_from([
+        let mut cli = Arguments::try_parse_args([
             "java",
             "--add-exports",
             "java.base/jdk.internal.misc=java.compiler,ALL-UNNAMED",
@@ -148,7 +147,7 @@ mod tests {
         let src = dir.path().join("Preview.java");
         std::fs::write(&src, "class Preview {}").expect("write");
 
-        let cli = Arguments::try_parse_from([
+        let cli = Arguments::try_parse_args([
             "java",
             "--classpath",
             "libs",

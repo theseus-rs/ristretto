@@ -353,3 +353,96 @@ fn reports_distinguish_complete_and_partial_measurements() -> Result<()> {
     assert!(report::replay(&output, &fixture.path("unknown")).is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn cli_parses_all_subcommands_inline_flags_help_and_errors() -> Result<()> {
+    // Help variants
+    for argv in [
+        vec!["bench", "--help"],
+        vec!["bench", "-h"],
+        vec!["bench", "help"],
+        vec!["bench", "run", "--help"],
+        vec!["bench", "plot", "-h"],
+        vec!["bench", "report", "--help"],
+    ] {
+        Cli::try_parse_from(argv)?.execute().await?;
+    }
+
+    // All `run` inline flags
+    let parsed_run = Cli::try_parse_from([
+        "bench",
+        "run",
+        "--jdk-home=/jdk",
+        "--ristretto=/bin/java",
+        "--output=/out",
+        "--forks=2",
+        "--samples=4",
+        "--warmups=1",
+        "--target-ms=12.5",
+        "--timeout=30.0",
+        "--startup-runs=6",
+        "--seed=42",
+        "--order-seed=99",
+        "--benchmarks=control",
+        "--calibration-from=/prev",
+        "--skip-build",
+        "--quick",
+    ])?;
+    match parsed_run.command {
+        Action::Run(opts) => {
+            assert_eq!(opts.jdk_home, PathBuf::from("/jdk"));
+            assert_eq!(opts.ristretto, Some(PathBuf::from("/bin/java")));
+            assert_eq!(opts.output, Some(PathBuf::from("/out")));
+            assert_eq!(opts.forks, 2);
+            assert_eq!(opts.samples, 4);
+            assert_eq!(opts.warmups, 1);
+            assert!((opts.target_ms - 12.5).abs() < f64::EPSILON);
+            assert!((opts.timeout - 30.0).abs() < f64::EPSILON);
+            assert_eq!(opts.startup_runs, 6);
+            assert_eq!(opts.seed, 42);
+            assert_eq!(opts.order_seed, 99);
+            assert_eq!(opts.benchmarks.as_deref(), Some("control"));
+            assert_eq!(opts.calibration_from, Some(PathBuf::from("/prev")));
+            assert!(opts.skip_build);
+            assert!(opts.quick);
+        }
+        other => panic!("expected Run, got {other:?}"),
+    }
+
+    // `plot` and `report` with `--output=...` and `--` separator
+    let parsed_plot = Cli::try_parse_from(["bench", "plot", "--output=/charts", "--", "-dir"])?;
+    assert!(matches!(
+        parsed_plot.command,
+        Action::Plot { results, output }
+            if results == Path::new("-dir") && output.as_deref() == Some(Path::new("/charts"))
+    ));
+    let parsed_report = Cli::try_parse_from(["bench", "report", "--output=/rep", "/res"])?;
+    assert!(matches!(
+        parsed_report.command,
+        Action::Report { results, output }
+            if results == Path::new("/res") && output == Path::new("/rep")
+    ));
+
+    // Error cases
+    for argv in [
+        vec!["bench"],
+        vec!["bench", "unknown"],
+        vec!["bench", "run"],
+        vec!["bench", "run", "--jdk-home"],
+        vec!["bench", "run", "--jdk-home", "/jdk", "--forks", "nope"],
+        vec!["bench", "run", "--jdk-home", "/jdk", "--bogus"],
+        vec!["bench", "plot"],
+        vec!["bench", "plot", "--output"],
+        vec!["bench", "plot", "--bogus", "/res"],
+        vec!["bench", "plot", "/a", "/b"],
+        vec!["bench", "report"],
+        vec!["bench", "report", "/res"],
+    ] {
+        assert!(
+            Cli::try_parse_from(argv.clone()).is_err(),
+            "expected error for {argv:?}"
+        );
+    }
+
+    Ok(())
+}

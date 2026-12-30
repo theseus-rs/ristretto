@@ -93,7 +93,6 @@ bitflags = "2.13.2"
 bytes = "1.12.2"
 bytemuck = "1.25.2"
 byteorder = "1.5.1"
-clap = "4.6.10"
 core-foundation-sys = "0.8.7"
 coreaudio-sys = { version = "0.2.18", features = ["audio_unit"] }
 cpal = "0.18.2"

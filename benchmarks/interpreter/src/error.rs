@@ -9,9 +9,6 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// Errors produced while running, replaying, or plotting interpreter benchmarks.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// Command-line argument parsing error.
-    #[error(transparent)]
-    Clap(#[from] clap::Error),
     /// Formatting error while building reports or hex digests.
     #[error(transparent)]
     Fmt(#[from] fmt::Error),

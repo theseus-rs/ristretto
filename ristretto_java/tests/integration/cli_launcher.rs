@@ -928,6 +928,12 @@ async fn info_flags_and_exit_codes_from_main_and_worker() -> TestResult {
     assert!(version.status.success());
     assert_ne!(String::from_utf8_lossy(&version.stdout).trim(), "");
 
+    let invalid = command(ristretto, root, JAVA_25_VERSION)
+        .arg("--unrecognized-flag")
+        .output()?;
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("error:"));
+
     fs::write(
         root.join("ExitApp.java"),
         r#"public class ExitApp {

@@ -1736,6 +1736,13 @@ fn test_cli_version_and_help() {
     let help_out = String::from_utf8_lossy(&help.stdout);
     assert!(help_out.contains("--stdio"));
     assert!(help_out.contains("--tcp"));
+
+    let invalid = Command::new(bin)
+        .arg("--unknown-flag")
+        .output()
+        .expect("invalid flag");
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("error:"));
 }
 
 #[test]

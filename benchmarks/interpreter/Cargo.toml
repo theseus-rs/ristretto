@@ -10,7 +10,6 @@ publish = false
 workspace = true
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
-clap = { workspace = true, features = ["derive"] }
 jiff = { workspace = true }
 nix = { workspace = true, features = ["signal", "process"] }
 plotters = { workspace = true, features = ["svg_backend", "bitmap_backend", "bitmap_encoder", "ttf"] }
