@@ -356,16 +356,25 @@ fn reports_distinguish_complete_and_partial_measurements() -> Result<()> {
 
 #[tokio::test]
 async fn cli_parses_all_subcommands_inline_flags_help_and_errors() -> Result<()> {
-    // Help variants
-    for argv in [
-        vec!["bench", "--help"],
-        vec!["bench", "-h"],
-        vec!["bench", "help"],
-        vec!["bench", "run", "--help"],
-        vec!["bench", "plot", "-h"],
-        vec!["bench", "report", "--help"],
+    // Help variants (including `help <subcommand>`)
+    for (argv, expected_help) in [
+        (vec!["bench", "--help"], MAIN_HELP),
+        (vec!["bench", "-h"], MAIN_HELP),
+        (vec!["bench", "help"], MAIN_HELP),
+        (vec!["bench", "help", "help"], MAIN_HELP),
+        (vec!["bench", "help", "run"], RUN_HELP),
+        (vec!["bench", "help", "plot"], PLOT_HELP),
+        (vec!["bench", "help", "report"], REPORT_HELP),
+        (vec!["bench", "run", "--help"], RUN_HELP),
+        (vec!["bench", "plot", "-h"], PLOT_HELP),
+        (vec!["bench", "report", "--help"], REPORT_HELP),
     ] {
-        Cli::try_parse_from(argv)?.execute().await?;
+        let parsed = Cli::try_parse_from(argv.clone())?;
+        assert!(
+            matches!(parsed.command, Action::Help(text) if text == expected_help),
+            "unexpected help for {argv:?}"
+        );
+        parsed.execute().await?;
     }
 
     // All `run` inline flags
@@ -427,6 +436,8 @@ async fn cli_parses_all_subcommands_inline_flags_help_and_errors() -> Result<()>
     for argv in [
         vec!["bench"],
         vec!["bench", "unknown"],
+        vec!["bench", "help", "bogus"],
+        vec!["bench", "help", "run", "extra"],
         vec!["bench", "run"],
         vec!["bench", "run", "--jdk-home"],
         vec!["bench", "run", "--jdk-home", "/jdk", "--forks", "nope"],
@@ -443,6 +454,72 @@ async fn cli_parses_all_subcommands_inline_flags_help_and_errors() -> Result<()>
             "expected error for {argv:?}"
         );
     }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn cli_exit_codes_display_errors_and_non_utf8_paths() -> Result<()> {
+    use std::os::unix::ffi::OsStringExt;
+
+    // Non-UTF-8 Unix paths in inline `--flag=<path>` options and non-UTF-8 flag rejection
+    let non_utf8_path = OsString::from_vec(b"/tmp/dir-\xff".to_vec());
+    let mut inline_jdk = OsString::from("--jdk-home=");
+    inline_jdk.push(&non_utf8_path);
+    let parsed_non_utf8_run =
+        Cli::try_parse_from([OsString::from("bench"), OsString::from("run"), inline_jdk])?;
+    assert!(matches!(
+        parsed_non_utf8_run.command,
+        Action::Run(opts) if opts.jdk_home == Path::new(&non_utf8_path)
+    ));
+
+    let mut inline_out = OsString::from("--output=");
+    inline_out.push(&non_utf8_path);
+    let parsed_non_utf8_plot = Cli::try_parse_from([
+        OsString::from("bench"),
+        OsString::from("plot"),
+        inline_out,
+        OsString::from("/res"),
+    ])?;
+    assert!(matches!(
+        parsed_non_utf8_plot.command,
+        Action::Plot { results, output }
+            if results == Path::new("/res")
+                && output.as_deref() == Some(Path::new(&non_utf8_path))
+    ));
+
+    assert!(
+        Cli::try_parse_from([
+            OsString::from("bench"),
+            OsString::from("plot"),
+            OsString::from_vec(b"--bogus=\xff".to_vec()),
+            OsString::from("/res"),
+        ])
+        .is_err()
+    );
+    assert!(
+        Cli::try_parse_from([
+            OsString::from("bench"),
+            OsString::from("plot"),
+            OsString::from_vec(b"-\xff".to_vec()),
+            OsString::from("/res"),
+        ])
+        .is_err()
+    );
+
+    // Exit codes and formatted Display diagnostics via `run_with_args`
+    let (parse_code, parse_error) = run_with_args(["bench"])
+        .await
+        .expect_err("missing subcommand must fail");
+    assert_eq!(parse_code, 2);
+    let rendered = parse_error.to_string();
+    assert!(rendered.contains("Missing subcommand\n\n"));
+    assert!(rendered.contains("Usage: ristretto_interpreter_bench <COMMAND>"));
+
+    let (runtime_code, _runtime_error) = run_with_args(["bench", "plot", "/nonexistent-path-1380"])
+        .await
+        .expect_err("missing summary.json must fail at runtime");
+    assert_eq!(runtime_code, 1);
 
     Ok(())
 }

@@ -38,6 +38,7 @@ Commands:
   run     Build, validate, calibrate and measure both interpreters
   plot    Generate SVG and PNG charts from an existing summary.json
   report  Recompute a report from saved metadata.json and raw.jsonl
+  help    Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help  Print help
@@ -120,8 +121,25 @@ enum Action {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
-    Cli::try_parse_from(std::env::args_os())?.execute().await
+async fn main() -> std::process::ExitCode {
+    match run_with_args(std::env::args_os()).await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err((exit_code, error)) => {
+            let mut stderr = io::stderr().lock();
+            let _ = writeln!(stderr, "error: {error}");
+            std::process::ExitCode::from(exit_code)
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn run_with_args<I, T>(arguments: I) -> std::result::Result<(), (u8, Error)>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString>,
+{
+    let cli = Cli::try_parse_from(arguments).map_err(|error| (2, error))?;
+    cli.execute().await.map_err(|error| (1, error))
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -138,7 +156,8 @@ impl Cli {
         let rest = raw.get(2..).unwrap_or_default();
         let subcommand = require_utf8(subcommand, "subcommand")?;
         let command = match subcommand {
-            "-h" | "--help" | "help" => Action::Help(MAIN_HELP),
+            "-h" | "--help" => Action::Help(MAIN_HELP),
+            "help" => parse_help(rest)?,
             "run" => parse_run(rest)?,
             "plot" => parse_plot(rest)?,
             "report" => parse_report(rest)?,
@@ -194,6 +213,36 @@ where
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+fn parse_help(args: &[OsString]) -> Result<Action> {
+    match args {
+        [] => Ok(Action::Help(MAIN_HELP)),
+        [topic] => match require_utf8(topic, "help topic")? {
+            "-h" | "--help" | "help" => Ok(Action::Help(MAIN_HELP)),
+            "run" => Ok(Action::Help(RUN_HELP)),
+            "plot" => Ok(Action::Help(PLOT_HELP)),
+            "report" => Ok(Action::Help(REPORT_HELP)),
+            other => Err(Error::msg(format!(
+                "Unknown subcommand '{other}'\n\n{MAIN_HELP}"
+            ))),
+        },
+        [_, extra, ..] => Err(Error::msg(format!(
+            "Unexpected argument '{}'",
+            extra.to_string_lossy()
+        ))),
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn split_inline_flag(arg: &OsStr) -> Option<(&str, &OsStr)> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = arg.as_bytes();
+    let eq_pos = bytes.iter().position(|&byte| byte == b'=')?;
+    let flag = std::str::from_utf8(bytes.get(..eq_pos)?).ok()?;
+    let value = OsStr::from_bytes(bytes.get(eq_pos + 1..)?);
+    Some((flag, value))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn parse_run(args: &[OsString]) -> Result<Action> {
     let mut jdk_home: Option<PathBuf> = None;
     let mut ristretto: Option<PathBuf> = None;
@@ -213,36 +262,35 @@ fn parse_run(args: &[OsString]) -> Result<Action> {
 
     let mut index = 0;
     while let Some(arg) = args.get(index) {
-        let text = require_utf8(arg, "run option")?;
-        if matches!(text, "-h" | "--help") {
+        if arg == "-h" || arg == "--help" {
             return Ok(Action::Help(RUN_HELP));
         }
-        if text == "--skip-build" {
+        if arg == "--skip-build" {
             skip_build = true;
             index += 1;
             continue;
         }
-        if text == "--quick" {
+        if arg == "--quick" {
             quick = true;
             index += 1;
             continue;
         }
 
-        let (flag, inline_value) = match text.split_once('=') {
+        let (flag, inline_value) = match split_inline_flag(arg) {
             Some((name, val)) => (name, Some(val)),
-            None => (text, None),
+            None => (require_utf8(arg, "run option")?, None),
         };
         let step = if inline_value.is_some() { 1 } else { 2 };
 
         let get_os = || -> Result<OsString> {
             match inline_value {
-                Some(val) => Ok(OsString::from(val)),
+                Some(val) => Ok(val.to_os_string()),
                 None => Ok(next_os(args, index, flag)?.to_os_string()),
             }
         };
         let get_str = || -> Result<&str> {
             match inline_value {
-                Some(val) => Ok(val),
+                Some(val) => require_utf8(val, flag),
                 None => require_utf8(next_os(args, index, flag)?, flag),
             }
         };
@@ -310,6 +358,8 @@ fn parse_report(args: &[OsString]) -> Result<Action> {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn parse_results_and_output(args: &[OsString]) -> Result<(Option<PathBuf>, Option<PathBuf>, bool)> {
+    use std::os::unix::ffi::OsStrExt;
+
     let mut results: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
     let mut after_double_dash = false;
@@ -322,23 +372,24 @@ fn parse_results_and_output(args: &[OsString]) -> Result<(Option<PathBuf>, Optio
                 index += 1;
                 continue;
             }
-            if let Some(text) = arg.to_str() {
-                if matches!(text, "-h" | "--help") {
-                    return Ok((None, None, true));
-                }
-                if text == "--output" {
-                    output = Some(PathBuf::from(next_os(args, index, "--output")?));
-                    index += 2;
-                    continue;
-                }
-                if let Some(value) = text.strip_prefix("--output=") {
-                    output = Some(PathBuf::from(value));
-                    index += 1;
-                    continue;
-                }
-                if text.starts_with('-') {
-                    return Err(Error::msg(format!("Unexpected option '{text}'")));
-                }
+            if arg == "-h" || arg == "--help" {
+                return Ok((None, None, true));
+            }
+            if arg == "--output" {
+                output = Some(PathBuf::from(next_os(args, index, "--output")?));
+                index += 2;
+                continue;
+            }
+            if let Some(("--output", value)) = split_inline_flag(arg) {
+                output = Some(PathBuf::from(value));
+                index += 1;
+                continue;
+            }
+            if arg.as_bytes().starts_with(b"-") {
+                return Err(Error::msg(format!(
+                    "Unexpected option '{}'",
+                    arg.to_string_lossy()
+                )));
             }
         }
 
