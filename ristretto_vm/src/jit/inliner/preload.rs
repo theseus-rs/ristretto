@@ -1526,6 +1526,7 @@ pub(in crate::jit) async fn preload_inline_provider<'a>(
         stabilized_loop_callees,
         has_bundled_mega_callee,
         object_array_type_id,
+        pending_unloadable_ic_refs: std::sync::Mutex::new(Vec::new()),
     }
 }
 
@@ -1906,6 +1907,7 @@ pub(in crate::jit) async fn preload_mh_thunk_provider<'a>(
         stabilized_loop_callees,
         has_bundled_mega_callee: false,
         object_array_type_id,
+        pending_unloadable_ic_refs: std::sync::Mutex::new(Vec::new()),
     }
 }
 
@@ -2303,5 +2305,6 @@ pub(in crate::jit) fn build_sync_inline_provider<'a>(
         stabilized_loop_callees,
         has_bundled_mega_callee,
         object_array_type_id,
+        pending_unloadable_ic_refs: std::sync::Mutex::new(Vec::new()),
     }
 }

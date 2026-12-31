@@ -394,7 +394,7 @@ pub async fn get_stack_trace_element<T: Thread + 'static>(
             }
         };
         if let Some((class_mirror, method_idx, pc)) = compact_entry {
-            let class = crate::java::lang::class::get_class(&thread, &class_mirror).await?;
+            let class = crate::java::lang::class::get_class_no_init(&thread, &class_mirror).await?;
             let (method_name_str, line_number) = class.method_at(method_idx).map_or_else(
                 || (String::new(), -1),
                 |method| {

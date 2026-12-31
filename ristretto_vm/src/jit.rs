@@ -2172,26 +2172,68 @@ impl Compiler {
             });
     }
 
+    /// Registers an already-pinned `ClassHeapValue::Unrooted` reference owned by unloadable class
+    /// `class_ptr` (`Arc::as_ptr(&Class) as usize`), deduplicated by raw header pointer.
+    ///
+    /// Does not acquire `reference_processing_lock` (safe to call while holding
+    /// `retired_fast_functions`), shades `live_obj` under SATB after publishing, and returns
+    /// `live_obj` so the caller can drop it after releasing publication locks.
+    pub(crate) fn register_unloadable_ic_chv_pinned(
+        &self,
+        class_ptr: usize,
+        chv: ristretto_classloader::ClassHeapValue,
+        live_obj: ristretto_classloader::GcObject,
+    ) -> ristretto_classloader::GcObject {
+        let hdr = live_obj.header_ptr();
+        if class_ptr != 0 && !hdr.is_null() {
+            let unrooted = match chv {
+                ristretto_classloader::ClassHeapValue::Unrooted { .. } => chv,
+                ristretto_classloader::ClassHeapValue::Strong(_) => {
+                    ristretto_classloader::ClassHeapValue::unrooted(
+                        ristretto_classloader::Value::Object(Some(live_obj.clone())),
+                    )
+                }
+            };
+            let mut entry = self.unloadable_ic_refs.entry(class_ptr).or_default();
+            if !entry.iter().any(|existing| existing.raw_header() == hdr) {
+                entry.push(unrooted);
+                self.unloadable_ic_ref_count
+                    .fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
+            drop(entry);
+            if let Some(gc) = live_obj.collector().upgrade() {
+                gc.shade_flat_header(hdr);
+            }
+        }
+        live_obj
+    }
+
     /// Registers a `ClassHeapValue::Unrooted` reference owned by unloadable class `class_ptr`
     /// (`Arc::as_ptr(&Class) as usize`), deduplicated by raw header pointer.
+    ///
+    /// Upgrades `chv` under `reference_processing_lock` first to verify liveness, pin across
+    /// insertion, and shade under SATB/resurrection so an already-traced unloadable class in an
+    /// active Full GC cycle cannot miss the newly registered object.
+    ///
+    /// Returns `true` if registered (or already present), or `false` if `class_ptr` is zero or the
+    /// target object has already been cleared by GC.
     pub(crate) fn register_unloadable_ic_chv(
         &self,
         class_ptr: usize,
         chv: ristretto_classloader::ClassHeapValue,
-    ) {
+    ) -> bool {
         if class_ptr == 0 {
-            return;
+            return false;
         }
-        let hdr = chv.raw_header();
-        if hdr.is_null() {
-            return;
+        let Some(ristretto_classloader::Value::Object(Some(live_obj))) = chv.to_value() else {
+            return false;
+        };
+        if live_obj.header_ptr().is_null() {
+            return false;
         }
-        let mut entry = self.unloadable_ic_refs.entry(class_ptr).or_default();
-        if !entry.iter().any(|existing| existing.raw_header() == hdr) {
-            entry.push(chv);
-            self.unloadable_ic_ref_count
-                .fetch_add(1, std::sync::atomic::Ordering::Release);
-        }
+        let live_obj = self.register_unloadable_ic_chv_pinned(class_ptr, chv, live_obj);
+        drop(live_obj);
+        true
     }
 
     /// Registers a heap object owned by unloadable class `class_ptr` (`Arc::as_ptr(&Class) as
@@ -2200,12 +2242,22 @@ impl Compiler {
         &self,
         class_ptr: usize,
         value: ristretto_classloader::Value,
-    ) {
-        if class_ptr == 0 || !matches!(value, ristretto_classloader::Value::Object(Some(_))) {
-            return;
+    ) -> bool {
+        if class_ptr == 0 {
+            return false;
         }
-        let chv = ristretto_classloader::ClassHeapValue::unrooted(value);
-        self.register_unloadable_ic_chv(class_ptr, chv);
+        let ristretto_classloader::Value::Object(Some(live_obj)) = value else {
+            return false;
+        };
+        if live_obj.header_ptr().is_null() {
+            return false;
+        }
+        let chv = ristretto_classloader::ClassHeapValue::unrooted(
+            ristretto_classloader::Value::Object(Some(live_obj.clone())),
+        );
+        let live_obj = self.register_unloadable_ic_chv_pinned(class_ptr, chv, live_obj);
+        drop(live_obj);
+        true
     }
 
     /// Traces all unrooted JIT IC heap references during Young GC (O(1) when empty).
@@ -2274,8 +2326,8 @@ impl Compiler {
             unrooted,
             ristretto_classloader::Value::Object(Some(object)),
         );
-        if unrooted {
-            self.register_unloadable_ic_chv(owner_class_ptr, chv.clone());
+        if unrooted && !self.register_unloadable_ic_chv(owner_class_ptr, chv.clone()) {
+            return;
         }
         self.indy_targets
             .entry((method_key, bci))

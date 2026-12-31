@@ -211,7 +211,7 @@ impl Compiler {
             }
             Err(_) => (None, Vec::new()),
         };
-        let _publication = self
+        let publication = self
             .retired_fast_functions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -223,20 +223,31 @@ impl Compiler {
         }
         let ok = compiled.is_some();
         self.osr_bci_index.insert((method_key, osr_bci), ok);
+        let mut inserted = false;
         let published = self
             .osr_cache
             .entry(osr_key)
-            .or_insert(FastCacheEntry {
-                declaring_class_ptr,
-                inlined_class_ptrs,
-                function: compiled,
-                compiled_recv_gen: 0,
+            .or_insert_with(|| {
+                inserted = true;
+                FastCacheEntry {
+                    declaring_class_ptr,
+                    inlined_class_ptrs,
+                    function: compiled,
+                    compiled_recv_gen: 0,
+                }
             })
             .function
             .clone();
+        let committed_pinned = if inserted && ok {
+            inliner.commit_pending_unloadable_ic_refs(self)
+        } else {
+            Vec::new()
+        };
         if let Some(func) = &published {
             self.register_function_ic_tables(0, func);
         }
+        drop(publication);
+        drop(committed_pinned);
         drop(osr_guard);
         published
     }
@@ -856,17 +867,27 @@ impl Compiler {
         }
         self.fast_cache_has_entries
             .store(true, std::sync::atomic::Ordering::Release);
+        let ok = compiled.is_some();
+        let mut inserted = false;
         let published = self
             .fast_cache
             .entry(key)
-            .or_insert(FastCacheEntry {
-                declaring_class_ptr,
-                inlined_class_ptrs,
-                function: compiled,
-                compiled_recv_gen: 0,
+            .or_insert_with(|| {
+                inserted = true;
+                FastCacheEntry {
+                    declaring_class_ptr,
+                    inlined_class_ptrs,
+                    function: compiled,
+                    compiled_recv_gen: 0,
+                }
             })
             .function
             .clone();
+        let committed_pinned = if inserted && ok {
+            inliner.commit_pending_unloadable_ic_refs(self)
+        } else {
+            Vec::new()
+        };
         if let Some(func) = &published {
             self.register_function_ic_tables(key, func);
             method.clear_jit_gate_flag(Method::JIT_GATE_FAST_REJECTED);
@@ -889,6 +910,7 @@ impl Compiler {
             self.register_reopt_candidate(class, method);
         }
         drop(publication);
+        drop(committed_pinned);
         #[cfg(target_family = "wasm")]
         if published.is_some()
             && !crate::fast_jit::wasm_rt::is_coop_yield_suppressed()
@@ -991,18 +1013,21 @@ impl Compiler {
         // after a cooperative yield; keep synthetic thunks on the standard MH path on `wasm32`.
         #[cfg(target_family = "wasm")]
         {
-            let _ = (vm, thread, owner, method);
+            let _ = (vm, thread, owner);
+            method.set_jit_gate_flag(Method::JIT_GATE_FAST_REJECTED);
             None
         }
         #[cfg(not(target_family = "wasm"))]
         {
             if self.interpreted || self.shut_down.load(std::sync::atomic::Ordering::Acquire) {
+                method.set_jit_gate_flag(Method::JIT_GATE_FAST_REJECTED);
                 return None;
             }
             if !ristretto_jit::fast::FastCompiler::can_compile(
                 &owner.class_file,
                 method.definition(),
             ) {
+                method.set_jit_gate_flag(Method::JIT_GATE_FAST_REJECTED);
                 return None;
             }
             let generation = self.generation.load(std::sync::atomic::Ordering::Acquire);
@@ -1011,16 +1036,17 @@ impl Compiler {
             let inliner = preload_mh_thunk_provider(vm, self, owner, method, cha_guard.id()).await;
             let class_ptr = Arc::as_ptr(owner) as usize;
             let method_ptr = Arc::as_ptr(method) as usize;
-            let function = self
-                .compile_fast_detached(
-                    thread,
-                    &owner.class_file,
-                    method.definition(),
-                    class_ptr,
-                    method_ptr,
-                    &inliner,
-                )
-                .ok()?;
+            let Ok(function) = self.compile_fast_detached(
+                thread,
+                &owner.class_file,
+                method.definition(),
+                class_ptr,
+                method_ptr,
+                &inliner,
+            ) else {
+                method.set_jit_gate_flag(Method::JIT_GATE_FAST_REJECTED);
+                return None;
+            };
             let mut inlined_class_ptrs = collect_inlined_class_ptrs(&function, &inliner);
             if let Some(thunk) = &owner.mh_thunk {
                 for cls in &thunk.referenced_classes {
@@ -1034,12 +1060,16 @@ impl Compiler {
                 .retired_fast_functions
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if self.shut_down.load(std::sync::atomic::Ordering::Acquire)
-                || self.generation.load(std::sync::atomic::Ordering::Acquire) != generation
+            if self.shut_down.load(std::sync::atomic::Ordering::Acquire) {
+                method.set_jit_gate_flag(Method::JIT_GATE_FAST_REJECTED);
+                return None;
+            }
+            if self.generation.load(std::sync::atomic::Ordering::Acquire) != generation
                 || cha_guard.finish_is_stale()
             {
                 return None;
             }
+            let committed_pinned = inliner.commit_pending_unloadable_ic_refs(self);
             function
                 .ic_table()
                 .retain_owner(Arc::new((owner.clone(), method.clone())));
@@ -1055,6 +1085,7 @@ impl Compiler {
                 Arc::clone(&compiled),
             ));
             drop(retired);
+            drop(committed_pinned);
             Some(compiled)
         }
     }

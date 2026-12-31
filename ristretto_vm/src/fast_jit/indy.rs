@@ -432,7 +432,11 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                                     let thunk_cross_loader_unsafe = caller_unloadable
                                         && thunk_owner.mh_thunk.as_ref().is_some_and(|t| {
                                             t.referenced_classes.iter().any(|c| {
-                                                !super::target_safe_for_caller_ic(&caller_class, c)
+                                                !(super::target_safe_for_caller_ic(
+                                                    &caller_class,
+                                                    c,
+                                                ) || (c.is_hidden()
+                                                    && super::is_bootstrap_loader(c)))
                                             })
                                         });
                                     if thunk_cross_loader_unsafe
@@ -468,36 +472,45 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                                                 field_type_to_fast_kind(tp)
                                                     == field_type_to_fast_kind(ft)
                                             });
-                                    if sig_matches
-                                        && let Some(compiler) = vm.compiler()
-                                        && let Some(callee_fn) = compiler
+                                    if sig_matches && let Some(compiler) = vm.compiler() {
+                                        let compiled = compiler
                                             .compile_mh_thunk(
                                                 &vm,
                                                 &thread,
                                                 &thunk_owner,
                                                 &thunk_method,
                                             )
-                                            .await
-                                        && callee_fn.arg_kinds().len() == param_types.len()
-                                        && callee_fn.return_kind() == expected_ret_kind
-                                        && callee_fn
-                                            .arg_kinds()
-                                            .iter()
-                                            .zip(param_types.iter())
-                                            .all(|(&ak, ft)| ak == field_type_to_fast_kind(ft))
-                                    {
-                                        let record_inline =
-                                            thunk_owner_can_inline(&caller_class, &thunk_owner);
-                                        return Ok(IndySlowOutcome::FastDirect {
-                                            target_class: thunk_owner.class.clone(),
-                                            target_method: thunk_method,
-                                            inline_owner: record_inline.then_some(thunk_owner),
-                                            callee_fn,
-                                            has_receiver_null_check: false,
-                                            is_mh_thunk: true,
-                                            fallback_mh: Some(target_method_handle),
-                                            parameters,
-                                        });
+                                            .await;
+                                        let compile_none = compiled.is_none();
+                                        if let Some(callee_fn) = compiled
+                                            && callee_fn.arg_kinds().len() == param_types.len()
+                                            && callee_fn.return_kind() == expected_ret_kind
+                                            && callee_fn
+                                                .arg_kinds()
+                                                .iter()
+                                                .zip(param_types.iter())
+                                                .all(|(&ak, ft)| ak == field_type_to_fast_kind(ft))
+                                        {
+                                            let record_inline =
+                                                thunk_owner_can_inline(&caller_class, &thunk_owner);
+                                            return Ok(IndySlowOutcome::FastDirect {
+                                                target_class: thunk_owner.class.clone(),
+                                                target_method: thunk_method,
+                                                inline_owner: record_inline.then_some(thunk_owner),
+                                                callee_fn,
+                                                has_receiver_null_check: false,
+                                                is_mh_thunk: true,
+                                                fallback_mh: Some(target_method_handle),
+                                                parameters,
+                                            });
+                                        }
+                                        if compile_none
+                                            && (thunk_method.jit_gate_flags()
+                                                & Method::JIT_GATE_FAST_REJECTED)
+                                                == 0
+                                        {
+                                            transient_compile_miss = true;
+                                        }
                                     }
                                 }
                             }
@@ -574,13 +587,13 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                 return 0;
             };
 
-            let ic_owner_class_ptr = if root_caller_class_ptr != 0 {
-                // SAFETY: `root_caller_class_ptr` lives in the active `FastShadowFrame` and is
-                // retained by `ic_table.owners`.
-                let root_owner = unsafe { arc_owner_from_ptr(root_caller_class_ptr as *const u8) };
-                Arc::as_ptr(&root_owner.class) as usize
-            } else {
+            // Always key unrooted IC refs under the unloadable `caller_class_notify` (never under
+            // a permanent root class when an unloadable class is inlined into a permanent caller,
+            // since `ClassRegistry::trace_marked_full` only traces unloadable classes).
+            let ic_owner_class_ptr = if caller_unloadable {
                 Arc::as_ptr(&caller_class_notify) as usize
+            } else {
+                0
             };
 
             match outcome {
@@ -597,16 +610,18 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                     });
                     if can_cache_const {
                         let unrooted_const = caller_unloadable && object_owner.is_some();
+                        let mut registered_unrooted = !unrooted_const;
                         if let Some(obj) = &object_owner
                             && let Some(compiler) = vm_ctx.vm.compiler()
                         {
                             if unrooted_const {
-                                compiler.register_unloadable_ic_ref(
+                                registered_unrooted = compiler.register_unloadable_ic_ref(
                                     ic_owner_class_ptr,
                                     Value::Object(Some(obj.clone())),
                                 );
                             }
-                            if let Ok(target_class) = obj.object_class()
+                            if registered_unrooted
+                                && let Ok(target_class) = obj.object_class()
                                 && super::target_safe_for_caller_ic(
                                     &caller_class_notify,
                                     &target_class,
@@ -626,16 +641,24 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                                 );
                             }
                         }
-                        let ic_strong_owner = if unrooted_const { None } else { object_owner };
-                        populate_indy_constant(ic, ic_table, call_epoch, encoded, ic_strong_owner);
-                        notify_indy_ic_population(
-                            vm_ctx.vm,
-                            ic_table,
-                            &caller_class_notify,
-                            &caller_method_notify,
-                            root_caller_class_ptr,
-                            root_caller_method_ptr,
-                        );
+                        if registered_unrooted {
+                            let ic_strong_owner = if unrooted_const { None } else { object_owner };
+                            populate_indy_constant(
+                                ic,
+                                ic_table,
+                                call_epoch,
+                                encoded,
+                                ic_strong_owner,
+                            );
+                            notify_indy_ic_population(
+                                vm_ctx.vm,
+                                ic_table,
+                                &caller_class_notify,
+                                &caller_method_notify,
+                                root_caller_class_ptr,
+                                root_caller_method_ptr,
+                            );
+                        }
                     } else {
                         if let Some(obj) = &object_owner {
                             vm_ctx.gc.shade_flat_header(obj.header_ptr());
@@ -705,42 +728,51 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                     has_receiver_null_check,
                     ..
                 }) => {
+                    let mut thunk_consts_live = true;
                     if let Some(target_owner) = inline_owner
                         && let Some(compiler) = vm_ctx.vm.compiler()
                     {
                         if caller_unloadable && let Some(thunk) = &target_owner.mh_thunk {
                             for (chv, _) in thunk.const_objects.values() {
-                                compiler
-                                    .register_unloadable_ic_chv(ic_owner_class_ptr, chv.clone());
+                                if !compiler
+                                    .register_unloadable_ic_chv(ic_owner_class_ptr, chv.clone())
+                                {
+                                    thunk_consts_live = false;
+                                    break;
+                                }
                             }
                         }
-                        compiler.record_indy_direct_call(
-                            method_ptr as usize,
-                            site_bci,
-                            target_owner,
-                            target_method,
-                            has_receiver_null_check,
-                        );
+                        if thunk_consts_live {
+                            compiler.record_indy_direct_call(
+                                method_ptr as usize,
+                                site_bci,
+                                target_owner,
+                                target_method,
+                                has_receiver_null_check,
+                            );
+                        }
                     }
                     let callee_fn_addr = callee_fn.entry_point_addr();
-                    populate_indy_direct(
-                        ic,
-                        ic_table,
-                        call_epoch,
-                        &callee_fn,
-                        has_receiver_null_check,
-                    );
-                    if let Some(compiler) = vm_ctx.vm.compiler() {
-                        compiler.record_ic_callee_edge(callee_fn_addr, ic_table);
+                    if thunk_consts_live {
+                        populate_indy_direct(
+                            ic,
+                            ic_table,
+                            call_epoch,
+                            &callee_fn,
+                            has_receiver_null_check,
+                        );
+                        if let Some(compiler) = vm_ctx.vm.compiler() {
+                            compiler.record_ic_callee_edge(callee_fn_addr, ic_table);
+                        }
+                        notify_indy_ic_population(
+                            vm_ctx.vm,
+                            ic_table,
+                            &caller_class_notify,
+                            &caller_method_notify,
+                            root_caller_class_ptr,
+                            root_caller_method_ptr,
+                        );
                     }
-                    notify_indy_ic_population(
-                        vm_ctx.vm,
-                        ic_table,
-                        &caller_class_notify,
-                        &caller_method_notify,
-                        root_caller_class_ptr,
-                        root_caller_method_ptr,
-                    );
                     if has_receiver_null_check && raw_args.first().copied().unwrap_or(0) == 0 {
                         record_error(jit_ctx, vm_ctx, bci, NullPointerException(None).into());
                         return 0;

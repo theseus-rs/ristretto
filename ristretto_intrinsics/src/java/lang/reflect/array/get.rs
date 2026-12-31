@@ -314,7 +314,10 @@ pub fn get_length_fast<T: Thread + 'static>(
     let [BorrowedValue::Object(Some(array))] = *args else {
         return Ok(None);
     };
-    if array.type_id() <= ristretto_gc::TYPE_ID_DOUBLE_ARRAY || array.is_reference_array() {
+    if (ristretto_gc::TYPE_ID_BOOLEAN_ARRAY..=ristretto_gc::TYPE_ID_DOUBLE_ARRAY)
+        .contains(&array.type_id())
+        || array.is_reference_array()
+    {
         let length = i32::try_from(array.array_length())?;
         return Ok(Some(BorrowedReturn::Int(length)));
     }

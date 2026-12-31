@@ -310,6 +310,21 @@ impl SlabState {
     }
 }
 
+/// Two-tier recyclable pool for young and sparse `GEN_MIXED` blocks:
+/// - `preferred`: blocks with at least one contiguous hole `>= MIN_PREFERRED_HOLE_BYTES`, probed
+///   on normal TLAB refills with bounded O(1) cost.
+/// - `small`: blocks with `live_lines <= limit` whose largest free hole is `256..MIN_PREFERRED_HOLE_BYTES`,
+///   kept off the fast path and consulted only when `min_bytes < MIN_PREFERRED_HOLE_BYTES` (tight
+///   bounded-heap OOM fallback) so fragmented heaps never OOM prematurely while free holes remain.
+#[derive(Default)]
+struct RecyclablePools {
+    preferred: Vec<*mut BlockHeader>,
+    small: Vec<*mut BlockHeader>,
+}
+
+// SAFETY: pointers in `RecyclablePools` reference `Arena`-owned Immix blocks synchronized by `Mutex`.
+unsafe impl Send for RecyclablePools {}
+
 /// Managed heap arena backing Immix blocks, coalescing LOS spans, card table, and external LOS.
 #[cfg_attr(
     all(unix, target_pointer_width = "64", not(miri)),
@@ -348,11 +363,15 @@ pub struct Arena {
     overflow_slabs: Mutex<SlabState>,
     #[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
     slabs: Mutex<SlabState>,
-    /// Recyclable Immix blocks ready for hole-allocation TLABs (`GEN_YOUNG` and sparse `GEN_MIXED`).
-    recyclable_blocks: Mutex<Vec<*mut BlockHeader>>,
-    /// Lock-free approximate length of `recyclable_blocks` (exact under its mutex) so mutators
-    /// skip locking `recyclable_blocks` on every TLAB refill when the recyclable pool is empty.
+    /// Recyclable Immix blocks ready for hole-allocation TLABs (`GEN_YOUNG` and sparse `GEN_MIXED`),
+    /// split into preferred-hole (`>= MIN_PREFERRED_HOLE_BYTES`) and small-hole fallback tiers
+    /// under one mutex so demotion and sweep clearing are atomic.
+    recyclable_blocks: Mutex<RecyclablePools>,
+    /// Lock-free approximate length of `recyclable_blocks.preferred` (exact under its mutex) so
+    /// mutators skip locking on every TLAB refill when the preferred recyclable pool is empty.
     recyclable_count: AtomicUsize,
+    /// Lock-free approximate length of `recyclable_blocks.small` (exact under its mutex).
+    small_recyclable_count: AtomicUsize,
     /// Moderately sparse `GEN_OLD` blocks (`OLD_RECYCLE_LINE_LIMIT < live_lines <= RECYCLE_LINE_LIMIT`)
     /// retained for pretenured old-space allocation without incurring Young GC sweep overhead.
     old_recyclable_blocks: Mutex<Vec<*mut BlockHeader>>,
@@ -468,8 +487,9 @@ impl Arena {
         {
             Ok(Self {
                 slabs: Mutex::new(SlabState::new()),
-                recyclable_blocks: Mutex::new(Vec::new()),
+                recyclable_blocks: Mutex::new(RecyclablePools::default()),
                 recyclable_count: AtomicUsize::new(0),
+                small_recyclable_count: AtomicUsize::new(0),
                 old_recyclable_blocks: Mutex::new(Vec::new()),
                 external_los: Mutex::new(Vec::new()),
                 max_heap_bytes,
@@ -525,8 +545,9 @@ impl Arena {
             allow_slab_overflow,
             has_overflow_slabs: AtomicBool::new(false),
             overflow_slabs: Mutex::new(SlabState::new()),
-            recyclable_blocks: Mutex::new(Vec::new()),
+            recyclable_blocks: Mutex::new(RecyclablePools::default()),
             recyclable_count: AtomicUsize::new(0),
+            small_recyclable_count: AtomicUsize::new(0),
             old_recyclable_blocks: Mutex::new(Vec::new()),
             external_los: Mutex::new(Vec::new()),
             max_heap_bytes,
@@ -859,14 +880,16 @@ impl Arena {
         }
     }
 
-    /// Returns the number of currently queued recyclable young/mixed Immix blocks.
+    /// Returns the number of currently queued recyclable young/mixed Immix blocks
+    /// (preferred-hole plus small-hole fallback pools).
     #[inline]
     #[must_use]
     pub fn recyclable_young_blocks(&self) -> usize {
-        self.recyclable_blocks
+        let pools = self
+            .recyclable_blocks
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pools.preferred.len() + pools.small.len()
     }
 
     /// Returns the number of currently queued recyclable old/mixed Immix blocks
@@ -875,16 +898,21 @@ impl Arena {
     #[inline]
     #[must_use]
     pub fn recyclable_old_blocks(&self) -> usize {
-        let mixed = self
-            .recyclable_blocks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .filter(|&&blk| {
-                // SAFETY: blocks in `recyclable_blocks` are live arena blocks.
-                unsafe { (&*blk).generation.load(Ordering::Acquire) != GEN_YOUNG }
-            })
-            .count();
+        let mixed = {
+            let pools = self
+                .recyclable_blocks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pools
+                .preferred
+                .iter()
+                .chain(pools.small.iter())
+                .filter(|&&blk| {
+                    // SAFETY: blocks in `recyclable_blocks` are live arena blocks.
+                    unsafe { (&*blk).generation.load(Ordering::Acquire) != GEN_YOUNG }
+                })
+                .count()
+        };
         let pure_old = self
             .old_recyclable_blocks
             .lock()
@@ -908,25 +936,51 @@ impl Arena {
         min_bytes: usize,
         tams_cycle_id: u64,
     ) -> Option<(*mut BlockHeader, usize, usize)> {
-        if self.recyclable_count.load(Ordering::Acquire) == 0 {
+        let allow_small = min_bytes < MIN_PREFERRED_HOLE_BYTES;
+        if self.recyclable_count.load(Ordering::Acquire) == 0
+            && (!allow_small || self.small_recyclable_count.load(Ordering::Acquire) == 0)
+        {
             return None;
         }
-        let mut list = self
+        let mut pools = self
             .recyclable_blocks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let result = pop_recyclable_matching(&mut list, min_bytes, tams_cycle_id);
-        self.recyclable_count.store(list.len(), Ordering::Release);
+        let RecyclablePools { preferred, small } = &mut *pools;
+        let demote = (!allow_small).then_some(small as &mut Vec<*mut BlockHeader>);
+        let result = pop_recyclable_matching(preferred, min_bytes, tams_cycle_id, 32, demote)
+            .or_else(|| {
+                if allow_small && !pools.small.is_empty() {
+                    let limit = pools.small.len();
+                    pop_recyclable_matching(&mut pools.small, min_bytes, tams_cycle_id, limit, None)
+                } else {
+                    None
+                }
+            });
+        self.recyclable_count
+            .store(pools.preferred.len(), Ordering::Release);
+        self.small_recyclable_count
+            .store(pools.small.len(), Ordering::Release);
         result
     }
 
-    /// Pushes a batch of recyclable young or `GEN_MIXED` blocks onto the recyclable pool under a
-    /// single lock acquisition during parallel sweep.
+    /// Pushes a batch of recyclable young or `GEN_MIXED` blocks onto the preferred recyclable pool
+    /// under a single lock acquisition during parallel sweep.
     pub(crate) fn push_recyclable_blocks(&self, blocks: &[*mut BlockHeader]) {
-        if blocks.is_empty() {
+        self.push_recyclable_batches(blocks, &[]);
+    }
+
+    /// Pushes preferred-hole and small-hole fallback recyclable blocks atomically under a single
+    /// lock acquisition during parallel sweep.
+    pub(crate) fn push_recyclable_batches(
+        &self,
+        preferred_blocks: &[*mut BlockHeader],
+        small_blocks: &[*mut BlockHeader],
+    ) {
+        if preferred_blocks.is_empty() && small_blocks.is_empty() {
             return;
         }
-        for &block in blocks {
+        for &block in preferred_blocks.iter().chain(small_blocks.iter()) {
             // SAFETY: block owned by collector during sweep.
             unsafe {
                 (&*block)
@@ -934,12 +988,20 @@ impl Arena {
                     .store(BLOCK_STATE_RECYCLABLE, Ordering::Release);
             }
         }
-        let mut list = self
+        let mut pools = self
             .recyclable_blocks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        list.extend_from_slice(blocks);
-        self.recyclable_count.store(list.len(), Ordering::Release);
+        if !preferred_blocks.is_empty() {
+            pools.preferred.extend_from_slice(preferred_blocks);
+            self.recyclable_count
+                .store(pools.preferred.len(), Ordering::Release);
+        }
+        if !small_blocks.is_empty() {
+            pools.small.extend_from_slice(small_blocks);
+            self.small_recyclable_count
+                .store(pools.small.len(), Ordering::Release);
+        }
     }
 
     /// Snapshots all currently active Immix blocks for sweeping or card-scanning.
@@ -1585,22 +1647,21 @@ impl Arena {
         }
     }
 
-    /// Clears the young/`GEN_MIXED` recyclable block queue (called before minor sweep).
+    /// Clears the young/`GEN_MIXED` recyclable block queues (called before minor sweep).
     pub(crate) fn clear_recyclable_pool(&self) {
-        self.recyclable_blocks
+        let mut pools = self
+            .recyclable_blocks
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pools.preferred.clear();
+        pools.small.clear();
         self.recyclable_count.store(0, Ordering::Release);
+        self.small_recyclable_count.store(0, Ordering::Release);
     }
 
     /// Clears both young/mixed and pure old recyclable pools (called before full sweep).
     pub(crate) fn clear_all_recyclable_pools(&self) {
-        self.recyclable_blocks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
-        self.recyclable_count.store(0, Ordering::Release);
+        self.clear_recyclable_pool();
         self.old_recyclable_blocks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1609,16 +1670,19 @@ impl Arena {
 }
 
 /// Bounded LIFO scan over a recyclable block pool for a block containing a free-line hole
-/// of at least `min_bytes`.
+/// of at least `min_bytes`. When `demote_small` is `Some`, blocks that fail a preferred-size
+/// probe (`min_bytes <= MIN_PREFERRED_HOLE_BYTES`) yet still contain smaller free lines are
+/// moved to `demote_small` instead of being marked `BLOCK_STATE_FULL`.
 fn pop_recyclable_matching(
     list: &mut Vec<*mut BlockHeader>,
     min_bytes: usize,
     tams_cycle_id: u64,
+    max_probe: usize,
+    mut demote_small: Option<&mut Vec<*mut BlockHeader>>,
 ) -> Option<(*mut BlockHeader, usize, usize)> {
-    const MAX_PROBE: usize = 32;
     let mut probed = 0usize;
     let mut idx = list.len();
-    while idx > 0 && probed < MAX_PROBE {
+    while idx > 0 && probed < max_probe {
         idx -= 1;
         probed += 1;
         let Some(&blk) = list.get(idx) else {
@@ -1634,12 +1698,14 @@ fn pop_recyclable_matching(
             hdr.state.store(BLOCK_STATE_ALLOCATING, Ordering::Release);
             return Some((blk, start_line, end_line));
         }
-        // Discard blocks that cannot satisfy a normal preferred-hole refill (or have zero
-        // remaining free lines) so fragmented blocks cannot cause repeated O(N) probing.
-        if min_bytes <= MIN_PREFERRED_HOLE_BYTES || hdr.next_free_hole(FIRST_USABLE_LINE).is_none()
-        {
+        if hdr.next_free_hole(FIRST_USABLE_LINE).is_none() {
             list.swap_remove(idx);
             hdr.state.store(BLOCK_STATE_FULL, Ordering::Release);
+        } else if min_bytes <= MIN_PREFERRED_HOLE_BYTES
+            && let Some(demoted) = demote_small.as_deref_mut()
+        {
+            list.swap_remove(idx);
+            demoted.push(blk);
         }
     }
     None

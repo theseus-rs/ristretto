@@ -398,10 +398,7 @@ pub(super) extern "C" fn jit_fast_copy_memory(
     const MIN_FOREIGN_HOST_ADDRESS: i64 = 0x1_0000;
     const PRIM_SHIFTS: [u32; 9] = [0, 0, 0, 1, 1, 2, 3, 2, 3];
 
-    if bytes == 0 {
-        return 1;
-    }
-    if !(0..=MAX_FAST_COPY_BYTES).contains(&bytes) || ctx.is_null() {
+    if !(1..=MAX_FAST_COPY_BYTES).contains(&bytes) || ctx.is_null() {
         return 0;
     }
     let Ok(len) = usize::try_from(bytes) else {
@@ -417,8 +414,9 @@ pub(super) extern "C" fn jit_fast_copy_memory(
     // SAFETY: `vm_ctx` outlives `jit_ctx`.
     let vm_ctx = unsafe { &*jit_ctx.vm_ctx.cast::<FastVmContext<'_>>() };
     let native_mem = vm_ctx.vm.native_memory();
+    let mut fast_regions_safe: Option<bool> = None;
 
-    let resolve_endpoint =
+    let mut resolve_endpoint =
         |base: u64, off: i64, need_write: bool, last_slot: &mut u64| -> Option<*const u8> {
             if base != 0 {
                 if off < 0 {
@@ -442,16 +440,23 @@ pub(super) extern "C" fn jit_fast_copy_memory(
                         .cast::<u8>()
                         .wrapping_add(ristretto_gc::HEADER_SIZE + off_usize),
                 )
-            } else if native_mem
-                .fast_regions()
-                .contains(off, len, need_write, last_slot)
-                || (!jit_ctx.native_mem_occupancy.is_null()
-                    && off >= MIN_FOREIGN_HOST_ADDRESS
-                    && native_mem.is_definitely_unmanaged(off, len))
-            {
-                Some(usize::try_from(off).ok()? as *const u8)
             } else {
-                None
+                let can_use_fast_regions = *fast_regions_safe.get_or_insert_with(|| {
+                    native_mem.has_unmap_barrier()
+                        && vm_ctx.vm.garbage_collector().is_current_thread_attached()
+                });
+                if (can_use_fast_regions
+                    && native_mem
+                        .fast_regions()
+                        .contains(off, len, need_write, last_slot))
+                    || (!jit_ctx.native_mem_occupancy.is_null()
+                        && off >= MIN_FOREIGN_HOST_ADDRESS
+                        && native_mem.is_definitely_unmanaged(off, len))
+                {
+                    Some(usize::try_from(off).ok()? as *const u8)
+                } else {
+                    None
+                }
             }
         };
 
@@ -466,14 +471,33 @@ pub(super) extern "C" fn jit_fast_copy_memory(
         return 0;
     };
 
+    let src_addr = src_ptr as usize;
+    let dst_addr = dst_ptr as usize;
+    if src_addr == dst_addr {
+        return 1;
+    }
+    // Preserve OpenJDK `Unsafe.copyMemory` unit-copy atomicity (up to 8 bytes based on common
+    // alignment of `src`, `dst`, and `len`) and avoid non-atomic Rust data-race UB on shared
+    // live Immix primitive arrays and off-heap buffers.
+    let align_bits = src_addr | dst_addr | len;
+    let elem_size = 1usize << align_bits.trailing_zeros().min(3);
+    let copy_backward = dst_addr > src_addr && dst_addr < src_addr.saturating_add(len);
+
     // SAFETY: Both `[src_ptr, src_ptr + len)` and `[dst_ptr, dst_ptr + len)` are bounds-checked
     // against live primitive heap arrays or live `FastNativeRegionTable` / authorized foreign host
-    // ranges, with `dst_ptr` verified writable; `ptr::copy` handles overlapping ranges safely, and
-    // this thread remains attached (`MUTATOR_ATTACHED`) without polling safepoints so concurrent
+    // ranges, with `dst_ptr` verified writable; `src_addr`, `dst_addr`, and `len` are all multiples
+    // of `elem_size`, `copy_backward` handles overlapping ranges with `dst > src`, and this thread
+    // remains attached (`MUTATOR_ATTACHED`) without polling safepoints so concurrent
     // `NativeMemory::free` / `closeScope0` fence handshakes cannot unmap either endpoint before
     // this copy completes.
     unsafe {
-        std::ptr::copy(src_ptr, dst_ptr.cast_mut(), len);
+        ristretto_classloader::gc_object::atomic_copy_prim_bytes_relaxed(
+            src_ptr,
+            dst_ptr.cast_mut(),
+            len,
+            elem_size,
+            copy_backward,
+        );
     }
     1
 }

@@ -126,23 +126,35 @@ pub(crate) fn visit_fast_shadow_frame_class_mirrors(
             let owner = unsafe { &*(sf.class_ptr as *const CompiledClassOwner) };
             visit_unloadable_frame_class(&owner.class, visitor);
         }
-        if sf.inline_frame_id != 0 && sf.ic_table_ptr != 0 {
+        if sf.ic_table_ptr != 0 {
             // SAFETY: `sf.ic_table_ptr` points to the active function's pinned `FastIcTable`.
             let ic_table =
                 unsafe { &*(sf.ic_table_ptr as *const ristretto_jit::fast::FastIcTable) };
-            let mut id = sf.inline_frame_id;
-            let mut depth = 0usize;
-            while id != 0 && depth < 16 {
-                let Some(entry) = ic_table.inline_frames.get((id - 1) as usize) else {
-                    break;
-                };
-                if entry.class_ptr != 0 {
-                    // SAFETY: `entry.class_ptr` is retained in `ic_table.owners`.
-                    let owner = unsafe { &*(entry.class_ptr as *const CompiledClassOwner) };
-                    visit_unloadable_frame_class(&owner.class, visitor);
+            // Visit all unloadable classes referenced by this compiled function's code (such as
+            // inlined JEP 371 weak hidden classes or baked `type_id`/constant dependencies) even
+            // when the thread is currently stopped in the outer frame (`inline_frame_id == 0`).
+            for &cls_ptr in ic_table.pinned_frame_class_ptrs() {
+                if cls_ptr != 0 {
+                    // SAFETY: `cls_ptr` is an `Arc<Class>` pointer retained in `ic_table.owners`.
+                    let cls = unsafe { &*(cls_ptr as *const Class) };
+                    visit_unloadable_frame_class(cls, visitor);
                 }
-                id = entry.parent;
-                depth += 1;
+            }
+            if sf.inline_frame_id != 0 {
+                let mut id = sf.inline_frame_id;
+                let mut depth = 0usize;
+                while id != 0 && depth < 16 {
+                    let Some(entry) = ic_table.inline_frames.get((id - 1) as usize) else {
+                        break;
+                    };
+                    if entry.class_ptr != 0 {
+                        // SAFETY: `entry.class_ptr` is retained in `ic_table.owners`.
+                        let owner = unsafe { &*(entry.class_ptr as *const CompiledClassOwner) };
+                        visit_unloadable_frame_class(&owner.class, visitor);
+                    }
+                    id = entry.parent;
+                    depth += 1;
+                }
             }
         }
         cur = sf.prev;
@@ -356,7 +368,7 @@ pub(crate) fn fast_helper_symbols() -> Vec<(&'static str, *const u8)> {
 /// Returns `true` when `a` and `b` share the exact same defining `ClassLoader` (or both are
 /// bootstrap-loaded).
 #[inline]
-pub(super) fn same_class_loader(a: &Class, b: &Class) -> bool {
+pub(crate) fn same_class_loader(a: &Class, b: &Class) -> bool {
     match (a.class_loader(), b.class_loader()) {
         (Ok(Some(la)), Ok(Some(lb))) => Arc::ptr_eq(&la, &lb),
         (Ok(None), Ok(None)) => true,
@@ -365,7 +377,7 @@ pub(super) fn same_class_loader(a: &Class, b: &Class) -> bool {
 }
 
 #[inline]
-fn is_bootstrap_loader(class: &Class) -> bool {
+pub(super) fn is_bootstrap_loader(class: &Class) -> bool {
     match class.class_loader() {
         Ok(None) => true,
         Ok(Some(loader)) => {
@@ -375,16 +387,20 @@ fn is_bootstrap_loader(class: &Class) -> bool {
     }
 }
 
-/// Returns `true` when `target` is permanent (`!is_unloadable()`), a hidden helper class in
-/// bootstrap or the caller's own loader (such as `String$$StringConcat` or `LambdaForm$MH`), or
-/// belongs to the exact same unloadable defining `ClassLoader` as `caller`, ensuring class-traced
-/// IC caches on `caller` can never pin an unrelated loader across Full GC.
+/// Returns `true` when `target` is permanent (`!is_unloadable()`), the exact same class as
+/// `caller`, or a non-weak-hidden class in the exact same unloadable defining `ClassLoader` as an
+/// unloadable `caller`.
+///
+/// This guarantees that:
+/// - permanent callers (`!caller.is_unloadable()`) never strongly root custom-loader classes or
+///   JEP 371 weak hidden classes in their permanent IC tables, and
+/// - unloadable callers never pin an unrelated loader or keep a JEP 371 weak hidden class alive
+///   for the lifetime of its defining loader.
 #[inline]
 pub(super) fn target_safe_for_caller_ic(caller: &Class, target: &Class) -> bool {
     !target.is_unloadable()
-        || (target.is_hidden()
-            && (is_bootstrap_loader(target) || same_class_loader(caller, target)))
-        || (caller.is_unloadable() && same_class_loader(caller, target))
+        || std::ptr::eq(caller, target)
+        || (caller.is_unloadable() && !target.is_weak_hidden() && same_class_loader(caller, target))
 }
 
 /// Converts a JVM [`FieldType`] into its corresponding fast-JIT ABI [`FastValueKind`].
@@ -1535,6 +1551,10 @@ mod tests {
     use ristretto_classloader::{ClassLoader, ClassPath};
     use ristretto_jit::fast::InlineFrameEntry;
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests outer frame, inline frame, and pinned_frame_class_ptrs mirror visiting"
+    )]
     #[tokio::test]
     async fn test_visit_fast_jit_shadow_frames_visits_unloadable_owners_and_inlines() -> Result<()>
     {
@@ -1605,6 +1625,70 @@ mod tests {
         );
         // Visits both mirror and loader header from outer frame AND inline frame.
         assert!(visited.len() >= 4);
+
+        // Also verify `pinned_frame_class_ptrs` on `ic_table` are visited even when
+        // `inline_frame_id == 0` (e.g. a permanent outer frame stopped outside an inlined weak
+        // hidden method).
+        let mut hidden_pool = ConstantPool::default();
+        let hidden_this = hidden_pool.add_class("PinnedWeakHidden")?;
+        let hidden_class = Class::from_hidden_with_options(
+            None,
+            ClassFile {
+                constant_pool: hidden_pool,
+                access_flags: ClassAccessFlags::PUBLIC,
+                this_class: hidden_this,
+                ..Default::default()
+            },
+            42,
+            false,
+        )?;
+        let hidden_mirror_obj = GcObject::try_new_primitive_array(&gc, &BaseType::Byte, 4)?;
+        let hidden_mirror_hdr = hidden_mirror_obj.header_ptr();
+        hidden_class.set_object(Some(Value::Object(Some(hidden_mirror_obj))))?;
+
+        let mut perm_pool = ConstantPool::default();
+        let perm_this = perm_pool.add_class("PermOuterHost")?;
+        let perm_cf = ClassFile {
+            constant_pool: perm_pool,
+            access_flags: ClassAccessFlags::PUBLIC,
+            this_class: perm_this,
+            ..Default::default()
+        };
+        let perm_class = Class::from(None, perm_cf.clone())?;
+        let perm_owner = Arc::new(CompiledClassOwner {
+            class: perm_class,
+            class_file: Arc::new(perm_cf),
+            mh_thunk: None,
+        });
+        let pinned_ic = Arc::new(ristretto_jit::fast::FastIcTable::new(
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            Vec::new(),
+        ));
+        let hidden_ptr = Arc::as_ptr(&hidden_class) as usize;
+        pinned_ic.retain_owner(Arc::new(vec![Arc::clone(&hidden_class)]));
+        pinned_ic.set_pinned_frame_class_ptrs(vec![hidden_ptr].into_boxed_slice());
+
+        let outer_shadow = FastShadowFrame {
+            prev: std::ptr::null(),
+            count: 0,
+            slots: std::ptr::null_mut(),
+            class_ptr: Arc::as_ptr(&perm_owner) as usize,
+            method_ptr: 0,
+            ic_table_ptr: Arc::as_ptr(&pinned_ic) as usize,
+            current_bci: 0,
+            inline_frame_id: 0,
+        };
+        let mut pinned_visited = Vec::new();
+        visit_fast_shadow_frame_class_mirrors(
+            std::ptr::from_ref(&outer_shadow).cast::<ShadowFrame>(),
+            &mut |hdr| pinned_visited.push(hdr),
+        );
+        assert_eq!(pinned_visited, vec![hidden_mirror_hdr]);
         Ok(())
     }
 
@@ -1878,6 +1962,81 @@ mod tests {
         {
             assert!(execute_fast(&len_fn, &[], gc, &vm, &thread).await.is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn target_safe_for_caller_ic_prevents_pinning_weak_hidden_classes() -> Result<()> {
+        use ristretto_classfile::{ClassAccessFlags, ClassFile, ConstantPool, JAVA_21};
+        use ristretto_classloader::{Class, ClassLoader, ClassPath};
+
+        let make_cf = |name: &str| -> Result<ClassFile<'static>> {
+            let mut pool = ConstantPool::default();
+            let this_class = pool.add_class(name)?;
+            Ok(ClassFile {
+                version: JAVA_21,
+                access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                constant_pool: pool,
+                this_class,
+                ..Default::default()
+            })
+        };
+
+        let perm_caller = Class::from(None, make_cf("test/PermCaller")?)?;
+        let perm_strong_hidden =
+            Class::from_hidden_with_options(None, make_cf("test/PermStrongHidden")?, 1, true)?;
+        let perm_weak_hidden =
+            Class::from_hidden_with_options(None, make_cf("test/PermWeakHidden")?, 2, false)?;
+
+        let loader_a = ClassLoader::new_custom("custom_a", ClassPath::new(Vec::new()));
+        let loader_b = ClassLoader::new_custom("custom_b", ClassPath::new(Vec::new()));
+        let custom_a1 = Class::from(Some(Arc::downgrade(&loader_a)), make_cf("test/CustomA1")?)?;
+        let custom_a2 = Class::from(Some(Arc::downgrade(&loader_a)), make_cf("test/CustomA2")?)?;
+        let custom_a_strong_hidden = Class::from_hidden_with_options(
+            Some(Arc::downgrade(&loader_a)),
+            make_cf("test/CustomAStrongHidden")?,
+            3,
+            true,
+        )?;
+        let custom_a_weak_hidden = Class::from_hidden_with_options(
+            Some(Arc::downgrade(&loader_a)),
+            make_cf("test/CustomAWeakHidden")?,
+            4,
+            false,
+        )?;
+        let custom_b = Class::from(Some(Arc::downgrade(&loader_b)), make_cf("test/CustomB")?)?;
+
+        // Permanent callers can cache permanent regular and STRONG hidden classes, never weak hidden or custom classes.
+        assert!(target_safe_for_caller_ic(&perm_caller, &perm_strong_hidden));
+        assert!(!target_safe_for_caller_ic(&perm_caller, &perm_weak_hidden));
+        assert!(!target_safe_for_caller_ic(&perm_caller, &custom_a1));
+
+        // Custom-loader callers can cache permanent classes, same-loader regular/STRONG hidden classes,
+        // never weak hidden classes (even in the same loader) and never unrelated custom loaders.
+        assert!(target_safe_for_caller_ic(&custom_a1, &perm_caller));
+        assert!(target_safe_for_caller_ic(&custom_a1, &perm_strong_hidden));
+        assert!(target_safe_for_caller_ic(&custom_a1, &custom_a2));
+        assert!(target_safe_for_caller_ic(
+            &custom_a1,
+            &custom_a_strong_hidden
+        ));
+        assert!(!target_safe_for_caller_ic(
+            &custom_a1,
+            &custom_a_weak_hidden
+        ));
+        assert!(!target_safe_for_caller_ic(&custom_a1, &perm_weak_hidden));
+        assert!(!target_safe_for_caller_ic(&custom_a1, &custom_b));
+
+        // Weak hidden class targeting itself or its own defining loader's non-weak classes is safe.
+        assert!(target_safe_for_caller_ic(
+            &perm_weak_hidden,
+            &perm_weak_hidden
+        ));
+        assert!(target_safe_for_caller_ic(&custom_a_weak_hidden, &custom_a1));
+        assert!(target_safe_for_caller_ic(
+            &custom_a_weak_hidden,
+            &custom_a_weak_hidden
+        ));
         Ok(())
     }
 }

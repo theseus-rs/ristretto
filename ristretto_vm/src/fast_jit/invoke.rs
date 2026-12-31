@@ -1526,10 +1526,12 @@ async fn try_resolve_poly_varhandle_fast(
 
     let fn_ptr = callee_fn.entry_point_addr();
     let owner: Arc<dyn std::any::Any + Send + Sync> = if caller_unloadable {
-        compiler.register_unloadable_ic_ref(
+        if !compiler.register_unloadable_ic_ref(
             Arc::as_ptr(caller_class) as usize,
             Value::Object(Some(vh_gc.clone())),
-        );
+        ) {
+            return Ok(None);
+        }
         Arc::new(callee_fn.clone())
     } else {
         Arc::new((callee_fn.clone(), vh_gc.clone()))
@@ -1667,34 +1669,42 @@ async fn try_resolve_poly_mh_fast(
                     (0usize, 0u32, 0usize, None)
                 };
 
-            let register_unloadable_mh_refs =
-                |extra_obj: Option<&GcObject>, thunk: Option<&Arc<mh_compile::MhThunkContext>>| {
-                    compiler.register_unloadable_ic_ref(
+            let register_unloadable_mh_refs = |extra_obj: Option<&GcObject>,
+                                               thunk: Option<&Arc<mh_compile::MhThunkContext>>|
+             -> bool {
+                if !compiler
+                    .register_unloadable_ic_ref(caller_cls_ptr, Value::Object(Some(mh_gc.clone())))
+                {
+                    return false;
+                }
+                if let Some((cs_gc, target_gc)) = &cs_owner_pair
+                    && (!compiler.register_unloadable_ic_ref(
                         caller_cls_ptr,
-                        Value::Object(Some(mh_gc.clone())),
-                    );
-                    if let Some((cs_gc, target_gc)) = &cs_owner_pair {
-                        compiler.register_unloadable_ic_ref(
-                            caller_cls_ptr,
-                            Value::Object(Some(cs_gc.clone())),
-                        );
-                        compiler.register_unloadable_ic_ref(
-                            caller_cls_ptr,
-                            Value::Object(Some(target_gc.clone())),
-                        );
-                    }
-                    if let Some(obj) = extra_obj {
-                        compiler.register_unloadable_ic_ref(
-                            caller_cls_ptr,
-                            Value::Object(Some(obj.clone())),
-                        );
-                    }
-                    if let Some(thunk) = thunk {
-                        for (chv, _) in thunk.const_objects.values() {
-                            compiler.register_unloadable_ic_chv(caller_cls_ptr, chv.clone());
+                        Value::Object(Some(cs_gc.clone())),
+                    ) || !compiler.register_unloadable_ic_ref(
+                        caller_cls_ptr,
+                        Value::Object(Some(target_gc.clone())),
+                    ))
+                {
+                    return false;
+                }
+                if let Some(obj) = extra_obj
+                    && !compiler.register_unloadable_ic_ref(
+                        caller_cls_ptr,
+                        Value::Object(Some(obj.clone())),
+                    )
+                {
+                    return false;
+                }
+                if let Some(thunk) = thunk {
+                    for (chv, _) in thunk.const_objects.values() {
+                        if !compiler.register_unloadable_ic_chv(caller_cls_ptr, chv.clone()) {
+                            return false;
                         }
                     }
-                };
+                }
+                true
+            };
 
             match lowered {
                 LoweredMh::Constant { value } => {
@@ -1712,7 +1722,9 @@ async fn try_resolve_poly_mh_fast(
                         _ => None,
                     };
                     let owner: Arc<dyn std::any::Any + Send + Sync> = if caller_unloadable {
-                        register_unloadable_mh_refs(const_gc.as_ref(), None);
+                        if !register_unloadable_mh_refs(const_gc.as_ref(), None) {
+                            return Ok(None);
+                        }
                         Arc::new(())
                     } else {
                         Arc::new((mh_gc.clone(), cs_owner_pair, const_gc))
@@ -1776,7 +1788,9 @@ async fn try_resolve_poly_mh_fast(
                     }
                     let fn_ptr = callee_fn.entry_point_addr();
                     let owner: Arc<dyn std::any::Any + Send + Sync> = if caller_unloadable {
-                        register_unloadable_mh_refs(None, None);
+                        if !register_unloadable_mh_refs(None, None) {
+                            return Ok(None);
+                        }
                         Arc::new(callee_fn.clone())
                     } else {
                         Arc::new((callee_fn.clone(), mh_gc.clone(), cs_owner_pair))
@@ -1840,7 +1854,9 @@ async fn try_resolve_poly_mh_fast(
                     }
                     let fn_ptr = callee_fn.entry_point_addr();
                     let owner: Arc<dyn std::any::Any + Send + Sync> = if caller_unloadable {
-                        register_unloadable_mh_refs(None, thunk_owner.mh_thunk.as_ref());
+                        if !register_unloadable_mh_refs(None, thunk_owner.mh_thunk.as_ref()) {
+                            return Ok(None);
+                        }
                         Arc::new(callee_fn.clone())
                     } else {
                         Arc::new((callee_fn.clone(), mh_gc.clone(), cs_owner_pair))
@@ -2051,10 +2067,12 @@ async fn try_resolve_poly_mh_fast(
             }
             let fn_ptr = callee_fn.entry_point_addr();
             let owner: Arc<dyn std::any::Any + Send + Sync> = if caller_unloadable {
-                compiler.register_unloadable_ic_ref(
+                if !compiler.register_unloadable_ic_ref(
                     caller_cls_ptr,
                     Value::Object(Some(member_gc.clone())),
-                );
+                ) {
+                    return Ok(None);
+                }
                 Arc::new(callee_fn.clone())
             } else {
                 Arc::new((callee_fn.clone(), member_gc.clone()))

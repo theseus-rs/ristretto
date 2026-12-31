@@ -659,6 +659,12 @@ pub(super) fn try_write_all_regular_sync<V: VM + ?Sized>(
     {
         return None;
     }
+    let writer_arc = match stream {
+        StdioStream::Stdout => vm.stdout(),
+        StdioStream::Stderr => vm.stderr(),
+        StdioStream::Stdin => return None,
+    };
+    let mut guard = writer_arc.try_lock().ok()?;
     if let Some(pending) = vm.resource_manager().get::<PendingFlush>() {
         let has_err = match stream {
             StdioStream::Stdout => pending.stdout.lock().is_some(),
@@ -669,12 +675,6 @@ pub(super) fn try_write_all_regular_sync<V: VM + ?Sized>(
             return None;
         }
     }
-    let writer_arc = match stream {
-        StdioStream::Stdout => vm.stdout(),
-        StdioStream::Stderr => vm.stderr(),
-        StdioStream::Stdin => return None,
-    };
-    let mut guard = writer_arc.try_lock().ok()?;
     let raw_fd = stream.raw_fd();
     #[expect(unsafe_code, reason = "fstat check for regular host stdio file")]
     let is_reg = {

@@ -20,7 +20,9 @@ mod raw_ops;
 mod reference_view;
 mod wrappers;
 
-pub use array_ops::{flat_arraycopy_prim_raw, flat_arraycopy_ref_raw};
+pub use array_ops::{
+    atomic_copy_prim_bytes_relaxed, flat_arraycopy_prim_raw, flat_arraycopy_ref_raw,
+};
 pub use borrowed::{BorrowedObject, BorrowedReturn, BorrowedValue, PinnedGcObject};
 pub use object_view::FlatObjectView;
 pub(crate) use object_view::resolve_instance_field_slot;

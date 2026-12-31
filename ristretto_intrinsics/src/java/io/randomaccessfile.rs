@@ -704,6 +704,9 @@ pub async fn write_0<T: Thread + 'static>(
     #[cfg(not(target_family = "wasm"))]
     {
         file_handle
+            .tokio_write_pending
+            .store(true, std::sync::atomic::Ordering::Release);
+        file_handle
             .file
             .write_all(&byte)
             .await
@@ -851,6 +854,10 @@ pub async fn write_bytes_0<T: Thread + 'static>(
     }
 
     let file_handles = vm.file_handles();
+    #[cfg_attr(
+        all(target_family = "wasm", not(target_os = "wasi")),
+        expect(unused_mut, reason = "browser wasm target has no native file write")
+    )]
     let mut file_handle = file_handles
         .get_mut(&fd)
         .await
@@ -863,14 +870,12 @@ pub async fn write_bytes_0<T: Thread + 'static>(
         return Err(IoException(message.to_string()).into());
     }
     let mode = file_handle.mode;
-    let file = &mut file_handle.file;
 
     #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
     {
         let _ = length;
         let _ = offset;
         let _ = bytes;
-        let _ = file;
     }
 
     #[cfg(target_os = "wasi")]
@@ -879,9 +884,13 @@ pub async fn write_bytes_0<T: Thread + 'static>(
             .checked_add(length)
             .ok_or_else(|| IoException("Write source range overflow".to_string()))?;
         let source = bounds::range(&bytes, offset..end, "RandomAccessFile.write")?;
-        file.write_all(source)
+        file_handle
+            .file
+            .write_all(source)
             .map_err(|error| IoException(error.to_string()))?;
-        file.flush()
+        file_handle
+            .file
+            .flush()
             .map_err(|error| IoException(error.to_string()))?;
     }
 
@@ -891,12 +900,22 @@ pub async fn write_bytes_0<T: Thread + 'static>(
             .checked_add(length)
             .ok_or_else(|| IoException("Write source range overflow".to_string()))?;
         let source = bounds::range(&bytes, offset..end, "RandomAccessFile.write")?;
-        file.write_all(source)
+        file_handle
+            .tokio_write_pending
+            .store(true, std::sync::atomic::Ordering::Release);
+        file_handle
+            .file
+            .write_all(source)
             .await
             .map_err(|error| IoException(error.to_string()))?;
-        file.flush()
+        file_handle
+            .file
+            .flush()
             .await
             .map_err(|error| IoException(error.to_string()))?;
+        file_handle
+            .tokio_write_pending
+            .store(false, std::sync::atomic::Ordering::Release);
     }
 
     match mode {
@@ -908,21 +927,29 @@ pub async fn write_bytes_0<T: Thread + 'static>(
         }
         FileModeFlags::SYNCHRONIZE_ALL => {
             #[cfg(target_os = "wasi")]
-            file.sync_all()
+            file_handle
+                .file
+                .sync_all()
                 .map_err(|error| IoException(error.to_string()))?;
 
             #[cfg(not(target_family = "wasm"))]
-            file.sync_all()
+            file_handle
+                .file
+                .sync_all()
                 .await
                 .map_err(|error| IoException(error.to_string()))?;
         }
         FileModeFlags::SYNCHRONIZE_DATA => {
             #[cfg(target_os = "wasi")]
-            file.sync_data()
+            file_handle
+                .file
+                .sync_data()
                 .map_err(|error| IoException(error.to_string()))?;
 
             #[cfg(not(target_family = "wasm"))]
-            file.sync_data()
+            file_handle
+                .file
+                .sync_data()
                 .await
                 .map_err(|error| IoException(error.to_string()))?;
         }

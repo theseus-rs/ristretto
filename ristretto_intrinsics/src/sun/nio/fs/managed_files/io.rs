@@ -623,6 +623,9 @@ pub(crate) async fn write_all<V: VM + ?Sized>(vm: &V, fd: i64, buf: &[u8]) -> st
 
     #[cfg(not(target_family = "wasm"))]
     {
+        file_handle
+            .tokio_write_pending
+            .store(true, Ordering::Release);
         file_handle.file.write_all(buf).await?;
         file_handle.file.flush().await?;
         file_handle

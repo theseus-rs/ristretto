@@ -58,6 +58,7 @@ pub(super) fn emit_bytecode_loop(
         emit.inliner,
         emit.declaring_class_ptr,
         emit.method_kind_flags,
+        emit.in_init_method,
         emit.scope_id,
         emit.inline_plan,
         emit.scope_analyses,

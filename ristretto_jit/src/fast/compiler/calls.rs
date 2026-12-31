@@ -209,31 +209,19 @@ pub(super) fn emit_invoke(
                 let _ = stack.pop_object(builder)?;
                 return Ok(());
             }
-            KnownIntrinsic::VarHandleAcquireOrReleaseFence => {
-                if emit.isa.name() != "x64" {
-                    builder.ins().fence();
-                }
-                return Ok(());
-            }
-            KnownIntrinsic::VarHandleFullFence => {
+            KnownIntrinsic::VarHandleAcquireOrReleaseFence | KnownIntrinsic::VarHandleFullFence => {
+                emit.barrier_elision.invalidate_all_fields();
                 builder.ins().fence();
                 return Ok(());
             }
-            KnownIntrinsic::UnsafeLoadFence | KnownIntrinsic::UnsafeStoreFence => {
+            KnownIntrinsic::UnsafeLoadFence
+            | KnownIntrinsic::UnsafeStoreFence
+            | KnownIntrinsic::UnsafeFullFence => {
                 let recv = stack.pop_object(builder)?;
                 let refs = stack_live_refs(stack);
                 emit.emit_null_check(builder, locals, &refs, recv, bci)?;
                 emit.barrier_elision.record_non_null(recv);
-                if emit.isa.name() != "x64" {
-                    builder.ins().fence();
-                }
-                return Ok(());
-            }
-            KnownIntrinsic::UnsafeFullFence => {
-                let recv = stack.pop_object(builder)?;
-                let refs = stack_live_refs(stack);
-                emit.emit_null_check(builder, locals, &refs, recv, bci)?;
-                emit.barrier_elision.record_non_null(recv);
+                emit.barrier_elision.invalidate_all_fields();
                 builder.ins().fence();
                 return Ok(());
             }

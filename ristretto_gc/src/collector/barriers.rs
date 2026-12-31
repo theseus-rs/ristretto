@@ -111,6 +111,22 @@ impl GarbageCollector {
         self.remove_global_root_with_satb(slot, header);
     }
 
+    /// Returns `true` if the current OS thread holds an active, non-retired `MutatorSlot`
+    /// attach guard registered with this collector's handshake coordinator (so a concurrent
+    /// [`Self::execute_fence_handshake`] cannot complete before the current synchronous call returns).
+    #[inline]
+    #[must_use]
+    pub fn is_current_thread_attached(&self) -> bool {
+        let Some(slot_ptr) = crate::handshake::current_attached_slot() else {
+            return false;
+        };
+        // SAFETY: `current_attached_slot` only returns a non-null pointer while an active
+        // `AttachGuard` keeps the owning `MutatorSlot` alive higher on this OS thread's stack.
+        let slot = unsafe { &*slot_ptr };
+        !slot.retired.load(Ordering::Acquire)
+            && slot.coordinator_addr() == std::ptr::from_ref(&self.handshake) as usize
+    }
+
     /// Synchronizes with all currently attached mutator threads via a thread-local memory fence
     /// handshake (detaching the calling thread first if attached so concurrent callers never
     /// deadlock). Used by CHA invalidation to establish a global happens-before boundary before

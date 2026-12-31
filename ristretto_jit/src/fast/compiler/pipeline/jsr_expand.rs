@@ -240,7 +240,7 @@ fn discover_subroutine(
     }
     let ret_var = astore_slot(&code[entry_idx])?;
     let first_body = entry_idx + 1;
-    if first_body >= code.len() {
+    if first_body >= code.len() || main_reachable[first_body] {
         return None;
     }
 
@@ -248,13 +248,11 @@ fn discover_subroutine(
     let mut worklist = VecDeque::new();
     let mut has_nested_jsr = false;
 
-    if !main_reachable[first_body] {
-        if first_body == entry_idx || all_sub_entries.contains(&first_body) {
-            return None;
-        }
-        body_set.insert(first_body);
-        worklist.push_back(first_body);
+    if first_body == entry_idx || all_sub_entries.contains(&first_body) {
+        return None;
     }
+    body_set.insert(first_body);
+    worklist.push_back(first_body);
 
     loop {
         while let Some(idx) = worklist.pop_front() {
@@ -529,7 +527,9 @@ pub(crate) fn expand_jsr_subroutines(
             return None;
         }
 
-        // Verify leaf subroutines have disjoint bodies so replacing dead bodies with Nops is exact.
+        // Verify leaf subroutines have disjoint bodies (both among leaf subroutines and against
+        // every non-leaf enclosing subroutine) so replacing dead bodies with Nops and stripping
+        // handlers inside `dead_indices` cannot corrupt outer subroutines.
         let mut dead_indices: AHashSet<usize> = AHashSet::default();
         for &leaf in &leaf_entries {
             let info = &subs[&leaf];
@@ -540,6 +540,16 @@ pub(crate) fn expand_jsr_subroutines(
                 if !dead_indices.insert(bi) {
                     return None;
                 }
+            }
+        }
+        for (&sub_entry, info) in &subs {
+            if leaf_entries.contains(&sub_entry) {
+                continue;
+            }
+            if dead_indices.contains(&info.entry_idx)
+                || info.body_indices.iter().any(|bi| dead_indices.contains(bi))
+            {
+                return None;
             }
         }
 
@@ -563,8 +573,7 @@ pub(crate) fn expand_jsr_subroutines(
             let ret_pc = idx_to_pc[ret_idx];
 
             if info.body_indices.is_empty() {
-                site_rewrites.insert(call_idx, ret_pc);
-                continue;
+                return None;
             }
 
             // Build the cloned instruction stream for this call site.
@@ -940,5 +949,50 @@ mod tests {
             Instruction::Ret(0),   // 8..10
         ];
         assert!(expand_jsr_subroutines(&code, &[]).is_none());
+    }
+
+    #[test]
+    fn rejects_subroutine_whose_first_body_is_main_reachable() {
+        // `entry_idx` (pc 7: astore_3) is reached only via `jsr`, while `entry_idx + 1`
+        // (pc 8: iinc 1, 1) is also reachable from main code via `ifeq -> 8`.
+        // Must reject rather than silently dropping the subroutine body.
+        let code = vec![
+            Instruction::Iload_0,    // 0
+            Instruction::Ifeq(7),    // 1..4 -> 8 (makes first_body main_reachable!)
+            Instruction::Jsr(3),     // 4..7 -> 7
+            Instruction::Astore_3,   // 7 (subroutine entry)
+            Instruction::Iinc(1, 1), // 8..11 (first_body, also main_reachable)
+            Instruction::Iload_1,    // 11
+            Instruction::Ireturn,    // 12
+        ];
+        assert!(expand_jsr_subroutines(&code, &[]).is_none());
+    }
+
+    #[test]
+    fn rejects_leaf_subroutine_overlapping_outer_subroutine_handler() {
+        // Outer non-leaf subroutine A (pc 7) calls leaf subroutine B (pc 16), and a shared
+        // non-main-reachable exception handler H (pc 22) covers both A's body and B's body.
+        // Round 1 must reject instead of NOPing H and stripping A's exception handler.
+        let code = vec![
+            Instruction::Iconst_0,   // 0
+            Instruction::Istore_1,   // 1
+            Instruction::Jsr(5),     // 2..5 -> 7
+            Instruction::Iload_1,    // 5
+            Instruction::Ireturn,    // 6
+            Instruction::Astore_2,   // 7 (outer sub A entry)
+            Instruction::Iinc(1, 1), // 8..11
+            Instruction::Jsr(5),     // 11..14 -> 16 (nested jsr B)
+            Instruction::Ret(2),     // 14..16
+            Instruction::Astore_3,   // 16 (leaf sub B entry)
+            Instruction::Iinc(1, 2), // 17..20
+            Instruction::Ret(3),     // 20..22
+            Instruction::Athrow,     // 22 (shared non-main-reachable handler H)
+        ];
+        let ex_table = vec![ExceptionTableEntry {
+            range_pc: 8..20,
+            handler_pc: 22,
+            catch_type: 0,
+        }];
+        assert!(expand_jsr_subroutines(&code, &ex_table).is_none());
     }
 }

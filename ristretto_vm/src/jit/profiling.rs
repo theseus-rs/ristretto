@@ -111,10 +111,31 @@ pub(super) fn collect_inlined_class_ptrs(
     inliner: &VmInlineProvider<'_>,
 ) -> Vec<usize> {
     let mut ptrs: Vec<usize> = Vec::new();
+    let mut pinned_classes: Vec<Arc<Class>> = Vec::new();
+    let mut pinned_ptrs: Vec<usize> = Vec::new();
+    let root_class = inliner.root_class();
+    let root_unloadable_non_weak = root_class.is_unloadable() && !root_class.is_weak_hidden();
+
     let mut push_cls = |cls: &Arc<Class>| {
         let cls_ptr = Arc::as_ptr(cls) as usize;
         if !ptrs.contains(&cls_ptr) {
             ptrs.push(cls_ptr);
+        }
+        // Any unloadable class referenced by this compiled function's code (inlined methods,
+        // embedded constants, or speculative `type_id` guards) that is not kept alive by the root
+        // frame's own defining loader (e.g. JEP 371 weak hidden classes, or unloadable classes
+        // referenced from a permanent root frame) must have its mirror visited while this frame is
+        // live on any thread stack so it cannot unload or recycle its `type_id` mid-execution.
+        let kept_alive_by_root_loader = root_unloadable_non_weak
+            && !cls.is_weak_hidden()
+            && crate::fast_jit::same_class_loader(root_class, cls);
+        if cls.is_unloadable()
+            && !Arc::ptr_eq(cls, root_class)
+            && !kept_alive_by_root_loader
+            && !pinned_ptrs.contains(&cls_ptr)
+        {
+            pinned_ptrs.push(cls_ptr);
+            pinned_classes.push(Arc::clone(cls));
         }
     };
     let mut push_owner = |owner_ptr: usize| {
@@ -138,6 +159,34 @@ pub(super) fn collect_inlined_class_ptrs(
         for frame in &sub.inline_frames {
             push_owner(frame.class_ptr);
         }
+    }
+    // Also inspect all unloadable classes exposed through `inliner.by_ptr` (speculative `type_id`
+    // guards, `resolve_exact_type_id`, `resolve_alloc_info`, `IndySite`, and MH thunk references)
+    // so every unloadable dependency is both evicted on unload and kept alive while active on a stack.
+    for owner in inliner.by_ptr.values() {
+        if owner.class.is_unloadable() {
+            push_cls(&owner.class);
+        }
+        if let Some(thunk) = &owner.mh_thunk {
+            for cls in &thunk.referenced_classes {
+                if cls.is_unloadable() {
+                    push_cls(cls);
+                }
+            }
+        }
+    }
+    for cls_ptr in inliner.pending_unloadable_class_ptrs() {
+        if !ptrs.contains(&cls_ptr) {
+            ptrs.push(cls_ptr);
+        }
+    }
+    if !pinned_ptrs.is_empty() {
+        let retained: Arc<dyn std::any::Any + Send + Sync> = Arc::new(pinned_classes);
+        table.retain_owner(Arc::clone(&retained));
+        for sub in table.bundled_ic_tables() {
+            sub.retain_owner(Arc::clone(&retained));
+        }
+        table.set_pinned_frame_class_ptrs(pinned_ptrs.into_boxed_slice());
     }
     ptrs
 }
