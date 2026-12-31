@@ -5316,6 +5316,7 @@ dependencies = [
  "indexmap",
  "libc",
  "libm",
+ "regalloc2",
  "ristretto_classfile",
  "target-lexicon",
  "thiserror 2.0.24",

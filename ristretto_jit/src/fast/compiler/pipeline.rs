@@ -1,25 +1,25 @@
 //! Compilation pipeline, [`FastCompiler`] entry points, trampolines, and exception dispatch.
 
 mod analysis;
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(all(test, not(any(target_family = "wasm", target_arch = "powerpc64"))))]
 mod calls_fields_tests;
 mod ir_builder;
 pub(crate) mod jsr_expand;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod loop_if_tests;
 mod precount;
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(all(test, not(any(target_family = "wasm", target_arch = "powerpc64"))))]
 mod tests;
 mod wasm_bundle;
 
 pub(super) use analysis::{BytecodeAnalysis, has_branch_to_zero, written_local_slots};
 pub(crate) use ir_builder::build_fast_ir;
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(all(test, not(any(target_family = "wasm", target_arch = "powerpc64"))))]
 pub(crate) use wasm_bundle::try_derive_fast_leaf_clif;
 
 use wasm_bundle::build_wasm_module_bytes;
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
 use super::ENABLE_VERIFIER;
 use super::NoInline;
 use super::{
@@ -27,7 +27,7 @@ use super::{
 };
 #[cfg(target_family = "wasm")]
 use super::{jit_cos, jit_drem, jit_frem, jit_sin};
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
 use crate::Error::UnsupportedTargetISA;
 use crate::Error::{InternalError, InvalidBlockAddress};
 use crate::Result;
@@ -42,6 +42,9 @@ use crate::fast::abi::{JNI_DIRECT_STATE_SIZE, JniDirectEnvLayout, JniPrimitiveKi
 use crate::fast::arena::HelperDecls;
 #[cfg(not(target_family = "wasm"))]
 use crate::fast::arena::{ArenaStats, SharedJitArena};
+use crate::fast::ppc64_backend::{
+    CompiledPpc64Code, Ppc64Abi, Ppc64BeTarget, compile_clif_to_ppc64,
+};
 use crate::fast::wasm_backend::{
     CompileTarget, CompiledWasmModule, Wasm32Target, WasmEmitOptions, compile_clif_to_wasm,
 };
@@ -50,9 +53,9 @@ use ahash::AHashMap;
 #[cfg(not(target_family = "wasm"))]
 use cranelift::codegen::ir::{ArgumentExtension, ArgumentPurpose};
 use cranelift::codegen::ir::{BlockArg, MemFlagsData, StackSlotData, StackSlotKind, UserFuncName};
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
 use cranelift::codegen::isa::TargetIsa;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
 use cranelift::codegen::settings::Flags;
 use cranelift::prelude::*;
 use ristretto_classfile::attributes::{Attribute, ExceptionTableEntry};
@@ -62,7 +65,7 @@ use std::any::Any;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
 fn build_isa_flags(is_x86_64: bool, fast_tier1: bool) -> Result<Flags> {
     let mut flag_builder = settings::builder();
     let settings = [
@@ -119,7 +122,7 @@ pub(crate) struct BuiltFastIr {
     pub(crate) is_synchronized: bool,
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
 struct CompiledFastIr {
     signature: Signature,
     module_ctx: codegen::Context,
@@ -157,7 +160,7 @@ impl FastCompiler {
     ///
     /// # Errors
     /// Returns an error if the host ISA is unsupported or Cranelift flag setup fails.
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
     pub fn new() -> Result<Self> {
         static HOST_TARGET_ISA: std::sync::OnceLock<Arc<dyn TargetIsa>> =
             std::sync::OnceLock::new();
@@ -186,6 +189,28 @@ impl FastCompiler {
         Ok(Self {
             target_isa,
             tier1_isa,
+            arena_slot: Arc::new(Mutex::new(None)),
+            stats: Arc::new(ArenaStats::default()),
+            ic_tables: Arc::new(Mutex::new(Vec::new())),
+        })
+    }
+
+    /// Creates a new PowerPC64 big-endian (Power ISA 2.02 + VMX/AltiVec) [`FastCompiler`].
+    ///
+    /// Automatically selects ELFv1 (OPD) on `powerpc64-unknown-linux-gnu` and ELFv2 (direct entry)
+    /// on `powerpc64-unknown-linux-musl`, and detects VMX/AltiVec hardware support via `AT_HWCAP`.
+    ///
+    /// # Errors
+    /// Returns an error if Cranelift flag setup fails.
+    #[cfg(target_arch = "powerpc64")]
+    pub fn new() -> Result<Self> {
+        let abi = Ppc64Abi::host();
+        let enable_vmx = Ppc64BeTarget::host_supports_vmx();
+        let tier1_target = Ppc64BeTarget::new(false, abi, enable_vmx)?;
+        let tier2_target = Ppc64BeTarget::new(true, abi, enable_vmx)?;
+        Ok(Self {
+            tier1_target,
+            tier2_target,
             arena_slot: Arc::new(Mutex::new(None)),
             stats: Arc::new(ArenaStats::default()),
             ic_tables: Arc::new(Mutex::new(Vec::new())),
@@ -237,7 +262,7 @@ impl FastCompiler {
         slots
     }
 
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
     fn get_or_init_arena(
         &self,
         helper_symbols: &[(&str, *const u8)],
@@ -260,6 +285,34 @@ impl FastCompiler {
         }
         let arena = Arc::new(SharedJitArena::new(
             &self.target_isa,
+            helper_symbols,
+            Arc::clone(&self.stats),
+        )?);
+        *slot = Some(Arc::clone(&arena));
+        Ok(arena)
+    }
+
+    #[cfg(target_arch = "powerpc64")]
+    fn get_or_init_arena(
+        &self,
+        helper_symbols: &[(&str, *const u8)],
+    ) -> Result<Arc<SharedJitArena>> {
+        let mut slot = self
+            .arena_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = slot.as_ref() {
+            if existing.matches_symbols(helper_symbols) {
+                return Ok(Arc::clone(existing));
+            }
+            return Ok(Arc::new(SharedJitArena::new_ppc64(
+                &self.tier2_target,
+                helper_symbols,
+                Arc::clone(&self.stats),
+            )?));
+        }
+        let arena = Arc::new(SharedJitArena::new_ppc64(
+            &self.tier2_target,
             helper_symbols,
             Arc::clone(&self.stats),
         )?);
@@ -329,7 +382,7 @@ impl FastCompiler {
     ///
     /// # Errors
     /// Returns an error if the bytecode is unsupported or Cranelift compilation fails.
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
     pub fn compile_with_inliner(
         &self,
         class_file: &ClassFile<'_>,
@@ -402,6 +455,126 @@ impl FastCompiler {
             arena,
         )
         .with_tier(tier))
+    }
+
+    /// Compiles `method` into a live PowerPC64 big-endian [`FastFunction`] (strict Power ISA
+    /// 2.02 + VMX/AltiVec, ELFv1 OPD or ELFv2 direct entry).
+    ///
+    /// # Errors
+    /// Returns an error if the bytecode is unsupported, PPC64 lowering fails, or arena publishing fails.
+    #[cfg(target_arch = "powerpc64")]
+    pub fn compile_with_inliner(
+        &self,
+        class_file: &ClassFile<'_>,
+        method: &Method,
+        declaring_class_ptr: usize,
+        method_ptr: usize,
+        heap: FlatHeapAbi,
+        helper_symbols: &[(&str, *const u8)],
+        inliner: &dyn InlineProvider,
+    ) -> Result<FastFunction> {
+        let arena = self.get_or_init_arena(helper_symbols)?;
+        let code_insns = method
+            .attributes
+            .iter()
+            .find_map(|attr| {
+                if let Attribute::Code { code, .. } = attr {
+                    Some(code.len())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        let ppc_target =
+            if inliner.is_tier2() || inliner.use_wide_inline_budget() || code_insns <= 48 {
+                &self.tier2_target
+            } else {
+                &self.tier1_target
+            };
+        let mut built = build_fast_ir(
+            CompileTarget::Ppc64Be(ppc_target),
+            arena.helper_decls(),
+            class_file,
+            method,
+            declaring_class_ptr,
+            method_ptr,
+            heap,
+            inliner,
+            None,
+            None,
+            BundleEntryFacts::default(),
+        )?;
+        let compiled = compile_clif_to_ppc64(&mut built.module_ctx, ppc_target)?;
+        let code = arena.publish_ppc64_function(&compiled)?;
+
+        let tier = if inliner.is_mega_specialized() {
+            if inliner.mega_profile_threshold().is_none() {
+                4
+            } else {
+                3
+            }
+        } else if inliner.is_tier2() {
+            2
+        } else {
+            1
+        };
+        self.track_ic_table(&built.ic_table);
+        Ok(FastFunction::new(
+            code,
+            compiled.code.len(),
+            built.arg_kinds,
+            built.return_kind,
+            built.ic_table,
+            arena,
+        )
+        .with_tier(tier))
+    }
+
+    /// Compiles `method` into standalone `PowerPC64` big-endian machine code without requiring a
+    /// live `PowerPC64` host.
+    ///
+    /// Available on all targets so `x86_64` tests and the Cell PPE static cycle/stall analyzer can
+    /// compile real JVM bytecode methods, verify strict Power ISA 2.02 + VMX compliance, and model
+    /// Cell Broadband Engine PPE performance offline.
+    ///
+    /// # Errors
+    /// Returns an error if the bytecode is unsupported or PPC64 lowering fails.
+    pub fn compile_ppc64_code_with_inliner(
+        class_file: &ClassFile<'_>,
+        method: &Method,
+        declaring_class_ptr: usize,
+        method_ptr: usize,
+        heap: FlatHeapAbi,
+        inliner: &dyn InlineProvider,
+        abi: Ppc64Abi,
+        enable_vmx: bool,
+    ) -> Result<(
+        CompiledPpc64Code,
+        Vec<FastValueKind>,
+        FastValueKind,
+        Arc<FastIcTable>,
+    )> {
+        let ppc_target = Ppc64BeTarget::new(
+            inliner.is_tier2() || inliner.use_wide_inline_budget(),
+            abi,
+            enable_vmx,
+        )?;
+        let helper_decls = HelperDecls::for_target(CompileTarget::Ppc64Be(&ppc_target))?;
+        let mut built = build_fast_ir(
+            CompileTarget::Ppc64Be(&ppc_target),
+            &helper_decls,
+            class_file,
+            method,
+            declaring_class_ptr,
+            method_ptr,
+            heap,
+            inliner,
+            None,
+            None,
+            BundleEntryFacts::default(),
+        )?;
+        let compiled = compile_clif_to_ppc64(&mut built.module_ctx, &ppc_target)?;
+        Ok((compiled, built.arg_kinds, built.return_kind, built.ic_table))
     }
 
     /// Compiles `method` into a live WebAssembly [`FastFunction`] via the configured
@@ -636,7 +809,7 @@ impl FastCompiler {
     /// # Errors
     /// Returns an error if `osr_bci` is not a valid empty-stack block header, `method` is
     /// synchronized/unsupported, or Cranelift compilation fails.
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
     pub fn compile_osr(
         &self,
         class_file: &ClassFile<'_>,
@@ -680,6 +853,52 @@ impl FastCompiler {
             compiled.arg_kinds,
             compiled.return_kind,
             compiled.ic_table,
+            arena,
+        ))
+    }
+
+    /// Compiles an On-Stack Replacement (OSR) loop-header entry point for `method` starting at
+    /// bytecode offset `osr_bci` into a live PowerPC64 big-endian [`FastFunction`].
+    ///
+    /// # Errors
+    /// Returns an error if `osr_bci` is invalid, PPC64 lowering fails, or arena publishing fails.
+    #[cfg(target_arch = "powerpc64")]
+    pub fn compile_osr(
+        &self,
+        class_file: &ClassFile<'_>,
+        method: &Method,
+        declaring_class_ptr: usize,
+        method_ptr: usize,
+        osr_bci: usize,
+        local_kinds: &[FastValueKind],
+        heap: FlatHeapAbi,
+        helper_symbols: &[(&str, *const u8)],
+        inliner: &dyn InlineProvider,
+    ) -> Result<FastFunction> {
+        let arena = self.get_or_init_arena(helper_symbols)?;
+        let mut built = build_fast_ir(
+            CompileTarget::Ppc64Be(&self.tier2_target),
+            arena.helper_decls(),
+            class_file,
+            method,
+            declaring_class_ptr,
+            method_ptr,
+            heap,
+            inliner,
+            Some((osr_bci, local_kinds)),
+            None,
+            BundleEntryFacts::default(),
+        )?;
+        let compiled = compile_clif_to_ppc64(&mut built.module_ctx, &self.tier2_target)?;
+        let code = arena.publish_ppc64_function(&compiled)?;
+
+        self.track_ic_table(&built.ic_table);
+        Ok(FastFunction::new(
+            code,
+            compiled.code.len(),
+            built.arg_kinds,
+            built.return_kind,
+            built.ic_table,
             arena,
         ))
     }
@@ -817,39 +1036,57 @@ impl FastCompiler {
         identity_hash_fast_path: bool,
     ) -> Result<FastFunction> {
         let arena = self.get_or_init_arena(helper_symbols)?;
-        let target_isa = self.target_isa.as_ref();
-        let (signature, mut module_ctx) = build_sync_intrinsic_trampoline_ir(
-            CompileTarget::Native(target_isa),
-            arena.helper_decls(),
-            arg_kinds.len(),
-            desc_ptr,
-            identity_hash_fast_path,
-        )?;
+        #[cfg(not(target_arch = "powerpc64"))]
+        let (code, code_bytes) = {
+            let target_isa = self.target_isa.as_ref();
+            let (signature, mut module_ctx) = build_sync_intrinsic_trampoline_ir(
+                CompileTarget::Native(target_isa),
+                arena.helper_decls(),
+                arg_kinds.len(),
+                desc_ptr,
+                identity_hash_fast_path,
+            )?;
 
-        let mut ctrl_plane = codegen::control::ControlPlane::default();
-        let (alignment, code_bytes) = {
-            let compiled = module_ctx
-                .compile(target_isa, &mut ctrl_plane)
-                .map_err(|error| {
-                    InternalError(format!(
-                        "fast JIT sync-intrinsic trampoline compilation failed: {error:?}"
-                    ))
-                })?;
-            (
-                u64::from(compiled.buffer.min_alignment),
-                compiled.code_buffer().len(),
-            )
+            let mut ctrl_plane = codegen::control::ControlPlane::default();
+            let (alignment, code_bytes) = {
+                let compiled =
+                    module_ctx
+                        .compile(target_isa, &mut ctrl_plane)
+                        .map_err(|error| {
+                            InternalError(format!(
+                                "fast JIT sync-intrinsic trampoline compilation failed: {error:?}"
+                            ))
+                        })?;
+                (
+                    u64::from(compiled.buffer.min_alignment),
+                    compiled.code_buffer().len(),
+                )
+            };
+            let compiled_code = module_ctx.compiled_code().ok_or_else(|| {
+                InternalError("missing compiled trampoline code buffer".to_owned())
+            })?;
+            let code = arena.publish_compiled_function(
+                &signature,
+                &module_ctx.func,
+                alignment,
+                compiled_code.code_buffer(),
+                compiled_code.buffer.relocs(),
+            )?;
+            (code, code_bytes)
         };
-        let compiled_code = module_ctx
-            .compiled_code()
-            .ok_or_else(|| InternalError("missing compiled trampoline code buffer".to_owned()))?;
-        let code = arena.publish_compiled_function(
-            &signature,
-            &module_ctx.func,
-            alignment,
-            compiled_code.code_buffer(),
-            compiled_code.buffer.relocs(),
-        )?;
+        #[cfg(target_arch = "powerpc64")]
+        let (code, code_bytes) = {
+            let (_signature, mut module_ctx) = build_sync_intrinsic_trampoline_ir(
+                CompileTarget::Ppc64Be(&self.tier2_target),
+                arena.helper_decls(),
+                arg_kinds.len(),
+                desc_ptr,
+                identity_hash_fast_path,
+            )?;
+            let compiled = compile_clif_to_ppc64(&mut module_ctx, &self.tier2_target)?;
+            let code = arena.publish_ppc64_function(&compiled)?;
+            (code, compiled.code.len())
+        };
 
         let ic_table = Arc::new(FastIcTable::with_extended(
             0,
@@ -910,8 +1147,10 @@ impl FastCompiler {
         helper_symbols: &[(&str, *const u8)],
     ) -> Result<FastFunction> {
         let arena = self.get_or_init_arena(helper_symbols)?;
-        let target_isa = self.target_isa.as_ref();
-        let target = CompileTarget::Native(target_isa);
+        #[cfg(not(target_arch = "powerpc64"))]
+        let target = CompileTarget::Native(self.target_isa.as_ref());
+        #[cfg(target_arch = "powerpc64")]
+        let target = CompileTarget::Ppc64Be(&self.tier2_target);
         let ptr_type = target.pointer_type();
         let call_conv = target.default_call_conv();
         let arity = param_kinds.len();
@@ -1413,30 +1652,43 @@ impl FastCompiler {
             )));
         }
 
-        let mut ctrl_plane = codegen::control::ControlPlane::default();
-        let (alignment, code_bytes) = {
-            let compiled = module_ctx
-                .compile(target_isa, &mut ctrl_plane)
-                .map_err(|error| {
-                    InternalError(format!(
-                        "fast JIT direct JNI trampoline compilation failed: {error:?}"
-                    ))
-                })?;
-            (
-                u64::from(compiled.buffer.min_alignment),
-                compiled.code_buffer().len(),
-            )
+        #[cfg(not(target_arch = "powerpc64"))]
+        let (code, code_bytes) = {
+            let target_isa = self.target_isa.as_ref();
+            let mut ctrl_plane = codegen::control::ControlPlane::default();
+            let (alignment, code_bytes) = {
+                let compiled =
+                    module_ctx
+                        .compile(target_isa, &mut ctrl_plane)
+                        .map_err(|error| {
+                            InternalError(format!(
+                                "fast JIT direct JNI trampoline compilation failed: {error:?}"
+                            ))
+                        })?;
+                (
+                    u64::from(compiled.buffer.min_alignment),
+                    compiled.code_buffer().len(),
+                )
+            };
+            let compiled_code = module_ctx.compiled_code().ok_or_else(|| {
+                InternalError("missing compiled direct JNI stub buffer".to_owned())
+            })?;
+            let code = arena.publish_compiled_function(
+                &signature,
+                &module_ctx.func,
+                alignment,
+                compiled_code.code_buffer(),
+                compiled_code.buffer.relocs(),
+            )?;
+            (code, code_bytes)
         };
-        let compiled_code = module_ctx
-            .compiled_code()
-            .ok_or_else(|| InternalError("missing compiled direct JNI stub buffer".to_owned()))?;
-        let code = arena.publish_compiled_function(
-            &signature,
-            &module_ctx.func,
-            alignment,
-            compiled_code.code_buffer(),
-            compiled_code.buffer.relocs(),
-        )?;
+        #[cfg(target_arch = "powerpc64")]
+        let (code, code_bytes) = {
+            let _ = &signature;
+            let compiled = compile_clif_to_ppc64(&mut module_ctx, &self.tier2_target)?;
+            let code = arena.publish_ppc64_function(&compiled)?;
+            (code, compiled.code.len())
+        };
 
         let arg_kinds: Vec<FastValueKind> =
             param_kinds.iter().map(|k| k.fast_value_kind()).collect();
@@ -1885,7 +2137,7 @@ pub(super) fn emit_exception_dispatches(
     Ok(())
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
 fn compile_to_ir_and_code(
     target_isa: &dyn TargetIsa,
     helper_decls: &HelperDecls,

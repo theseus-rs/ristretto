@@ -48,7 +48,7 @@ use crate::fast::arena::SharedJitArena;
 use crate::fast::wasm_backend::CompileTarget;
 use crate::instruction::CallTarget;
 use cranelift::codegen::ir::{AtomicRmwOp, FuncRef, MemFlagsData};
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
 use cranelift::codegen::isa::OwnedTargetIsa;
 use cranelift::prelude::*;
 use ristretto_classfile::{ClassFile, Constant, ConstantPool, FieldAccessFlags, Method};
@@ -56,9 +56,15 @@ use std::any::Any;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, Weak};
 
-#[cfg(all(debug_assertions, not(target_family = "wasm")))]
+#[cfg(all(
+    debug_assertions,
+    not(any(target_family = "wasm", target_arch = "powerpc64"))
+))]
 const ENABLE_VERIFIER: &str = "true";
-#[cfg(all(not(debug_assertions), not(target_family = "wasm")))]
+#[cfg(all(
+    not(debug_assertions),
+    not(any(target_family = "wasm", target_arch = "powerpc64"))
+))]
 const ENABLE_VERIFIER: &str = "false";
 
 /// Exact IEEE-754 single-precision remainder matching JVMS §6.5.frem.
@@ -771,10 +777,14 @@ impl InlineProvider for NoInline {
 /// Production flat-heap Cranelift compiler producing direct-pointer [`FastFunction`](crate::fast::abi::FastFunction)s.
 #[derive(Clone)]
 pub struct FastCompiler {
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
     target_isa: OwnedTargetIsa,
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
     tier1_isa: OwnedTargetIsa,
+    #[cfg(target_arch = "powerpc64")]
+    tier1_target: crate::fast::ppc64_backend::Ppc64BeTarget,
+    #[cfg(target_arch = "powerpc64")]
+    tier2_target: crate::fast::ppc64_backend::Ppc64BeTarget,
     #[cfg(not(target_family = "wasm"))]
     arena_slot: Arc<Mutex<Option<Arc<SharedJitArena>>>>,
     #[cfg(target_family = "wasm")]
@@ -795,8 +805,10 @@ pub struct FastCompiler {
 impl std::fmt::Debug for FastCompiler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut s = f.debug_struct("FastCompiler");
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
         s.field("target_isa", &self.target_isa.to_string());
+        #[cfg(target_arch = "powerpc64")]
+        s.field("target_isa", &self.tier2_target);
         #[cfg(target_family = "wasm")]
         s.field("target_isa", &"wasm32");
         s.field("arena_modules", &self.arena_module_count())

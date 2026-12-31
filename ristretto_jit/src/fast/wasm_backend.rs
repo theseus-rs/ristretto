@@ -114,11 +114,13 @@ impl Wasm32Target {
 }
 
 /// Unified target handle passed through [`FastCompiler`](super::FastCompiler) IR construction so
-/// native 64-bit ISAs and the 32-bit Wasm backend share the exact same bytecode-to-CLIF frontend.
+/// native 64-bit ISAs, `PowerPC64` big-endian, and the 32-bit Wasm backend share the exact same
+/// bytecode-to-CLIF frontend.
 #[derive(Clone, Copy)]
 pub(crate) enum CompileTarget<'a> {
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
     Native(&'a dyn codegen::isa::TargetIsa),
+    Ppc64Be(&'a crate::fast::ppc64_backend::Ppc64BeTarget),
     Wasm32(&'a Wasm32Target),
 }
 
@@ -126,26 +128,24 @@ impl<'a> CompileTarget<'a> {
     #[inline]
     pub(crate) fn name(self) -> &'static str {
         match self {
-            #[cfg(not(target_family = "wasm"))]
+            #[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
             Self::Native(isa) => isa.name(),
+            Self::Ppc64Be(_) => "ppc64",
             Self::Wasm32(_) => "wasm32",
         }
     }
 
     #[inline]
     pub(crate) fn is_big_endian(self) -> bool {
-        match self {
-            #[cfg(not(target_family = "wasm"))]
-            Self::Native(isa) => isa.endianness() == codegen::ir::Endianness::Big,
-            Self::Wasm32(_) => false,
-        }
+        matches!(self, Self::Ppc64Be(_))
     }
 
     #[inline]
     pub(crate) fn pointer_type(self) -> Type {
         match self {
-            #[cfg(not(target_family = "wasm"))]
+            #[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
             Self::Native(isa) => isa.pointer_type(),
+            Self::Ppc64Be(_) => types::I64,
             Self::Wasm32(_) => types::I32,
         }
     }
@@ -153,17 +153,18 @@ impl<'a> CompileTarget<'a> {
     #[inline]
     pub(crate) fn default_call_conv(self) -> CallConv {
         match self {
-            #[cfg(not(target_family = "wasm"))]
+            #[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
             Self::Native(isa) => isa.default_call_conv(),
-            Self::Wasm32(_) => CallConv::SystemV,
+            Self::Ppc64Be(_) | Self::Wasm32(_) => CallConv::SystemV,
         }
     }
 
     #[inline]
     pub(crate) fn frontend_config(self) -> TargetFrontendConfig {
         match self {
-            #[cfg(not(target_family = "wasm"))]
+            #[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
             Self::Native(isa) => isa.frontend_config(),
+            Self::Ppc64Be(_) => crate::fast::ppc64_backend::Ppc64BeTarget::frontend_config(),
             Self::Wasm32(_) => Wasm32Target::frontend_config(),
         }
     }
@@ -171,8 +172,9 @@ impl<'a> CompileTarget<'a> {
     #[inline]
     pub(crate) fn has_native_fma(self) -> bool {
         match self {
-            #[cfg(not(target_family = "wasm"))]
+            #[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
             Self::Native(isa) => isa.has_native_fma(),
+            Self::Ppc64Be(_) => true,
             Self::Wasm32(_) => false,
         }
     }
@@ -180,8 +182,9 @@ impl<'a> CompileTarget<'a> {
     #[inline]
     pub(crate) fn flags_or_isa(self) -> FlagsOrIsa<'a> {
         match self {
-            #[cfg(not(target_family = "wasm"))]
+            #[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
             Self::Native(isa) => FlagsOrIsa::from(isa),
+            Self::Ppc64Be(ppc) => FlagsOrIsa::from(ppc.flags()),
             Self::Wasm32(wasm) => FlagsOrIsa::from(wasm.flags()),
         }
     }
@@ -190,8 +193,9 @@ impl<'a> CompileTarget<'a> {
     #[inline]
     pub(crate) fn is_fast_tier1_opt_none(self) -> bool {
         match self {
-            #[cfg(not(target_family = "wasm"))]
+            #[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
             Self::Native(isa) => isa.flags().opt_level() == settings::OptLevel::None,
+            Self::Ppc64Be(ppc) => !ppc.is_tier2(),
             Self::Wasm32(_) => false,
         }
     }
@@ -199,7 +203,7 @@ impl<'a> CompileTarget<'a> {
     #[inline]
     pub(crate) fn supports_simd_128(self) -> bool {
         match self {
-            #[cfg(not(target_family = "wasm"))]
+            #[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
             Self::Native(isa) => match isa.name() {
                 "aarch64" | "x64" => true,
                 "riscv64" => isa
@@ -208,6 +212,7 @@ impl<'a> CompileTarget<'a> {
                     .any(|f| f.name == "has_v" && f.as_bool() == Some(true)),
                 _ => false,
             },
+            Self::Ppc64Be(ppc) => ppc.enable_vmx(),
             // VectorSupport IR lowering currently emits 64-bit heap offsets; scalar/loop codegen
             // on wasm32 still lowers any v128 CLIF instructions natively to Wasm SIMD128.
             Self::Wasm32(_) => false,

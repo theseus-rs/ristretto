@@ -38,7 +38,7 @@
         any(
             target_family = "wasm",
             all(
-                target_endian = "little",
+                any(target_endian = "little", target_arch = "powerpc64"),
                 target_pointer_width = "64",
                 not(any(
                     target_arch = "mips",
@@ -58,7 +58,7 @@
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -73,7 +73,7 @@ mod error;
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -87,7 +87,7 @@ pub mod fast;
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -101,7 +101,7 @@ mod instruction;
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -115,7 +115,7 @@ mod local_type;
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -129,7 +129,7 @@ mod local_variables;
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -143,7 +143,7 @@ mod operand_stack;
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -157,7 +157,7 @@ mod reference_liveness;
 #[cfg(all(
     test,
     not(target_family = "wasm"),
-    target_endian = "little",
+    any(target_endian = "little", target_arch = "powerpc64"),
     target_pointer_width = "64",
     not(any(
         target_arch = "mips",
@@ -203,7 +203,7 @@ pub fn rejection_in(class_file: &ClassFile<'_>, method: &Method) -> Option<Compi
     if cfg!(not(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -249,7 +249,7 @@ pub fn rejection_in(class_file: &ClassFile<'_>, method: &Method) -> Option<Compi
     };
     #[cfg(not(all(
         not(target_family = "wasm"),
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -303,7 +303,7 @@ pub fn rejection_in(class_file: &ClassFile<'_>, method: &Method) -> Option<Compi
         ) {
             #[cfg(all(
                 not(target_family = "wasm"),
-                target_endian = "little",
+                any(target_endian = "little", target_arch = "powerpc64"),
                 target_pointer_width = "64",
                 not(any(
                     target_arch = "mips",

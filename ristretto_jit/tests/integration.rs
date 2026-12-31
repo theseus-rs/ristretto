@@ -1,6 +1,6 @@
 #![cfg(all(
     not(target_family = "wasm"),
-    target_endian = "little",
+    any(target_endian = "little", target_arch = "powerpc64"),
     target_pointer_width = "64",
     not(any(
         target_arch = "mips",
@@ -13,5 +13,6 @@
 #[path = "integration/fast_compiler.rs"]
 mod fast_compiler;
 
+#[cfg(target_endian = "little")]
 #[path = "integration/wasm_backend.rs"]
 mod wasm_backend;
