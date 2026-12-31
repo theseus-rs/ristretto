@@ -1,10 +1,11 @@
-//! Pure-Rust lightweight X11 software presentation backend (`x11rb`) for Unix/Linux/PS3 targets
-//! without OpenGL/Vulkan acceleration (`xf86-video-fbdev`, `Xvfb`, etc.).
+//! Pure-Rust lightweight X11 software presentation backend (`x11rb`) for Unix/Linux/PS2/PS3
+//! targets without OpenGL/Vulkan acceleration (`xf86-video-fbdev`, `Xvfb`, etc.).
 //!
-//! Uses `XPutImage` (with automatic pixel-format negotiation and byte-order matching so big-endian
-//! Xorg on PS3 receives native `0xAARRGGBB` pixels with zero swizzle), pumps X11
-//! keyboard/mouse/window events into [`VirtualDisplayBackend`], and on Linux attaches a
-//! gamepad-only `evdev` reader gated on X11 focus for `DualShock` 3 / USB gamepad input.
+//! Uses `XPutImage` (with automatic 16/24/32-bpp pixel-format negotiation — including PS2 GS
+//! `ABGR8888`, `RGB565`, `RGBA5551`, and `XRGB1555` — and byte-order matching so big-endian Xorg
+//! on PS3 receives native `0xAARRGGBB` pixels with zero swizzle), pumps X11 keyboard/mouse/window
+//! events into [`VirtualDisplayBackend`], and on Linux attaches a gamepad-only `evdev` reader
+//! gated on X11 focus for `DualShock` 2/3 / USB gamepad input.
 
 #![forbid(unsafe_code)]
 
@@ -72,6 +73,7 @@ struct X11PixelFormat {
     server_is_be: bool,
     swap_endian_32: bool,
     native_xrgb32: bool,
+    alpha_fill_mask: u32,
     red: ChannelMask,
     green: ChannelMask,
     blue: ChannelMask,
@@ -97,16 +99,21 @@ impl X11PixelFormat {
                 "unsupported X11 visual class {visual_class:?} (requires TrueColor or DirectColor)"
             ));
         }
-        let bytes_per_pixel = match bits_per_pixel {
-            16 => 2,
-            24 => 3,
-            32 => 4,
+        let (bytes_per_pixel, valid_bpp_mask) = match bits_per_pixel {
+            16 => (2, 0x0000_FFFFu32),
+            24 => (3, 0x00FF_FFFFu32),
+            32 => (4, 0xFFFF_FFFFu32),
             other => {
                 return Err(format!(
                     "unsupported X11 pixmap bits_per_pixel {other} for depth {depth}"
                 ));
             }
         };
+        if depth == 0 || depth > bits_per_pixel {
+            return Err(format!(
+                "invalid X11 depth {depth} for bits_per_pixel {bits_per_pixel}"
+            ));
+        }
         let scanline_pad_bytes = match scanline_pad {
             8 => 1,
             16 => 2,
@@ -115,12 +122,41 @@ impl X11PixelFormat {
                 return Err(format!("unsupported X11 scanline_pad {other} bits"));
             }
         };
+        if ((red_mask | green_mask | blue_mask) & !valid_bpp_mask) != 0 {
+            return Err(format!(
+                "X11 channel masks ({red_mask:#x}, {green_mask:#x}, {blue_mask:#x}) exceed {bits_per_pixel}-bpp range"
+            ));
+        }
+        if (red_mask & green_mask) != 0
+            || (red_mask & blue_mask) != 0
+            || (green_mask & blue_mask) != 0
+        {
+            return Err(format!(
+                "overlapping X11 channel masks ({red_mask:#x}, {green_mask:#x}, {blue_mask:#x})"
+            ));
+        }
         let red = ChannelMask::from_mask(red_mask)
             .ok_or_else(|| format!("invalid X11 red_mask {red_mask:#x}"))?;
         let green = ChannelMask::from_mask(green_mask)
             .ok_or_else(|| format!("invalid X11 green_mask {green_mask:#x}"))?;
         let blue = ChannelMask::from_mask(blue_mask)
             .ok_or_else(|| format!("invalid X11 blue_mask {blue_mask:#x}"))?;
+        let rgb_bits = red
+            .bits
+            .saturating_add(green.bits)
+            .saturating_add(blue.bits);
+        if rgb_bits > depth {
+            return Err(format!(
+                "X11 channel bit total ({rgb_bits}) exceeds visual depth {depth}"
+            ));
+        }
+        // When visual depth includes alpha bit(s) beyond RGB (e.g., 32-depth ABGR8888 or
+        // 16-depth PS2 GS RGBA5551), fill the remaining in-bpp bit(s) with opaque 1s.
+        let alpha_fill_mask = if rgb_bits < depth {
+            valid_bpp_mask & !(red_mask | green_mask | blue_mask)
+        } else {
+            0
+        };
         let swap_endian_32 = server_is_be != cfg!(target_endian = "big");
         let native_xrgb32 = bits_per_pixel == 32
             && red_mask == 0x00FF_0000
@@ -133,6 +169,7 @@ impl X11PixelFormat {
             server_is_be,
             swap_endian_32,
             native_xrgb32,
+            alpha_fill_mask,
             red,
             green,
             blue,
@@ -247,7 +284,10 @@ fn encode_x11_tile(
                         let rv = ((px >> 16) & 0xFF) as u8;
                         let gv = ((px >> 8) & 0xFF) as u8;
                         let bv = (px & 0xFF) as u8;
-                        fmt.red.pack(rv) | fmt.green.pack(gv) | fmt.blue.pack(bv)
+                        fmt.red.pack(rv)
+                            | fmt.green.pack(gv)
+                            | fmt.blue.pack(bv)
+                            | fmt.alpha_fill_mask
                     };
                     *dst = if fmt.server_is_be {
                         packed.to_be_bytes()
@@ -262,7 +302,10 @@ fn encode_x11_tile(
                     let rv = ((px >> 16) & 0xFF) as u8;
                     let gv = ((px >> 8) & 0xFF) as u8;
                     let bv = (px & 0xFF) as u8;
-                    let packed = fmt.red.pack(rv) | fmt.green.pack(gv) | fmt.blue.pack(bv);
+                    let packed = fmt.red.pack(rv)
+                        | fmt.green.pack(gv)
+                        | fmt.blue.pack(bv)
+                        | fmt.alpha_fill_mask;
                     let b0 = (packed & 0xFF) as u8;
                     let b1 = ((packed >> 8) & 0xFF) as u8;
                     let b2 = ((packed >> 16) & 0xFF) as u8;
@@ -279,9 +322,13 @@ fn encode_x11_tile(
                     let rv = ((px >> 16) & 0xFF) as u8;
                     let gv = ((px >> 8) & 0xFF) as u8;
                     let bv = (px & 0xFF) as u8;
-                    let packed =
-                        u16::try_from(fmt.red.pack(rv) | fmt.green.pack(gv) | fmt.blue.pack(bv))
-                            .unwrap_or(0);
+                    let packed = u16::try_from(
+                        fmt.red.pack(rv)
+                            | fmt.green.pack(gv)
+                            | fmt.blue.pack(bv)
+                            | fmt.alpha_fill_mask,
+                    )
+                    .unwrap_or(0);
                     *dst = if fmt.server_is_be {
                         packed.to_be_bytes()
                     } else {
@@ -1367,6 +1414,116 @@ mod tests {
         for &(_, _, tile_w, rows) in &chunks {
             let payload = fmt32.padded_row_bytes(tile_w).unwrap_or(usize::MAX) * rows;
             assert!(payload <= 16 * 1024 - 64);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_x11_ps2_16bpp_and_32bpp_formats_and_validation() -> Result<(), String> {
+        let pixels = [0xFFFF_0000u32, 0xFF00_FF00, 0xFF00_00FF];
+        let mut scratch = Vec::new();
+
+        // PS2 GS 16-bpp RGBA5551 LE (depth 16 -> bit 15 alpha=1) with 32-bit scanline pad.
+        let fmt_ps2_16 = X11PixelFormat::from_wire(
+            16,
+            16,
+            32,
+            false,
+            VisualClass::TRUE_COLOR,
+            0x001F,
+            0x03E0,
+            0x7C00,
+        )?;
+        let len_ps2_16 = encode_x11_tile(&pixels, 3, 0, 0, 3, 1, fmt_ps2_16, &mut scratch)
+            .ok_or_else(|| "encode_x11_tile RGBA5551 failed".to_owned())?;
+        assert_eq!(len_ps2_16, 8);
+        assert_eq!(
+            scratch,
+            vec![0x1F, 0x80, 0xE0, 0x83, 0x00, 0xFC, 0x00, 0x00]
+        );
+
+        // 15-depth XRGB1555 LE (bit 15 remains 0).
+        let fmt_xrgb1555 = X11PixelFormat::from_wire(
+            15,
+            16,
+            32,
+            false,
+            VisualClass::TRUE_COLOR,
+            0x7C00,
+            0x03E0,
+            0x001F,
+        )?;
+        let len_1555 = encode_x11_tile(&pixels, 3, 0, 0, 3, 1, fmt_xrgb1555, &mut scratch)
+            .ok_or_else(|| "encode_x11_tile XRGB1555 failed".to_owned())?;
+        assert_eq!(len_1555, 8);
+        assert_eq!(
+            scratch,
+            vec![0x00, 0x7C, 0xE0, 0x03, 0x1F, 0x00, 0x00, 0x00]
+        );
+
+        // 16-bpp RGB565 BE (MSBFirst X11 server).
+        let fmt16_be = X11PixelFormat::from_wire(
+            16,
+            16,
+            16,
+            true,
+            VisualClass::TRUE_COLOR,
+            0xF800,
+            0x07E0,
+            0x001F,
+        )?;
+        let len_16be = encode_x11_tile(&pixels, 3, 0, 0, 3, 1, fmt16_be, &mut scratch)
+            .ok_or_else(|| "encode_x11_tile RGB565 BE failed".to_owned())?;
+        assert_eq!(len_16be, 6);
+        assert_eq!(scratch, vec![0xF8, 0x00, 0x07, 0xE0, 0x00, 0x1F]);
+
+        // PS2 GS 32-bpp ABGR8888 LE (depth 32 -> opaque 0xFF top byte).
+        let fmt_abgr32 = X11PixelFormat::from_wire(
+            32,
+            32,
+            32,
+            false,
+            VisualClass::TRUE_COLOR,
+            0x0000_00FF,
+            0x0000_FF00,
+            0x00FF_0000,
+        )?;
+        let len_abgr = encode_x11_tile(&pixels, 3, 0, 0, 3, 1, fmt_abgr32, &mut scratch)
+            .ok_or_else(|| "encode_x11_tile ABGR8888 failed".to_owned())?;
+        assert_eq!(len_abgr, 12);
+        assert_eq!(
+            scratch,
+            vec![
+                0xFF, 0x00, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0x00, 0xFF, 0xFF
+            ]
+        );
+
+        // 24-depth / 32-bpp RGBX8888 BE (RGB in top 24 bits, bottom byte remains 0).
+        let fmt_rgbx = X11PixelFormat::from_wire(
+            24,
+            32,
+            32,
+            true,
+            VisualClass::TRUE_COLOR,
+            0xFF00_0000,
+            0x00FF_0000,
+            0x0000_FF00,
+        )?;
+        let len_rgbx = encode_x11_tile(&[0xFF12_3456], 1, 0, 0, 1, 1, fmt_rgbx, &mut scratch)
+            .ok_or_else(|| "encode_x11_tile RGBX8888 failed".to_owned())?;
+        assert_eq!(len_rgbx, 4);
+        assert_eq!(scratch, vec![0x12, 0x34, 0x56, 0x00]);
+
+        // Reject out-of-range masks, overlapping masks, and invalid depths.
+        for (depth, bpp, r, g, b) in [
+            (16, 16, 0x00FF_0000, 0x0000_FF00, 0x0000_00FF),
+            (16, 16, 0xF800, 0x0FC0, 0x001F),
+            (24, 16, 0xF800, 0x07E0, 0x001F),
+        ] {
+            assert!(
+                X11PixelFormat::from_wire(depth, bpp, 32, false, VisualClass::TRUE_COLOR, r, g, b)
+                    .is_err()
+            );
         }
         Ok(())
     }

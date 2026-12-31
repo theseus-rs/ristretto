@@ -1,9 +1,10 @@
-//! Direct Linux framebuffer (`/dev/fb0` / PS3 `ps3fb`) [`DisplayBackend`].
+//! Direct Linux framebuffer (`/dev/fb0` / PS3 `ps3fb` / PS2 `ps2fb`) [`DisplayBackend`].
 //!
-//! Provides zero-swizzle big-endian `0xAARRGGBB` presentation, automatic 16/24/32-bpp pixel-format
-//! conversion via `FBIOGET_VSCREENINFO`/`FBIOGET_FSCREENINFO`, VMX/AltiVec-accelerated
-//! nearest-neighbor scaling, and integrated Linux `evdev` keyboard + `DualShock` 3 / USB gamepad
-//! input.
+//! Provides zero-swizzle 32-bpp `XRGB8888`, PS2 Graphics Synthesizer 32-bpp `ABGR8888` and
+//! 16-bpp `RGBA5551`, `RGB565`, `XRGB1555`, and arbitrary 16/24/32-bpp pixel-format conversion
+//! via `FBIOGET_VSCREENINFO`/`FBIOGET_FSCREENINFO` (with optional `RISTRETTO_FBDEV_FORMAT`
+//! override), `PowerPC64` VMX/AltiVec 2× scaling, opt-in PS2 R5900 128-bit MMI SIMD row blitting,
+//! and integrated Linux `evdev` keyboard + `DualShock` 2/3 / USB gamepad input.
 
 use crate::evdev_input::EvdevReader;
 use crate::virtual_backend::VirtualDisplayBackend;
@@ -111,6 +112,97 @@ struct FbFixScreenInfo {
     reserved: [u16; 2],
 }
 
+const _: () = assert!(size_of::<FbVarScreenInfo>() == 160);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(
+    size_of::<FbFixScreenInfo>() == 80 && std::mem::offset_of!(FbFixScreenInfo, line_length) == 48
+);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(
+    size_of::<FbFixScreenInfo>() == 68 && std::mem::offset_of!(FbFixScreenInfo, line_length) == 44
+);
+
+/// Named pixel formats supported for direct framebuffer encoding and `RISTRETTO_FBDEV_FORMAT`
+/// overrides (covering standard Linux, PS3 `ps3fb`, and PS2 GS `ps2fb` 32/16-bpp modes).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum FbdevPixelFormat {
+    /// 32-bpp `0xAARRGGBB` (`red.offset == 16`, standard Linux / PS3 `ps3fb`).
+    #[default]
+    Xrgb8888,
+    /// 32-bpp `0xAABBGGRR` (`red.offset == 0, blue.offset == 16`, PS2 GS `ps2fb` 32-bit native).
+    Abgr8888,
+    /// 16-bpp `RGB565` (`red=11:5, green=5:6, blue=0:5`).
+    Rgb565,
+    /// 16-bpp `RGBA5551` (`red=0:5, green=5:5, blue=10:5, alpha=15:1`, PS2 GS `PSMCT16` native).
+    Rgba5551,
+    /// 16-bpp `XRGB1555` (`red=10:5, green=5:5, blue=0:5`).
+    Xrgb1555,
+}
+
+impl FbdevPixelFormat {
+    /// Parses a named pixel format string (`xrgb8888` | `abgr8888` | `rgb565` | `rgba5551` |
+    /// `xrgb1555` and PS2 aliases `ps2-32` / `ps2-16`).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "xrgb8888" | "argb8888" | "bgra" | "rgb32" => Some(Self::Xrgb8888),
+            "abgr8888" | "xbgr8888" | "rgba" | "ps2-32" => Some(Self::Abgr8888),
+            "rgb565" | "565" => Some(Self::Rgb565),
+            "rgba5551" | "abgr1555" | "ps2-16" => Some(Self::Rgba5551),
+            "xrgb1555" | "argb1555" | "555" => Some(Self::Xrgb1555),
+            _ => None,
+        }
+    }
+
+    /// Parses `RISTRETTO_FBDEV_FORMAT` (`xrgb8888` | `abgr8888` | `rgb565` | `rgba5551` | `xrgb1555`).
+    #[must_use]
+    pub fn from_env() -> Option<Self> {
+        let raw = std::env::var("RISTRETTO_FBDEV_FORMAT").ok()?;
+        Self::parse(&raw)
+    }
+
+    /// Bits per pixel for this format (`32` or `16`).
+    #[must_use]
+    pub const fn bits_per_pixel(self) -> u32 {
+        match self {
+            Self::Xrgb8888 | Self::Abgr8888 => 32,
+            Self::Rgb565 | Self::Rgba5551 | Self::Xrgb1555 => 16,
+        }
+    }
+
+    /// Bytes per pixel for this format (`4` for 32-bpp, `2` for 16-bpp).
+    #[must_use]
+    pub const fn bytes_per_pixel(self) -> usize {
+        match self {
+            Self::Xrgb8888 | Self::Abgr8888 => 4,
+            Self::Rgb565 | Self::Rgba5551 | Self::Xrgb1555 => 2,
+        }
+    }
+
+    /// Classifies a standard 16-bpp or 32-bpp Linux `fb_var_screeninfo` channel layout.
+    #[must_use]
+    pub const fn from_bitfields(
+        bits_per_pixel: u32,
+        red_offset: u32,
+        green_length: u32,
+        blue_offset: u32,
+    ) -> Self {
+        if bits_per_pixel <= 16 {
+            if green_length == 6 {
+                Self::Rgb565
+            } else if red_offset < blue_offset {
+                Self::Rgba5551
+            } else {
+                Self::Xrgb1555
+            }
+        } else if red_offset == 0 && blue_offset == 16 {
+            Self::Abgr8888
+        } else {
+            Self::Xrgb8888
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct ChannelSpec {
     offset: u8,
@@ -140,6 +232,11 @@ impl ChannelSpec {
     }
 
     #[inline]
+    const fn mask(self) -> u32 {
+        ((1u32 << self.length) - 1) << self.offset
+    }
+
+    #[inline]
     const fn pack(self, value8: u8) -> u32 {
         let shifted = (value8 as u32) >> (8 - self.length);
         shifted << self.offset
@@ -149,6 +246,7 @@ impl ChannelSpec {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum FbPixelFormat {
     Xrgb8888Native,
+    Abgr8888Native,
     Bpp32 {
         r: ChannelSpec,
         g: ChannelSpec,
@@ -160,11 +258,27 @@ enum FbPixelFormat {
         g: ChannelSpec,
         b: ChannelSpec,
     },
+    Rgb565Native,
+    Rgba5551Native,
+    Xrgb1555Native,
     Bpp16 {
         r: ChannelSpec,
         g: ChannelSpec,
         b: ChannelSpec,
+        a: Option<ChannelSpec>,
     },
+}
+
+impl From<FbdevPixelFormat> for FbPixelFormat {
+    fn from(fmt: FbdevPixelFormat) -> Self {
+        match fmt {
+            FbdevPixelFormat::Xrgb8888 => Self::Xrgb8888Native,
+            FbdevPixelFormat::Abgr8888 => Self::Abgr8888Native,
+            FbdevPixelFormat::Rgb565 => Self::Rgb565Native,
+            FbdevPixelFormat::Rgba5551 => Self::Rgba5551Native,
+            FbdevPixelFormat::Xrgb1555 => Self::Xrgb1555Native,
+        }
+    }
 }
 
 impl FbPixelFormat {
@@ -185,20 +299,7 @@ impl FbPixelFormat {
                     length: 8,
                 },
             }),
-            16 => Some(Self::Bpp16 {
-                r: ChannelSpec {
-                    offset: 11,
-                    length: 5,
-                },
-                g: ChannelSpec {
-                    offset: 5,
-                    length: 6,
-                },
-                b: ChannelSpec {
-                    offset: 0,
-                    length: 5,
-                },
-            }),
+            16 => Some(Self::Rgb565Native),
             _ => None,
         }
     }
@@ -211,6 +312,12 @@ impl FbPixelFormat {
         let r = ChannelSpec::from_fb(var.red, max_bits)?;
         let g = ChannelSpec::from_fb(var.green, max_bits)?;
         let b = ChannelSpec::from_fb(var.blue, max_bits)?;
+        if (r.mask() & g.mask()) != 0 || (r.mask() & b.mask()) != 0 || (g.mask() & b.mask()) != 0 {
+            return None;
+        }
+        let rgb_mask = r.mask() | g.mask() | b.mask();
+        let a = ChannelSpec::optional_from_fb(var.transp, max_bits)
+            .filter(|ch| (ch.mask() & rgb_mask) == 0);
         match var.bits_per_pixel {
             32 => {
                 if r.offset == 16
@@ -221,22 +328,61 @@ impl FbPixelFormat {
                     && b.length == 8
                 {
                     Some(Self::Xrgb8888Native)
+                } else if r.offset == 0
+                    && r.length == 8
+                    && g.offset == 8
+                    && g.length == 8
+                    && b.offset == 16
+                    && b.length == 8
+                {
+                    Some(Self::Abgr8888Native)
                 } else {
-                    let a = ChannelSpec::optional_from_fb(var.transp, 32);
                     Some(Self::Bpp32 { r, g, b, a })
                 }
             }
             24 => Some(Self::Bpp24 { r, g, b }),
-            16 => Some(Self::Bpp16 { r, g, b }),
+            16 => {
+                if r.offset == 11
+                    && r.length == 5
+                    && g.offset == 5
+                    && g.length == 6
+                    && b.offset == 0
+                    && b.length == 5
+                {
+                    Some(Self::Rgb565Native)
+                } else if r.offset == 0
+                    && r.length == 5
+                    && g.offset == 5
+                    && g.length == 5
+                    && b.offset == 10
+                    && b.length == 5
+                {
+                    Some(Self::Rgba5551Native)
+                } else if r.offset == 10
+                    && r.length == 5
+                    && g.offset == 5
+                    && g.length == 5
+                    && b.offset == 0
+                    && b.length == 5
+                    && a.is_none()
+                {
+                    Some(Self::Xrgb1555Native)
+                } else {
+                    Some(Self::Bpp16 { r, g, b, a })
+                }
+            }
             _ => None,
         }
     }
 
     const fn bytes_per_pixel(self) -> usize {
         match self {
-            Self::Xrgb8888Native | Self::Bpp32 { .. } => 4,
+            Self::Xrgb8888Native | Self::Abgr8888Native | Self::Bpp32 { .. } => 4,
             Self::Bpp24 { .. } => 3,
-            Self::Bpp16 { .. } => 2,
+            Self::Rgb565Native
+            | Self::Rgba5551Native
+            | Self::Xrgb1555Native
+            | Self::Bpp16 { .. } => 2,
         }
     }
 }
@@ -443,16 +589,23 @@ pub struct FbdevGeometry {
 impl FbdevGeometry {
     /// Probes a Linux `/dev/fb*` device for visible resolution, stride, and supported pixel depth
     /// (`16`, `24`, or `32` bpp) via `FBIOGET_VSCREENINFO`/`FBIOGET_FSCREENINFO`, falling back to
-    /// `/sys/class/graphics/<fb>/` (`mode`, `modes`, `virtual_size`).
+    /// `/sys/class/graphics/<fb>/` (`mode`, `modes`, `virtual_size`) and optional
+    /// `RISTRETTO_FBDEV_SIZE` / `RISTRETTO_FBDEV_FORMAT` overrides.
     #[must_use]
     pub fn probe(dev_path: &Path) -> Option<Self> {
         let explicit_size = std::env::var("RISTRETTO_FBDEV_SIZE")
             .ok()
             .and_then(|raw| parse_size_pair(&raw));
+        let env_fmt = FbdevPixelFormat::from_env();
 
         if let Ok(file) = File::open(dev_path) {
             match probe_ioctl_from_file(&file) {
                 IoctlProbe::Supported(probed) => {
+                    if let Some(fmt) = env_fmt
+                        && fmt.bits_per_pixel() != probed.geom.bits_per_pixel
+                    {
+                        return None;
+                    }
                     if let Some((width, height)) = explicit_size {
                         let override_geom = Self {
                             width,
@@ -488,10 +641,14 @@ impl FbdevGeometry {
         } else {
             probe_sysfs_visible_size(&sys_dir)?
         };
-        let bits_per_pixel = std::fs::read_to_string(sys_dir.join("bits_per_pixel"))
-            .ok()
-            .and_then(|s| s.trim().parse::<u32>().ok())
-            .unwrap_or(32);
+        let bits_per_pixel = if let Some(fmt) = env_fmt {
+            fmt.bits_per_pixel()
+        } else {
+            std::fs::read_to_string(sys_dir.join("bits_per_pixel"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .unwrap_or(32)
+        };
         let bytes_per_pixel = FbPixelFormat::default_for_bpp(bits_per_pixel)?.bytes_per_pixel();
         let default_stride = usize::try_from(width).ok()?.checked_mul(bytes_per_pixel)?;
         let stride_bytes = std::fs::read_to_string(sys_dir.join("stride"))
@@ -919,13 +1076,147 @@ fn blit_argb32_to_fb_with_format(
     }
 }
 
+#[cfg(all(
+    target_arch = "mips",
+    target_endian = "little",
+    target_os = "linux",
+    not(miri)
+))]
+fn mips_has_r5900_mmi_gui() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    let cached = STATE.load(Ordering::Relaxed);
+    if cached != 0 {
+        return cached == 2;
+    }
+    // Standard 32-bit O32 `frno7/linux` (`CONFIG_32BIT=y`) kernels only save/restore the lower
+    // 32 bits of `$8..$15` on IRQ preemption; do not auto-enable 128-bit MMI from `/proc/cpuinfo`.
+    // Require BOTH explicit opt-in (`RISTRETTO_MIPS_MMI=1`) on 128-bit-context-saving kernels AND
+    // `/proc/cpuinfo` confirming an R5900 CPU (preventing SIGILL on non-R5900 MIPS32 CPUs).
+    let opted_in = matches!(
+        std::env::var("RISTRETTO_MIPS_MMI").ok().as_deref(),
+        Some("1" | "true" | "on")
+    );
+    let has = opted_in
+        && std::fs::read_to_string("/proc/cpuinfo")
+            .is_ok_and(|s| s.contains("R5900") || s.contains("r5900"));
+    STATE.store(if has { 2 } else { 1 }, Ordering::Relaxed);
+    has
+}
+
+/// R5900 128-bit MMI bulk quadword copy (`lq`/`sq`) for 16-byte aligned spans.
+///
+/// Unrolls 2 quadwords (32 bytes / 8 pixels) per loop iteration so the backward branch distance
+/// stays strictly beyond the `PlayStation` 2 R5900 short-loop errata window (`-5 <= disp < 0`).
+#[cfg(all(
+    target_arch = "mips",
+    target_endian = "little",
+    target_os = "linux",
+    not(miri)
+))]
+#[expect(
+    unsafe_code,
+    reason = "PlayStation 2 R5900 128-bit MMI quadword framebuffer copy"
+)]
+#[inline(never)]
+unsafe fn copy_xrgb8888_r5900_mmi(src: &[u32], dst: &mut [u8]) -> usize {
+    let count = src.len().min(dst.len() / 4);
+    let src_ptr = src.as_ptr().cast::<u8>();
+    let dst_ptr = dst.as_mut_ptr();
+    if !(src_ptr as usize).is_multiple_of(16) || !(dst_ptr as usize).is_multiple_of(16) {
+        return 0;
+    }
+    let quads = count / 4;
+    let pairs = quads / 2;
+    for p in 0..pairs {
+        let byte_off = p * 32;
+        // SAFETY: `src_ptr + byte_off` and `dst_ptr + byte_off` are 16-byte aligned and valid
+        // for 32 bytes; R5900 MMI support was verified at runtime.
+        unsafe {
+            std::arch::asm!(
+                ".word 0x78880000", // lq $8,  0($4)
+                ".word 0x78890010", // lq $9, 16($4)
+                ".word 0x7ca80000", // sq $8,  0($5)
+                ".word 0x7ca90010", // sq $9, 16($5)
+                in("$4") src_ptr.add(byte_off),
+                in("$5") dst_ptr.add(byte_off),
+                out("$8") _,
+                out("$9") _,
+                options(nostack),
+            );
+        }
+    }
+    if (quads & 1) != 0 {
+        let byte_off = pairs * 32;
+        // SAFETY: `src_ptr + byte_off` and `dst_ptr + byte_off` are 16-byte aligned and valid
+        // for 16 bytes; R5900 MMI support was verified at runtime.
+        unsafe {
+            std::arch::asm!(
+                ".word 0x78880000", // lq $8, 0($4)
+                ".word 0x7ca80000", // sq $8, 0($5)
+                in("$4") src_ptr.add(byte_off),
+                in("$5") dst_ptr.add(byte_off),
+                out("$8") _,
+                options(nostack),
+            );
+        }
+    }
+    quads * 4
+}
+
+/// Encodes a row of `0xAARRGGBB` `u32` pixels into the named [`FbdevPixelFormat`].
+#[inline]
+pub fn encode_argb32_row_to_fb(src: &[u32], dst: &mut [u8], format: FbdevPixelFormat) {
+    write_u32_row_to_fb(src, dst, format.into());
+}
+
+#[inline]
+fn write_xrgb8888_row(src: &[u32], dst: &mut [u8]) {
+    #[cfg_attr(
+        not(all(
+            target_arch = "mips",
+            target_endian = "little",
+            target_os = "linux",
+            not(miri)
+        )),
+        expect(unused_mut, reason = "mutated by R5900 MMI fast path on MIPS Linux")
+    )]
+    let mut offset = 0usize;
+    #[cfg(all(
+        target_arch = "mips",
+        target_endian = "little",
+        target_os = "linux",
+        not(miri)
+    ))]
+    if mips_has_r5900_mmi_gui() && src.len() >= 4 {
+        #[expect(
+            unsafe_code,
+            reason = "dispatches runtime-checked PS2 R5900 MMI 128-bit row copy"
+        )]
+        {
+            // SAFETY: `mips_has_r5900_mmi_gui()` verified opt-in R5900 CPU support.
+            offset = unsafe { copy_xrgb8888_r5900_mmi(src, dst) };
+        }
+    }
+    if let (Some(src_tail), Some(dst_tail)) = (src.get(offset..), dst.get_mut(offset * 4..)) {
+        let (dst_chunks, _) = dst_tail.as_chunks_mut::<4>();
+        for (&px, chunk) in src_tail.iter().zip(dst_chunks.iter_mut()) {
+            *chunk = px.to_ne_bytes();
+        }
+    }
+}
+
 #[inline]
 fn write_u32_row_to_fb(src: &[u32], dst: &mut [u8], format: FbPixelFormat) {
     match format {
-        FbPixelFormat::Xrgb8888Native => {
+        FbPixelFormat::Xrgb8888Native => write_xrgb8888_row(src, dst),
+        FbPixelFormat::Abgr8888Native => {
+            // Convert 0xAARRGGBB -> 0xAABBGGRR (PS2 GS native 32-bit format).
             let (dst_chunks, _) = dst.as_chunks_mut::<4>();
             for (&px, chunk) in src.iter().zip(dst_chunks.iter_mut()) {
-                *chunk = px.to_ne_bytes();
+                let swapped =
+                    (px & 0xFF00_FF00) | ((px & 0x00FF_0000) >> 16) | ((px & 0x0000_00FF) << 16);
+                *chunk = swapped.to_ne_bytes();
             }
         }
         FbPixelFormat::Bpp32 { r, g, b, a } => {
@@ -959,13 +1250,45 @@ fn write_u32_row_to_fb(src: &[u32], dst: &mut [u8], format: FbPixelFormat) {
                 }
             }
         }
-        FbPixelFormat::Bpp16 { r, g, b } => {
+        FbPixelFormat::Rgb565Native => {
             let (dst_chunks, _) = dst.as_chunks_mut::<2>();
             for (&px, chunk) in src.iter().zip(dst_chunks.iter_mut()) {
+                let r = ((px >> 19) & 0x1F) as u16;
+                let g = ((px >> 10) & 0x3F) as u16;
+                let b = ((px >> 3) & 0x1F) as u16;
+                *chunk = ((r << 11) | (g << 5) | b).to_ne_bytes();
+            }
+        }
+        FbPixelFormat::Rgba5551Native => {
+            // PS2 GS native 16-bit format: R[4:0] | G[9:5] | B[14:10] | A[15]=1.
+            let (dst_chunks, _) = dst.as_chunks_mut::<2>();
+            for (&px, chunk) in src.iter().zip(dst_chunks.iter_mut()) {
+                let r = ((px >> 19) & 0x1F) as u16;
+                let g = ((px >> 11) & 0x1F) as u16;
+                let b = ((px >> 3) & 0x1F) as u16;
+                *chunk = (0x8000 | (b << 10) | (g << 5) | r).to_ne_bytes();
+            }
+        }
+        FbPixelFormat::Xrgb1555Native => {
+            let (dst_chunks, _) = dst.as_chunks_mut::<2>();
+            for (&px, chunk) in src.iter().zip(dst_chunks.iter_mut()) {
+                let r = ((px >> 19) & 0x1F) as u16;
+                let g = ((px >> 11) & 0x1F) as u16;
+                let b = ((px >> 3) & 0x1F) as u16;
+                *chunk = ((r << 10) | (g << 5) | b).to_ne_bytes();
+            }
+        }
+        FbPixelFormat::Bpp16 { r, g, b, a } => {
+            let (dst_chunks, _) = dst.as_chunks_mut::<2>();
+            for (&px, chunk) in src.iter().zip(dst_chunks.iter_mut()) {
+                let av = ((px >> 24) & 0xFF) as u8;
                 let rv = ((px >> 16) & 0xFF) as u8;
                 let gv = ((px >> 8) & 0xFF) as u8;
                 let bv = (px & 0xFF) as u8;
-                let packed = u16::try_from(r.pack(rv) | g.pack(gv) | b.pack(bv)).unwrap_or(0);
+                let packed = u16::try_from(
+                    r.pack(rv) | g.pack(gv) | b.pack(bv) | a.map_or(0, |ch| ch.pack(av)),
+                )
+                .unwrap_or(0);
                 *chunk = packed.to_ne_bytes();
             }
         }
@@ -1096,6 +1419,7 @@ fn open_fb_char_device(
     file: File,
     geom: FbdevGeometry,
     visible_span: usize,
+    format_override: Option<FbdevPixelFormat>,
 ) -> io::Result<(FbTarget, FbPixelFormat)> {
     // Require validated FBIOGET_VSCREENINFO/FBIOGET_FSCREENINFO before ever calling `mmap`
     // on a character device so `smem_len`, visual, and pixel format are kernel-verified.
@@ -1123,6 +1447,21 @@ fn open_fb_char_device(
             ),
         ));
     }
+    let resolved_format = if let Some(fmt) = format_override {
+        if fmt.bits_per_pixel() != probed.geom.bits_per_pixel {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "fbdev format override {fmt:?} ({} bpp) does not match device ({} bpp)",
+                    fmt.bits_per_pixel(),
+                    probed.geom.bits_per_pixel
+                ),
+            ));
+        }
+        FbPixelFormat::from(fmt)
+    } else {
+        probed.format
+    };
     let (viewport_offset, viewport_len) = if probed.geom == geom {
         (probed.viewport_offset, probed.viewport_len)
     } else {
@@ -1172,7 +1511,7 @@ fn open_fb_char_device(
             viewport_offset: u64::try_from(viewport_offset).unwrap_or(0),
         },
     };
-    Ok((target, probed.format))
+    Ok((target, resolved_format))
 }
 
 fn open_fb_target(
@@ -1180,6 +1519,7 @@ fn open_fb_target(
     geom: FbdevGeometry,
     visible_span: usize,
     default_format: FbPixelFormat,
+    format_override: Option<FbdevPixelFormat>,
 ) -> io::Result<(FbTarget, FbPixelFormat)> {
     let file = OpenOptions::new().read(true).write(true).open(path)?;
     let metadata = file.metadata()?;
@@ -1215,13 +1555,14 @@ fn open_fb_target(
             .ok()
             .filter(|&file_len| file_len >= shadow_len)
             .map_or(visible_span, |_| shadow_len);
+        let format = format_override.map_or(default_format, FbPixelFormat::from);
         return Ok((
             FbTarget::FileFallback {
                 file,
                 shadow: vec![0u8; target_len],
                 viewport_offset: 0,
             },
-            default_format,
+            format,
         ));
     }
 
@@ -1235,11 +1576,12 @@ fn open_fb_target(
         ));
     }
 
-    open_fb_char_device(path, file, geom, visible_span)
+    open_fb_char_device(path, file, geom, visible_span, format_override)
 }
 
-/// Direct Linux `/dev/fb0` (PS3 `ps3fb`) [`DisplayBackend`] wrapping [`VirtualDisplayBackend`]
-/// and an optional [`EvdevReader`] for keyboard + `DualShock` 3 / USB gamepad input.
+/// Direct Linux `/dev/fb0` (PS3 `ps3fb` / PS2 `ps2fb`) [`DisplayBackend`] wrapping
+/// [`VirtualDisplayBackend`] and an optional [`EvdevReader`] for keyboard + `DualShock` 2/3 / USB
+/// gamepad input.
 pub struct FbdevDisplayBackend {
     evdev: Option<EvdevReader>,
     virtual_backend: Arc<VirtualDisplayBackend>,
@@ -1268,6 +1610,7 @@ impl FbdevDisplayBackend {
     #[must_use]
     pub fn is_available() -> bool {
         let path = default_fbdev_path();
+        let env_fmt = FbdevPixelFormat::from_env();
         let Some(geom) = FbdevGeometry::probe(&path) else {
             return false;
         };
@@ -1289,24 +1632,29 @@ impl FbdevDisplayBackend {
             u64::try_from(visible_span).is_ok_and(|need| metadata.len() >= need)
         } else {
             file_type.is_char_device()
-                && matches!(probe_ioctl_from_file(&file), IoctlProbe::Supported(_))
+                && matches!(
+                    probe_ioctl_from_file(&file),
+                    IoctlProbe::Supported(info)
+                        if env_fmt.is_none_or(|f| f.bits_per_pixel() == info.geom.bits_per_pixel)
+                )
         }
     }
 
     /// Opens the default `/dev/fb0` (or `RISTRETTO_FBDEV_PATH`) framebuffer and starts `evdev`
-    /// keyboard + `DualShock` 3 gamepad polling.
+    /// keyboard + `DualShock` 2/3 gamepad polling.
     ///
     /// # Errors
     /// Returns an I/O error if the framebuffer cannot be probed or opened.
     pub fn open_default() -> io::Result<Arc<Self>> {
         let path = default_fbdev_path();
+        let env_fmt = FbdevPixelFormat::from_env();
         let geom = FbdevGeometry::probe(&path).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("unable to probe fbdev geometry for {}", path.display()),
             )
         })?;
-        Self::open_with_geometry(&path, geom, FbdevScaleMode::from_env(), true)
+        Self::open_internal(&path, geom, env_fmt, FbdevScaleMode::from_env(), true)
     }
 
     /// Opens a framebuffer device or backing file with explicit geometry (also used for tests).
@@ -1317,6 +1665,42 @@ impl FbdevDisplayBackend {
     pub fn open_with_geometry(
         path: &Path,
         geom: FbdevGeometry,
+        scale_mode: FbdevScaleMode,
+        enable_evdev: bool,
+    ) -> io::Result<Arc<Self>> {
+        Self::open_internal(path, geom, None, scale_mode, enable_evdev)
+    }
+
+    /// Opens a framebuffer device or backing file with explicit geometry and named
+    /// [`FbdevPixelFormat`] (e.g., PS2 GS `ABGR8888` or `RGBA5551`).
+    ///
+    /// # Errors
+    /// Returns an I/O error if `format.bits_per_pixel()` mismatches `geom.bits_per_pixel`, if
+    /// `path` cannot be opened, or if the backing device/file is incompatible.
+    pub fn open_with_format(
+        path: &Path,
+        geom: FbdevGeometry,
+        format: FbdevPixelFormat,
+        scale_mode: FbdevScaleMode,
+        enable_evdev: bool,
+    ) -> io::Result<Arc<Self>> {
+        if format.bits_per_pixel() != geom.bits_per_pixel {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "fbdev pixel format {format:?} ({} bpp) does not match geometry ({} bpp)",
+                    format.bits_per_pixel(),
+                    geom.bits_per_pixel
+                ),
+            ));
+        }
+        Self::open_internal(path, geom, Some(format), scale_mode, enable_evdev)
+    }
+
+    fn open_internal(
+        path: &Path,
+        geom: FbdevGeometry,
+        format_override: Option<FbdevPixelFormat>,
         scale_mode: FbdevScaleMode,
         enable_evdev: bool,
     ) -> io::Result<Arc<Self>> {
@@ -1333,7 +1717,20 @@ impl FbdevDisplayBackend {
                     format!("unsupported fbdev bits_per_pixel: {}", geom.bits_per_pixel),
                 )
             })?;
-        let (target, format) = open_fb_target(path, geom, visible_span, default_format)?;
+        if let Some(fmt) = format_override
+            && fmt.bits_per_pixel() != geom.bits_per_pixel
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "fbdev pixel format {fmt:?} ({} bpp) does not match geometry ({} bpp)",
+                    fmt.bits_per_pixel(),
+                    geom.bits_per_pixel
+                ),
+            ));
+        }
+        let (target, format) =
+            open_fb_target(path, geom, visible_span, default_format, format_override)?;
 
         let virtual_backend = Arc::new(VirtualDisplayBackend::new(geom.width, geom.height));
         let presenter = Arc::new(Mutex::new(FbPresentState {
@@ -1960,6 +2357,212 @@ mod tests {
         let raw = std::fs::read(&tmp)?;
         let _ = std::fs::remove_file(&tmp);
         assert!(raw.iter().all(|&b| b == 0));
+        Ok(())
+    }
+
+    #[test]
+    fn test_ps2_pixel_format_conversions() {
+        // Pure red (0xFFFF_0000), green (0xFF00_FF00), blue (0xFF00_00FF).
+        let src = [0xFFFF_0000u32, 0xFF00_FF00, 0xFF00_00FF];
+
+        let mut xrgb = [0u8; 12];
+        encode_argb32_row_to_fb(&src, &mut xrgb, FbdevPixelFormat::Xrgb8888);
+        assert_eq!(
+            u32::from_ne_bytes([xrgb[0], xrgb[1], xrgb[2], xrgb[3]]),
+            0xFFFF_0000
+        );
+
+        let mut abgr = [0u8; 12];
+        encode_argb32_row_to_fb(&src, &mut abgr, FbdevPixelFormat::Abgr8888);
+        assert_eq!(
+            u32::from_ne_bytes([abgr[0], abgr[1], abgr[2], abgr[3]]),
+            0xFF00_00FF
+        );
+        assert_eq!(
+            u32::from_ne_bytes([abgr[4], abgr[5], abgr[6], abgr[7]]),
+            0xFF00_FF00
+        );
+        assert_eq!(
+            u32::from_ne_bytes([abgr[8], abgr[9], abgr[10], abgr[11]]),
+            0xFFFF_0000
+        );
+
+        let mut rgb565 = [0u8; 6];
+        encode_argb32_row_to_fb(&src, &mut rgb565, FbdevPixelFormat::Rgb565);
+        assert_eq!(u16::from_ne_bytes([rgb565[0], rgb565[1]]), 0xF800);
+        assert_eq!(u16::from_ne_bytes([rgb565[2], rgb565[3]]), 0x07E0);
+        assert_eq!(u16::from_ne_bytes([rgb565[4], rgb565[5]]), 0x001F);
+
+        let mut rgba5551 = [0u8; 6];
+        encode_argb32_row_to_fb(&src, &mut rgba5551, FbdevPixelFormat::Rgba5551);
+        assert_eq!(u16::from_ne_bytes([rgba5551[0], rgba5551[1]]), 0x801F);
+        assert_eq!(u16::from_ne_bytes([rgba5551[2], rgba5551[3]]), 0x83E0);
+        assert_eq!(u16::from_ne_bytes([rgba5551[4], rgba5551[5]]), 0xFC00);
+
+        let mut xrgb1555 = [0u8; 6];
+        encode_argb32_row_to_fb(&src, &mut xrgb1555, FbdevPixelFormat::Xrgb1555);
+        assert_eq!(u16::from_ne_bytes([xrgb1555[0], xrgb1555[1]]), 0x7C00);
+        assert_eq!(u16::from_ne_bytes([xrgb1555[2], xrgb1555[3]]), 0x03E0);
+        assert_eq!(u16::from_ne_bytes([xrgb1555[4], xrgb1555[5]]), 0x001F);
+
+        // Named format parser aliases and bitfield classifiers.
+        assert_eq!(
+            FbdevPixelFormat::parse("ps2-32"),
+            Some(FbdevPixelFormat::Abgr8888)
+        );
+        assert_eq!(
+            FbdevPixelFormat::parse("ps2-16"),
+            Some(FbdevPixelFormat::Rgba5551)
+        );
+        assert_eq!(
+            FbdevPixelFormat::parse("RGB565"),
+            Some(FbdevPixelFormat::Rgb565)
+        );
+        assert_eq!(
+            FbdevPixelFormat::parse("xrgb1555"),
+            Some(FbdevPixelFormat::Xrgb1555)
+        );
+        assert_eq!(
+            FbdevPixelFormat::parse("xrgb8888"),
+            Some(FbdevPixelFormat::Xrgb8888)
+        );
+        assert_eq!(FbdevPixelFormat::parse("invalid"), None);
+
+        assert_eq!(
+            FbdevPixelFormat::from_bitfields(32, 0, 8, 16),
+            FbdevPixelFormat::Abgr8888
+        );
+        assert_eq!(
+            FbdevPixelFormat::from_bitfields(16, 0, 5, 10),
+            FbdevPixelFormat::Rgba5551
+        );
+        assert_eq!(
+            FbdevPixelFormat::from_bitfields(16, 11, 6, 0),
+            FbdevPixelFormat::Rgb565
+        );
+        assert_eq!(
+            FbdevPixelFormat::from_bitfields(16, 10, 5, 0),
+            FbdevPixelFormat::Xrgb1555
+        );
+    }
+
+    #[test]
+    fn test_ps2_var_screeninfo_classification() -> io::Result<()> {
+        let bf = |offset, length| FbBitfield {
+            offset,
+            length,
+            msb_right: 0,
+        };
+        let ps2_abgr = FbVarScreenInfo {
+            xres: 640,
+            yres: 480,
+            bits_per_pixel: 32,
+            red: bf(0, 8),
+            green: bf(8, 8),
+            blue: bf(16, 8),
+            transp: bf(24, 8),
+            ..FbVarScreenInfo::default()
+        };
+        assert_eq!(
+            FbPixelFormat::from_var_screeninfo(&ps2_abgr),
+            Some(FbPixelFormat::Abgr8888Native)
+        );
+
+        let ps2_rgba5551 = FbVarScreenInfo {
+            xres: 640,
+            yres: 480,
+            bits_per_pixel: 16,
+            red: bf(0, 5),
+            green: bf(5, 5),
+            blue: bf(10, 5),
+            transp: bf(15, 1),
+            ..FbVarScreenInfo::default()
+        };
+        assert_eq!(
+            FbPixelFormat::from_var_screeninfo(&ps2_rgba5551),
+            Some(FbPixelFormat::Rgba5551Native)
+        );
+
+        let argb1555 = FbVarScreenInfo {
+            xres: 640,
+            yres: 480,
+            bits_per_pixel: 16,
+            red: bf(10, 5),
+            green: bf(5, 5),
+            blue: bf(0, 5),
+            transp: bf(15, 1),
+            ..FbVarScreenInfo::default()
+        };
+        let argb1555_fmt = FbPixelFormat::from_var_screeninfo(&argb1555)
+            .ok_or_else(|| io::Error::other("expected ARGB1555 format"))?;
+        let mut argb1555_buf = [0u8; 2];
+        write_u32_row_to_fb(&[0xFFFF_0000], &mut argb1555_buf, argb1555_fmt);
+        assert_eq!(u16::from_ne_bytes(argb1555_buf), 0xFC00);
+
+        let overlapping = FbVarScreenInfo {
+            xres: 640,
+            yres: 480,
+            bits_per_pixel: 16,
+            red: bf(8, 5),
+            green: bf(5, 5),
+            blue: bf(0, 5),
+            ..FbVarScreenInfo::default()
+        };
+        assert_eq!(FbPixelFormat::from_var_screeninfo(&overlapping), None);
+        Ok(())
+    }
+
+    #[test]
+    fn test_open_with_format_ps2_rgba5551() -> io::Result<()> {
+        let src = [0xFFFF_0000u32, 0xFF00_FF00, 0xFF00_00FF];
+        let tmp =
+            std::env::temp_dir().join(format!("ristretto-fbdev-ps2-16-{}.bin", std::process::id()));
+        let geom16 = FbdevGeometry {
+            width: 3,
+            height: 1,
+            stride_bytes: 6,
+            bits_per_pixel: 16,
+        };
+        std::fs::write(&tmp, vec![0u8; geom16.byte_len()])?;
+        assert_eq!(
+            FbdevDisplayBackend::open_with_format(
+                &tmp,
+                geom16,
+                FbdevPixelFormat::Abgr8888,
+                FbdevScaleMode::OneToOne,
+                false,
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let backend = FbdevDisplayBackend::open_with_format(
+            &tmp,
+            geom16,
+            FbdevPixelFormat::Rgba5551,
+            FbdevScaleMode::OneToOne,
+            false,
+        )?;
+        let win = backend
+            .create_window(WindowConfig {
+                width: 3,
+                height: 1,
+                visible: true,
+                ..WindowConfig::default()
+            })
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        backend.with_surface_mut(win, &mut |px, _, _| px.copy_from_slice(&src));
+        backend.flush(Some(win));
+        let raw = std::fs::read(&tmp)?;
+        let _ = std::fs::remove_file(&tmp);
+        let words: Vec<u16> = raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_ne_bytes)
+            .collect();
+        assert_eq!(words, vec![0x801F, 0x83E0, 0xFC00]);
         Ok(())
     }
 }

@@ -1,10 +1,12 @@
-//! Pure-Rust Linux `evdev` (`/dev/input/event*`) keyboard and gamepad (`DualShock` 3 / Sixaxis /
+//! Pure-Rust Linux `evdev` (`/dev/input/event*`) keyboard and gamepad (`DualShock` 2/3 / Sixaxis /
 //! USB HID) input reader for [`VirtualDisplayBackend`].
 //!
 //! Translates Linux input events directly into AWT [`DisplayEvent`]s (`KeyPressed`, `KeyTyped`,
 //! `KeyReleased`) with deterministic synthetic X11 keycodes ([`vk_to_x11_keycode`]), enabling
 //! interactive DOOM gameplay under both direct `/dev/fb0` and lightweight X11 software sessions
-//! without requiring `winit` or `libinput`.
+//! without requiring `winit` or `libinput`. Decodes kernel `struct input_event` frames explicitly
+//! (`16` bytes on standard 32-bit Linux / MIPS32, `24` bytes on 64-bit / x32) so 64-bit `time_t`
+//! ABIs such as musl 1.2.5 never misalign kernel evdev reads.
 
 pub use crate::keycodes::linux_key_to_vk;
 use crate::keycodes::{vk, vk_to_x11_keycode};
@@ -33,8 +35,23 @@ pub const ABS_RX: u16 = 0x03;
 pub const ABS_HAT0X: u16 = 0x10;
 pub const ABS_HAT0Y: u16 = 0x11;
 
-// Linux `BTN_*` codes for DualShock 3 / Sixaxis / standard USB gamepads.
+// Linux `BTN_*` codes for DualShock 2/3 / Sixaxis / standard USB gamepads.
+// Classic PS2 DualShock 2 (`ps2pad` / USB-to-PS2 HID adapters) often report `BTN_JOYSTICK`
+// codes (`0x120..=0x12B`) instead of modern `BTN_GAMEPAD` (`0x130..=0x13E`).
 pub const BTN_TRIGGER: u16 = 0x120; // Generic joystick trigger / BTN_JOYSTICK
+pub const BTN_DS2_TRIANGLE: u16 = 0x120; // BTN_TRIGGER
+pub const BTN_DS2_CIRCLE: u16 = 0x121; // BTN_THUMB
+pub const BTN_DS2_CROSS: u16 = 0x122; // BTN_THUMB2
+pub const BTN_DS2_SQUARE: u16 = 0x123; // BTN_TOP
+pub const BTN_DS2_L2: u16 = 0x124; // BTN_TOP2
+pub const BTN_DS2_R2: u16 = 0x125; // BTN_PINKIE
+pub const BTN_DS2_L1: u16 = 0x126; // BTN_BASE
+pub const BTN_DS2_R1: u16 = 0x127; // BTN_BASE2
+pub const BTN_DS2_SELECT: u16 = 0x128; // BTN_BASE3
+pub const BTN_DS2_START: u16 = 0x129; // BTN_BASE4
+pub const BTN_DS2_L3: u16 = 0x12A; // BTN_BASE5
+pub const BTN_DS2_R3: u16 = 0x12B; // BTN_BASE6
+
 pub const BTN_SOUTH: u16 = 0x130; // Cross / A (BTN_GAMEPAD)
 pub const BTN_EAST: u16 = 0x131; // Circle / B
 pub const BTN_NORTH: u16 = 0x133; // Triangle / Y
@@ -57,8 +74,10 @@ pub const BTN_DPAD_RIGHT: u16 = 0x223;
 const INPUT_PROP_ACCELEROMETER: u16 = 0x06;
 
 /// Representative gamepad button codes used to distinguish gamepads from keyboards.
-const GAMEPAD_PROBE_BUTTONS: [u16; 7] = [
+const GAMEPAD_PROBE_BUTTONS: [u16; 9] = [
     BTN_TRIGGER,
+    BTN_DS2_CROSS,
+    BTN_DS2_START,
     BTN_SOUTH,
     BTN_EAST,
     BTN_NORTH,
@@ -151,16 +170,16 @@ pub fn parse_input_event(buf: &[u8; INPUT_EVENT_SIZE]) -> RawInputEvent {
     }
 }
 
-/// Maps `DualShock` 3 / Sixaxis / standard Linux gamepad buttons directly to DOOM AWT keys.
+/// Maps `DualShock` 2/3 / Sixaxis / standard Linux gamepad buttons directly to DOOM AWT keys.
 ///
 /// - D-pad -> Arrow keys (move/turn)
-/// - Cross (`BTN_SOUTH`) / R2 (`BTN_TR2`) -> `VK_CONTROL` (Fire)
-/// - Circle (`BTN_EAST`) / Square (`BTN_WEST`) -> `VK_SPACE` (Use / Open doors)
-/// - Triangle (`BTN_NORTH`) / L2 (`BTN_TL2`) -> `VK_SHIFT` (Run)
-/// - L1 (`BTN_TL`) -> `VK_COMMA` (Strafe Left)
-/// - R1 (`BTN_TR`) -> `VK_PERIOD` (Strafe Right)
-/// - Start (`BTN_START`) -> `VK_ENTER` (Confirm / Start game)
-/// - Select (`BTN_SELECT`) -> `VK_TAB` (Automap)
+/// - Cross (`BTN_SOUTH` / `BTN_DS2_CROSS`) / R2 (`BTN_TR2` / `BTN_DS2_R2`) -> `VK_CONTROL` (Fire)
+/// - Circle (`BTN_EAST` / `BTN_DS2_CIRCLE`) / Square (`BTN_WEST` / `BTN_DS2_SQUARE`) -> `VK_SPACE` (Use / Open doors)
+/// - Triangle (`BTN_NORTH` / `BTN_DS2_TRIANGLE`) / L2 (`BTN_TL2` / `BTN_DS2_L2`) -> `VK_SHIFT` (Run)
+/// - L1 (`BTN_TL` / `BTN_DS2_L1`) -> `VK_COMMA` (Strafe Left)
+/// - R1 (`BTN_TR` / `BTN_DS2_R1`) -> `VK_PERIOD` (Strafe Right)
+/// - Start (`BTN_START` / `BTN_DS2_START`) -> `VK_ENTER` (Confirm / Start game)
+/// - Select (`BTN_SELECT` / `BTN_DS2_SELECT`) -> `VK_TAB` (Automap)
 /// - PS button (`BTN_MODE`) -> `VK_ESCAPE` (Menu)
 #[must_use]
 pub const fn gamepad_button_to_vk(code: u16) -> Option<(i32, i32, Option<char>)> {
@@ -173,13 +192,15 @@ pub const fn gamepad_button_to_vk(code: u16) -> Option<(i32, i32, Option<char>)>
         BTN_DPAD_DOWN => (DOWN, LOCATION_STANDARD, None),
         BTN_DPAD_LEFT => (LEFT, LOCATION_STANDARD, None),
         BTN_DPAD_RIGHT => (RIGHT, LOCATION_STANDARD, None),
-        BTN_SOUTH | BTN_TR2 => (CONTROL, LOCATION_LEFT, None),
-        BTN_EAST | BTN_WEST => (SPACE, LOCATION_STANDARD, Some(' ')),
-        BTN_NORTH | BTN_TL2 => (SHIFT, LOCATION_LEFT, None),
-        BTN_TL => (COMMA, LOCATION_STANDARD, Some(',')),
-        BTN_TR => (PERIOD, LOCATION_STANDARD, Some('.')),
-        BTN_START => (ENTER, LOCATION_STANDARD, Some('\n')),
-        BTN_SELECT => (TAB, LOCATION_STANDARD, Some('\t')),
+        BTN_SOUTH | BTN_TR2 | BTN_DS2_CROSS | BTN_DS2_R2 => (CONTROL, LOCATION_LEFT, None),
+        BTN_EAST | BTN_WEST | BTN_DS2_CIRCLE | BTN_DS2_SQUARE => {
+            (SPACE, LOCATION_STANDARD, Some(' '))
+        }
+        BTN_NORTH | BTN_TL2 | BTN_DS2_TRIANGLE | BTN_DS2_L2 => (SHIFT, LOCATION_LEFT, None),
+        BTN_TL | BTN_DS2_L1 => (COMMA, LOCATION_STANDARD, Some(',')),
+        BTN_TR | BTN_DS2_R1 => (PERIOD, LOCATION_STANDARD, Some('.')),
+        BTN_START | BTN_DS2_START => (ENTER, LOCATION_STANDARD, Some('\n')),
+        BTN_SELECT | BTN_DS2_SELECT => (TAB, LOCATION_STANDARD, Some('\t')),
         BTN_MODE => (ESCAPE, LOCATION_STANDARD, Some('\x1B')),
         _ => return None,
     };
@@ -526,9 +547,11 @@ impl EvdevTranslator {
                 self.record_held_key(ev.code, key, pressed);
                 self.emit_key(window, key, pressed, timestamp_ms, out);
             }
-        } else if (ev.code == BTN_THUMBL || ev.code == BTN_THUMBR) && ev.value == 1 {
+        } else if matches!(ev.code, BTN_THUMBL | BTN_THUMBR | BTN_DS2_L3 | BTN_DS2_R3)
+            && ev.value == 1
+        {
             // Cycle DOOM weapon keys `1..=7` on L3/R3 click.
-            if ev.code == BTN_THUMBR {
+            if matches!(ev.code, BTN_THUMBR | BTN_DS2_R3) {
                 self.weapon_slot = if self.weapon_slot >= 7 {
                     1
                 } else {
@@ -1370,6 +1393,112 @@ mod tests {
             &mut tp_out,
         );
         assert_eq!(tp_out, Vec::new());
+    }
+
+    #[test]
+    fn test_dualshock2_buttons_weapon_cycling_and_gamepad_probe() {
+        let win = WindowId(3);
+        let mut tr = EvdevTranslator::with_mode(EvdevMode::GamepadOnly);
+        let mut out = Vec::new();
+
+        // Verify all DualShock 2 BTN_JOYSTICK button mappings (0x120..=0x129).
+        let expected_buttons = [
+            (BTN_DS2_TRIANGLE, vk::SHIFT, vk::LOCATION_LEFT, None),
+            (BTN_DS2_L2, vk::SHIFT, vk::LOCATION_LEFT, None),
+            (BTN_DS2_CIRCLE, vk::SPACE, vk::LOCATION_STANDARD, Some(' ')),
+            (BTN_DS2_SQUARE, vk::SPACE, vk::LOCATION_STANDARD, Some(' ')),
+            (BTN_DS2_CROSS, vk::CONTROL, vk::LOCATION_LEFT, None),
+            (BTN_DS2_R2, vk::CONTROL, vk::LOCATION_LEFT, None),
+            (BTN_DS2_L1, vk::COMMA, vk::LOCATION_STANDARD, Some(',')),
+            (BTN_DS2_R1, vk::PERIOD, vk::LOCATION_STANDARD, Some('.')),
+            (BTN_DS2_SELECT, vk::TAB, vk::LOCATION_STANDARD, Some('\t')),
+            (BTN_DS2_START, vk::ENTER, vk::LOCATION_STANDARD, Some('\n')),
+        ];
+        for (btn, exp_vk, exp_loc, exp_ch) in expected_buttons {
+            assert_eq!(gamepad_button_to_vk(btn), Some((exp_vk, exp_loc, exp_ch)));
+        }
+
+        // Press DualShock 2 Cross (0x122) via parsed raw packet -> VK_CONTROL pressed.
+        let pkt = make_raw_packet(EV_KEY, BTN_DS2_CROSS, 1);
+        tr.translate(win, parse_input_event(&pkt), 10, &mut out);
+        assert_eq!(out.len(), 1);
+        assert!(matches!(
+            out.first(),
+            Some(DisplayEvent::KeyPressed {
+                key_code: vk::CONTROL,
+                key_location: vk::LOCATION_LEFT,
+                ..
+            })
+        ));
+        out.clear();
+
+        // release_all cleanly releases held DualShock 2 Cross button.
+        tr.release_all(win, 20, &mut out);
+        assert_eq!(out.len(), 1);
+        assert!(matches!(
+            out.first(),
+            Some(DisplayEvent::KeyReleased {
+                key_code: vk::CONTROL,
+                ..
+            })
+        ));
+        out.clear();
+
+        // DualShock 2 R3 cycles weapon slot 2 -> 3 ('3'); L3 cycles back 3 -> 2 ('2') -> 1 -> 7.
+        tr.translate(
+            win,
+            RawInputEvent {
+                ev_type: EV_KEY,
+                code: BTN_DS2_R3,
+                value: 1,
+            },
+            30,
+            &mut out,
+        );
+        assert!(matches!(
+            out.first(),
+            Some(DisplayEvent::KeyPressed {
+                key_code: vk::KEY_3,
+                key_char: Some('3'),
+                ..
+            })
+        ));
+        assert!(matches!(
+            out.last(),
+            Some(DisplayEvent::KeyReleased {
+                key_code: vk::KEY_3,
+                ..
+            })
+        ));
+        out.clear();
+
+        for expected_slot in [(vk::KEY_2, '2'), (vk::KEY_1, '1'), (vk::KEY_7, '7')] {
+            tr.translate(
+                win,
+                RawInputEvent {
+                    ev_type: EV_KEY,
+                    code: BTN_DS2_L3,
+                    value: 1,
+                },
+                40,
+                &mut out,
+            );
+            assert!(matches!(
+                out.first(),
+                Some(DisplayEvent::KeyPressed {
+                    key_code,
+                    key_char: Some(ch),
+                    ..
+                }) if *key_code == expected_slot.0 && *ch == expected_slot.1
+            ));
+            out.clear();
+        }
+
+        // Sysfs DualShock 2 capability bitmap containing only BTN_DS2_CROSS (0x122):
+        // On 64-bit word width: 0x122 = 290 = 4 * 64 + 34 -> bit 34 = 0x4_0000_0000 in word 4.
+        let ds2_caps_64 = "400000000 0 0 0 0";
+        assert!(sysfs_bitmap_has_bit(ds2_caps_64, BTN_DS2_CROSS));
+        assert!(sysfs_key_bitmap_is_gamepad(ds2_caps_64));
     }
 
     #[test]
