@@ -83,6 +83,12 @@ pub struct FastIcTable {
     bundled_class_ptrs: OnceLock<Box<[usize]>>,
     /// Method pointers for all intra-module bundled callees compiled alongside this root function.
     bundled_method_ptrs: OnceLock<Box<[usize]>>,
+    /// Raw `*const Class` pointers of unloadable classes referenced by this function's compiled
+    /// code (inlined methods, embedded constants, or speculative `type_id` guards) that are not
+    /// kept alive by the root frame's own defining loader (e.g. JEP 371 weak hidden classes).
+    /// Each `Arc<Class>` is retained in `owners` (no strong `GcObject` roots), and stack scanning
+    /// visits their mirrors while this IC table is active on any thread stack.
+    pinned_frame_class_ptrs: OnceLock<Box<[usize]>>,
     /// Pinned compile-time metadata descriptors passed by pointer to `jit_fast_invoke_slow`.
     #[expect(
         clippy::vec_box,
@@ -213,6 +219,7 @@ impl FastIcTable {
             bundled_ic_tables: OnceLock::new(),
             bundled_class_ptrs: OnceLock::new(),
             bundled_method_ptrs: OnceLock::new(),
+            pinned_frame_class_ptrs: OnceLock::new(),
             invoke_slow_sites: Mutex::new(Vec::new()),
             deopt_trap_sites: Mutex::new(Vec::new()),
             owners: Mutex::new((AHashSet::default(), Vec::new())),
@@ -1843,14 +1850,41 @@ impl FastIcTable {
         false
     }
 
-    /// Resets all call/indy sites and any allocation or type-check sites matching an unloaded
-    /// `type_id` so recycled `TypeTable` IDs can never alias a previously unloaded class.
+    /// Records raw `*const Class` pointers whose mirrors must be visited while any frame using
+    /// this IC table is active on a thread stack (also propagated to bundled sub-tables).
+    pub fn set_pinned_frame_class_ptrs(&self, ptrs: Box<[usize]>) {
+        if ptrs.is_empty() {
+            return;
+        }
+        if let Some(bundled) = self.bundled_ic_tables.get() {
+            for sub in bundled {
+                let _ = sub.pinned_frame_class_ptrs.set(ptrs.clone());
+            }
+        }
+        let _ = self.pinned_frame_class_ptrs.set(ptrs);
+    }
+
+    /// Returns raw `*const Class` pointers of unloadable classes pinned while this IC table is
+    /// active on a thread stack (empty slice on the common path).
+    #[inline]
+    #[must_use]
+    pub fn pinned_frame_class_ptrs(&self) -> &[usize] {
+        self.pinned_frame_class_ptrs
+            .get()
+            .map_or(&[], std::ops::Deref::deref)
+    }
+
+    /// Resets all call/indy/ldc sites and any allocation or type-check sites matching an unloaded
+    /// `type_id` so recycled `TypeTable` IDs or unloaded class constants can never dangle.
     pub fn reset_for_unloaded_types(&self, contains_type_id: impl Fn(u32) -> bool) {
         self.reset_for_unloaded_types_dyn(&contains_type_id);
     }
 
     fn reset_for_unloaded_types_dyn(&self, contains_type_id: &dyn Fn(u32) -> bool) {
         self.reset_calls();
+        for ic in &self.ldcs {
+            ic.value.store(0, Ordering::Release);
+        }
         for ic in &self.allocs {
             let tid = ic.type_id.load(Ordering::Acquire);
             if tid != 0 && contains_type_id(tid) {
@@ -2083,5 +2117,48 @@ mod tests {
         assert_eq!(weak_root.strong_count(), 0);
         assert_eq!(weak_sub.strong_count(), 0);
         assert_eq!(weak_sentinel.strong_count(), 0);
+    }
+
+    #[test]
+    fn reset_for_unloaded_types_clears_ldcs_and_pinned_frame_classes_propagate() {
+        let root = Arc::new(FastIcTable::with_extended(
+            0,
+            0,
+            0,
+            0,
+            0,
+            2,
+            0,
+            0,
+            Vec::new(),
+        ));
+        let sub = Arc::new(FastIcTable::with_extended(
+            0,
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            Vec::new(),
+        ));
+        root.set_bundled_ic_tables(vec![Arc::clone(&sub)], vec![0x10], vec![0x20]);
+        root.set_pinned_frame_class_ptrs(vec![0xABCD, 0xEF01].into_boxed_slice());
+        assert_eq!(root.pinned_frame_class_ptrs(), &[0xABCD, 0xEF01]);
+        assert_eq!(sub.pinned_frame_class_ptrs(), &[0xABCD, 0xEF01]);
+
+        let ldc0 = root.ldcs.first().expect("root ldc 0");
+        let ldc1 = root.ldcs.get(1).expect("root ldc 1");
+        let sub_ldc0 = sub.ldcs.first().expect("sub ldc 0");
+        ldc0.value.store(0x1111, Ordering::Release);
+        ldc1.value.store(0x2222, Ordering::Release);
+        sub_ldc0.value.store(0x3333, Ordering::Release);
+
+        root.reset_for_unloaded_types(|_| false);
+
+        assert_eq!(ldc0.value.load(Ordering::Acquire), 0);
+        assert_eq!(ldc1.value.load(Ordering::Acquire), 0);
+        assert_eq!(sub_ldc0.value.load(Ordering::Acquire), 0);
     }
 }

@@ -207,9 +207,14 @@ struct PendingBranch {
     kind: BranchKind,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "emitter tracks independent unloadable-class, unrooted-constant, and side-effect flags"
+)]
 struct MhEmitter<'a> {
     thread: &'a Arc<Thread>,
     allow_unloadable: bool,
+    unrooted_const_objects: bool,
     pool: ConstantPool<'static>,
     code: Vec<Instruction>,
     next_local: u16,
@@ -234,6 +239,7 @@ impl<'a> MhEmitter<'a> {
     fn new(
         thread: &'a Arc<Thread>,
         allow_unloadable: bool,
+        unrooted_const_objects: bool,
         param_types: &[FieldType],
     ) -> crate::Result<(Self, Vec<MhVal>)> {
         let mut pool = ConstantPool::default();
@@ -253,6 +259,7 @@ impl<'a> MhEmitter<'a> {
         let emitter = Self {
             thread,
             allow_unloadable,
+            unrooted_const_objects,
             pool,
             code: Vec::with_capacity(64),
             next_local,
@@ -415,7 +422,7 @@ impl<'a> MhEmitter<'a> {
         let cp_idx = self.pool.add_string(&placeholder).ok()?;
         self.const_obj_dedup.insert(header_addr, cp_idx);
         let chv = ristretto_classloader::ClassHeapValue::from_value(
-            self.allow_unloadable,
+            self.unrooted_const_objects,
             Value::Object(Some(obj.clone())),
         );
         self.const_objects.insert(cp_idx, (chv, tid));
@@ -2523,7 +2530,12 @@ async fn lower_method_handle_inner(
     }
 
     // 4. General recursive MethodHandle / LambdaForm bytecode lowering.
-    let (mut emitter, param_vals) = MhEmitter::new(thread, allow_unloadable, param_types)?;
+    let (mut emitter, param_vals) = MhEmitter::new(
+        thread,
+        allow_unloadable,
+        caller_class.is_unloadable(),
+        param_types,
+    )?;
     let ret_kind = BasicKind::from_opt_field_type(ret_type);
     let Some(res) = emitter
         .lower_mh(unwrapped, &param_vals, ret_kind, 0, false)
@@ -5488,7 +5500,7 @@ mod tests {
     #[tokio::test]
     async fn mh_emitter_primitives_push_val_and_locals() -> crate::Result<()> {
         let (_vm, thread) = crate::test::thread().await?;
-        let (mut emitter, _params) = MhEmitter::new(&thread, true, &[])?;
+        let (mut emitter, _params) = MhEmitter::new(&thread, true, true, &[])?;
 
         for kind in [
             BasicKind::Int,
@@ -6430,7 +6442,7 @@ mod tests {
         ];
         for (mh, ptypes, ret_kind) in lf_cases {
             let form = mh.as_object_ref()?.value("form")?;
-            let (mut em, pvals) = MhEmitter::new(&thread, true, &ptypes)?;
+            let (mut em, pvals) = MhEmitter::new(&thread, true, true, &ptypes)?;
             let _ = em
                 .lower_lambda_form(mh, form, &pvals, ret_kind, 0, false)
                 .await?;
@@ -6469,7 +6481,7 @@ mod tests {
             )
             .await?;
         let varargs_form = varargs_mh.as_object_ref()?.value("form")?;
-        let (mut em, pvals) = MhEmitter::new(&thread, true, std::slice::from_ref(&obj_ft))?;
+        let (mut em, pvals) = MhEmitter::new(&thread, true, true, std::slice::from_ref(&obj_ft))?;
         let _ = em
             .lower_lambda_form(
                 varargs_mh,
@@ -6489,7 +6501,7 @@ mod tests {
             )
             .await?;
         let id_form = id_int.as_object_ref()?.value("form")?;
-        let (mut em, pvals) = MhEmitter::new(&thread, true, std::slice::from_ref(&int_ft))?;
+        let (mut em, pvals) = MhEmitter::new(&thread, true, true, std::slice::from_ref(&int_ft))?;
         let _ = em
             .lower_lambda_form(id_int, id_form, &pvals, BasicKind::Int, 0, false)
             .await?;

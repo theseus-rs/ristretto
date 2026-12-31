@@ -51,13 +51,16 @@ fn vectorized_mismatch_impl<T: Thread + 'static>(
     length: i32,
     log2_array_index_scale: i32,
 ) -> Result<i32> {
+    const CHUNK_BYTES: usize = 64 * 1024;
     if length <= 0 {
         return Ok(-1);
     }
     let scale = u32::try_from(log2_array_index_scale).unwrap_or(0).min(3);
     let len_usize = usize::try_from(length).unwrap_or(0);
     let Some(total_bytes) = len_usize.checked_shl(scale) else {
-        return Ok(-1);
+        return Err(ristretto_types::Error::InternalError(format!(
+            "ArraysSupport.vectorizedMismatch byte length overflow: length={length}, log2_scale={log2_array_index_scale}"
+        )));
     };
 
     // Fast path: two heap primitive arrays (zero allocations, 8-byte word compare).
@@ -72,28 +75,84 @@ fn vectorized_mismatch_impl<T: Thread + 'static>(
         });
     }
 
-    // General path: off-heap native memory (`a == None` or `b == None`) or mixed heap/off-heap.
+    // General path: off-heap managed/foreign native memory (`a == None` or `b == None`) or mixed
+    // heap/off-heap. Read in bounded chunks so large regions never exceed allocation caps and
+    // early mismatches terminate without copying the full range.
     let vm = thread.vm()?;
-    let a_bytes = match a {
-        Some(obj) => {
-            let a_off = usize::try_from(a_offset).unwrap_or(0);
-            obj.read_primitive_bytes_vec(a_off, total_bytes)
-                .unwrap_or_default()
-        }
-        None => vm.native_memory().read_bytes(a_offset, total_bytes),
+    let native_mem = vm.native_memory();
+    let a_heap_off = if a.is_some() {
+        Some(usize::try_from(a_offset).map_err(|_| {
+            ristretto_types::Error::InternalError(format!(
+                "Invalid negative heap offset in ArraysSupport.vectorizedMismatch: {a_offset}"
+            ))
+        })?)
+    } else {
+        None
     };
-    let b_bytes = match b {
-        Some(obj) => {
-            let b_off = usize::try_from(b_offset).unwrap_or(0);
-            obj.read_primitive_bytes_vec(b_off, total_bytes)
-                .unwrap_or_default()
-        }
-        None => vm.native_memory().read_bytes(b_offset, total_bytes),
+    let b_heap_off = if b.is_some() {
+        Some(usize::try_from(b_offset).map_err(|_| {
+            ristretto_types::Error::InternalError(format!(
+                "Invalid negative heap offset in ArraysSupport.vectorizedMismatch: {b_offset}"
+            ))
+        })?)
+    } else {
+        None
     };
-    Ok(match slice_mismatch_byte(&a_bytes, &b_bytes) {
-        None => -1,
-        Some(byte_idx) => i32::try_from(byte_idx >> scale).unwrap_or(i32::MAX),
-    })
+
+    let read_chunk = |obj: Option<BorrowedObject<'_>>,
+                      heap_off: Option<usize>,
+                      raw_off: i64,
+                      chunk_off: usize,
+                      chunk_len: usize|
+     -> Result<Vec<u8>> {
+        let bytes = if let Some(heap_obj) = obj {
+            let off = heap_off
+                .and_then(|base| base.checked_add(chunk_off))
+                .ok_or_else(|| {
+                    ristretto_types::Error::InternalError(
+                        "Heap offset overflow in ArraysSupport.vectorizedMismatch".to_string(),
+                    )
+                })?;
+            heap_obj
+                .read_primitive_bytes_vec(off, chunk_len)
+                .ok_or_else(|| {
+                    ristretto_types::Error::InternalError(format!(
+                        "Out-of-bounds or non-primitive array read in ArraysSupport.vectorizedMismatch at offset {off} (len {chunk_len})"
+                    ))
+                })?
+        } else {
+            let delta = i64::try_from(chunk_off).map_err(|_| {
+                ristretto_types::Error::InternalError(
+                    "Native offset overflow in ArraysSupport.vectorizedMismatch".to_string(),
+                )
+            })?;
+            let addr = raw_off.checked_add(delta).ok_or_else(|| {
+                ristretto_types::Error::InternalError(
+                    "Native address overflow in ArraysSupport.vectorizedMismatch".to_string(),
+                )
+            })?;
+            crate::foreign_memory::read_bytes(native_mem, addr, chunk_len)?
+        };
+        if bytes.len() != chunk_len {
+            return Err(ristretto_types::Error::InternalError(format!(
+                "Short memory read in ArraysSupport.vectorizedMismatch: expected {chunk_len} bytes, got {}",
+                bytes.len()
+            )));
+        }
+        Ok(bytes)
+    };
+
+    let mut chunk_off = 0usize;
+    while chunk_off < total_bytes {
+        let chunk_len = (total_bytes - chunk_off).min(CHUNK_BYTES);
+        let a_bytes = read_chunk(a, a_heap_off, a_offset, chunk_off, chunk_len)?;
+        let b_bytes = read_chunk(b, b_heap_off, b_offset, chunk_off, chunk_len)?;
+        if let Some(local_idx) = slice_mismatch_byte(&a_bytes, &b_bytes) {
+            return Ok(i32::try_from((chunk_off + local_idx) >> scale).unwrap_or(i32::MAX));
+        }
+        chunk_off += chunk_len;
+    }
+    Ok(-1)
 }
 
 /// Zero-refcount synchronous fast path for
@@ -227,6 +286,100 @@ mod tests {
             .invoke("java.util.Arrays", "mismatch([B[B)I", &[a, c])
             .await?;
         assert_eq!(mm, Some(Value::Int(7)));
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_vectorized_mismatch_foreign_and_bounds_errors() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let vm = thread.vm()?;
+        let gc = vm.garbage_collector();
+        vm.native_memory().set_allow_foreign_host_access(true);
+
+        let mut buf_a = Box::new([0u8; 32]);
+        let mut buf_b = Box::new([0u8; 32]);
+        for (i, slot) in buf_a.iter_mut().enumerate() {
+            *slot = u8::try_from(i + 1).expect("byte");
+        }
+        buf_b.copy_from_slice(&*buf_a);
+        let addr_a = i64::try_from(buf_a.as_mut_ptr().expose_provenance()).expect("host addr");
+        let addr_b = i64::try_from(buf_b.as_mut_ptr().expose_provenance()).expect("host addr");
+
+        // Equal foreign host buffers -> -1.
+        let eq = vectorized_mismatch(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Object(None),
+                Value::Long(addr_a),
+                Value::Object(None),
+                Value::Long(addr_b),
+                Value::Int(32),
+                Value::Int(0),
+            ]),
+        )?;
+        assert_eq!(eq, Some(Value::Int(-1)));
+
+        // Mutate foreign buffer B at index 17 -> must detect mismatch at 17 (not -1).
+        if let Some(slot) = buf_b.get_mut(17) {
+            *slot ^= 0xFF;
+        }
+        let diff = vectorized_mismatch(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Object(None),
+                Value::Long(addr_a),
+                Value::Object(None),
+                Value::Long(addr_b),
+                Value::Int(32),
+                Value::Int(0),
+            ]),
+        )?;
+        assert_eq!(diff, Some(Value::Int(17)));
+
+        // Mixed heap zero byte[] vs non-zero foreign host buffer -> must detect mismatch at 0.
+        let zeros = Value::new_object(gc, Reference::from(vec![0i8; 32]));
+        let mixed = vectorized_mismatch(
+            thread.clone(),
+            Parameters::new(vec![
+                zeros.clone(),
+                Value::Long(0),
+                Value::Object(None),
+                Value::Long(addr_a),
+                Value::Int(32),
+                Value::Int(0),
+            ]),
+        )?;
+        assert_eq!(mixed, Some(Value::Int(0)));
+
+        // Out-of-bounds heap read must return Err rather than silently returning -1.
+        let oob = vectorized_mismatch(
+            thread.clone(),
+            Parameters::new(vec![
+                zeros.clone(),
+                Value::Long(24),
+                zeros,
+                Value::Long(0),
+                Value::Int(16),
+                Value::Int(0),
+            ]),
+        );
+        assert!(oob.is_err());
+
+        // Unauthorized foreign host access must return Err rather than silently returning -1.
+        vm.native_memory().set_allow_foreign_host_access(false);
+        let denied = vectorized_mismatch(
+            thread,
+            Parameters::new(vec![
+                Value::Object(None),
+                Value::Long(addr_a),
+                Value::Object(None),
+                Value::Long(addr_b),
+                Value::Int(32),
+                Value::Int(0),
+            ]),
+        );
+        assert!(denied.is_err());
         Ok(())
     }
 }

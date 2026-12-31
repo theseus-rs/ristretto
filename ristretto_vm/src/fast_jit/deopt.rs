@@ -142,10 +142,9 @@ pub(super) extern "C" fn jit_fast_deopt_trap(
 
             // Notify compiler to evict the deoptimized compiled function so subsequent calls either
             // recompile with updated profiles or stay on the Register VM if deopts repeat.
-            // For `DeoptReason::ColdThrow`, keep the existing compiled function active on the
-            // first few hits (rare error tails), and once a native method crosses the hot-throw
-            // threshold (4 hits) recompile it in the background with `ColdThrow` cutting disabled
-            // so exception-driven control flow stays inside compiled native code.
+            // For `DeoptReason::ColdThrow`, recompile in the background with `ColdThrow` cutting
+            // disabled once a native method hits a cold throw (`hits == 1` or `hits == 32`) so
+            // exception-driven control flow stays inside compiled native code.
             if let Some(compiler) = vm_ctx.vm.compiler() {
                 if site.reason == DeoptReason::ColdThrow {
                     #[cfg(not(target_family = "wasm"))]

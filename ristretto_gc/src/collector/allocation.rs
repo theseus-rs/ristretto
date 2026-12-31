@@ -1036,7 +1036,21 @@ impl GarbageCollector {
     ///
     /// # Errors
     /// Returns [`Error::OutOfMemory`] if `min_bytes` exceeds `max_heap_bytes` even after collection.
+    #[cfg(test)]
     pub(crate) fn prepare_tlab_refill(&self, min_bytes: usize, check_budget: bool) -> Result<()> {
+        self.prepare_tlab_refill_with_retire(min_bytes, check_budget, || {})
+    }
+
+    /// Ensures heap headroom (budget recovery + proactive pacing + bounded mutator assist),
+    /// invoking `retire_cached` strictly before entering synchronous collection recovery
+    /// (`make_room`) or mutator GC assist (`step`) so locally cached empty TLAB blocks are
+    /// returned to sweepable state before GC work runs.
+    pub(crate) fn prepare_tlab_refill_with_retire(
+        &self,
+        min_bytes: usize,
+        check_budget: bool,
+        retire_cached: impl FnOnce(),
+    ) -> Result<()> {
         let limit = self.config.max_heap_bytes;
         let has_cell_guards = crate::cell::has_guards();
         let live = self.managed_bytes.load(Ordering::Relaxed);
@@ -1045,6 +1059,7 @@ impl GarbageCollector {
             && !has_cell_guards
             && live.saturating_add(min_bytes) > limit
         {
+            retire_cached();
             self.make_room(min_bytes)?;
             return Ok(());
         }
@@ -1092,6 +1107,7 @@ impl GarbageCollector {
                         cycle.pending_young || cycle.pending_full
                     })));
         if assist_needed {
+            retire_cached();
             let steps = crate::pacing::PacingController::assist_steps_for_refill(
                 &self.config,
                 live,

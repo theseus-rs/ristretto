@@ -2268,3 +2268,315 @@ fn inline_provider_default_methods_and_debug_impls() {
     assert!(format!("{indy2:?}").contains("ConstantObject"));
     assert!(format!("{indy3:?}").contains("DirectCall"));
 }
+
+#[test]
+fn fence_intrinsics_invalidate_cached_fields_and_emit_fence_on_x64() -> Result<()> {
+    let x64_builder = isa::lookup_by_name("x86_64-unknown-linux-gnu")
+        .map_err(|e| InternalError(format!("x86_64 target unavailable: {e}")))?;
+    let x64_isa = x64_builder.finish(build_isa_flags(false, false)?)?;
+    let x64_helpers = HelperDecls::for_target(CompileTarget::Native(x64_isa.as_ref()))?;
+
+    struct PlainFieldInliner {
+        field_cp: u16,
+    }
+    impl InlineProvider for PlainFieldInliner {
+        fn with_inline_callee(
+            &self,
+            _: usize,
+            _: u32,
+            _: u16,
+            _: &mut InlineCalleeCallback<'_>,
+        ) -> bool {
+            false
+        }
+        fn resolve_instance_field(&self, _: usize, cp_idx: u16) -> Option<ResolvedInstanceField> {
+            (cp_idx == self.field_cp).then_some(ResolvedInstanceField {
+                byte_offset: 24,
+                field_kind: FastFieldKind::Int,
+                is_volatile: false,
+                is_final: false,
+                trust_final: false,
+                in_arena: true,
+                declaring_class_ptr: 0x1000,
+                owner: None,
+            })
+        }
+    }
+
+    let cases: [(&str, &str, bool); 8] = [
+        ("java/lang/invoke/VarHandle", "acquireFence", true),
+        ("java/lang/invoke/VarHandle", "releaseFence", true),
+        ("java/lang/invoke/VarHandle", "loadLoadFence", true),
+        ("java/lang/invoke/VarHandle", "storeStoreFence", true),
+        ("java/lang/invoke/VarHandle", "fullFence", true),
+        ("jdk/internal/misc/Unsafe", "loadFence", false),
+        ("jdk/internal/misc/Unsafe", "storeFence", false),
+        ("jdk/internal/misc/Unsafe", "fullFence", false),
+    ];
+
+    for (owner_name, fence_name, is_static) in cases {
+        let mut pool = ConstantPool::default();
+        let this_class = pool.add_class("FenceCseTest")?;
+        let field_cp = pool.add_field_ref(this_class, "val", "I")?;
+        let fence_class = pool.add_class(owner_name)?;
+        let fence_mref = pool.add_method_ref(fence_class, fence_name, "()V")?;
+
+        let mut code = vec![Instruction::Aload_0, Instruction::Getfield(field_cp)];
+        if is_static {
+            code.push(Instruction::Invokestatic(fence_mref));
+        } else {
+            code.push(Instruction::Aload_1);
+            code.push(Instruction::Invokevirtual(fence_mref));
+        }
+        code.extend([
+            Instruction::Aload_0,
+            Instruction::Getfield(field_cp),
+            Instruction::Iadd,
+            Instruction::Ireturn,
+        ]);
+
+        let desc = if is_static {
+            "(LFenceCseTest;)I"
+        } else {
+            "(LFenceCseTest;Ljdk/internal/misc/Unsafe;)I"
+        };
+        let method = make_method(
+            &mut pool,
+            "readAroundFence",
+            desc,
+            MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            code,
+            Vec::new(),
+        )?;
+        let cf = ClassFile {
+            access_flags: ClassAccessFlags::PUBLIC,
+            constant_pool: pool,
+            this_class,
+            methods: vec![method],
+            ..Default::default()
+        };
+        let inliner = PlainFieldInliner { field_cp };
+        let built = build_fast_ir(
+            CompileTarget::Native(x64_isa.as_ref()),
+            &x64_helpers,
+            &cf,
+            &cf.methods[0],
+            0x1000,
+            0x2000,
+            TEST_HEAP,
+            &inliner,
+            None,
+            None,
+            BundleEntryFacts::default(),
+        )?;
+        let ir = format!("{}", built.module_ctx.func);
+        assert!(
+            ir.lines().any(|line| line.trim() == "fence"),
+            "{owner_name}.{fence_name} must emit a Cranelift fence on x64:\n{ir}"
+        );
+        let load_count = ir.matches("load.i32").count();
+        assert!(
+            load_count >= 2,
+            "{owner_name}.{fence_name} must invalidate cached plain fields across the fence (found {load_count} load.i32):\n{ir}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn nested_instance_field_loop_bound_requires_trusted_final_outer_outside_init() -> Result<()> {
+    use super::super::cfg_analysis::{BytecodeCfg, LoopBound, detect_versioned_counted_loops};
+    use super::super::ea::EaPlan;
+
+    let mut pool = ConstantPool::default();
+    let this_class = pool.add_class("InnerLoop")?;
+    let outer_class = pool.add_class("OuterClass")?;
+    let f_outer = pool.add_field_ref(this_class, "this$0", "LOuterClass;")?;
+    let f_dim = pool.add_field_ref(outer_class, "dim", "I")?;
+
+    // int sum(InnerLoop this, int[] arr) { int s = 0; for (int i = 0; i < this.outer.dim; i++) s += arr[i]; return s; }
+    // locals: 0 = this, 1 = arr, 2 = s, 3 = i
+    let code = vec![
+        Instruction::Iconst_0, // pc 0
+        Instruction::Istore_2, // pc 1
+        Instruction::Iconst_0, // pc 2
+        Instruction::Istore_3, // pc 3
+        // loop header (pc 4):
+        Instruction::Iload_3,           // pc 4
+        Instruction::Aload_0,           // pc 5
+        Instruction::Getfield(f_outer), // pc 6 (3 bytes)
+        Instruction::Getfield(f_dim),   // pc 9 (3 bytes)
+        Instruction::If_icmpge(15),     // pc 12 (3 bytes) -> exit pc 27
+        // loop body (pc 15):
+        Instruction::Iload_2,    // pc 15
+        Instruction::Aload_1,    // pc 16
+        Instruction::Iload_3,    // pc 17
+        Instruction::Iaload,     // pc 18
+        Instruction::Iadd,       // pc 19
+        Instruction::Istore_2,   // pc 20
+        Instruction::Iinc(3, 1), // pc 21 (3 bytes)
+        Instruction::Goto(-20),  // pc 24 (3 bytes) -> header pc 4
+        // exit (pc 27):
+        Instruction::Iload_2, // pc 27
+        Instruction::Ireturn, // pc 28
+    ];
+
+    let mut blocks = AHashMap::default();
+    let mut stack_params = AHashMap::default();
+    for pc in [0usize, 4, 15, 27] {
+        blocks.insert(
+            pc,
+            Block::from_u32(u32::try_from(pc).map_err(|e| InternalError(e.to_string()))?),
+        );
+        stack_params.insert(pc, Vec::new());
+    }
+    let cfg = BytecodeCfg::analyze(&code, &blocks, &[], 0)?;
+    let empty_inline = AHashMap::default();
+    let empty_analyses = AHashMap::default();
+    let ea_plan = EaPlan::default();
+
+    struct OuterFieldInliner {
+        f_outer: u16,
+        f_dim: u16,
+        outer_final: bool,
+        outer_trust_final: bool,
+    }
+    impl InlineProvider for OuterFieldInliner {
+        fn with_inline_callee(
+            &self,
+            _: usize,
+            _: u32,
+            _: u16,
+            _: &mut InlineCalleeCallback<'_>,
+        ) -> bool {
+            false
+        }
+        fn resolve_instance_field(&self, _: usize, cp_idx: u16) -> Option<ResolvedInstanceField> {
+            if cp_idx == self.f_outer {
+                Some(ResolvedInstanceField {
+                    byte_offset: 16,
+                    field_kind: FastFieldKind::Reference,
+                    is_volatile: false,
+                    is_final: self.outer_final,
+                    trust_final: self.outer_trust_final,
+                    in_arena: true,
+                    declaring_class_ptr: 0x1000,
+                    owner: None,
+                })
+            } else if cp_idx == self.f_dim {
+                Some(ResolvedInstanceField {
+                    byte_offset: 24,
+                    field_kind: FastFieldKind::Int,
+                    is_volatile: false,
+                    is_final: false,
+                    trust_final: false,
+                    in_arena: true,
+                    declaring_class_ptr: 0x2000,
+                    owner: None,
+                })
+            } else {
+                None
+            }
+        }
+    }
+
+    // 1. Trusted-final outer field outside `<init>` -> eligible for NestedInstanceField bound.
+    let trusted = OuterFieldInliner {
+        f_outer,
+        f_dim,
+        outer_final: true,
+        outer_trust_final: true,
+    };
+    let loops = detect_versioned_counted_loops(
+        &cfg,
+        &code,
+        &[],
+        &stack_params,
+        &pool,
+        &trusted,
+        0x1000,
+        0,
+        false,
+        0,
+        &empty_inline,
+        &empty_analyses,
+        &ea_plan,
+    );
+    assert_eq!(loops.len(), 1);
+    assert!(matches!(
+        loops[0].bound,
+        LoopBound::NestedInstanceField {
+            obj_local: 0,
+            outer_offset: 16,
+            inner_offset: 24,
+        }
+    ));
+
+    // 2. Same trusted-final field inside `<init>` -> rejected.
+    let init_loops = detect_versioned_counted_loops(
+        &cfg,
+        &code,
+        &[],
+        &stack_params,
+        &pool,
+        &trusted,
+        0x1000,
+        1 << 30,
+        true,
+        0,
+        &empty_inline,
+        &empty_analyses,
+        &ea_plan,
+    );
+    assert!(init_loops.is_empty());
+
+    // 3. Non-final outer field -> rejected (would cache unrooted mutable ref across safepoints).
+    let mutable = OuterFieldInliner {
+        f_outer,
+        f_dim,
+        outer_final: false,
+        outer_trust_final: false,
+    };
+    let mutable_loops = detect_versioned_counted_loops(
+        &cfg,
+        &code,
+        &[],
+        &stack_params,
+        &pool,
+        &mutable,
+        0x1000,
+        0,
+        false,
+        0,
+        &empty_inline,
+        &empty_analyses,
+        &ea_plan,
+    );
+    assert!(mutable_loops.is_empty());
+
+    // 4. Untrusted final outer field (reflectively mutable) -> rejected.
+    let untrusted = OuterFieldInliner {
+        f_outer,
+        f_dim,
+        outer_final: true,
+        outer_trust_final: false,
+    };
+    let untrusted_loops = detect_versioned_counted_loops(
+        &cfg,
+        &code,
+        &[],
+        &stack_params,
+        &pool,
+        &untrusted,
+        0x1000,
+        0,
+        false,
+        0,
+        &empty_inline,
+        &empty_analyses,
+        &ea_plan,
+    );
+    assert!(untrusted_loops.is_empty());
+
+    Ok(())
+}

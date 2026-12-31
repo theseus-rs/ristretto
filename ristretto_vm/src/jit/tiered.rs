@@ -702,17 +702,27 @@ impl Compiler {
         }
         self.fast_cache_has_entries
             .store(true, std::sync::atomic::Ordering::Release);
+        let ok = compiled.is_some();
+        let mut inserted = false;
         let published = self
             .fast_cache
             .entry(key)
-            .or_insert(FastCacheEntry {
-                declaring_class_ptr,
-                inlined_class_ptrs,
-                function: compiled,
-                compiled_recv_gen: 0,
+            .or_insert_with(|| {
+                inserted = true;
+                FastCacheEntry {
+                    declaring_class_ptr,
+                    inlined_class_ptrs,
+                    function: compiled,
+                    compiled_recv_gen: 0,
+                }
             })
             .function
             .clone();
+        let committed_pinned = if inserted && ok {
+            inliner.commit_pending_unloadable_ic_refs(self)
+        } else {
+            Vec::new()
+        };
         if let Some(func) = &published {
             self.register_function_ic_tables(key, func);
             method.clear_jit_gate_flag(Method::JIT_GATE_FAST_REJECTED);
@@ -730,6 +740,7 @@ impl Compiler {
             self.register_reopt_candidate(class, method);
         }
         drop(publication);
+        drop(committed_pinned);
     }
 
     pub(super) fn retire_replaced_entry(
@@ -1082,6 +1093,7 @@ impl Compiler {
         {
             return;
         }
+        let committed_pinned = inliner.commit_pending_unloadable_ic_refs(self);
         self.register_function_ic_tables(key, &tier2_fn);
         self.fast_cache_has_entries
             .store(true, std::sync::atomic::Ordering::Release);
@@ -1125,6 +1137,7 @@ impl Compiler {
             }
         }
         drop(retired);
+        drop(committed_pinned);
         if tier2_fn.tier() >= 5 {
             self.reopt_candidate_methods.remove(&key);
         } else if tier2_fn.tier() == 2 && !self.reprofiled_mega.contains_key(&key) {

@@ -250,21 +250,21 @@ impl Monitor {
         if self.lock_waiters.load(Ordering::SeqCst) > 0 {
             self.lock_notify.notify_one();
         }
-        if self.vt_entry_waiter_count.load(Ordering::Acquire) > 0 {
+        if self.vt_entry_waiter_count.load(Ordering::SeqCst) > 0 {
             self.wake_one_vt_entry_waiter();
         }
     }
 
     #[inline]
     fn wake_one_vt_entry_waiter(&self) {
-        if self.vt_entry_waiter_count.load(Ordering::Acquire) == 0 {
+        if self.vt_entry_waiter_count.load(Ordering::SeqCst) == 0 {
             return;
         }
         let next = {
             let mut waiters = self.vt_entry_waiters.lock();
             let popped = waiters.pop_front();
             if popped.is_some() {
-                self.vt_entry_waiter_count.fetch_sub(1, Ordering::AcqRel);
+                self.vt_entry_waiter_count.fetch_sub(1, Ordering::SeqCst);
             }
             popped
         };
@@ -276,6 +276,9 @@ impl Monitor {
     /// Attempt to acquire the monitor lock without blocking, restoring an explicit recursion count
     /// (used when a virtual thread resumes from `Object.wait`).
     ///
+    /// Uses `SeqCst` ordering so callers retrying immediately after [`Self::enqueue_vt_entry_waiter`]
+    /// form a full Dekker store-load pair with [`Self::release`] / `Self::wake_lock_waiters`.
+    ///
     /// # Errors
     /// Returns an error if the monitor has been closed.
     pub fn try_acquire_with_count(&self, thread_id: u64, saved_count: usize) -> Result<bool> {
@@ -283,12 +286,42 @@ impl Monitor {
         match self.owner.compare_exchange(
             MONITOR_UNOWNED,
             thread_id,
-            Ordering::Acquire,
-            Ordering::Acquire,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
         ) {
             Ok(_) => {
                 self.entry_count.store(count_to_set, Ordering::Relaxed);
                 self.record_acquire_owner(thread_id);
+                Ok(true)
+            }
+            Err(MONITOR_CLOSED) => Err(Error::InternalError("Monitor semaphore closed".into())),
+            Err(_) => {
+                self.disable_deflation();
+                Ok(false)
+            }
+        }
+    }
+
+    /// Attempt to acquire the monitor lock with `SeqCst` ordering immediately after calling
+    /// [`Self::enqueue_vt_entry_waiter`], completing the Dekker store-load pair with
+    /// [`Self::release`] / `Self::wake_lock_waiters` so virtual thread wakeups cannot be lost.
+    ///
+    /// # Errors
+    /// Returns an error if the monitor has been closed.
+    pub fn try_acquire_after_enqueue(&self, thread_id: u64) -> Result<bool> {
+        match self.owner.compare_exchange(
+            MONITOR_UNOWNED,
+            thread_id,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => {
+                self.entry_count.store(1, Ordering::Relaxed);
+                self.record_acquire_owner(thread_id);
+                Ok(true)
+            }
+            Err(cur) if cur == thread_id => {
+                self.entry_count.fetch_add(1, Ordering::Relaxed);
                 Ok(true)
             }
             Err(MONITOR_CLOSED) => Err(Error::InternalError("Monitor semaphore closed".into())),
@@ -305,7 +338,7 @@ impl Monitor {
         self.uncontended_releases.store(0, Ordering::Relaxed);
         let mut waiters = self.vt_entry_waiters.lock();
         waiters.push_back(virtual_thread);
-        self.vt_entry_waiter_count.fetch_add(1, Ordering::AcqRel);
+        self.vt_entry_waiter_count.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Release the monitor for a virtual thread entering `Object.wait`, atomically registering it
@@ -487,7 +520,7 @@ impl Monitor {
             if !self.has_used_wait_or_vt.load(Ordering::Acquire)
                 && !self.disallow_deflation.load(Ordering::Acquire)
                 && self.active_waiters.load(Ordering::Acquire) == 0
-                && self.vt_entry_waiter_count.load(Ordering::Acquire) == 0
+                && self.vt_entry_waiter_count.load(Ordering::SeqCst) == 0
             {
                 let streak = self.uncontended_releases.fetch_add(1, Ordering::Relaxed) + 1;
                 if streak >= 2 {
@@ -749,7 +782,7 @@ impl Monitor {
         }
         let mut waiters = self.vt_entry_waiters.lock();
         waiters.push_back(vt);
-        self.vt_entry_waiter_count.fetch_add(1, Ordering::AcqRel);
+        self.vt_entry_waiter_count.fetch_add(1, Ordering::SeqCst);
         true
     }
 
@@ -1408,6 +1441,60 @@ mod tests {
 
         registry.clear();
         assert!(registry.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn test_try_acquire_after_enqueue_and_concurrent_vt_dekker() -> Result<()> {
+        let unblock_queue = Arc::new(VirtualThreadUnblockQueue::new());
+        let monitor = Arc::new(Monitor::with_unblock_queue(unblock_queue));
+
+        // Unowned acquisition, reentrancy, contended rejection, and closed error.
+        assert!(monitor.try_acquire_after_enqueue(1)?);
+        assert!(monitor.try_acquire_after_enqueue(1)?);
+        assert!(!monitor.try_acquire_after_enqueue(2)?);
+        assert!(!monitor.release(1)?);
+        assert!(monitor.release(1)?);
+
+        let closed = Monitor::new();
+        closed.close();
+        assert!(matches!(
+            closed.try_acquire_after_enqueue(1),
+            Err(Error::InternalError(_))
+        ));
+
+        // Concurrent Dekker stress: thread A releases while thread B enqueues a VT waiter and
+        // retries with `try_acquire_after_enqueue`. In every round, either thread B acquires the
+        // lock OR thread A observes `vt_entry_waiter_count > 0` and pops the waiter (zero lost
+        // wakeups).
+        for _ in 0..2_000 {
+            assert!(monitor.try_acquire(1)?);
+            let mon_a = Arc::clone(&monitor);
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let bar_a = Arc::clone(&barrier);
+            let handle = std::thread::spawn(move || {
+                bar_a.wait();
+                mon_a.release(1)
+            });
+            barrier.wait();
+            monitor.enqueue_vt_entry_waiter(Value::Object(None));
+            let acquired = monitor.try_acquire_after_enqueue(2)?;
+            let released = handle
+                .join()
+                .map_err(|_| Error::InternalError("releaser thread panicked".into()))??;
+            assert!(released);
+            if acquired {
+                assert!(monitor.release(2)?);
+                monitor.clear();
+            } else {
+                // Releaser MUST have popped our waiter out of `vt_entry_waiters`.
+                assert_eq!(
+                    monitor.vt_entry_waiter_count.load(Ordering::SeqCst),
+                    0,
+                    "lost virtual-thread monitor wakeup detected"
+                );
+            }
+        }
         Ok(())
     }
 }

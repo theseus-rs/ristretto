@@ -228,7 +228,7 @@ impl Thread {
             let _ = obj.set_value("state", Value::Int(VT_STATE_BLOCKING));
         }
         monitor.enqueue_vt_entry_waiter(vt.clone());
-        if monitor.try_acquire(self.logical_thread_id())? {
+        if monitor.try_acquire_after_enqueue(self.logical_thread_id())? {
             if let Ok(mut obj) = vt.as_object_mut() {
                 let _ = obj.set_value("state", Value::Int(VT_STATE_RUNNING));
             }

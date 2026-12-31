@@ -127,6 +127,7 @@ pub(in crate::fast::compiler) fn detect_versioned_counted_loops(
     inliner: &dyn InlineProvider,
     declaring_class_ptr: usize,
     method_kind_flags: i32,
+    in_init_method: bool,
     scope_id: usize,
     inline_plan: &AHashMap<(usize, usize), InlinePlanEntry>,
     scope_analyses: &AHashMap<usize, BytecodeAnalysis>,
@@ -298,6 +299,7 @@ pub(in crate::fast::compiler) fn detect_versioned_counted_loops(
             &pc_of_ins[h_start..h_end],
             inliner,
             declaring_class_ptr,
+            in_init_method,
             scope_id,
             ea_plan,
         ) else {
@@ -704,6 +706,7 @@ fn parse_header_condition(
     header_pcs: &[usize],
     inliner: &dyn InlineProvider,
     declaring_class_ptr: usize,
+    in_init_method: bool,
     scope_id: usize,
     ea_plan: &EaPlan,
 ) -> Option<(usize, LoopBound, bool, usize)> {
@@ -754,13 +757,18 @@ fn parse_header_condition(
         ));
     }
     // Case 4: `[iload iv, aload obj, getfield outer_f, getfield inner_f, if_icmpge/gt]`
-    if let [
-        first,
-        second,
-        Instruction::Getfield(outer_cp_idx),
-        Instruction::Getfield(inner_cp_idx),
-        _,
-    ] = header_ins
+    // `outer_f` is hoisted into `fast_dom_facts.immutable_fields` (not stored in a ShadowFrame
+    // local across backedge GC safepoints), so require a strictly immutable trusted-final field
+    // outside `<init>` (e.g. `this$0`, record components, hidden-class fields) so the rooted
+    // `obj_local` keeps `outer` strongly reachable for the entire loop.
+    if !in_init_method
+        && let [
+            first,
+            second,
+            Instruction::Getfield(outer_cp_idx),
+            Instruction::Getfield(inner_cp_idx),
+            _,
+        ] = header_ins
         && let Some(&outer_pc) = header_pcs.get(2)
         && let Some(&inner_pc) = header_pcs.get(3)
         && !ea_plan
@@ -774,6 +782,8 @@ fn parse_header_condition(
         && let Some(outer_resolved) =
             inliner.resolve_instance_field(declaring_class_ptr, *outer_cp_idx)
         && !outer_resolved.is_volatile
+        && outer_resolved.is_final
+        && outer_resolved.trust_final
         && outer_resolved.field_kind == FastFieldKind::Reference
         && let Some(inner_resolved) =
             inliner.resolve_instance_field(declaring_class_ptr, *inner_cp_idx)

@@ -1236,6 +1236,8 @@ pub struct NativeMemory {
     fast_regions: Box<FastNativeRegionTable>,
     #[cfg(not(target_family = "wasm"))]
     unmap_barrier: UnmapBarrierSlot,
+    #[cfg(not(target_family = "wasm"))]
+    has_unmap_barrier: AtomicBool,
     allow_foreign_host_access: AtomicBool,
     /// Host pointer ranges explicitly authorized by trusted native bridges (such as JNI
     /// `NewDirectByteBuffer`), stored as sorted, merged `[start, end)` intervals (`start -> end`).
@@ -1273,6 +1275,8 @@ impl NativeMemory {
             fast_regions: Box::default(),
             #[cfg(not(target_family = "wasm"))]
             unmap_barrier: UnmapBarrierSlot::default(),
+            #[cfg(not(target_family = "wasm"))]
+            has_unmap_barrier: AtomicBool::new(false),
             allow_foreign_host_access: AtomicBool::new(allow_foreign_host_access),
             foreign_ranges: RwLock::new(BTreeMap::new()),
             scoped_accesses: Mutex::new(Vec::new()),
@@ -1309,7 +1313,24 @@ impl NativeMemory {
     /// removed [`FastNativeRegionSlot`] (and on `ScopedMemoryAccess.closeScope0`).
     #[cfg(not(target_family = "wasm"))]
     pub fn set_unmap_barrier(&self, barrier: Option<Arc<dyn Fn() + Send + Sync>>) {
-        *self.unmap_barrier.0.write() = barrier;
+        let installed = barrier.is_some();
+        let mut slot = self.unmap_barrier.0.write();
+        if !installed {
+            self.has_unmap_barrier.store(false, Ordering::Release);
+        }
+        *slot = barrier;
+        if installed {
+            self.has_unmap_barrier.store(true, Ordering::Release);
+        }
+    }
+
+    /// Returns `true` if an unmap/scope fence barrier is currently installed via
+    /// [`Self::set_unmap_barrier`].
+    #[cfg(not(target_family = "wasm"))]
+    #[inline]
+    #[must_use]
+    pub fn has_unmap_barrier(&self) -> bool {
+        self.has_unmap_barrier.load(Ordering::Acquire)
     }
 
     /// Executes the installed unmap/scope fence barrier, if any, draining all in-flight lock-free

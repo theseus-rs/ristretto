@@ -251,6 +251,17 @@ pub async fn map_0<T: Thread + 'static>(
     Ok(Some(Value::Long(address)))
 }
 
+/// Returns `true` when it is sound to dereference a raw pointer validated via
+/// `vm.native_memory().fast_regions()` synchronously without holding the `NativeMemory` lock:
+/// an unmap fence barrier must be installed AND the current OS thread must hold an active
+/// `MUTATOR_ATTACHED` guard on this VM's GC handshake coordinator so concurrent
+/// `NativeMemory::free` / `unmap0` / `closeScope0` cannot complete unmapping while the syscall runs.
+#[cfg(not(target_family = "wasm"))]
+#[inline]
+fn fast_native_ptr_safe<V: VM>(vm: &V) -> bool {
+    vm.native_memory().has_unmap_barrier() && vm.garbage_collector().is_current_thread_attached()
+}
+
 /// Zero-copy synchronous fast path for `UnixFileDispatcherImpl.pread0(FileDescriptor, long, int, long)I`.
 ///
 /// # Errors
@@ -286,7 +297,7 @@ pub fn pread_0_fast<T: Thread + 'static>(
         return Ok(None);
     }
     if count == 0 {
-        return Ok(Some(BorrowedReturn::Int(0)));
+        return Ok(None);
     }
     #[cfg(target_family = "wasm")]
     {
@@ -296,15 +307,18 @@ pub fn pread_0_fast<T: Thread + 'static>(
     #[cfg(not(target_family = "wasm"))]
     {
         let mut last_slot = 0u64;
-        if !vm
-            .native_memory()
-            .fast_regions()
-            .contains(*address, count, true, &mut last_slot)
+        if !fast_native_ptr_safe(&*vm)
+            || !vm
+                .native_memory()
+                .fast_regions()
+                .contains(*address, count, true, &mut last_slot)
         {
             return Ok(None);
         }
-        // SAFETY: `[address, address + count)` is validated writable in `fast_regions()` while on an
-        // attached mutator (unmap barrier cannot complete until this synchronous call returns).
+        // SAFETY: `fast_native_ptr_safe` verified an installed unmap barrier and active
+        // `MUTATOR_ATTACHED` guard on this VM's collector, and `[address, address + count)` is
+        // validated writable in `fast_regions()`, so concurrent unmaps cannot complete until this
+        // synchronous call returns.
         #[expect(unsafe_code, reason = "validated native buffer direct pread")]
         let Some(res) =
             (unsafe { managed_files::try_pread_raw_ptr_sync(&*vm, fd, *address, count, offset) })
@@ -388,7 +402,7 @@ pub fn pwrite_0_fast<T: Thread + 'static>(
     #[expect(clippy::cast_sign_loss)]
     let offset = *position as u64;
     if count == 0 {
-        return Ok(Some(BorrowedReturn::Int(0)));
+        return Ok(None);
     }
     let vm = thread.vm()?;
     #[cfg(target_family = "wasm")]
@@ -399,15 +413,17 @@ pub fn pwrite_0_fast<T: Thread + 'static>(
     #[cfg(not(target_family = "wasm"))]
     {
         let mut last_slot = 0u64;
-        if !vm
-            .native_memory()
-            .fast_regions()
-            .contains(*address, count, false, &mut last_slot)
+        if !fast_native_ptr_safe(&*vm)
+            || !vm
+                .native_memory()
+                .fast_regions()
+                .contains(*address, count, false, &mut last_slot)
         {
             return Ok(None);
         }
-        // SAFETY: `[address, address + count)` is validated readable in `fast_regions()` while on an
-        // attached mutator.
+        // SAFETY: `fast_native_ptr_safe` verified an installed unmap barrier and active
+        // `MUTATOR_ATTACHED` guard on this VM's collector, and `[address, address + count)` is
+        // validated readable in `fast_regions()`.
         #[expect(unsafe_code, reason = "validated native buffer direct pwrite")]
         let Some(res) =
             (unsafe { managed_files::try_pwrite_raw_ptr_sync(&*vm, fd, *address, count, offset) })
@@ -480,7 +496,7 @@ pub fn read_0_fast<T: Thread + 'static>(
         return Ok(None);
     }
     if count == 0 {
-        return Ok(Some(BorrowedReturn::Int(0)));
+        return Ok(None);
     }
     #[cfg(target_family = "wasm")]
     {
@@ -490,15 +506,17 @@ pub fn read_0_fast<T: Thread + 'static>(
     #[cfg(not(target_family = "wasm"))]
     {
         let mut last_slot = 0u64;
-        if !vm
-            .native_memory()
-            .fast_regions()
-            .contains(*address, count, true, &mut last_slot)
+        if !fast_native_ptr_safe(&*vm)
+            || !vm
+                .native_memory()
+                .fast_regions()
+                .contains(*address, count, true, &mut last_slot)
         {
             return Ok(None);
         }
-        // SAFETY: `[address, address + count)` is validated writable in `fast_regions()` while on an
-        // attached mutator.
+        // SAFETY: `fast_native_ptr_safe` verified an installed unmap barrier and active
+        // `MUTATOR_ATTACHED` guard on this VM's collector, and `[address, address + count)` is
+        // validated writable in `fast_regions()`.
         #[expect(unsafe_code, reason = "validated native buffer direct read")]
         let Some(res) =
             (unsafe { managed_files::try_read_raw_ptr_sync(&*vm, fd, *address, count) })
@@ -782,7 +800,7 @@ pub fn write_0_fast<T: Thread + 'static>(
     #[expect(clippy::cast_sign_loss)]
     let count = super::write_size(fd, *count_i32 as usize);
     if count == 0 {
-        return Ok(Some(BorrowedReturn::Int(0)));
+        return Ok(None);
     }
     let vm = thread.vm()?;
     #[cfg(target_family = "wasm")]
@@ -793,15 +811,17 @@ pub fn write_0_fast<T: Thread + 'static>(
     #[cfg(not(target_family = "wasm"))]
     {
         let mut last_slot = 0u64;
-        if !vm
-            .native_memory()
-            .fast_regions()
-            .contains(*address, count, false, &mut last_slot)
+        if !fast_native_ptr_safe(&*vm)
+            || !vm
+                .native_memory()
+                .fast_regions()
+                .contains(*address, count, false, &mut last_slot)
         {
             return Ok(None);
         }
-        // SAFETY: `[address, address + count)` is validated readable in `fast_regions()` while on an
-        // attached mutator.
+        // SAFETY: `fast_native_ptr_safe` verified an installed unmap barrier and active
+        // `MUTATOR_ATTACHED` guard on this VM's collector, and `[address, address + count)` is
+        // validated readable in `fast_regions()`.
         #[expect(unsafe_code, reason = "validated native buffer direct write")]
         let Some(res) =
             (unsafe { managed_files::try_write_raw_ptr_sync(&*vm, fd, *address, count) })
@@ -1795,6 +1815,160 @@ mod tests {
         .await?;
 
         close_int_fd(thread, Parameters::new(vec![Value::Int(fd)])).await?;
+        Ok(())
+    }
+
+    #[cfg(target_family = "unix")]
+    #[tokio::test]
+    async fn test_fast_paths_fall_back_on_zero_count_for_validation() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let fd_val = make_stdio_fd(&thread, 999_999).await?;
+        let Value::Object(Some(fd_obj)) = &fd_val else {
+            panic!("expected FileDescriptor object");
+        };
+        let borrowed_fd = BorrowedValue::Object(Some(BorrowedObject::from_gc_object(fd_obj)));
+
+        // All four fast paths must return Ok(None) for count == 0 so closed/invalid fds and
+        // addresses are still validated by the async implementations.
+        assert!(
+            pread_0_fast(
+                &thread,
+                &[
+                    borrowed_fd,
+                    BorrowedValue::Long(0),
+                    BorrowedValue::Int(0),
+                    BorrowedValue::Long(0),
+                ],
+            )?
+            .is_none()
+        );
+        assert!(
+            pwrite_0_fast(
+                &thread,
+                &[
+                    borrowed_fd,
+                    BorrowedValue::Long(0),
+                    BorrowedValue::Int(0),
+                    BorrowedValue::Long(0),
+                ],
+            )?
+            .is_none()
+        );
+        assert!(
+            read_0_fast(
+                &thread,
+                &[borrowed_fd, BorrowedValue::Long(0), BorrowedValue::Int(0)],
+            )?
+            .is_none()
+        );
+        assert!(
+            write_0_fast(
+                &thread,
+                &[borrowed_fd, BorrowedValue::Long(0), BorrowedValue::Int(0)],
+            )?
+            .is_none()
+        );
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_fast_paths_require_attached_mutator_and_unmap_barrier() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let dir = tempfile::tempdir().map_err(|e| InternalError(e.to_string()))?;
+        let path = dir.path().join("fast_sync_guard.bin");
+        std::fs::write(&path, b"").map_err(|e| InternalError(e.to_string()))?;
+        let path_str = path.to_string_lossy().to_string();
+        let fd = managed_files::open(
+            vm.file_handles(),
+            vm.resource_manager(),
+            &path_str,
+            2,
+            0o600,
+        )
+        .await
+        .map_err(|e| InternalError(e.to_string()))?;
+        let fd_i32 = i32::try_from(fd)?;
+        let fd_val = make_stdio_fd(&thread, fd_i32).await?;
+        let Value::Object(Some(fd_obj)) = &fd_val else {
+            panic!("expected FileDescriptor object");
+        };
+        let borrowed_fd = BorrowedValue::Object(Some(BorrowedObject::from_gc_object(fd_obj)));
+
+        let addr = vm
+            .native_memory()
+            .allocate(64)
+            .ok_or_else(|| InternalError("native_memory.allocate failed".into()))?;
+        vm.native_memory().write_bytes(addr, b"hello123");
+        let pwrite_args = [
+            borrowed_fd,
+            BorrowedValue::Long(addr),
+            BorrowedValue::Int(8),
+            BorrowedValue::Long(0),
+        ];
+        let pread_args = [
+            borrowed_fd,
+            BorrowedValue::Long(addr + 16),
+            BorrowedValue::Int(8),
+            BorrowedValue::Long(0),
+        ];
+        let write_args = [
+            borrowed_fd,
+            BorrowedValue::Long(addr),
+            BorrowedValue::Int(8),
+        ];
+        let read_args = [
+            borrowed_fd,
+            BorrowedValue::Long(addr + 16),
+            BorrowedValue::Int(8),
+        ];
+
+        // 1. Detached thread without unmap barrier -> all four fast paths must fall back (`Ok(None)`).
+        assert!(!vm.garbage_collector().is_current_thread_attached());
+        assert!(pwrite_0_fast(&thread, &pwrite_args)?.is_none());
+        assert!(pread_0_fast(&thread, &pread_args)?.is_none());
+        assert!(write_0_fast(&thread, &write_args)?.is_none());
+        assert!(read_0_fast(&thread, &read_args)?.is_none());
+
+        // 2. Attached mutator WITHOUT unmap barrier -> still must fall back (`Ok(None)`).
+        let gc = vm.garbage_collector();
+        let exec_ctx = gc.register_context();
+        vm.native_memory().set_unmap_barrier(None);
+        exec_ctx.with(|| -> Result<()> {
+            assert!(gc.is_current_thread_attached());
+            assert!(pwrite_0_fast(&thread, &pwrite_args)?.is_none());
+            assert!(pread_0_fast(&thread, &pread_args)?.is_none());
+            assert!(write_0_fast(&thread, &write_args)?.is_none());
+            assert!(read_0_fast(&thread, &read_args)?.is_none());
+            Ok(())
+        })?;
+
+        // 3. Detached thread WITH unmap barrier -> still must fall back (`Ok(None)`).
+        let weak_gc = Arc::downgrade(gc);
+        vm.native_memory().set_unmap_barrier(Some(Arc::new(move || {
+            if let Some(gc) = weak_gc.upgrade() {
+                gc.execute_fence_handshake();
+            }
+        })));
+        assert!(pwrite_0_fast(&thread, &pwrite_args)?.is_none());
+        assert!(pread_0_fast(&thread, &pread_args)?.is_none());
+
+        // 4. Attached mutator WITH unmap barrier -> direct zero-copy pwrite/pread fast paths succeed.
+        exec_ctx.with(|| -> Result<()> {
+            assert!(matches!(
+                pwrite_0_fast(&thread, &pwrite_args)?,
+                Some(BorrowedReturn::Int(8))
+            ));
+            assert!(matches!(
+                pread_0_fast(&thread, &pread_args)?,
+                Some(BorrowedReturn::Int(8))
+            ));
+            Ok(())
+        })?;
+        assert_eq!(vm.native_memory().read_bytes(addr + 16, 8), b"hello123");
+
+        vm.native_memory().free(addr);
+        close_int_fd(thread, Parameters::new(vec![Value::Int(fd_i32)])).await?;
         Ok(())
     }
 }

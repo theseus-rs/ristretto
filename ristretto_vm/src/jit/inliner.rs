@@ -267,6 +267,17 @@ pub(super) struct VmInlineProvider<'a> {
     has_bundled_mega_callee: bool,
     /// Cached GC `type_id` of `[Ljava/lang/Object;` (or `0` if not yet linked).
     object_array_type_id: u32,
+    /// Deferred `(unloadable_class_ptr, unrooted_chv, live_obj)` registrations buffered during
+    /// compilation and committed to `Compiler::unloadable_ic_refs` only when the compiled function
+    /// is published under an unchanged generation. Keeping `live_obj` pinned across compilation
+    /// ensures embedded constant raw pointers remain valid until publication commits or discards.
+    pending_unloadable_ic_refs: std::sync::Mutex<
+        Vec<(
+            usize,
+            ristretto_classloader::ClassHeapValue,
+            ristretto_classloader::GcObject,
+        )>,
+    >,
 }
 
 impl VmInlineProvider<'_> {
@@ -966,32 +977,36 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
                 encoded_ptr,
                 object,
             } => {
-                if object.raw_header().is_null() {
+                // Upgrade under `reference_processing_lock` to verify liveness and shade under
+                // SATB before embedding a raw header pointer into compiled code.
+                let Some(ristretto_classloader::Value::Object(Some(live_obj))) = object.to_value()
+                else {
                     return None;
-                }
-                let unloadable_owner = if self.root_class.is_unloadable() {
-                    Some(&self.root_class)
-                } else {
-                    self.by_ptr
-                        .get(&caller_class_ptr)
-                        .filter(|o| o.class.is_unloadable())
-                        .map(|o| &o.class)
                 };
+                let unloadable_owner = self
+                    .by_ptr
+                    .get(&caller_class_ptr)
+                    .filter(|o| o.class.is_unloadable())
+                    .map(|o| &o.class)
+                    .or_else(|| self.root_class.is_unloadable().then_some(&self.root_class));
                 let owner: Option<Arc<dyn std::any::Any + Send + Sync>> = if let Some(ucls) =
                     unloadable_owner
                 {
-                    if let Some(compiler) = self.ctx.compiler {
-                        compiler
-                            .register_unloadable_ic_chv(Arc::as_ptr(ucls) as usize, object.clone());
-                    }
+                    let unrooted = match object {
+                        ristretto_classloader::ClassHeapValue::Unrooted { .. } => object.clone(),
+                        ristretto_classloader::ClassHeapValue::Strong(_) => {
+                            ristretto_classloader::ClassHeapValue::unrooted(
+                                ristretto_classloader::Value::Object(Some(live_obj.clone())),
+                            )
+                        }
+                    };
+                    self.pending_unloadable_ic_refs
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push((Arc::as_ptr(ucls) as usize, unrooted, live_obj));
                     None
                 } else {
-                    match object.to_value() {
-                        Some(ristretto_classloader::Value::Object(Some(obj))) => {
-                            Some(Arc::new(obj))
-                        }
-                        _ => return None,
-                    }
+                    Some(Arc::new(live_obj))
                 };
                 Some(ristretto_jit::fast::ResolvedIndyTarget::ConstantObject {
                     type_id: *type_id,
@@ -1082,27 +1097,38 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
         let owner = self.by_ptr.get(&caller_class_ptr)?;
         let thunk = owner.mh_thunk.as_ref()?;
         let (chv, tid) = thunk.const_objects.get(&cp_index)?;
-        let raw_ptr = chv.raw_header() as usize;
+        // Upgrade under `reference_processing_lock` to verify liveness and shade under SATB
+        // before embedding a raw header pointer into compiled code.
+        let ristretto_classloader::Value::Object(Some(live_obj)) = chv.to_value()? else {
+            return None;
+        };
+        let raw_ptr = live_obj.header_ptr() as usize;
         if raw_ptr == 0 {
             return None;
         }
-        let unloadable_owner = if self.root_class.is_unloadable() {
-            Some(&self.root_class)
-        } else if owner.class.is_unloadable() {
+        let unloadable_owner = if owner.class.is_unloadable() {
             Some(&owner.class)
+        } else if self.root_class.is_unloadable() {
+            Some(&self.root_class)
         } else {
             None
         };
         let retained: Arc<dyn std::any::Any + Send + Sync> = if let Some(ucls) = unloadable_owner {
-            if let Some(compiler) = self.ctx.compiler {
-                compiler.register_unloadable_ic_chv(Arc::as_ptr(ucls) as usize, chv.clone());
-            }
+            let unrooted = match chv {
+                ristretto_classloader::ClassHeapValue::Unrooted { .. } => chv.clone(),
+                ristretto_classloader::ClassHeapValue::Strong(_) => {
+                    ristretto_classloader::ClassHeapValue::unrooted(
+                        ristretto_classloader::Value::Object(Some(live_obj.clone())),
+                    )
+                }
+            };
+            self.pending_unloadable_ic_refs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((Arc::as_ptr(ucls) as usize, unrooted, live_obj));
             Arc::new(())
         } else {
-            let ristretto_classloader::Value::Object(Some(gc_obj)) = chv.to_value()? else {
-                return None;
-            };
-            Arc::new(gc_obj)
+            Arc::new(live_obj)
         };
         Some((raw_ptr, *tid, retained))
     }
@@ -1994,6 +2020,48 @@ fn primitive_array_type_id(name: &str) -> Option<u32> {
 }
 
 impl VmInlineProvider<'_> {
+    /// Returns the root declaring class of the method being compiled.
+    #[inline]
+    pub(super) const fn root_class(&self) -> &Arc<Class> {
+        &self.root_class
+    }
+
+    /// Returns all unloadable `Arc<Class>` pointers referenced by buffered unrooted IC
+    /// registrations so `collect_inlined_class_ptrs` guarantees eviction if any of them unloads.
+    pub(super) fn pending_unloadable_class_ptrs(&self) -> Vec<usize> {
+        let pending = self
+            .pending_unloadable_ic_refs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut ptrs = Vec::with_capacity(pending.len());
+        for &(cls_ptr, _, _) in pending.iter() {
+            if cls_ptr != 0 && !ptrs.contains(&cls_ptr) {
+                ptrs.push(cls_ptr);
+            }
+        }
+        ptrs
+    }
+
+    /// Commits buffered unrooted IC references to `compiler.unloadable_ic_refs` under the
+    /// publication lock (`retired_fast_functions`), returning the temporarily pinned `GcObject`s
+    /// so the caller can drop them after releasing the publication lock.
+    pub(super) fn commit_pending_unloadable_ic_refs(
+        &self,
+        compiler: &Compiler,
+    ) -> Vec<ristretto_classloader::GcObject> {
+        let drained = std::mem::take(
+            &mut *self
+                .pending_unloadable_ic_refs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        let mut pinned = Vec::with_capacity(drained.len());
+        for (cls_ptr, chv, live_obj) in drained {
+            pinned.push(compiler.register_unloadable_ic_chv_pinned(cls_ptr, chv, live_obj));
+        }
+        pinned
+    }
+
     fn lookup_linked_class(&self, caller_class: &Arc<Class>, name: &str) -> Option<Arc<Class>> {
         let owner = self.by_name.get(name)?;
         compatible_inline_loader(caller_class, &owner.class).then(|| owner.class.clone())
