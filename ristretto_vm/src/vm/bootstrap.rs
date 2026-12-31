@@ -200,11 +200,11 @@ impl VM {
                     let _ = display_backend.set(Some(backend));
                     false
                 } else {
-                    #[cfg(feature = "gui")]
+                    #[cfg(feature = "gui-core")]
                     {
                         !explicit_headless && ristretto_gui::has_default_headful_backend()
                     }
-                    #[cfg(not(feature = "gui"))]
+                    #[cfg(not(feature = "gui-core"))]
                     {
                         let _ = explicit_headless;
                         false

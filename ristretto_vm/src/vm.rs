@@ -686,7 +686,7 @@ impl VM {
     pub fn display_backend(&self) -> Option<Arc<dyn DisplayBackend>> {
         self.display_backend
             .get_or_init(|| {
-                #[cfg(feature = "gui")]
+                #[cfg(feature = "gui-core")]
                 if self.auto_headful_display {
                     let backend = ristretto_gui::default_display_backend();
                     if backend.is_headful() {

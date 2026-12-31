@@ -181,14 +181,14 @@ pub use ristretto_classloader::{
     Class, ClassLoader, ClassPath, ClassPathEntry, DEFAULT_JAVA_VERSION, Memory, Object, Reference,
     Value,
 };
-#[cfg(feature = "gui")]
+#[cfg(all(feature = "gui-core", not(target_family = "wasm")))]
+pub use ristretto_gui::run_with_gui;
+#[cfg(feature = "gui-core")]
 pub use ristretto_gui::{
     HostBridgeDisplayBackend, VirtualDisplayBackend, detect_headful_environment,
 };
-#[cfg(all(feature = "gui", not(target_family = "wasm")))]
-pub use ristretto_gui::{
-    NativeDisplayBackend, NativeGuiHandle, run_with_native_gui as run_with_gui,
-};
+#[cfg(all(feature = "gui-native", not(target_family = "wasm")))]
+pub use ristretto_gui::{NativeDisplayBackend, NativeGuiHandle};
 #[cfg(target_family = "wasm")]
 pub use ristretto_jit::fast::WasmJitHost;
 pub use ristretto_types::{

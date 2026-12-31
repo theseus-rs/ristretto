@@ -36,8 +36,13 @@ winit = { workspace = true, optional = true }
 # Enable OpenGL/GLES fallback on Linux/BSD where Vulkan may be absent, without statically linking
 # opengl32.dll into Windows binaries (which adds ~65ms ICD attach/detach overhead to every cold start)
 # or pulling GLES onto macOS (which uses Metal).
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true, optional = true }
+memmap2 = { workspace = true, optional = true }
+
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 wgpu = { workspace = true, optional = true, features = ["gles"] }
+x11rb = { workspace = true, optional = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
@@ -48,6 +53,10 @@ name = "gui"
 
 [features]
 default = ["native"]
+fbdev = [
+    "dep:libc",
+    "dep:memmap2",
+]
 native = [
     "dep:arboard",
     "dep:open",
@@ -55,4 +64,8 @@ native = [
     "dep:rfd",
     "dep:wgpu",
     "dep:winit",
+]
+x11-soft = [
+    "dep:libc",
+    "dep:x11rb",
 ]

@@ -852,7 +852,7 @@ fn conformance_isolated_worker() {
             .interpreted(request.interpreted);
         // AppKit requires the main thread, which belongs to the Rust test harness.
         // Exercise the same AWT peers as the GUI integration suite on macOS.
-        #[cfg(all(feature = "gui", target_os = "macos"))]
+        #[cfg(all(feature = "gui-core", target_os = "macos"))]
         if request.headful {
             builder = builder.display_backend(Arc::new(ristretto_vm::VirtualDisplayBackend::new(
                 1280, 720,

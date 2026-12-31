@@ -575,6 +575,44 @@ impl VirtualDisplayBackend {
         self.windows.read().get(&window).is_some_and(|w| w.visible)
     }
 
+    /// Invokes `f` with `window`'s pixel surface only when `window` exists and is currently
+    /// visible, holding the window table read lock across the visibility check and callback.
+    pub fn with_visible_surface(
+        &self,
+        window: WindowId,
+        f: &mut dyn FnMut(&[u32], u32, u32),
+    ) -> bool {
+        let windows = self.windows.read();
+        let Some(win) = windows.get(&window) else {
+            return false;
+        };
+        if !win.visible {
+            return false;
+        }
+        f(&win.pixels, win.geometry.width, win.geometry.height);
+        true
+    }
+
+    /// Clears keyboard focus when `window` currently holds it and posts
+    /// [`DisplayEvent::WindowFocused`] with `focused: false`.
+    pub fn unfocus_window(&self, window: WindowId) {
+        let cleared = {
+            let mut focused = self.focused.write();
+            if *focused == Some(window) {
+                *focused = None;
+                true
+            } else {
+                false
+            }
+        };
+        if cleared {
+            self.push_event(DisplayEvent::WindowFocused {
+                window,
+                focused: false,
+            });
+        }
+    }
+
     /// Extracts dirty pixels for `window` into `out` in little-endian `[B, G, R, A]` order
     /// (matching `0xAARRGGBB` `u32` byte layout for fast GPU texture upload with a `.bgra`
     /// shader swizzle). Returns `(window_width, window_height, dirty_rect)` if any pixels were

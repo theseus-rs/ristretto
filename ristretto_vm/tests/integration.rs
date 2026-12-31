@@ -48,7 +48,7 @@ mod gc_references;
 #[cfg(target_os = "wasi")]
 #[path = "integration/gc_wasi.rs"]
 mod gc_wasi;
-#[cfg(all(not(target_family = "wasm"), feature = "gui"))]
+#[cfg(all(not(target_family = "wasm"), feature = "gui-core"))]
 #[path = "integration/gui.rs"]
 mod gui;
 #[cfg(not(target_family = "wasm"))]
