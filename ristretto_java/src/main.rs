@@ -135,7 +135,7 @@ fn launch(
         not(target_family = "wasm"),
         any(target_endian = "little", target_arch = "powerpc64"),
         not(target_os = "dragonfly"),
-        not(any(target_arch = "mips", target_arch = "mips64"))
+        not(target_arch = "mips64")
     ))]
     let runtime = {
         // Multi-threaded Tokio scheduling with a generous worker stack is required for both JIT
@@ -148,7 +148,9 @@ fn launch(
         {
             builder.worker_threads(2);
         }
-        let stack_size = if cfg!(target_arch = "powerpc64") {
+        let stack_size = if cfg!(target_arch = "mips") {
+            2 * 1024 * 1024
+        } else if cfg!(target_arch = "powerpc64") {
             4 * 1024 * 1024
         } else {
             8 * 1024 * 1024
@@ -159,7 +161,6 @@ fn launch(
         target_family = "wasm",
         all(target_endian = "big", not(target_arch = "powerpc64")),
         target_os = "dragonfly",
-        target_arch = "mips",
         target_arch = "mips64"
     ))]
     let runtime = tokio::runtime::Builder::new_current_thread()

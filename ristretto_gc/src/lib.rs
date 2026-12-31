@@ -11,6 +11,15 @@
 //! - Same single collector across Native JVM (background workers), `WASIp3`, and Browser Wasm (cooperative `step`)
 
 #![allow(unsafe_code)]
+#![cfg_attr(
+    all(
+        target_arch = "mips",
+        target_endian = "little",
+        target_os = "linux",
+        not(miri)
+    ),
+    feature(asm_experimental_arch)
+)]
 
 #[doc(hidden)]
 pub mod arena;
