@@ -1,7 +1,9 @@
+#[cfg(target_os = "linux")]
+pub(crate) mod alsa_ioctl;
 pub mod audio_state;
 pub mod directaudiodevice;
 pub mod directaudiodeviceprovider;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "audio-cpal"))]
 #[expect(unsafe_code, reason = "Core Audio is exposed through a safe wrapper")]
 mod dls_synth;
 pub mod midiindevice;

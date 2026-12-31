@@ -83,7 +83,10 @@ pub fn n_get_time_stamp<T: ristretto_types::Thread + 'static>(
 }
 
 #[intrinsic_method("com/sun/media/sound/MidiInDevice.nOpen(I)J", Any)]
-#[cfg_attr(not(target_family = "wasm"), expect(clippy::cast_sign_loss))]
+#[cfg_attr(
+    all(not(target_family = "wasm"), feature = "audio-cpal"),
+    expect(clippy::cast_sign_loss)
+)]
 #[expect(clippy::too_many_lines)]
 pub async fn n_open<T: ristretto_types::Thread + 'static>(
     thread: Arc<T>,
@@ -91,7 +94,13 @@ pub async fn n_open<T: ristretto_types::Thread + 'static>(
 ) -> Result<Option<Value>> {
     let index = parameters.pop_int()?;
 
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(not(target_family = "wasm"), not(feature = "audio-cpal")))]
+    {
+        let _ = (thread, index);
+        Ok(Some(Value::Long(0)))
+    }
+
+    #[cfg(all(not(target_family = "wasm"), feature = "audio-cpal"))]
     {
         use std::collections::VecDeque;
         use std::sync::Mutex;

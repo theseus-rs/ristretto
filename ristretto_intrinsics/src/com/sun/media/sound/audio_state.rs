@@ -1,9 +1,161 @@
 use parking_lot::RwLock;
 use portable_atomic::AtomicI64;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
+#[cfg(not(target_family = "wasm"))]
+use std::collections::VecDeque;
 use std::sync::Arc;
+#[cfg(not(target_family = "wasm"))]
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+
+/// Lock-free single-producer/single-consumer byte ring buffer for zero-contention PCM streaming
+/// between Java audio writer threads (e.g. `"JPC Audio"`) and real-time audio output threads.
+pub(crate) struct AudioRingBuffer {
+    slots: Box<[AtomicU8]>,
+    mask: usize,
+    logical_capacity: usize,
+    head: AtomicUsize,
+    tail: AtomicUsize,
+}
+
+impl AudioRingBuffer {
+    /// Allocates a ring buffer able to hold up to `logical_capacity` bytes before applying
+    /// backpressure to `DirectAudioDevice.nWrite`.
+    #[must_use]
+    pub(crate) fn new(logical_capacity: usize) -> Self {
+        let cap = logical_capacity.max(1);
+        let pow2 = cap.next_power_of_two().max(64);
+        let slots: Vec<AtomicU8> = std::iter::repeat_with(|| AtomicU8::new(0))
+            .take(pow2)
+            .collect();
+        Self {
+            slots: slots.into_boxed_slice(),
+            mask: pow2 - 1,
+            logical_capacity: cap,
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+        }
+    }
+
+    /// Number of buffered bytes currently readable.
+    #[inline]
+    #[must_use]
+    pub(crate) fn len(&self) -> usize {
+        let head = self.head.load(Ordering::Acquire);
+        let tail = self.tail.load(Ordering::Acquire);
+        tail.wrapping_sub(head).min(self.logical_capacity)
+    }
+
+    /// Returns `true` when no bytes are buffered.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Remaining writable byte capacity before backpressure engages.
+    #[inline]
+    #[must_use]
+    pub(crate) fn available_write(&self) -> usize {
+        self.logical_capacity.saturating_sub(self.len())
+    }
+
+    /// Drops all buffered bytes.
+    #[inline]
+    pub(crate) fn clear(&self) {
+        let tail = self.tail.load(Ordering::Acquire);
+        self.head.store(tail, Ordering::Release);
+    }
+
+    /// Appends up to `src.len()` bytes without blocking and returns the number written.
+    pub(crate) fn write_slice(&self, src: &[u8]) -> usize {
+        let head = self.head.load(Ordering::Acquire);
+        let tail = self.tail.load(Ordering::Relaxed);
+        let used = tail.wrapping_sub(head).min(self.logical_capacity);
+        let to_write = self.logical_capacity.saturating_sub(used).min(src.len());
+        for (i, &byte) in src.iter().take(to_write).enumerate() {
+            let slot_idx = tail.wrapping_add(i) & self.mask;
+            if let Some(slot) = self.slots.get(slot_idx) {
+                slot.store(byte, Ordering::Relaxed);
+            }
+        }
+        self.tail
+            .store(tail.wrapping_add(to_write), Ordering::Release);
+        to_write
+    }
+
+    /// Pops a single byte if available.
+    #[inline]
+    pub(crate) fn pop_byte(&self) -> Option<u8> {
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        if tail.wrapping_sub(head) == 0 {
+            return None;
+        }
+        let byte = self
+            .slots
+            .get(head & self.mask)
+            .map_or(0, |slot| slot.load(Ordering::Relaxed));
+        self.head.store(head.wrapping_add(1), Ordering::Release);
+        Some(byte)
+    }
+
+    /// Atomically pops `N` contiguous bytes (an entire multi-byte PCM sample) or returns `None`
+    /// without consuming partial bytes.
+    #[inline]
+    pub(crate) fn pop_bytes<const N: usize>(&self) -> Option<[u8; N]> {
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        if tail.wrapping_sub(head) < N {
+            return None;
+        }
+        let mut out = [0u8; N];
+        for (i, dst) in out.iter_mut().enumerate() {
+            *dst = self
+                .slots
+                .get(head.wrapping_add(i) & self.mask)
+                .map_or(0, |slot| slot.load(Ordering::Relaxed));
+        }
+        self.head.store(head.wrapping_add(N), Ordering::Release);
+        Some(out)
+    }
+
+    /// Reads up to `max_bytes` bytes out of the ring buffer into a fresh `Vec`.
+    pub(crate) fn drain_up_to(&self, max_bytes: usize) -> Vec<u8> {
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        let count = tail
+            .wrapping_sub(head)
+            .min(self.logical_capacity)
+            .min(max_bytes);
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let byte = self
+                .slots
+                .get(head.wrapping_add(i) & self.mask)
+                .map_or(0, |slot| slot.load(Ordering::Relaxed));
+            out.push(byte);
+        }
+        self.head.store(head.wrapping_add(count), Ordering::Release);
+        out
+    }
+
+    #[cfg(test)]
+    pub(crate) fn snapshot(&self) -> Vec<u8> {
+        let head = self.head.load(Ordering::Acquire);
+        let tail = self.tail.load(Ordering::Acquire);
+        let count = tail.wrapping_sub(head).min(self.logical_capacity);
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let byte = self
+                .slots
+                .get(head.wrapping_add(i) & self.mask)
+                .map_or(0, |slot| slot.load(Ordering::Relaxed));
+            out.push(byte);
+        }
+        out
+    }
+}
 
 /// A wrapper that allows `!Send + !Sync` types to be stored in `Send + Sync` containers.
 ///
@@ -42,14 +194,23 @@ impl<T> WasmValue<T> {
 }
 
 /// Internal handle for audio streams, used to manage state across FFI boundaries.
+#[cfg_attr(
+    not(target_family = "wasm"),
+    expect(
+        clippy::struct_excessive_bools,
+        reason = "tracks independent PCM stream format flags (source, signed, big-endian, availability)"
+    )
+)]
 pub(crate) struct AudioStreamHandle {
-    pub buffer: Arc<Mutex<VecDeque<u8>>>,
+    pub buffer: Arc<AudioRingBuffer>,
     pub sample_rate: u32,
     pub channels: u16,
     pub sample_size_bits: u32,
     pub frame_size: u32,
     pub byte_position: Arc<AtomicI64>,
     pub is_source: bool,
+    pub is_signed: bool,
+    pub is_big_endian: bool,
     pub is_running: Arc<AtomicBool>,
     pub buffer_size_bytes: usize,
     pub close_signal: Arc<AtomicBool>,
@@ -84,9 +245,12 @@ pub(crate) struct MidiInHandle {
 /// Internal handle for MIDI output streams, used to manage state across FFI boundaries.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) enum MidiOutConnection {
+    #[cfg(feature = "audio-cpal")]
     Device(midir::MidiOutputConnection),
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "audio-cpal"))]
     DlsSynth(super::dls_synth::DlsSynth),
+    #[cfg(not(feature = "audio-cpal"))]
+    None,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -178,7 +342,7 @@ impl AudioState {
 }
 
 /// Get a list of all available audio devices on the system.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(not(target_family = "wasm"), feature = "audio-cpal"))]
 pub(crate) fn get_all_audio_devices() -> Vec<cpal::Device> {
     use cpal::traits::HostTrait;
     let host = cpal::default_host();
@@ -193,55 +357,85 @@ pub(crate) fn get_all_audio_devices() -> Vec<cpal::Device> {
 }
 
 /// Get the default audio output device, if available.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(not(target_family = "wasm"), feature = "audio-cpal"))]
 pub(crate) fn get_audio_device_by_index(index: usize) -> Option<cpal::Device> {
     let devices = get_all_audio_devices();
     devices.into_iter().nth(index)
 }
 
-/// Get the name of the audio device at the specified index, if available.
+/// Get the number of available MIDI input ports on the system.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn get_midi_in_port_count() -> usize {
-    midir::MidiInput::new("ristretto-probe").map_or(0, |midi_in| midi_in.port_count())
+    #[cfg(feature = "audio-cpal")]
+    {
+        midir::MidiInput::new("ristretto-probe").map_or(0, |midi_in| midi_in.port_count())
+    }
+    #[cfg(not(feature = "audio-cpal"))]
+    {
+        0
+    }
 }
 
 /// Get the name of the MIDI input port at the specified index, if available.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn get_midi_in_port_name(index: usize) -> Option<String> {
-    let midi_in = midir::MidiInput::new("ristretto-probe").ok()?;
-    let ports = midi_in.ports();
-    let port = ports.get(index)?;
-    midi_in.port_name(port).ok()
+    #[cfg(feature = "audio-cpal")]
+    {
+        let midi_in = midir::MidiInput::new("ristretto-probe").ok()?;
+        let ports = midi_in.ports();
+        let port = ports.get(index)?;
+        midi_in.port_name(port).ok()
+    }
+    #[cfg(not(feature = "audio-cpal"))]
+    {
+        let _ = index;
+        None
+    }
 }
 
 /// Get the number of available MIDI output ports on the system.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn get_midi_out_port_count() -> usize {
-    let port_count =
-        midir::MidiOutput::new("ristretto-probe").map_or(0, |midi_out| midi_out.port_count());
-    #[cfg(target_os = "macos")]
-    return port_count + 1;
-    #[cfg(not(target_os = "macos"))]
-    port_count
+    #[cfg(feature = "audio-cpal")]
+    {
+        let port_count =
+            midir::MidiOutput::new("ristretto-probe").map_or(0, |midi_out| midi_out.port_count());
+        #[cfg(target_os = "macos")]
+        return port_count + 1;
+        #[cfg(not(target_os = "macos"))]
+        port_count
+    }
+    #[cfg(not(feature = "audio-cpal"))]
+    {
+        0
+    }
 }
 
 /// Get the name of the MIDI output port at the specified index, if available.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn get_midi_out_port_name(index: usize) -> Option<String> {
-    let midi_out = midir::MidiOutput::new("ristretto-probe").ok();
-    #[cfg(target_os = "macos")]
-    let port_count = midi_out.as_ref().map_or(0, midir::MidiOutput::port_count);
-    if let Some(midi_out) = midi_out {
-        let ports = midi_out.ports();
-        if let Some(port) = ports.get(index) {
-            return midi_out.port_name(port).ok();
+    #[cfg(feature = "audio-cpal")]
+    {
+        let midi_out = midir::MidiOutput::new("ristretto-probe").ok();
+        #[cfg(target_os = "macos")]
+        let port_count = midi_out.as_ref().map_or(0, midir::MidiOutput::port_count);
+        if let Some(midi_out) = midi_out {
+            let ports = midi_out.ports();
+            if let Some(port) = ports.get(index) {
+                return midi_out.port_name(port).ok();
+            }
         }
+        #[cfg(target_os = "macos")]
+        if index == port_count {
+            return Some("Apple DLS Synth".to_string());
+        }
+        None
     }
-    #[cfg(target_os = "macos")]
-    if index == port_count {
-        return Some("Apple DLS Synth".to_string());
+    #[cfg(not(feature = "audio-cpal"))]
+    {
+        let _ = index;
+        None
     }
-    None
 }
 
 /// Get the current time in microseconds from the browser's Performance API.

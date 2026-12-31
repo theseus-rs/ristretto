@@ -131,14 +131,17 @@ web-sys = { version = "0.3", optional = true, features = [
 ] }
 
 [features]
-default = ["audio"]
+default = ["audio", "audio-cpal"]
 audio = [
-    "dep:coreaudio-sys",
-    "dep:cpal",
     "dep:js-sys",
-    "dep:midir",
     "dep:wasm-bindgen",
     "dep:web-sys",
+]
+audio-cpal = [
+    "audio",
+    "dep:coreaudio-sys",
+    "dep:cpal",
+    "dep:midir",
 ]
 
 [dev-dependencies]

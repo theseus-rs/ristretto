@@ -131,14 +131,22 @@ pub fn n_get_port_type<T: ristretto_types::Thread + 'static>(
 }
 
 #[intrinsic_method("com/sun/media/sound/PortMixer.nOpen(I)J", Any)]
-#[cfg_attr(not(target_family = "wasm"), expect(clippy::cast_sign_loss))]
+#[cfg_attr(
+    all(not(target_family = "wasm"), feature = "audio-cpal"),
+    expect(clippy::cast_sign_loss)
+)]
 pub fn n_open<T: ristretto_types::Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let index = parameters.pop_int()?;
 
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(not(target_family = "wasm"), not(feature = "audio-cpal")))]
+    {
+        let _ = (thread, index);
+        Ok(Some(Value::Long(0)))
+    }
+    #[cfg(all(not(target_family = "wasm"), feature = "audio-cpal"))]
     {
         use cpal::traits::DeviceTrait;
         if let Some(device) = super::audio_state::get_audio_device_by_index(index as usize) {
