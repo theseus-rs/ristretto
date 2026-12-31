@@ -1104,7 +1104,7 @@ unsafe fn scan_ref_slots_neon(
     }
 }
 
-/// PowerPC64 Power ISA 2.02 VMX/AltiVec Green Tea bitmap diff (`out = seen & !scanned`).
+/// `PowerPC64` Power ISA 2.02 VMX/AltiVec Green Tea bitmap diff (`out = seen & !scanned`).
 /// Uses 16-byte aligned stack staging so `lvx`/`stvx` never depend on caller alignment.
 #[cfg(all(target_arch = "powerpc64", target_os = "linux", not(miri)))]
 unsafe fn page_bitmap_diff_vmx(seen: &[u64; 8], scanned: &[u64; 8], out: &mut [u64; 8]) -> bool {
@@ -1114,16 +1114,16 @@ unsafe fn page_bitmap_diff_vmx(seen: &[u64; 8], scanned: &[u64; 8], out: &mut [u
     let mut any_nonzero: u64;
     // SAFETY: `s`, `c`, `o` are 16-byte aligned 64-byte structs (`4 × 16 B`); VMX verified via
     // `AT_HWCAP`. Uses only volatile vector registers `v0..v5` and `cr6`.
+    // `off` uses `reg_nonzero` because Power ISA `lvx`/`stvx` treat `rA == 0` as literal `0`.
     unsafe {
         std::arch::asm!(
             ".machine push",
             ".machine altivec",
-            "li {off}, 0",
             "vxor 5, 5, 5",
-            "lvx 0, {off}, {s_ptr}",
-            "lvx 1, {off}, {c_ptr}",
+            "lvx 0, 0, {s_ptr}",
+            "lvx 1, 0, {c_ptr}",
             "vandc 2, 0, 1",
-            "stvx 2, {off}, {o_ptr}",
+            "stvx 2, 0, {o_ptr}",
             "vor 5, 5, 2",
             "li {off}, 16",
             "lvx 0, {off}, {s_ptr}",
@@ -1150,7 +1150,7 @@ unsafe fn page_bitmap_diff_vmx(seen: &[u64; 8], scanned: &[u64; 8], out: &mut [u
             s_ptr = in(reg) s.0.as_ptr(),
             c_ptr = in(reg) c.0.as_ptr(),
             o_ptr = in(reg) o.0.as_mut_ptr(),
-            off = out(reg) _,
+            off = out(reg_nonzero) _,
             res = out(reg) any_nonzero,
             out("v0") _, out("v1") _, out("v2") _, out("v3") _, out("v4") _, out("v5") _,
             out("cr6") _,
@@ -1162,7 +1162,7 @@ unsafe fn page_bitmap_diff_vmx(seen: &[u64; 8], scanned: &[u64; 8], out: &mut [u
     (any_nonzero & (1 << 7)) == 0
 }
 
-/// PowerPC64 Power ISA 2.02 VMX/AltiVec sweep bitmap cleanup (`out = starts & (marks | preserve)`).
+/// `PowerPC64` Power ISA 2.02 VMX/AltiVec sweep bitmap cleanup (`out = starts & (marks | preserve)`).
 #[cfg(all(target_arch = "powerpc64", target_os = "linux", not(miri)))]
 unsafe fn sweep_bitmaps_vmx(
     starts: &[u64; 64],
@@ -1182,6 +1182,7 @@ unsafe fn sweep_bitmaps_vmx(
     for byte_off in (0..512usize).step_by(16) {
         if p_ptr.is_null() {
             // SAFETY: `s`, `m`, `o` are 16-byte aligned 512-byte buffers; `byte_off < 512`.
+            // `off` uses `reg_nonzero` because Power ISA `lvx`/`stvx` treat `rA == 0` as literal `0`.
             unsafe {
                 std::arch::asm!(
                     ".machine push",
@@ -1191,7 +1192,7 @@ unsafe fn sweep_bitmaps_vmx(
                     "vand 2, 0, 1",
                     "stvx 2, {off}, {o_ptr}",
                     ".machine pop",
-                    off = in(reg) byte_off,
+                    off = in(reg_nonzero) byte_off,
                     s_ptr = in(reg) s.0.as_ptr(),
                     m_ptr = in(reg) m.0.as_ptr(),
                     o_ptr = in(reg) o.0.as_mut_ptr(),
@@ -1201,6 +1202,7 @@ unsafe fn sweep_bitmaps_vmx(
             }
         } else {
             // SAFETY: `s`, `m`, `p`, `o` are 16-byte aligned 512-byte buffers; `byte_off < 512`.
+            // `off` uses `reg_nonzero` because Power ISA `lvx`/`stvx` treat `rA == 0` as literal `0`.
             unsafe {
                 std::arch::asm!(
                     ".machine push",
@@ -1212,7 +1214,7 @@ unsafe fn sweep_bitmaps_vmx(
                     "vand 2, 0, 1",
                     "stvx 2, {off}, {o_ptr}",
                     ".machine pop",
-                    off = in(reg) byte_off,
+                    off = in(reg_nonzero) byte_off,
                     s_ptr = in(reg) s.0.as_ptr(),
                     m_ptr = in(reg) m.0.as_ptr(),
                     p_ptr = in(reg) p_ptr,
@@ -1226,7 +1228,7 @@ unsafe fn sweep_bitmaps_vmx(
     *out_live = o.0;
 }
 
-/// PowerPC64 Power ISA 2.02 VMX/AltiVec bulk dirty-card scanner (16 cards per vector compare).
+/// `PowerPC64` Power ISA 2.02 VMX/AltiVec bulk dirty-card scanner (16 cards per vector compare).
 #[cfg(all(target_arch = "powerpc64", target_os = "linux", not(miri)))]
 unsafe fn visit_dirty_cards_vmx(
     cards: *const AtomicU8,
@@ -1280,7 +1282,7 @@ unsafe fn visit_dirty_cards_vmx(
     }
 }
 
-/// PowerPC64 Power ISA 2.02 VMX/AltiVec non-null reference slot scanner (4 × 64-bit slots / iter).
+/// `PowerPC64` Power ISA 2.02 VMX/AltiVec non-null reference slot scanner (4 × 64-bit slots / iter).
 #[cfg(all(
     target_arch = "powerpc64",
     target_os = "linux",
@@ -1302,6 +1304,7 @@ unsafe fn scan_ref_slots_vmx(
         let mut cr_val: u64;
         // SAFETY: `buf` is 16-byte aligned (32 bytes = 2 VMX vectors). `vor` collapses all 4
         // 64-bit pointers into one 128-bit vector and `vcmpequw.` tests all-zero in 1 cycle.
+        // `off` uses `reg_nonzero` because Power ISA `lvx` treats `rA == 0` as literal `0`.
         unsafe {
             std::arch::asm!(
                 ".machine push",
@@ -1315,7 +1318,7 @@ unsafe fn scan_ref_slots_vmx(
                 "mfcr {cr}",
                 ".machine pop",
                 ptr = in(reg) buf.0.as_ptr(),
-                off = out(reg) _,
+                off = out(reg_nonzero) _,
                 cr = out(reg) cr_val,
                 out("v0") _, out("v1") _, out("v2") _, out("v3") _, out("v4") _,
                 out("cr6") _,
@@ -1323,8 +1326,8 @@ unsafe fn scan_ref_slots_vmx(
             );
         }
         if (cr_val & (1 << 7)) == 0 {
-            for lane in 0..4 {
-                if buf.0[lane] != 0 {
+            for (lane, &slot_val) in buf.0.iter().enumerate() {
+                if slot_val != 0 {
                     // SAFETY: `i + lane < len`.
                     let child = unsafe { (&*slots.add(i + lane)).load(Ordering::Acquire) };
                     if !child.is_null() {

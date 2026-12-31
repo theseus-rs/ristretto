@@ -10,7 +10,7 @@
 use ristretto_jimage::{Compression, Endian, Image, ImageWriter, is_tree_info_resource};
 use std::env;
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -39,12 +39,26 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let image = Image::from_file(input)?;
     let src_endian = image.endian();
     if src_endian == target_endian {
-        if input != output {
+        let same_file = match (std::fs::canonicalize(input), std::fs::canonicalize(output)) {
+            (Ok(in_canon), Ok(out_canon)) => in_canon == out_canon,
+            _ => input == output,
+        };
+        if !same_file {
+            if let Some(parent) = output.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
             std::fs::copy(input, output)?;
         }
+        let action = if same_file {
+            "left in place at"
+        } else {
+            "copied to"
+        };
         let _ = writeln!(
             io::stderr(),
-            "[repack_endian] {} is already {target_endian:?}; copied to {}",
+            "[repack_endian] {} is already {target_endian:?}; {action} {}",
             input.display(),
             output.display()
         );
@@ -71,9 +85,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     {
         std::fs::create_dir_all(parent)?;
     }
-    let mut out_file = File::create(output)?;
-    writer.write_to(&mut out_file)?;
-    out_file.flush()?;
+    let out_file = File::create(output)?;
+    let mut out_writer = BufWriter::new(out_file);
+    writer.write_to(&mut out_writer)?;
+    out_writer.flush()?;
     let _ = writeln!(
         io::stderr(),
         "[repack_endian] repacked {count} resources ({src_endian:?} -> {target_endian:?}) to {}",

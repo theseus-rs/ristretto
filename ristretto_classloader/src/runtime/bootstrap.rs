@@ -577,6 +577,13 @@ async fn extract_archive(
     }
 }
 
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+fn temp_parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
 /// Repacks a JDK `lib/modules` (`JImage`) file in place to `target_endian` if its current byte
 /// order differs.
 ///
@@ -616,11 +623,16 @@ pub fn repack_jimage_endian(
     }
     drop(image);
 
-    let parent = modules_path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = temp_parent_dir(modules_path);
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    writer
-        .write_to(&mut tmp)
-        .map_err(|error| Error::ArchiveError(error.to_string()))?;
+    {
+        use io::Write as _;
+        let mut buf_writer = io::BufWriter::new(&mut tmp);
+        writer
+            .write_to(&mut buf_writer)
+            .map_err(|error| Error::ArchiveError(error.to_string()))?;
+        buf_writer.flush()?;
+    }
     tmp.persist(modules_path).map_err(|error| error.error)?;
     Ok(true)
 }
@@ -1341,6 +1353,8 @@ mod tests {
 
         // Already big-endian: idempotent no-op.
         assert!(!repack_jimage_endian(&path, ristretto_jimage::Endian::Big)?);
+        assert_eq!(temp_parent_dir(Path::new("modules")), Path::new("."));
+        assert_eq!(temp_parent_dir(Path::new("lib/modules")), Path::new("lib"));
         Ok(())
     }
 
