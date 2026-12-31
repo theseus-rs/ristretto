@@ -40,9 +40,16 @@ fn main() -> ristretto_vm::Result<()> {
     {
         // musl reports only the currently mapped portion of the initial thread's stack.
         // Run the launcher on a spawned thread with known bounds for stack checks.
+        let main_stack = if cfg!(target_arch = "mips") {
+            2 * 1024 * 1024
+        } else if cfg!(target_arch = "powerpc64") {
+            4 * 1024 * 1024
+        } else {
+            8 * 1024 * 1024
+        };
         std::thread::Builder::new()
             .name("jpc-main".to_owned())
-            .stack_size(8 * 1024 * 1024)
+            .stack_size(main_stack)
             .spawn(move || run_launcher(args))?
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
@@ -75,7 +82,9 @@ fn build_tokio_runtime() -> ristretto_vm::Result<tokio::runtime::Runtime> {
     {
         builder.worker_threads(2);
     }
-    let stack_size = if cfg!(target_arch = "powerpc64") {
+    let stack_size = if cfg!(target_arch = "mips") {
+        2 * 1024 * 1024
+    } else if cfg!(target_arch = "powerpc64") {
         4 * 1024 * 1024
     } else {
         8 * 1024 * 1024
@@ -124,7 +133,13 @@ fn parse_host_cli(args: &[String]) -> ristretto_vm::Result<HostCliOptions> {
     let mut jar_path = std::env::var_os("RISTRETTO_JPC_JAR")
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from);
-    let mut xmx_mib: Option<usize> = cfg!(target_arch = "powerpc64").then_some(96);
+    let mut xmx_mib: Option<usize> = if cfg!(target_arch = "mips") {
+        Some(32)
+    } else if cfg!(target_arch = "powerpc64") {
+        Some(96)
+    } else {
+        None
+    };
     let mut java_args = Vec::with_capacity(args.len());
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -148,17 +163,17 @@ fn parse_host_cli(args: &[String]) -> ristretto_vm::Result<HostCliOptions> {
             "--xmx" => {
                 let Some(val) = iter.next() else {
                     return Err(Error::InternalError(
-                        "--xmx requires an integer MiB argument (>= 16)".to_owned(),
+                        "--xmx requires an integer MiB argument (>= 12)".to_owned(),
                     ));
                 };
                 let Ok(mib) = val.parse::<usize>() else {
                     return Err(Error::InternalError(format!(
-                        "invalid --xmx value '{val}': expected integer MiB >= 16"
+                        "invalid --xmx value '{val}': expected integer MiB >= 12"
                     )));
                 };
-                if mib < 16 {
+                if mib < 12 {
                     return Err(Error::InternalError(format!(
-                        "invalid --xmx value '{val}': minimum heap size is 16 MiB"
+                        "invalid --xmx value '{val}': minimum heap size is 12 MiB"
                     )));
                 }
                 xmx_mib = Some(mib);
@@ -211,10 +226,15 @@ enum PreextractMode {
 /// copy buffer before booting the JVM when file-backed disks are active.
 ///
 /// Avoids decompressing 16 MiB disk images into temporary Rust `Vec<u8>` + Java `byte[]` buffers
-/// through `ClassLoader.getResourceAsStream` on 256 MiB targets such as `PlayStation` 3 Linux.
+/// through `ClassLoader.getResourceAsStream` on low-RAM targets such as `PlayStation` 2 and
+/// `PlayStation` 3 Linux.
 #[cfg(not(target_family = "wasm"))]
 fn preextract_file_backed_disks(jar_path: &std::path::Path, java_args: &[String]) {
-    preextract_file_backed_disks_with_default(jar_path, java_args, cfg!(target_arch = "powerpc64"));
+    preextract_file_backed_disks_with_default(
+        jar_path,
+        java_args,
+        cfg!(any(target_arch = "powerpc64", target_arch = "mips")),
+    );
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -249,7 +269,7 @@ fn preextract_file_backed_disks_with_default(
                 let _ = iter.next();
                 custom_hard_disk = true;
             }
-            "--boot" | "--ips" | "--audio-rate" | "--screenshot" => {
+            "--boot" | "--ips" | "--audio-rate" | "--ram" | "-ram" | "--screenshot" => {
                 let _ = iter.next();
             }
             _ => {}
@@ -443,6 +463,9 @@ mod host_cli_tests {
         assert_eq!(parsed.xmx_mib, Some(96));
         assert_eq!(parsed.java_args, vec!["--headless-test", "--doom"]);
 
+        let low_ram = parse_host_cli(&["--xmx".to_owned(), "12".to_owned()]).expect("12 MiB valid");
+        assert_eq!(low_ram.xmx_mib, Some(12));
+        assert!(parse_host_cli(&["--xmx".to_owned(), "11".to_owned()]).is_err());
         assert!(parse_host_cli(&["--xmx".to_owned(), "8".to_owned()]).is_err());
         assert!(parse_host_cli(&["--xmx".to_owned(), "96m".to_owned()]).is_err());
         assert!(parse_host_cli(&["--xmx".to_owned()]).is_err());
