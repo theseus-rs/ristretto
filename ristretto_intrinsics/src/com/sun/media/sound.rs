@@ -10,6 +10,8 @@ pub mod midiindevice;
 pub mod midiindeviceprovider;
 pub mod midioutdevice;
 pub mod midioutdeviceprovider;
+#[cfg(target_os = "linux")]
+pub(crate) mod oss_ioctl;
 pub mod platform;
 pub mod portmixer;
 pub mod portmixerprovider;

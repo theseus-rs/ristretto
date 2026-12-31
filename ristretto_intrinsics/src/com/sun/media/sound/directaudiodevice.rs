@@ -61,7 +61,8 @@ pub fn n_close<T: ristretto_types::Thread + 'static>(
             let _ = ctx.inner().close();
         }
         // Drop `handle` outside the map lock so its `Drop` implementation unparks and joins the
-        // native worker thread, releasing `/dev/snd/pcmC*D*p` or the `cpal` stream before return.
+        // native worker thread, releasing `/dev/snd/pcmC*D*p`, `/dev/dsp`, or the `cpal` stream
+        // before return.
         drop(handle);
     }
     Ok(None)
@@ -489,8 +490,8 @@ impl PcmFormat {
 ///
 /// Prefers `cpal` when `feature = "audio-cpal"` is enabled (with `i16`/`S16_BE` fallback for
 /// `PlayStation` 3 `snd_ps3` and other 16-bit-only ALSA drivers), and falls back to the pure-Rust
-/// Linux kernel ALSA `ioctl` backend (`/dev/snd/pcmC*D*p`) on Linux (used directly on static
-/// `musl` builds without `libasound`).
+/// Linux kernel ALSA (`ioctl` `/dev/snd/pcmC*D*p`) and OSS (`/dev/dsp`) backends on Linux (used
+/// directly on static `musl` builds without `libasound`).
 #[cfg(not(target_family = "wasm"))]
 fn start_native_audio_stream(
     handle: &super::audio_state::AudioStreamHandle,
@@ -502,7 +503,7 @@ fn start_native_audio_stream(
     #[cfg(target_os = "linux")]
     {
         if handle.is_source {
-            return start_linux_alsa_ioctl_stream(handle);
+            return start_linux_ioctl_stream(handle);
         }
         None
     }
@@ -718,10 +719,64 @@ fn start_cpal_audio_stream(
     }
 }
 
-/// Starts a pure-Rust Linux ALSA kernel `ioctl` PCM playback thread (`/dev/snd/pcmC*D*p`,
-/// `S16_BE` native on PS3 `snd_ps3` / `S16_LE` on little-endian Linux).
+/// Linux kernel `ioctl` PCM device: prefers ALSA `/dev/snd/pcmC*D*p` and falls back to OSS
+/// `/dev/dsp` on legacy/PS2 kernels where ALSA PCM nodes are unavailable.
 #[cfg(target_os = "linux")]
-fn start_linux_alsa_ioctl_stream(
+enum LinuxIoctlPcm {
+    Alsa(super::alsa_ioctl::AlsaIoctlPcm),
+    Oss(super::oss_ioctl::OssIoctlPcm),
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxIoctlPcm {
+    fn open(preferred_rate: u32, preferred_channels: u16) -> std::io::Result<Self> {
+        match super::alsa_ioctl::AlsaIoctlPcm::open(preferred_rate, preferred_channels) {
+            Ok(pcm) => Ok(Self::Alsa(pcm)),
+            Err(_) => super::oss_ioctl::OssIoctlPcm::open(preferred_rate, preferred_channels)
+                .map(Self::Oss),
+        }
+    }
+
+    fn channels(&self) -> u16 {
+        match self {
+            Self::Alsa(pcm) => pcm.channels,
+            Self::Oss(pcm) => pcm.channels,
+        }
+    }
+
+    fn sample_rate(&self) -> u32 {
+        match self {
+            Self::Alsa(pcm) => pcm.sample_rate,
+            Self::Oss(pcm) => pcm.sample_rate,
+        }
+    }
+
+    fn period_frames(&self) -> usize {
+        match self {
+            Self::Alsa(pcm) => pcm.period_frames,
+            Self::Oss(pcm) => pcm.period_frames,
+        }
+    }
+
+    fn reset(&self) -> std::io::Result<()> {
+        match self {
+            Self::Alsa(pcm) => pcm.drop_and_prepare(),
+            Self::Oss(pcm) => pcm.reset(),
+        }
+    }
+
+    fn write_i16_interleaved(&mut self, samples: &[i16]) -> std::io::Result<usize> {
+        match self {
+            Self::Alsa(pcm) => pcm.write_i16_interleaved(samples),
+            Self::Oss(pcm) => pcm.write_i16_interleaved(samples),
+        }
+    }
+}
+
+/// Starts a pure-Rust Linux kernel `ioctl` PCM playback thread (ALSA `/dev/snd/pcmC*D*p` with
+/// OSS `/dev/dsp` fallback for PS2 Linux / legacy kernels).
+#[cfg(target_os = "linux")]
+fn start_linux_ioctl_stream(
     handle: &super::audio_state::AudioStreamHandle,
 ) -> Option<std::thread::JoinHandle<()>> {
     let buf_clone = Arc::clone(&handle.buffer);
@@ -738,14 +793,13 @@ fn start_linux_alsa_ioctl_stream(
     let (tx, rx) = std::sync::mpsc::channel();
 
     let join_handle = std::thread::spawn(move || {
-        let Ok(mut pcm) = super::alsa_ioctl::AlsaIoctlPcm::open(sample_rate_u32, source_channels)
-        else {
+        let Ok(mut pcm) = LinuxIoctlPcm::open(sample_rate_u32, source_channels) else {
             let _ = tx.send(false);
             return;
         };
-        let actual_channels = pcm.channels.max(1);
-        let actual_sample_rate = pcm.sample_rate;
-        let period_frames = pcm.period_frames.max(1);
+        let actual_channels = pcm.channels().max(1);
+        let actual_sample_rate = pcm.sample_rate();
+        let period_frames = pcm.period_frames().max(1);
         let period_samples = period_frames.saturating_mul(usize::from(actual_channels));
         let mut period_buf = vec![0i16; period_samples];
         let mut resampler =
@@ -759,7 +813,7 @@ fn start_linux_alsa_ioctl_stream(
             if !running {
                 let flush_gen = buf_clone.flush_generation();
                 if was_running || flush_gen != last_flush_gen {
-                    let _ = pcm.drop_and_prepare();
+                    let _ = pcm.reset();
                     resampler.reset();
                     was_running = false;
                     last_flush_gen = flush_gen;
@@ -793,7 +847,7 @@ fn start_linux_alsa_ioctl_stream(
                 )
             };
             if let Err(new_flush_gen) = rendered {
-                let _ = pcm.drop_and_prepare();
+                let _ = pcm.reset();
                 resampler.reset();
                 last_flush_gen = new_flush_gen;
                 continue;
