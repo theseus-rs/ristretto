@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { DesktopAudioHost } from '../desktop/audio-host.ts';
+import { DesktopAudioHost } from '../shared/audio-host.ts';
 import { DESKTOP_PRESETS } from '../desktop/presets.ts';
 
-test('desktop presets include SwingSet, AWT Classic, Applet + LiveConnect, JNLP Web Start, FreeDOS 1.4, Linux, and DOOM Shareware', () => {
+test('desktop presets include SwingSet, AWT Classic, Applet + LiveConnect, JNLP Web Start, FreeDOS 1.4, and Linux', () => {
   const ids = DESKTOP_PRESETS.map((p) => p.id);
   assert.deepEqual(ids, [
     'swingset',
@@ -12,7 +12,6 @@ test('desktop presets include SwingSet, AWT Classic, Applet + LiveConnect, JNLP 
     'jnlp-webstart',
     'jpc-freedos',
     'jpc-linux',
-    'jpc-doom',
   ]);
 
   for (const preset of DESKTOP_PRESETS) {
@@ -47,12 +46,6 @@ test('desktop presets include SwingSet, AWT Classic, Applet + LiveConnect, JNLP 
   assert.equal(jpcLinux.mainClass, 'org.ristretto.jpc.RistrettoJpcLauncher');
   assert.deepEqual(jpcLinux.args, ['--linux']);
   assert.equal(jpcLinux.runtimeApp?.id, 'jpc');
-
-  const jpcDoom = DESKTOP_PRESETS.find((p) => p.id === 'jpc-doom')!;
-  assert.equal(jpcDoom.kind, 'jar');
-  assert.equal(jpcDoom.mainClass, 'org.ristretto.jpc.RistrettoJpcLauncher');
-  assert.deepEqual(jpcDoom.args, ['--doom']);
-  assert.equal(jpcDoom.runtimeApp?.id, 'jpc');
 });
 
 test('DesktopAudioHost schedules streaming PCM chunks, drops while suspended, and cancels on stop', () => {
@@ -131,6 +124,26 @@ test('DesktopAudioHost schedules streaming PCM chunks, drops while suspended, an
     host.playPcm(44100, 2, pcm);
     assert.equal(started.length, 3);
     assert.ok(Math.abs(started[2] - 2.04) < 1e-6);
+
+    // Muting stops active audio and suppresses subsequent PCM chunks until unmuted.
+    host.setMuted(true);
+    assert.equal(host.isMuted(), true);
+    assert.equal(stopped.length, 3);
+    host.playChunks([
+      { kind: 'pcm', sampleRate: 44100, channels: 2, pcm },
+      { kind: 'pcm', sampleRate: 44100, channels: 2, pcm },
+    ]);
+    assert.equal(started.length, 3);
+
+    // Unmuting allows playChunks to merge consecutive matching PCM chunks into one buffer.
+    host.setMuted(false);
+    assert.equal(host.isMuted(), false);
+    host.playChunks([
+      { kind: 'pcm', sampleRate: 44100, channels: 2, pcm },
+      { kind: 'pcm', sampleRate: 44100, channels: 2, pcm },
+    ]);
+    assert.equal(started.length, 4);
+
     host.dispose();
   } finally {
     (globalThis as { AudioContext?: unknown }).AudioContext = original;

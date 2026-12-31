@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en" data-playground="doom">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      name="description"
+      content="Play Shareware DOOM v1.9 inside the pure-Java JPC x86 PC emulator running on Ristretto WebAssembly with Wasm JIT and Web Audio. Everything stays on your device."
+    />
+    <meta name="theme-color" content="#f5f7f4" />
+    <script>
+      let preference;
+      try {
+        preference = localStorage.getItem('ristretto-playground-theme');
+      } catch {}
+      document.documentElement.dataset.theme =
+        preference === 'light' || preference === 'dark'
+          ? preference
+          : matchMedia('(prefers-color-scheme: dark)').matches
+            ? 'dark'
+            : 'light';
+    </script>
+    <title>DOOM · Ristretto</title>
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module" src="/doom/main.ts"></script>
+  </body>
+</html>

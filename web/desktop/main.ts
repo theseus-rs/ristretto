@@ -3,8 +3,9 @@ import './style.css';
 import { initializeAppearance } from '../shared/appearance';
 import { initializeSiteHeader, siteHeader } from '../shared/site-header';
 import type { JavaVersion } from '../shared/protocol';
-import { DesktopAudioHost } from './audio-host';
-import { DesktopCanvasHost, type FramePatch, type WindowMeta } from './canvas-host';
+import { DesktopAudioHost } from '../shared/audio-host';
+import { DesktopCanvasHost } from '../shared/canvas-host';
+import type { GuiHostRequest, GuiWorkerMessage } from '../shared/gui-protocol';
 import { DESKTOP_PRESETS, type DesktopPreset } from './presets';
 
 const encoder = new TextEncoder();
@@ -165,8 +166,8 @@ function clearConsole() {
 
 function ensureWorker(): Worker {
   if (!worker) {
-    worker = new Worker(new URL('./desktop.worker.ts', import.meta.url), { type: 'module' });
-    worker.onmessage = (e: MessageEvent) => handleWorkerMessage(e.data);
+    worker = new Worker(new URL('../shared/gui.worker.ts', import.meta.url), { type: 'module' });
+    worker.onmessage = (e: MessageEvent<GuiWorkerMessage>) => handleWorkerMessage(e.data);
     worker.onerror = (err) => {
       setStatus(`Worker error: ${err.message}`);
       runBtn.disabled = false;
@@ -176,15 +177,7 @@ function ensureWorker(): Worker {
   return worker;
 }
 
-type WorkerHostRequest =
-  | { type: 'OpenUrl'; url: string }
-  | { type: 'DownloadFile'; filename: string; bytes: number[] }
-  | { type: 'SetClipboardText'; text: string }
-  | { type: 'Beep' }
-  | { type: 'Notify'; caption: string; text: string }
-  | { type: 'JsEval'; requestId: number; script: string };
-
-function handleHostRequests(requests: WorkerHostRequest[]) {
+function handleHostRequests(requests: GuiHostRequest[]) {
   for (const req of requests) {
     switch (req.type) {
       case 'OpenUrl':
@@ -230,24 +223,7 @@ function handleHostRequests(requests: WorkerHostRequest[]) {
   }
 }
 
-function handleWorkerMessage(msg: {
-  type: string;
-  launchId?: number;
-  text?: string;
-  stream?: string;
-  message?: string;
-  error?: string | null;
-  running?: boolean;
-  windows?: WindowMeta[];
-  frames?: FramePatch[];
-  console?: { stream: string; text: string }[];
-  hostRequests?: WorkerHostRequest[];
-  audio?: (
-    | { kind: 'pcm'; sampleRate: number; channels: number; pcm: Float32Array }
-    | { kind: 'midi'; midi: Uint8Array }
-  )[];
-  jitStats?: { compiled: number; released: number; tableLength: number };
-}) {
+function handleWorkerMessage(msg: GuiWorkerMessage) {
   if (msg.launchId !== undefined && msg.launchId !== activeLaunchId) {
     return;
   }
@@ -311,44 +287,9 @@ function handleWorkerMessage(msg: {
           setStatus('Booting JVM & AWT/Swing…');
         }
       }
-      let pendingPcmRate = 0;
-      let pendingPcmChannels = 0;
-      let pendingPcmBuffers: Float32Array[] = [];
-      let pendingPcmLength = 0;
-      const flushPendingPcm = () => {
-        if (pendingPcmBuffers.length === 0) return;
-        if (pendingPcmBuffers.length === 1) {
-          audioHost.playPcm(pendingPcmRate, pendingPcmChannels, pendingPcmBuffers[0]);
-        } else {
-          const merged = new Float32Array(pendingPcmLength);
-          let offset = 0;
-          for (const buf of pendingPcmBuffers) {
-            merged.set(buf, offset);
-            offset += buf.length;
-          }
-          audioHost.playPcm(pendingPcmRate, pendingPcmChannels, merged);
-        }
-        pendingPcmBuffers = [];
-        pendingPcmLength = 0;
-      };
-      for (const chunk of msg.audio ?? []) {
-        if (chunk.kind === 'pcm') {
-          if (
-            pendingPcmBuffers.length > 0 &&
-            (chunk.sampleRate !== pendingPcmRate || chunk.channels !== pendingPcmChannels)
-          ) {
-            flushPendingPcm();
-          }
-          pendingPcmRate = chunk.sampleRate;
-          pendingPcmChannels = chunk.channels;
-          pendingPcmBuffers.push(chunk.pcm);
-          pendingPcmLength += chunk.pcm.length;
-        } else {
-          flushPendingPcm();
-          audioHost.handleMidi(chunk.midi);
-        }
+      if (msg.audio?.length) {
+        audioHost.playChunks(msg.audio);
       }
-      flushPendingPcm();
       if (msg.hostRequests?.length) {
         handleHostRequests(msg.hostRequests);
       }
@@ -518,12 +459,17 @@ stageWrap.addEventListener('drop', (e) => {
 urlModalCancel.addEventListener('click', () => urlModal.classList.remove('open'));
 urlModalOpen.addEventListener('click', () => urlModal.classList.remove('open'));
 
-// Allow URL ?preset=swingset|awt-classic|applet-liveconnect|jnlp-webstart|jpc-freedos|jpc-linux|jpc-doom&autorun=1
+// Allow URL ?preset=swingset|awt-classic|applet-liveconnect|jnlp-webstart|jpc-freedos|jpc-linux&autorun=1
+// Legacy ?preset=jpc-doom links redirect to the dedicated DOOM page.
 const params = new URLSearchParams(location.search);
 const presetParam = params.get('preset');
-if (presetParam && DESKTOP_PRESETS.some((p) => p.id === presetParam)) {
-  presetSelect.value = presetParam;
-}
-if (params.get('autorun') === '1') {
-  launchActive();
+if (presetParam === 'jpc-doom') {
+  location.replace(`${import.meta.env.BASE_URL}doom/`);
+} else {
+  if (presetParam && DESKTOP_PRESETS.some((p) => p.id === presetParam)) {
+    presetSelect.value = presetParam;
+  }
+  if (params.get('autorun') === '1') {
+    launchActive();
+  }
 }

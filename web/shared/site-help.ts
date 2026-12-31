@@ -60,11 +60,37 @@ const desktopHelp = `
     <p>Drag window titlebars to move floating AWT/Swing windows, click to focus and interact, type directly into focused text fields, and use the collapsible Console drawer to inspect stdout/stderr output.</p>
   </section>`;
 
-export function siteHelp(product: 'playground' | 'jshell' | 'desktop') {
-  const eyebrow =
-    product === 'playground' ? 'Playground' : product === 'jshell' ? 'JShell' : 'Desktop';
-  const content =
-    product === 'playground' ? playgroundHelp : product === 'jshell' ? jshellHelp : desktopHelp;
+const doomHelp = `
+  <section class="help-section">
+    <h3>Shareware DOOM v1.9 in WebAssembly</h3>
+    <p>Boots FreeDOS inside the pure-Java JPC x86 PC emulator and automatically launches Shareware DOOM v1.9 on Ristretto’s WebAssembly JVM with the Wasm JIT backend, Java2D VGA rendering, and Web Audio (Sound Blaster 16 SFX + AdLib OPL3 music).</p>
+  </section>
+  <section class="help-section">
+    <h3>Controls</h3>
+    <div class="help-shortcut"><span>Move / Turn</span><kbd>↑ ↓ ← →</kbd></div>
+    <div class="help-shortcut"><span>Fire</span><kbd>Ctrl</kbd></div>
+    <div class="help-shortcut"><span>Open doors / Activate switches</span><kbd>Space</kbd></div>
+    <div class="help-shortcut"><span>Strafe</span><kbd>Alt + ← / →</kbd></div>
+    <div class="help-shortcut"><span>Run</span><kbd>Shift</kbd></div>
+    <div class="help-shortcut"><span>Weapons</span><kbd>1 – 7</kbd></div>
+    <div class="help-shortcut"><span>Menu / Confirm</span><kbd>Esc / Enter</kbd></div>
+  </section>
+  <section class="help-section">
+    <h3>Audio &amp; device storage</h3>
+    <p>Everything runs locally on your device. The first visit downloads the Java 25 runtime and JPC bundle, which are cached in browser storage when available. Click the game viewport or press any key to unlock browser audio if autoplay starts muted.</p>
+  </section>`;
+
+export type Product = 'playground' | 'jshell' | 'desktop' | 'doom';
+
+const HELP_CONFIG: Record<Product, { eyebrow: string; content: string }> = {
+  playground: { eyebrow: 'Playground', content: playgroundHelp },
+  jshell: { eyebrow: 'JShell', content: jshellHelp },
+  desktop: { eyebrow: 'Desktop', content: desktopHelp },
+  doom: { eyebrow: 'DOOM', content: doomHelp },
+};
+
+export function siteHelp(product: Product) {
+  const { eyebrow, content } = HELP_CONFIG[product];
   return `<details class="header-help">
     <summary aria-label="Good to know" title="Good to know" aria-controls="site-help">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 4 2c-1 .7-1.5 1-1.5 2.5" stroke-linecap="round"/><circle cx="12" cy="17" r=".9" fill="currentColor" stroke="none"/></svg>

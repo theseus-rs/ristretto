@@ -28,6 +28,11 @@ export type FramePatch = {
 
 export type DisplayInputEvent = Record<string, unknown>;
 
+export type DesktopCanvasHostOptions = {
+  /** Center primary windows inside the stage and disable titlebar dragging (used by dedicated apps like DOOM). */
+  centered?: boolean;
+};
+
 type WindowDom = {
   el: HTMLDivElement;
   titleEl: HTMLSpanElement;
@@ -230,9 +235,12 @@ export class DesktopCanvasHost {
     private readonly stage: HTMLElement,
     private readonly onEvent: (event: DisplayInputEvent) => void,
     private readonly onInteraction?: () => void,
+    private readonly options: DesktopCanvasHostOptions = {},
   ) {
-    window.addEventListener('pointermove', this.handleWindowDragMove);
-    window.addEventListener('pointerup', this.handleWindowDragEnd);
+    if (!this.options.centered) {
+      window.addEventListener('pointermove', this.handleWindowDragMove);
+      window.addEventListener('pointerup', this.handleWindowDragEnd);
+    }
   }
 
   public syncWindows(list: WindowMeta[]): void {
@@ -295,6 +303,13 @@ export class DesktopCanvasHost {
     return this.windows.size;
   }
 
+  public focusPrimaryCanvas(): void {
+    const target =
+      (this.focusedId !== null ? this.windows.get(this.focusedId) : undefined) ??
+      [...this.windows.values()].find((entry) => entry.meta.visible && !isPopupWindow(entry.meta));
+    target?.canvas.focus({ preventScroll: true });
+  }
+
   private createWindowDom(meta: WindowMeta): WindowDom {
     const el = document.createElement('div');
     el.className = 'awt-window';
@@ -329,6 +344,7 @@ export class DesktopCanvasHost {
       this.focusWindow(meta.id);
       const entry = this.windows.get(meta.id);
       entry?.canvas.focus({ preventScroll: true });
+      if (this.options.centered) return;
       const current = entry?.meta ?? meta;
       this.dragState = {
         id: meta.id,
@@ -351,8 +367,10 @@ export class DesktopCanvasHost {
 
     const localCoords = (e: MouseEvent) => {
       const rect = canvas.getBoundingClientRect();
-      const x = Math.round(e.clientX - rect.left);
-      const y = Math.round(e.clientY - rect.top);
+      const scaleX = rect.width > 0 ? canvas.width / rect.width : 1;
+      const scaleY = rect.height > 0 ? canvas.height / rect.height : 1;
+      const x = Math.round((e.clientX - rect.left) * scaleX);
+      const y = Math.round((e.clientY - rect.top) * scaleY);
       const cur = this.windows.get(meta.id)?.meta ?? meta;
       return { x, y, screenX: cur.x + x, screenY: cur.y + y };
     };
@@ -532,11 +550,17 @@ export class DesktopCanvasHost {
     }
     entry.meta = { ...meta, x: displayX, y: displayY };
     const popup = isPopupWindow(meta);
+    const centered = Boolean(this.options.centered && !popup);
     const offsetX = meta.decorated ? 0 : DECORATED_CANVAS_OFFSET_X;
     const offsetY = meta.decorated ? 0 : DECORATED_CANVAS_OFFSET_Y;
     entry.el.style.display = meta.visible ? 'flex' : 'none';
-    entry.el.style.left = `${Math.max(0, displayX + offsetX)}px`;
-    entry.el.style.top = `${Math.max(0, displayY + offsetY)}px`;
+    if (centered) {
+      entry.el.style.left = '';
+      entry.el.style.top = '';
+    } else {
+      entry.el.style.left = `${Math.max(0, displayX + offsetX)}px`;
+      entry.el.style.top = `${Math.max(0, displayY + offsetY)}px`;
+    }
     const baseZ = meta.alwaysOnTop || popup ? 1000 : 10;
     entry.el.style.zIndex = String(baseZ + meta.zIndex);
     if (!popup && meta.visible && (meta.focused || (!wasVisible && this.focusedId === null))) {
@@ -545,6 +569,7 @@ export class DesktopCanvasHost {
         entry.canvas.focus({ preventScroll: true });
       }
     }
+    entry.el.classList.toggle('centered', centered);
     entry.el.classList.toggle('focused', !popup && (meta.focused || this.focusedId === meta.id));
     entry.el.classList.toggle('undecorated', !meta.decorated);
     entry.titlebar.style.display = meta.decorated ? 'flex' : 'none';
