@@ -431,9 +431,11 @@ pub(super) fn emit_getfield(
         return Ok(());
     }
 
-    let state = builder
-        .ins()
-        .atomic_load(types::I32, MemFlagsData::trusted(), ic_ptr);
+    let state = builder.ins().atomic_load(
+        types::I32,
+        MemFlagsData::trusted().with_volatile(true),
+        ic_ptr,
+    );
     // `state == 1` (normal) or `state == 2` (volatile); `0` (unresolved) and `3` (slow) bail out.
     let state_m1 = builder.ins().iadd_imm_s(state, -1);
     let fast_ok = builder
@@ -628,9 +630,11 @@ pub(super) fn emit_putfield(
 
     let ic_ptr = emit.next_field_ic(builder)?;
 
-    let state = builder
-        .ins()
-        .atomic_load(types::I32, MemFlagsData::trusted(), ic_ptr);
+    let state = builder.ins().atomic_load(
+        types::I32,
+        MemFlagsData::trusted().with_volatile(true),
+        ic_ptr,
+    );
     let state_m1 = builder.ins().iadd_imm_s(state, -1);
     let fast_ok = builder
         .ins()
@@ -794,7 +798,7 @@ pub(super) fn emit_getstatic(
                 .ins()
                 .atomic_load(types::I64, MemFlagsData::trusted(), cell_ptr);
             push_field_bits(builder, stack, kind, bits)?
-        } else if cfg!(target_endian = "little") {
+        } else if !emit.isa.is_big_endian() {
             match kind {
                 FieldKind::Int => {
                     let v = builder.ins().load(types::I32, static_flags, cell_ptr, 0);
@@ -874,9 +878,11 @@ pub(super) fn emit_getstatic(
         return Ok(());
     }
 
-    let state = builder
-        .ins()
-        .atomic_load(types::I32, MemFlagsData::trusted(), ic_ptr);
+    let state = builder.ins().atomic_load(
+        types::I32,
+        MemFlagsData::trusted().with_volatile(true),
+        ic_ptr,
+    );
     let ready = builder
         .ins()
         .icmp_imm_s(IntCC::Equal, state, i64::from(StaticIc::READY));
@@ -1018,9 +1024,11 @@ pub(super) fn emit_putstatic(
         return Ok(());
     }
 
-    let state = builder
-        .ins()
-        .atomic_load(types::I32, MemFlagsData::trusted(), ic_ptr);
+    let state = builder.ins().atomic_load(
+        types::I32,
+        MemFlagsData::trusted().with_volatile(true),
+        ic_ptr,
+    );
     let ready = builder
         .ins()
         .icmp_imm_s(IntCC::Equal, state, i64::from(StaticIc::READY));
@@ -1177,9 +1185,11 @@ pub(super) fn emit_checkcast(
                 builder.seal_block(cold_check);
 
                 builder.switch_to_block(cold_check);
-                let state = builder
-                    .ins()
-                    .atomic_load(types::I32, MemFlagsData::trusted(), ic_ptr);
+                let state = builder.ins().atomic_load(
+                    types::I32,
+                    MemFlagsData::trusted().with_volatile(true),
+                    ic_ptr,
+                );
                 let ic_ready = builder.ins().icmp_imm_s(
                     IntCC::NotEqual,
                     state,
@@ -1198,10 +1208,12 @@ pub(super) fn emit_checkcast(
                     let pos_addr = builder
                         .ins()
                         .iadd_imm_s(ic_ptr, i64::from(TypeCheckIc::pos_tid_offset(slot)));
-                    let cached_tid =
-                        builder
-                            .ins()
-                            .atomic_load(types::I32, MemFlagsData::trusted(), pos_addr);
+                    let cached_tid = builder.ins().load(
+                        types::I32,
+                        MemFlagsData::trusted().with_volatile(true),
+                        pos_addr,
+                        0,
+                    );
                     let pos_eq = builder.ins().icmp(IntCC::Equal, actual_tid, cached_tid);
                     if slot + 1 < TYPE_CHECK_CACHE_LEN {
                         let miss_block = builder.create_block();
@@ -1297,9 +1309,11 @@ pub(super) fn emit_checkcast(
     builder.seal_block(non_null);
 
     builder.switch_to_block(non_null);
-    let state = builder
-        .ins()
-        .atomic_load(types::I32, MemFlagsData::trusted(), ic_ptr);
+    let state = builder.ins().atomic_load(
+        types::I32,
+        MemFlagsData::trusted().with_volatile(true),
+        ic_ptr,
+    );
     let is_any = builder
         .ins()
         .icmp_imm_s(IntCC::Equal, state, i64::from(TypeCheckIc::ANY_OBJECT));
@@ -1341,9 +1355,12 @@ pub(super) fn emit_checkcast(
         let pos_addr = builder
             .ins()
             .iadd_imm_s(ic_ptr, i64::from(TypeCheckIc::pos_tid_offset(slot)));
-        let cached_tid = builder
-            .ins()
-            .atomic_load(types::I32, MemFlagsData::trusted(), pos_addr);
+        let cached_tid = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted().with_volatile(true),
+            pos_addr,
+            0,
+        );
         let pos_eq = builder.ins().icmp(IntCC::Equal, actual_tid, cached_tid);
         if slot + 1 < TYPE_CHECK_CACHE_LEN {
             let miss_block = builder.create_block();
@@ -1541,9 +1558,11 @@ pub(super) fn emit_instanceof(
                 builder.seal_block(cold_check);
 
                 builder.switch_to_block(cold_check);
-                let state = builder
-                    .ins()
-                    .atomic_load(types::I32, MemFlagsData::trusted(), ic_ptr);
+                let state = builder.ins().atomic_load(
+                    types::I32,
+                    MemFlagsData::trusted().with_volatile(true),
+                    ic_ptr,
+                );
                 let ic_ready = builder.ins().icmp_imm_s(
                     IntCC::NotEqual,
                     state,
@@ -1564,10 +1583,12 @@ pub(super) fn emit_instanceof(
                     let pos_addr = builder
                         .ins()
                         .iadd_imm_s(ic_ptr, i64::from(TypeCheckIc::pos_tid_offset(slot)));
-                    let cached_tid =
-                        builder
-                            .ins()
-                            .atomic_load(types::I32, MemFlagsData::trusted(), pos_addr);
+                    let cached_tid = builder.ins().load(
+                        types::I32,
+                        MemFlagsData::trusted().with_volatile(true),
+                        pos_addr,
+                        0,
+                    );
                     let pos_eq = builder.ins().icmp(IntCC::Equal, actual_tid, cached_tid);
                     if slot + 1 < TYPE_CHECK_CACHE_LEN {
                         let miss_block = builder.create_block();
@@ -1606,10 +1627,12 @@ pub(super) fn emit_instanceof(
                     let neg_addr = builder
                         .ins()
                         .iadd_imm_s(ic_ptr, i64::from(TypeCheckIc::neg_tid_offset(slot)));
-                    let cached_tid =
-                        builder
-                            .ins()
-                            .atomic_load(types::I32, MemFlagsData::trusted(), neg_addr);
+                    let cached_tid = builder.ins().load(
+                        types::I32,
+                        MemFlagsData::trusted().with_volatile(true),
+                        neg_addr,
+                        0,
+                    );
                     let neg_eq = builder.ins().icmp(IntCC::Equal, actual_tid, cached_tid);
                     if slot + 1 < crate::fast::abi::TYPE_CHECK_NEG_CACHE_LEN {
                         let miss_block = builder.create_block();
@@ -1719,9 +1742,11 @@ pub(super) fn emit_instanceof(
     builder.seal_block(non_null);
 
     builder.switch_to_block(non_null);
-    let state = builder
-        .ins()
-        .atomic_load(types::I32, MemFlagsData::trusted(), ic_ptr);
+    let state = builder.ins().atomic_load(
+        types::I32,
+        MemFlagsData::trusted().with_volatile(true),
+        ic_ptr,
+    );
     let one32 = builder.ins().iconst(types::I32, 1);
     let is_any = builder
         .ins()
@@ -1788,9 +1813,12 @@ pub(super) fn emit_instanceof(
         let pos_addr = builder
             .ins()
             .iadd_imm_s(ic_ptr, i64::from(TypeCheckIc::pos_tid_offset(slot)));
-        let cached_tid = builder
-            .ins()
-            .atomic_load(types::I32, MemFlagsData::trusted(), pos_addr);
+        let cached_tid = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted().with_volatile(true),
+            pos_addr,
+            0,
+        );
         let pos_eq = builder.ins().icmp(IntCC::Equal, actual_tid, cached_tid);
         if slot + 1 < TYPE_CHECK_CACHE_LEN {
             let miss_block = builder.create_block();
@@ -1824,9 +1852,12 @@ pub(super) fn emit_instanceof(
         let neg_addr = builder
             .ins()
             .iadd_imm_s(ic_ptr, i64::from(TypeCheckIc::neg_tid_offset(slot)));
-        let cached_tid = builder
-            .ins()
-            .atomic_load(types::I32, MemFlagsData::trusted(), neg_addr);
+        let cached_tid = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted().with_volatile(true),
+            neg_addr,
+            0,
+        );
         let neg_eq = builder.ins().icmp(IntCC::Equal, actual_tid, cached_tid);
         if slot + 1 < crate::fast::abi::TYPE_CHECK_NEG_CACHE_LEN {
             let miss_block = builder.create_block();
@@ -1986,9 +2017,11 @@ pub(super) fn emit_ldc(
                 }
                 return stack.push_object(builder, slow_obj);
             }
-            let cached = builder
-                .ins()
-                .atomic_load(types::I64, MemFlagsData::trusted(), ic_ptr);
+            let cached = builder.ins().atomic_load(
+                types::I64,
+                MemFlagsData::trusted().with_volatile(true),
+                ic_ptr,
+            );
             let slow_block = builder.create_block();
             builder.set_cold_block(slow_block);
             let done_block = builder.create_block();

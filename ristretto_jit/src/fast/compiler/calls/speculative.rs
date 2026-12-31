@@ -324,9 +324,12 @@ pub(super) fn try_emit_planned_invoke(
                 } else {
                     let (ic, ic_addr) =
                         emit.next_call_ic_with_addr(builder, CallIc::INLINED, bci, false)?;
-                    let state = builder
-                        .ins()
-                        .atomic_load(types::I32, MemFlagsData::trusted(), ic);
+                    let state = builder.ins().load(
+                        types::I32,
+                        MemFlagsData::trusted().with_volatile(true),
+                        ic,
+                        0,
+                    );
                     let valid =
                         builder
                             .ins()
@@ -692,9 +695,12 @@ pub(super) fn try_emit_planned_invoke(
                 } else {
                     let (ic, ic_addr) =
                         emit.next_call_ic_with_addr(builder, CallIc::INLINED, bci, false)?;
-                    let state = builder
-                        .ins()
-                        .atomic_load(types::I32, MemFlagsData::trusted(), ic);
+                    let state = builder.ins().load(
+                        types::I32,
+                        MemFlagsData::trusted().with_volatile(true),
+                        ic,
+                        0,
+                    );
                     let valid =
                         builder
                             .ins()
@@ -786,10 +792,7 @@ pub(super) fn try_emit_planned_invoke(
                         }
                         EarlyReturnGuardSource::StaticField { cell_ptr, is_ref } => {
                             let ptr = builder.ins().iconst(emit.ptr_type, cell_ptr as i64);
-                            if cfg!(target_endian = "little") {
-                                let ty = if is_ref { emit.ptr_type } else { types::I32 };
-                                builder.ins().load(ty, MemFlagsData::trusted(), ptr, 0)
-                            } else {
+                            if emit.isa.is_big_endian() {
                                 let bits =
                                     builder
                                         .ins()
@@ -799,6 +802,9 @@ pub(super) fn try_emit_planned_invoke(
                                 } else {
                                     builder.ins().ireduce(types::I32, bits)
                                 }
+                            } else {
+                                let ty = if is_ref { emit.ptr_type } else { types::I32 };
+                                builder.ins().load(ty, MemFlagsData::trusted(), ptr, 0)
                             }
                         }
                         EarlyReturnGuardSource::Arg { arg_index, .. } => {
@@ -952,9 +958,12 @@ pub(super) fn try_emit_planned_invoke(
                     had_slow_fallback = true;
                     let (ic, ic_addr) =
                         emit.next_call_ic_with_addr(builder, CallIc::INLINED, bci, false)?;
-                    let state = builder
-                        .ins()
-                        .atomic_load(types::I32, MemFlagsData::trusted(), ic);
+                    let state = builder.ins().load(
+                        types::I32,
+                        MemFlagsData::trusted().with_volatile(true),
+                        ic,
+                        0,
+                    );
                     let valid =
                         builder
                             .ins()

@@ -881,9 +881,12 @@ pub(super) fn emit_reference_refers_to0_fast_path(
             emit.abi.ctx_satb_active,
         )
     });
-    let satb_flag = builder
-        .ins()
-        .atomic_load(types::I8, MemFlagsData::trusted(), satb_active_ptr);
+    let satb_flag = builder.ins().load(
+        types::I8,
+        MemFlagsData::trusted().with_volatile(true),
+        satb_active_ptr,
+        0,
+    );
     let fast_load = builder.create_block();
     builder
         .ins()

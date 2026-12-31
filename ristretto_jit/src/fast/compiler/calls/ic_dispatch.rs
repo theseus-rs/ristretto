@@ -129,10 +129,12 @@ pub(super) fn emit_call_ic_dispatch(
                 let mh_ptr_addr = builder
                     .ins()
                     .iadd_imm_s(ic_ptr, i64::from(emit.abi.call_ic_mh_ptr));
-                let mh_tbl =
-                    builder
-                        .ins()
-                        .atomic_load(emit.ptr_type, MemFlagsData::trusted(), mh_ptr_addr);
+                let mh_tbl = builder.ins().load(
+                    emit.ptr_type,
+                    MemFlagsData::trusted().with_volatile(true),
+                    mh_ptr_addr,
+                    0,
+                );
                 let check_entry0 = mk_block(builder);
                 builder
                     .ins()
@@ -222,10 +224,11 @@ pub(super) fn emit_call_ic_dispatch(
                 let fn_addr = builder
                     .ins()
                     .iadd_imm_s(ic_ptr, i64::from(emit.abi.call_ic_fn_ptr));
-                let fn_ptr =
-                    builder
-                        .ins()
-                        .atomic_load(emit.ptr_type, MemFlagsData::trusted(), fn_addr);
+                let fn_ptr = builder.ins().atomic_load(
+                    emit.ptr_type,
+                    MemFlagsData::trusted().with_volatile(true),
+                    fn_addr,
+                );
                 let direct_block = mk_block(builder);
                 builder
                     .ins()
@@ -278,10 +281,11 @@ pub(super) fn emit_call_ic_dispatch(
                         let mega_ptr_addr = builder
                             .ins()
                             .iadd_imm_s(ic_ptr, i64::from(emit.abi.call_ic_mega_ptr));
-                        let mega_ptr = builder.ins().atomic_load(
+                        let mega_ptr = builder.ins().load(
                             emit.ptr_type,
-                            MemFlagsData::trusted(),
+                            MemFlagsData::trusted().with_volatile(true),
                             mega_ptr_addr,
+                            0,
                         );
                         builder.ins().brif(
                             mega_ptr,
@@ -300,10 +304,11 @@ pub(super) fn emit_call_ic_dispatch(
                 let fn_addr = builder
                     .ins()
                     .iadd_imm_s(ic_ptr, i64::from(emit.abi.call_ic_fn_ptr));
-                let direct_fn_ptr =
-                    builder
-                        .ins()
-                        .atomic_load(emit.ptr_type, MemFlagsData::trusted(), fn_addr);
+                let direct_fn_ptr = builder.ins().atomic_load(
+                    emit.ptr_type,
+                    MemFlagsData::trusted().with_volatile(true),
+                    fn_addr,
+                );
                 let check_poly = mk_block(builder);
                 builder.ins().brif(
                     direct_fn_ptr,
@@ -329,10 +334,12 @@ pub(super) fn emit_call_ic_dispatch(
                 let pic_ptr_addr = builder
                     .ins()
                     .iadd_imm_s(ic_ptr, i64::from(emit.abi.call_ic_pic_ptr));
-                let loaded_pic_ptr =
-                    builder
-                        .ins()
-                        .atomic_load(emit.ptr_type, MemFlagsData::trusted(), pic_ptr_addr);
+                let loaded_pic_ptr = builder.ins().load(
+                    emit.ptr_type,
+                    MemFlagsData::trusted().with_volatile(true),
+                    pic_ptr_addr,
+                    0,
+                );
                 if let Some(mega_valid) = mega_valid.filter(|_| check_state_block.is_none()) {
                     let check_mega = mk_block(builder);
                     builder.ins().brif(
@@ -349,10 +356,11 @@ pub(super) fn emit_call_ic_dispatch(
                     let mega_ptr_addr = builder
                         .ins()
                         .iadd_imm_s(ic_ptr, i64::from(emit.abi.call_ic_mega_ptr));
-                    let mega_ptr = builder.ins().atomic_load(
+                    let mega_ptr = builder.ins().load(
                         emit.ptr_type,
-                        MemFlagsData::trusted(),
+                        MemFlagsData::trusted().with_volatile(true),
                         mega_ptr_addr,
+                        0,
                     );
                     builder.ins().brif(
                         mega_ptr,
@@ -813,9 +821,11 @@ pub(super) fn emit_call_ic_dispatch(
             let fn_addr = builder
                 .ins()
                 .iadd_imm_s(ic_ptr, i64::from(emit.abi.call_ic_fn_ptr));
-            let fn_ptr = builder
-                .ins()
-                .atomic_load(emit.ptr_type, MemFlagsData::trusted(), fn_addr);
+            let fn_ptr = builder.ins().atomic_load(
+                emit.ptr_type,
+                MemFlagsData::trusted().with_volatile(true),
+                fn_addr,
+            );
             let direct_block = mk_block(builder);
             let check_noop = mk_block(builder);
             builder
@@ -825,9 +835,12 @@ pub(super) fn emit_call_ic_dispatch(
             builder.seal_block(check_noop);
 
             builder.switch_to_block(check_noop);
-            let state = builder
-                .ins()
-                .atomic_load(types::I32, MemFlagsData::trusted(), ic_ptr);
+            let state = builder.ins().load(
+                types::I32,
+                MemFlagsData::trusted().with_volatile(true),
+                ic_ptr,
+                0,
+            );
             let is_noop =
                 builder
                     .ins()
@@ -858,9 +871,11 @@ pub(super) fn emit_call_ic_dispatch(
             let fn_addr = builder
                 .ins()
                 .iadd_imm_s(ic_ptr, i64::from(emit.abi.call_ic_fn_ptr));
-            let fn_ptr = builder
-                .ins()
-                .atomic_load(emit.ptr_type, MemFlagsData::trusted(), fn_addr);
+            let fn_ptr = builder.ins().atomic_load(
+                emit.ptr_type,
+                MemFlagsData::trusted().with_volatile(true),
+                fn_addr,
+            );
             let direct_block = mk_block(builder);
             builder
                 .ins()

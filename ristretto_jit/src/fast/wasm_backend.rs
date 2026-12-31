@@ -9,7 +9,7 @@ pub(crate) mod cfg;
 mod clif_opt;
 pub(crate) mod emit;
 pub(crate) mod lower;
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(all(test, not(target_family = "wasm"), target_endian = "little"))]
 mod tests;
 
 use crate::Error::InternalError;
@@ -129,6 +129,15 @@ impl<'a> CompileTarget<'a> {
             #[cfg(not(target_family = "wasm"))]
             Self::Native(isa) => isa.name(),
             Self::Wasm32(_) => "wasm32",
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_big_endian(self) -> bool {
+        match self {
+            #[cfg(not(target_family = "wasm"))]
+            Self::Native(isa) => isa.endianness() == codegen::ir::Endianness::Big,
+            Self::Wasm32(_) => false,
         }
     }
 

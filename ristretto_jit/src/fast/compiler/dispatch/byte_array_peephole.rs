@@ -465,16 +465,18 @@ pub(super) fn try_emit_combined_byte_array_access(
     let idx_ptr = i32_to_ptr_unsigned(builder, emit.ptr_type, idx);
     let elem_addr = builder.ins().iadd(arr_val, idx_ptr);
     let hdr_off = emit.heap.header_size as i32;
+    let is_be = emit.isa.is_big_endian();
     match op {
         CombinedByteArrayOp::LoadLe32 {
             idx_local,
             res_local,
             ..
         } => {
-            let loaded =
-                builder
-                    .ins()
-                    .load(types::I32, MemFlagsData::trusted(), elem_addr, hdr_off);
+            let raw = builder
+                .ins()
+                .load(types::I32, MemFlagsData::trusted(), elem_addr, hdr_off);
+            // On big-endian PPC64, `bswap(load_i32)` fuses into a single hardware `lwbrx`!
+            let loaded = if is_be { builder.ins().bswap(raw) } else { raw };
             let next_idx = builder.ins().iadd_imm_s(idx, 3);
             locals.set_int(builder, idx_local, next_idx)?;
             locals.set_int(builder, res_local, loaded)?;
@@ -485,7 +487,19 @@ pub(super) fn try_emit_combined_byte_array_access(
             unsigned,
             ..
         } => {
-            let loaded = if unsigned {
+            let loaded = if is_be {
+                // On big-endian PPC64, `bswap(load_i16)` fuses into a single hardware `lhbrx`!
+                let raw16 =
+                    builder
+                        .ins()
+                        .load(types::I16, MemFlagsData::trusted(), elem_addr, hdr_off);
+                let le16 = builder.ins().bswap(raw16);
+                if unsigned {
+                    builder.ins().uextend(types::I32, le16)
+                } else {
+                    builder.ins().sextend(types::I32, le16)
+                }
+            } else if unsigned {
                 builder
                     .ins()
                     .uload16(types::I32, MemFlagsData::trusted(), elem_addr, hdr_off)
@@ -504,9 +518,11 @@ pub(super) fn try_emit_combined_byte_array_access(
             ..
         } => {
             let val = locals.get_int(builder, val_local)?;
+            // On big-endian PPC64, `store(bswap(val))` fuses into a single hardware `stwbrx`!
+            let store_val = if is_be { builder.ins().bswap(val) } else { val };
             builder
                 .ins()
-                .store(MemFlagsData::trusted(), val, elem_addr, hdr_off);
+                .store(MemFlagsData::trusted(), store_val, elem_addr, hdr_off);
             let next_idx = builder.ins().iadd_imm_s(idx, 3);
             let next_val = builder.ins().sshr_imm_s(val, 24);
             locals.set_int(builder, idx_local, next_idx)?;
@@ -518,9 +534,18 @@ pub(super) fn try_emit_combined_byte_array_access(
             ..
         } => {
             let val = locals.get_int(builder, val_local)?;
-            builder
-                .ins()
-                .istore16(MemFlagsData::trusted(), val, elem_addr, hdr_off);
+            if is_be {
+                // On big-endian PPC64, `store_i16(bswap(val16))` fuses into hardware `sthbrx`!
+                let val16 = builder.ins().ireduce(types::I16, val);
+                let le16 = builder.ins().bswap(val16);
+                builder
+                    .ins()
+                    .store(MemFlagsData::trusted(), le16, elem_addr, hdr_off);
+            } else {
+                builder
+                    .ins()
+                    .istore16(MemFlagsData::trusted(), val, elem_addr, hdr_off);
+            }
             let next_idx = builder.ins().iadd_imm_s(idx, 1);
             locals.set_int(builder, idx_local, next_idx)?;
         }

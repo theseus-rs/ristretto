@@ -205,6 +205,7 @@ pub(super) fn emit_inlined_callee<'a>(
     let callee_shadow = ShadowState {
         ptr_type,
         abi,
+        is_big_endian: parent_shadow.is_big_endian,
         liveness: callee_liveness,
         frame_slot: Rc::clone(&parent_shadow.frame_slot),
         roots_slot: Rc::clone(&parent_shadow.roots_slot),

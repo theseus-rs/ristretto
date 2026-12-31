@@ -36,6 +36,7 @@ pub(super) struct SharedThrowBlocks {
 pub(super) struct ShadowState {
     pub(super) ptr_type: Type,
     pub(super) abi: AbiLayout,
+    pub(super) is_big_endian: bool,
     pub(super) liveness: ReferenceLiveness,
     pub(super) frame_slot: Rc<Cell<Option<StackSlot>>>,
     pub(super) roots_slot: Rc<Cell<Option<StackSlot>>>,
@@ -88,11 +89,10 @@ impl ShadowState {
         frame_slot: StackSlot,
         bci: usize,
     ) {
-        if self.abi.is_wasm32 {
-            // Emit two 32-bit stores on `wasm32` so host Wasm compilers (Wasmtime/V8) lower
-            // them to immediate `movl $imm, [mem]` instead of hoisting dozens of 64-bit
-            // `(inline_frame_id << 32) | bci` constants out of loops and spilling them onto
-            // the native stack in the function prologue.
+        if self.abi.is_wasm32 || self.is_big_endian {
+            // Emit two 32-bit stores on `wasm32` (avoiding 64-bit constant hoisting) and on
+            // big-endian targets (keeping `current_bci` at `sf_current_bci` and `inline_frame_id`
+            // at `sf_inline_frame_id` without endian byte reversal).
             let bci_v = builder.ins().iconst(types::I32, i64::from(bci as i32));
             let fid_v = builder
                 .ins()

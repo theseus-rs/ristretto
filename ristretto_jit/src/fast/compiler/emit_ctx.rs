@@ -1084,10 +1084,12 @@ impl EmitCtx<'_> {
                 self.abi.ctx_satb_active,
             )
         });
-        let satb_flag =
-            builder
-                .ins()
-                .atomic_load(types::I8, MemFlagsData::trusted(), satb_active_ptr);
+        let satb_flag = builder.ins().load(
+            types::I8,
+            MemFlagsData::trusted().with_volatile(true),
+            satb_active_ptr,
+            0,
+        );
         let satb_cold = builder.create_block();
         let after_satb = builder.create_block();
         builder.set_cold_block(satb_cold);
@@ -1117,10 +1119,12 @@ impl EmitCtx<'_> {
                 self.abi.ctx_satb_active,
             )
         });
-        let satb_flag =
-            builder
-                .ins()
-                .atomic_load(types::I8, MemFlagsData::trusted(), satb_active_ptr);
+        let satb_flag = builder.ins().load(
+            types::I8,
+            MemFlagsData::trusted().with_volatile(true),
+            satb_active_ptr,
+            0,
+        );
         let satb_cold = builder.create_block();
         let after_satb = builder.create_block();
         builder.set_cold_block(satb_cold);
@@ -1157,10 +1161,12 @@ impl EmitCtx<'_> {
                 self.abi.ctx_satb_active,
             )
         });
-        let satb_flag =
-            builder
-                .ins()
-                .atomic_load(types::I8, MemFlagsData::trusted(), satb_active_ptr);
+        let satb_flag = builder.ins().load(
+            types::I8,
+            MemFlagsData::trusted().with_volatile(true),
+            satb_active_ptr,
+            0,
+        );
         let satb_cold = builder.create_block();
         let plain_store = builder.create_block();
         let after_store = builder.create_block();
@@ -1203,12 +1209,12 @@ impl EmitCtx<'_> {
         // `satb_active` encodes `1` (Full GC) and `2` (Young GC). During Young GC, old-gen
         // objects (`OLD_BIT == 1 << 2`) are implicitly live and never need SATB recording;
         // filter them inline (`((satb_flag & 2) << 1) & mark_lo != 0`) without crossing FFI.
-        let mark_lo = builder.ins().load(
-            types::I32,
-            MemFlagsData::trusted(),
-            old_val,
-            self.heap.mark_word_offset as i32,
-        );
+        let mark_lo_offset =
+            self.heap.mark_word_offset as i32 + if self.isa.is_big_endian() { 4 } else { 0 };
+        let mark_lo =
+            builder
+                .ins()
+                .load(types::I32, MemFlagsData::trusted(), old_val, mark_lo_offset);
         let satb_i32 = builder.ins().uextend(types::I32, satb_flag);
         let young_bit = builder.ins().band_imm_s(satb_i32, 2);
         let young_old_mask = builder.ins().ishl_imm_s(young_bit, 1);
@@ -1681,9 +1687,11 @@ impl EmitCtx<'_> {
                 .ins()
                 .store(MemFlagsData::trusted(), updated, word_addr, 0);
         } else {
+            // `with_volatile(true)` tags this VM-internal TLAB bitmap publish as Release-only
+            // (`lwsync; ldarx/stdcx.` on PPC64, matching `BlockHeader::set_object_start`).
             builder.ins().atomic_rmw(
                 types::I64,
-                MemFlagsData::trusted(),
+                MemFlagsData::trusted().with_volatile(true),
                 AtomicRmwOp::Or,
                 word_addr,
                 bit_mask,
