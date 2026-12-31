@@ -660,6 +660,9 @@ fn preload_speculative_and_cha_targets(
         if depth <= 8 {
             let mega_top_k: usize = if cfg!(target_family = "wasm") {
                 384
+            } else if cfg!(target_arch = "powerpc64") {
+                // Keep Tier-4 megamorphic bundles compact for Cell PPE's 32 KiB L1I / 512 KiB L2.
+                24
             } else {
                 48
             };

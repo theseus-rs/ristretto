@@ -31,7 +31,7 @@ use std::sync::{Arc, OnceLock};
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -45,7 +45,7 @@ pub(crate) const JIT_FLAG_JDK: u8 = 1 << 0;
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -59,7 +59,7 @@ pub(crate) const JIT_FLAG_CLINIT: u8 = 1 << 1;
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -73,7 +73,7 @@ pub(crate) const JIT_FLAG_VECTOR_SUPPORT: u8 = 1 << 2;
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -107,7 +107,7 @@ pub(crate) struct CachedRegMethod {
     /// Precomputed batch-mode invocation threshold (`0` = eager SIMD, `u32::MAX` = never enqueue).
     #[cfg(all(
         not(target_family = "wasm"),
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -121,7 +121,7 @@ pub(crate) struct CachedRegMethod {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -388,7 +388,7 @@ impl RegVmCache {
             }
             #[cfg(all(
                 not(target_family = "wasm"),
-                target_endian = "little",
+                any(target_endian = "little", target_arch = "powerpc64"),
                 target_pointer_width = "64",
                 not(any(
                     target_arch = "mips",
@@ -409,7 +409,7 @@ impl RegVmCache {
                 has_strong_nonleaf_out: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(all(
                     not(target_family = "wasm"),
-                    target_endian = "little",
+                    any(target_endian = "little", target_arch = "powerpc64"),
                     target_pointer_width = "64",
                     not(any(
                         target_arch = "mips",
@@ -422,7 +422,7 @@ impl RegVmCache {
                 #[cfg(any(
                     target_family = "wasm",
                     all(
-                        target_endian = "little",
+                        any(target_endian = "little", target_arch = "powerpc64"),
                         target_pointer_width = "64",
                         not(any(
                             target_arch = "mips",
@@ -462,7 +462,7 @@ impl RegVmCache {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -725,7 +725,7 @@ fn cached_references_unloaded(
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",

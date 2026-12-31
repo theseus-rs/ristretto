@@ -3616,7 +3616,7 @@ mod tests {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",

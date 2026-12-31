@@ -46,7 +46,7 @@ pub(crate) const REG_VM_BATCH_TICKS: usize = 4096;
 /// escape the interpreter during warmup instead of paying repeated interp->JIT boundary crossings.
 #[cfg(all(
     not(target_family = "wasm"),
-    target_endian = "little",
+    any(target_endian = "little", target_arch = "powerpc64"),
     target_pointer_width = "64",
     not(any(
         target_arch = "mips",
@@ -63,7 +63,7 @@ const OSR_BACKEDGE_THRESHOLD: u32 = 4096;
 /// mutator thread on a multi-millisecond synchronous OSR compile.
 #[cfg(all(
     not(target_family = "wasm"),
-    target_endian = "little",
+    any(target_endian = "little", target_arch = "powerpc64"),
     target_pointer_width = "64",
     not(any(
         target_arch = "mips",
@@ -98,7 +98,7 @@ pub(crate) enum RegBatchOutcome {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -212,7 +212,7 @@ fn exit_yield_cold(
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -451,7 +451,7 @@ enum FrameStep {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -482,7 +482,7 @@ fn execute_reg_batch_inner<const ACCOUNT: bool>(
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -499,7 +499,7 @@ fn execute_reg_batch_inner<const ACCOUNT: bool>(
     #[cfg(not(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -596,7 +596,7 @@ fn execute_reg_batch_inner<const ACCOUNT: bool>(
                         #[cfg(any(
                             target_family = "wasm",
                             all(
-                                target_endian = "little",
+                                any(target_endian = "little", target_arch = "powerpc64"),
                                 target_pointer_width = "64",
                                 not(any(
                                     target_arch = "mips",
@@ -2468,7 +2468,7 @@ fn execute_reg_batch_inner<const ACCOUNT: bool>(
             #[cfg(any(
                 target_family = "wasm",
                 all(
-                    target_endian = "little",
+                    any(target_endian = "little", target_arch = "powerpc64"),
                     target_pointer_width = "64",
                     not(any(
                         target_arch = "mips",

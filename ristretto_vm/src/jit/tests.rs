@@ -412,7 +412,7 @@ async fn test_policy_helpers_and_logging() -> crate::Result<()> {
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -517,7 +517,7 @@ fn test_poll_reopt_activity_and_merge_mega_profile() {
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",

@@ -1,7 +1,7 @@
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -15,7 +15,7 @@ pub(crate) mod cha;
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -29,7 +29,7 @@ mod compile;
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -43,7 +43,7 @@ mod inliner;
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -57,7 +57,7 @@ pub(crate) mod policy;
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -71,7 +71,7 @@ mod profiling;
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -85,7 +85,7 @@ mod tiered;
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -100,7 +100,7 @@ pub(crate) use policy::is_jdk_class_name;
 #[cfg(all(
     test,
     not(target_family = "wasm"),
-    target_endian = "little",
+    any(target_endian = "little", target_arch = "powerpc64"),
     target_pointer_width = "64",
     not(any(
         target_arch = "mips",
@@ -113,7 +113,7 @@ mod folding_tests;
 #[cfg(all(
     test,
     not(target_family = "wasm"),
-    target_endian = "little",
+    any(target_endian = "little", target_arch = "powerpc64"),
     target_pointer_width = "64",
     not(any(
         target_arch = "mips",
@@ -127,7 +127,7 @@ mod ic_tests;
 #[cfg(all(
     test,
     not(target_family = "wasm"),
-    target_endian = "little",
+    any(target_endian = "little", target_arch = "powerpc64"),
     target_pointer_width = "64",
     not(any(
         target_arch = "mips",
@@ -141,7 +141,7 @@ mod tests;
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -155,7 +155,7 @@ type FastDashMap<K, V> = dashmap::DashMap<K, V, ahash::RandomState>;
 
 #[cfg(all(
     not(target_family = "wasm"),
-    target_endian = "little",
+    any(target_endian = "little", target_arch = "powerpc64"),
     target_pointer_width = "64",
     any(
         target_arch = "x86_64",
@@ -170,7 +170,7 @@ fn fast_dash_map<K: Eq + std::hash::Hash, V>() -> FastDashMap<K, V> {
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -184,7 +184,7 @@ use policy::is_daemon_blocking_method;
 #[cfg(all(
     test,
     not(target_family = "wasm"),
-    target_endian = "little",
+    any(target_endian = "little", target_arch = "powerpc64"),
     target_pointer_width = "64",
     not(any(
         target_arch = "mips",
@@ -197,7 +197,7 @@ use policy::log_fast_jit_outcome;
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -211,7 +211,7 @@ use profiling::evict_cache_for_unloaded;
 #[cfg(all(
     test,
     not(target_family = "wasm"),
-    target_endian = "little",
+    any(target_endian = "little", target_arch = "powerpc64"),
     target_pointer_width = "64",
     not(any(
         target_arch = "mips",
@@ -228,7 +228,7 @@ use std::sync::Arc;
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -246,7 +246,7 @@ pub(crate) fn cache_key(method: &Arc<Method>) -> usize {
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -266,7 +266,7 @@ struct FastCacheEntry {
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -292,7 +292,7 @@ impl FastCacheEntry {
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -314,7 +314,7 @@ type RetiredFastEntry = (
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -329,7 +329,7 @@ pub(super) struct InFlightGuard<'a, K: Eq + std::hash::Hash>(&'a CompactSet<K>, 
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -350,7 +350,7 @@ impl<K: Eq + std::hash::Hash> Drop for InFlightGuard<'_, K> {
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -370,7 +370,7 @@ pub(super) struct Tier1InFlightGuard<'a>(
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -394,7 +394,7 @@ impl Drop for Tier1InFlightGuard<'_> {
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -413,7 +413,7 @@ struct ChaCompileGuard<'a> {
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -446,7 +446,7 @@ impl<'a> ChaCompileGuard<'a> {
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -472,7 +472,7 @@ impl Drop for ChaCompileGuard<'_> {
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -497,7 +497,7 @@ struct ObservedCallReceivers {
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -511,7 +511,7 @@ pub(super) const MAX_TIER2_ATTEMPTS: u8 = if cfg!(target_family = "wasm") { 10 }
 
 #[cfg(all(
     not(target_family = "wasm"),
-    target_endian = "little",
+    any(target_endian = "little", target_arch = "powerpc64"),
     target_pointer_width = "64",
     not(any(
         target_arch = "mips",
@@ -539,7 +539,7 @@ struct Tier2Job {
 
 #[cfg(all(
     not(target_family = "wasm"),
-    target_endian = "little",
+    any(target_endian = "little", target_arch = "powerpc64"),
     target_pointer_width = "64",
     not(any(
         target_arch = "mips",
@@ -557,7 +557,7 @@ struct BgCompileQueue {
 
 #[cfg(all(
     not(target_family = "wasm"),
-    target_endian = "little",
+    any(target_endian = "little", target_arch = "powerpc64"),
     target_pointer_width = "64",
     not(any(
         target_arch = "mips",
@@ -573,7 +573,7 @@ struct BgCompileChannel {
 
 #[cfg(all(
     not(target_family = "wasm"),
-    target_endian = "little",
+    any(target_endian = "little", target_arch = "powerpc64"),
     target_pointer_width = "64",
     not(any(
         target_arch = "mips",
@@ -587,7 +587,7 @@ type Tier2Worker = (Arc<BgCompileChannel>, Vec<std::thread::JoinHandle<()>>);
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -602,7 +602,7 @@ type OsrCacheKey = (usize, usize, Vec<ristretto_jit::fast::FastValueKind>);
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -630,7 +630,7 @@ struct FastInvocationEntry {
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -651,7 +651,7 @@ type ReoptCandidateEntry = (
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -671,7 +671,7 @@ type OuterLoopCaller = (
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -710,7 +710,7 @@ pub(crate) enum RecordedIndyTarget {
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -729,7 +729,7 @@ pub(super) struct CompactSet<T> {
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -751,7 +751,7 @@ impl<T> Default for CompactSet<T> {
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -819,7 +819,7 @@ impl<T: Eq + std::hash::Hash> CompactSet<T> {
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -836,7 +836,7 @@ pub(super) type CompactUsizeSet = CompactSet<usize>;
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -855,7 +855,7 @@ pub(super) struct CompactGenMap {
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -927,7 +927,7 @@ impl CompactGenMap {
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -948,7 +948,7 @@ pub(crate) enum FastCacheState {
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -967,7 +967,7 @@ pub struct Compiler {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -983,7 +983,7 @@ pub struct Compiler {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -998,7 +998,7 @@ pub struct Compiler {
     /// `UnregisterNatives`, and library unload invalidate stale compiled JNI stubs immediately.
     #[cfg(all(
         not(target_family = "wasm"),
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -1012,7 +1012,7 @@ pub struct Compiler {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1028,7 +1028,7 @@ pub struct Compiler {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1046,7 +1046,7 @@ pub struct Compiler {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1063,7 +1063,7 @@ pub struct Compiler {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1078,7 +1078,7 @@ pub struct Compiler {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1093,7 +1093,7 @@ pub struct Compiler {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1109,7 +1109,7 @@ pub struct Compiler {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1124,7 +1124,7 @@ pub struct Compiler {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1140,7 +1140,7 @@ pub struct Compiler {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1157,7 +1157,7 @@ pub struct Compiler {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1173,7 +1173,7 @@ pub struct Compiler {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1189,7 +1189,7 @@ pub struct Compiler {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1205,7 +1205,7 @@ pub struct Compiler {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1222,7 +1222,7 @@ pub struct Compiler {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1237,7 +1237,7 @@ pub struct Compiler {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1252,7 +1252,7 @@ pub struct Compiler {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1267,7 +1267,7 @@ pub struct Compiler {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1282,7 +1282,7 @@ pub struct Compiler {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1301,7 +1301,7 @@ pub struct Compiler {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1318,7 +1318,7 @@ pub struct Compiler {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1333,7 +1333,7 @@ pub struct Compiler {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1349,7 +1349,7 @@ pub struct Compiler {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1365,7 +1365,7 @@ pub struct Compiler {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1382,7 +1382,7 @@ pub struct Compiler {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1397,7 +1397,7 @@ pub struct Compiler {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1413,7 +1413,7 @@ pub struct Compiler {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1427,7 +1427,7 @@ pub struct Compiler {
     /// Lazily spawned background Tier-2 compilation channel (zero startup overhead when unused).
     #[cfg(all(
         not(target_family = "wasm"),
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -1441,7 +1441,7 @@ pub struct Compiler {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1457,7 +1457,7 @@ pub struct Compiler {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1473,7 +1473,7 @@ pub struct Compiler {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1489,7 +1489,7 @@ pub struct Compiler {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1507,7 +1507,7 @@ pub struct Compiler {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1521,7 +1521,7 @@ pub struct Compiler {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1536,7 +1536,7 @@ pub struct Compiler {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1551,7 +1551,7 @@ pub struct Compiler {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1565,7 +1565,7 @@ pub struct Compiler {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1579,7 +1579,7 @@ pub struct Compiler {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1601,7 +1601,7 @@ pub struct Compiler {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1622,7 +1622,7 @@ impl std::fmt::Debug for Compiler {
         #[cfg(any(
             target_family = "wasm",
             all(
-                target_endian = "little",
+                any(target_endian = "little", target_arch = "powerpc64"),
                 target_pointer_width = "64",
                 not(any(
                     target_arch = "mips",
@@ -1656,7 +1656,7 @@ impl Compiler {
     #[cfg_attr(
         all(
             not(target_family = "wasm"),
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             any(
                 target_arch = "x86_64",
@@ -1678,7 +1678,7 @@ impl Compiler {
     ) -> Option<Self> {
         #[cfg(all(
             not(target_family = "wasm"),
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             any(
                 target_arch = "x86_64",
@@ -1739,7 +1739,7 @@ impl Compiler {
         }
         #[cfg(not(all(
             not(target_family = "wasm"),
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             any(
                 target_arch = "x86_64",
@@ -1790,7 +1790,7 @@ impl Compiler {
     #[cfg(not(target_family = "wasm"))]
     #[cfg_attr(
         not(all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1806,7 +1806,7 @@ impl Compiler {
     )]
     pub(crate) fn invalidate_jni_trampolines_for_class(&self, class_ptr: usize) {
         #[cfg(all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1830,7 +1830,7 @@ impl Compiler {
             self.bump_fast_cache_epoch();
         }
         #[cfg(not(all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1846,7 +1846,7 @@ impl Compiler {
     #[cfg(not(target_family = "wasm"))]
     #[cfg_attr(
         not(all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1862,7 +1862,7 @@ impl Compiler {
     )]
     pub(crate) fn invalidate_all_jni_trampolines(&self) {
         #[cfg(all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1897,7 +1897,7 @@ impl Compiler {
         }
         #[cfg(all(
             not(target_family = "wasm"),
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1932,7 +1932,7 @@ impl Compiler {
         }
         #[cfg(not(all(
             not(target_family = "wasm"),
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1949,7 +1949,7 @@ impl Compiler {
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -2119,7 +2119,7 @@ impl Compiler {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -3091,7 +3091,7 @@ impl Compiler {
 #[cfg(not(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",

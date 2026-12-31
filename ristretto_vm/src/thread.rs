@@ -21,7 +21,7 @@ pub(crate) use continuation::clear_registry as clear_continuations;
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -38,7 +38,7 @@ pub(crate) use stack::{
 };
 #[cfg(all(
     not(target_family = "wasm"),
-    target_endian = "little",
+    any(target_endian = "little", target_arch = "powerpc64"),
     target_pointer_width = "64",
     not(any(
         target_arch = "mips",
@@ -139,7 +139,7 @@ impl Thread {
     /// walking the chain or checking out `Frame` objects from the pool.
     #[cfg(all(
         not(target_family = "wasm"),
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -178,7 +178,7 @@ impl Thread {
     /// Reverts a lazy shadow segment pushed by [`Self::push_lazy_shadow_segment`].
     #[cfg(all(
         not(target_family = "wasm"),
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -329,7 +329,7 @@ impl Thread {
             #[cfg(any(
                 target_family = "wasm",
                 all(
-                    target_endian = "little",
+                    any(target_endian = "little", target_arch = "powerpc64"),
                     target_pointer_width = "64",
                     not(any(
                         target_arch = "mips",
@@ -355,7 +355,7 @@ impl Thread {
                 #[cfg(any(
                     target_family = "wasm",
                     all(
-                        target_endian = "little",
+                        any(target_endian = "little", target_arch = "powerpc64"),
                         target_pointer_width = "64",
                         not(any(
                             target_arch = "mips",
@@ -747,7 +747,7 @@ impl Thread {
         let mut cur_depth = total_entries;
         #[cfg(all(
             not(target_family = "wasm"),
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -760,7 +760,7 @@ impl Thread {
         for (i, entry) in stack.entries.iter().enumerate().rev() {
             #[cfg(all(
                 not(target_family = "wasm"),
-                target_endian = "little",
+                any(target_endian = "little", target_arch = "powerpc64"),
                 target_pointer_width = "64",
                 not(any(
                     target_arch = "mips",
@@ -1190,7 +1190,7 @@ impl Thread {
         {
             let _ = was_permitted;
             #[cfg(all(
-                target_endian = "little",
+                any(target_endian = "little", target_arch = "powerpc64"),
                 target_pointer_width = "64",
                 not(any(
                     target_arch = "mips",
@@ -1664,7 +1664,7 @@ impl ristretto_types::Thread for Thread {
             let total = stack.materialized_frame_count();
             #[cfg(all(
                 not(target_family = "wasm"),
-                target_endian = "little",
+                any(target_endian = "little", target_arch = "powerpc64"),
                 target_pointer_width = "64",
                 not(any(
                     target_arch = "mips",
@@ -1677,7 +1677,7 @@ impl ristretto_types::Thread for Thread {
             for (idx, entry) in stack.entries.iter().enumerate() {
                 #[cfg(all(
                     not(target_family = "wasm"),
-                    target_endian = "little",
+                    any(target_endian = "little", target_arch = "powerpc64"),
                     target_pointer_width = "64",
                     not(any(
                         target_arch = "mips",
@@ -1689,7 +1689,7 @@ impl ristretto_types::Thread for Thread {
                 let depth_from_bottom = idx + extra_shadow_frames;
                 #[cfg(not(all(
                     not(target_family = "wasm"),
-                    target_endian = "little",
+                    any(target_endian = "little", target_arch = "powerpc64"),
                     target_pointer_width = "64",
                     not(any(
                         target_arch = "mips",
@@ -1707,7 +1707,7 @@ impl ristretto_types::Thread for Thread {
                 }
                 #[cfg(all(
                     not(target_family = "wasm"),
-                    target_endian = "little",
+                    any(target_endian = "little", target_arch = "powerpc64"),
                     target_pointer_width = "64",
                     not(any(
                         target_arch = "mips",

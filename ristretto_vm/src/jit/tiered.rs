@@ -383,6 +383,19 @@ impl Compiler {
     }
 
     #[cfg(not(target_family = "wasm"))]
+    fn bg_worker_config() -> (usize, usize) {
+        if cfg!(target_arch = "powerpc64") {
+            // Keep one PPE SMT thread dedicated to the mutator and avoid parallel Cranelift peak RSS
+            // on 256 MiB PlayStation 3 Linux.
+            (1, 4 * 1024 * 1024)
+        } else {
+            let workers =
+                (std::thread::available_parallelism().map_or(2, usize::from) / 2).clamp(2, 6);
+            (workers, 8 * 1024 * 1024)
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     fn enqueue_bg_compile_job_with_prio(
         &self,
         job: Tier2Job,
@@ -424,14 +437,13 @@ impl Compiler {
                     }),
                     cvar: std::sync::Condvar::new(),
                 });
-                let num_workers =
-                    (std::thread::available_parallelism().map_or(2, usize::from) / 2).clamp(2, 6);
+                let (num_workers, worker_stack_size) = Self::bg_worker_config();
                 let mut handles = Vec::with_capacity(num_workers);
                 for worker_idx in 0..num_workers {
                     let worker_channel = Arc::clone(&channel);
                     if let Ok(handle) = std::thread::Builder::new()
                         .name(format!("ristretto-jit-t2-{worker_idx}"))
-                        .stack_size(8 * 1024 * 1024)
+                        .stack_size(worker_stack_size)
                         .spawn(move || Self::bg_worker_loop(&worker_channel))
                     {
                         handles.push(handle);

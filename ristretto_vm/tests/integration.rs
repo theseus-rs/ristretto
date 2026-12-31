@@ -35,9 +35,10 @@ mod cds_archive;
     any(
         target_arch = "x86_64",
         target_arch = "aarch64",
-        target_arch = "riscv64"
+        target_arch = "riscv64",
+        target_arch = "powerpc64"
     ),
-    target_endian = "little",
+    any(target_endian = "little", target_arch = "powerpc64"),
     not(any(target_os = "dragonfly", target_os = "solaris"))
 ))]
 #[path = "integration/fast_jit.rs"]
@@ -64,9 +65,10 @@ mod jfr;
     any(
         target_arch = "x86_64",
         target_arch = "aarch64",
-        target_arch = "riscv64"
+        target_arch = "riscv64",
+        target_arch = "powerpc64"
     ),
-    target_endian = "little",
+    any(target_endian = "little", target_arch = "powerpc64"),
     not(any(target_os = "dragonfly", target_os = "solaris"))
 ))]
 #[path = "integration/jit_gc_stress.rs"]
@@ -83,9 +85,10 @@ mod security_manager;
     any(
         target_arch = "x86_64",
         target_arch = "aarch64",
-        target_arch = "riscv64"
+        target_arch = "riscv64",
+        target_arch = "powerpc64"
     ),
-    target_endian = "little",
+    any(target_endian = "little", target_arch = "powerpc64"),
     not(any(target_os = "dragonfly", target_os = "solaris"))
 ))]
 #[path = "integration/tier2_jit.rs"]
@@ -94,9 +97,10 @@ mod tier2_jit;
     any(
         target_arch = "x86_64",
         target_arch = "aarch64",
-        target_arch = "riscv64"
+        target_arch = "riscv64",
+        target_arch = "powerpc64"
     ),
-    target_endian = "little",
+    any(target_endian = "little", target_arch = "powerpc64"),
     not(any(
         target_os = "dragonfly",
         target_os = "solaris",

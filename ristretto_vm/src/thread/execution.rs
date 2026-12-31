@@ -1,7 +1,7 @@
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -451,7 +451,7 @@ impl Thread {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -710,7 +710,7 @@ impl Thread {
         #[cfg(any(
             target_family = "wasm",
             all(
-                target_endian = "little",
+                any(target_endian = "little", target_arch = "powerpc64"),
                 target_pointer_width = "64",
                 not(any(
                     target_arch = "mips",
@@ -736,7 +736,7 @@ impl Thread {
         #[cfg(not(any(
             target_family = "wasm",
             all(
-                target_endian = "little",
+                any(target_endian = "little", target_arch = "powerpc64"),
                 target_pointer_width = "64",
                 not(any(
                     target_arch = "mips",
@@ -762,7 +762,7 @@ impl Thread {
         #[cfg(any(
             target_family = "wasm",
             all(
-                target_endian = "little",
+                any(target_endian = "little", target_arch = "powerpc64"),
                 target_pointer_width = "64",
                 not(any(
                     target_arch = "mips",
@@ -1275,9 +1275,9 @@ impl Thread {
         // in native tiered (`batch_compilation`) JIT mode; hot loops (`>= 2048` ops/frame),
         // already-lowered/in-flight methods, and `-Xbatch` frames hand off cleanly to the Stage-3
         // Register-Based Bytecode VM for Tier-0 profiling and Stage-4 OSR/JIT promotion.
-        let jit_cold_gate = cfg!(all(
+        let jit_cold_gate = cfg!(any(all(
             not(target_family = "wasm"),
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1285,13 +1285,18 @@ impl Thread {
                 target_os = "dragonfly",
                 target_os = "solaris"
             ))
-        )) && !is_interpreted
+        ))) && !is_interpreted
             && !in_continuation
             && !is_initializing
             && !vm
                 .compiler()
                 .is_some_and(crate::jit::Compiler::is_bootstrapping)
             && vm.configuration().batch_compilation();
+        // In pure-interpreted mode (`-Xint` or non-JIT targets), promote hot post-bootstrap
+        // frames (`>= 2048` ops/frame or already lowered to `RegProgram`) from the stack-based
+        // `fast_dispatch` loop into the 3-address superinstruction `reg_vm`.
+        let promote_hot_to_reg_vm =
+            jit_cold_gate || (is_interpreted && !in_continuation && !is_initializing);
 
         if !debug
             && !debug_active
@@ -1305,6 +1310,7 @@ impl Thread {
                 allow_inline_intrinsics: !in_continuation,
                 finalization_enabled: vm.finalization_enabled(),
                 jit_cold_gate,
+                promote_hot_to_reg_vm,
             };
             let mut thread_arc: Option<Arc<Self>> = None;
             let mut pending_return: Option<(FrameValue, bool)> = None;
@@ -1326,7 +1332,7 @@ impl Thread {
                             return Ok(InterpreterExit::Boundary(BatchExit::Fault(err)));
                         }
                     }
-                    if jit_cold_gate && batch_executed >= 2048 {
+                    if promote_hot_to_reg_vm && batch_executed >= 2048 {
                         drop(stack);
                         break;
                     }
@@ -1545,7 +1551,7 @@ impl Thread {
                     #[cfg(any(
                         target_family = "wasm",
                         all(
-                            target_endian = "little",
+                            any(target_endian = "little", target_arch = "powerpc64"),
                             target_pointer_width = "64",
                             not(any(
                                 target_arch = "mips",
@@ -1818,7 +1824,7 @@ impl Thread {
                 #[cfg(any(
                     target_family = "wasm",
                     all(
-                        target_endian = "little",
+                        any(target_endian = "little", target_arch = "powerpc64"),
                         target_pointer_width = "64",
                         not(any(
                             target_arch = "mips",
@@ -1992,7 +1998,7 @@ impl Thread {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -2014,7 +2020,7 @@ impl Thread {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -2186,7 +2192,7 @@ impl Thread {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",

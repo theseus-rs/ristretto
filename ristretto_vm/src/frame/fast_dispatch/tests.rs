@@ -126,6 +126,7 @@ fn default_cfg() -> FastDispatchConfig {
         allow_inline_intrinsics: false,
         finalization_enabled: false,
         jit_cold_gate: false,
+        promote_hot_to_reg_vm: false,
     }
 }
 
@@ -1389,6 +1390,7 @@ async fn exec_array_faults_cold_ops_and_invoke_error_paths() -> Result<()> {
             allow_inline_intrinsics: true,
             finalization_enabled: false,
             jit_cold_gate: false,
+            promote_hot_to_reg_vm: false,
         },
     };
     let mut locals = [FrameValue::Int(0); 8];
