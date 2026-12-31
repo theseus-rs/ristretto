@@ -353,3 +353,173 @@ fn reports_distinguish_complete_and_partial_measurements() -> Result<()> {
     assert!(report::replay(&output, &fixture.path("unknown")).is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn cli_parses_all_subcommands_inline_flags_help_and_errors() -> Result<()> {
+    // Help variants (including `help <subcommand>`)
+    for (argv, expected_help) in [
+        (vec!["bench", "--help"], MAIN_HELP),
+        (vec!["bench", "-h"], MAIN_HELP),
+        (vec!["bench", "help"], MAIN_HELP),
+        (vec!["bench", "help", "help"], MAIN_HELP),
+        (vec!["bench", "help", "run"], RUN_HELP),
+        (vec!["bench", "help", "plot"], PLOT_HELP),
+        (vec!["bench", "help", "report"], REPORT_HELP),
+        (vec!["bench", "run", "--help"], RUN_HELP),
+        (vec!["bench", "plot", "-h"], PLOT_HELP),
+        (vec!["bench", "report", "--help"], REPORT_HELP),
+    ] {
+        let parsed = Cli::try_parse_from(argv.clone())?;
+        assert!(
+            matches!(parsed.command, Action::Help(text) if text == expected_help),
+            "unexpected help for {argv:?}"
+        );
+        parsed.execute().await?;
+    }
+
+    // All `run` inline flags
+    let parsed_run = Cli::try_parse_from([
+        "bench",
+        "run",
+        "--jdk-home=/jdk",
+        "--ristretto=/bin/java",
+        "--output=/out",
+        "--forks=2",
+        "--samples=4",
+        "--warmups=1",
+        "--target-ms=12.5",
+        "--timeout=30.0",
+        "--startup-runs=6",
+        "--seed=42",
+        "--order-seed=99",
+        "--benchmarks=control",
+        "--calibration-from=/prev",
+        "--skip-build",
+        "--quick",
+    ])?;
+    match parsed_run.command {
+        Action::Run(opts) => {
+            assert_eq!(opts.jdk_home, PathBuf::from("/jdk"));
+            assert_eq!(opts.ristretto, Some(PathBuf::from("/bin/java")));
+            assert_eq!(opts.output, Some(PathBuf::from("/out")));
+            assert_eq!(opts.forks, 2);
+            assert_eq!(opts.samples, 4);
+            assert_eq!(opts.warmups, 1);
+            assert!((opts.target_ms - 12.5).abs() < f64::EPSILON);
+            assert!((opts.timeout - 30.0).abs() < f64::EPSILON);
+            assert_eq!(opts.startup_runs, 6);
+            assert_eq!(opts.seed, 42);
+            assert_eq!(opts.order_seed, 99);
+            assert_eq!(opts.benchmarks.as_deref(), Some("control"));
+            assert_eq!(opts.calibration_from, Some(PathBuf::from("/prev")));
+            assert!(opts.skip_build);
+            assert!(opts.quick);
+        }
+        other => panic!("expected Run, got {other:?}"),
+    }
+
+    // `plot` and `report` with `--output=...` and `--` separator
+    let parsed_plot = Cli::try_parse_from(["bench", "plot", "--output=/charts", "--", "-dir"])?;
+    assert!(matches!(
+        parsed_plot.command,
+        Action::Plot { results, output }
+            if results == Path::new("-dir") && output.as_deref() == Some(Path::new("/charts"))
+    ));
+    let parsed_report = Cli::try_parse_from(["bench", "report", "--output=/rep", "/res"])?;
+    assert!(matches!(
+        parsed_report.command,
+        Action::Report { results, output }
+            if results == Path::new("/res") && output == Path::new("/rep")
+    ));
+
+    // Error cases
+    for argv in [
+        vec!["bench"],
+        vec!["bench", "unknown"],
+        vec!["bench", "help", "bogus"],
+        vec!["bench", "help", "run", "extra"],
+        vec!["bench", "run"],
+        vec!["bench", "run", "--jdk-home"],
+        vec!["bench", "run", "--jdk-home", "/jdk", "--forks", "nope"],
+        vec!["bench", "run", "--jdk-home", "/jdk", "--bogus"],
+        vec!["bench", "plot"],
+        vec!["bench", "plot", "--output"],
+        vec!["bench", "plot", "--bogus", "/res"],
+        vec!["bench", "plot", "/a", "/b"],
+        vec!["bench", "report"],
+        vec!["bench", "report", "/res"],
+    ] {
+        assert!(
+            Cli::try_parse_from(argv.clone()).is_err(),
+            "expected error for {argv:?}"
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn cli_exit_codes_display_errors_and_non_utf8_paths() -> Result<()> {
+    use std::os::unix::ffi::OsStringExt;
+
+    // Non-UTF-8 Unix paths in inline `--flag=<path>` options and non-UTF-8 flag rejection
+    let non_utf8_path = OsString::from_vec(b"/tmp/dir-\xff".to_vec());
+    let mut inline_jdk = OsString::from("--jdk-home=");
+    inline_jdk.push(&non_utf8_path);
+    let parsed_non_utf8_run =
+        Cli::try_parse_from([OsString::from("bench"), OsString::from("run"), inline_jdk])?;
+    assert!(matches!(
+        parsed_non_utf8_run.command,
+        Action::Run(opts) if opts.jdk_home == Path::new(&non_utf8_path)
+    ));
+
+    let mut inline_out = OsString::from("--output=");
+    inline_out.push(&non_utf8_path);
+    let parsed_non_utf8_plot = Cli::try_parse_from([
+        OsString::from("bench"),
+        OsString::from("plot"),
+        inline_out,
+        OsString::from("/res"),
+    ])?;
+    assert!(matches!(
+        parsed_non_utf8_plot.command,
+        Action::Plot { results, output }
+            if results == Path::new("/res")
+                && output.as_deref() == Some(Path::new(&non_utf8_path))
+    ));
+
+    assert!(
+        Cli::try_parse_from([
+            OsString::from("bench"),
+            OsString::from("plot"),
+            OsString::from_vec(b"--bogus=\xff".to_vec()),
+            OsString::from("/res"),
+        ])
+        .is_err()
+    );
+    assert!(
+        Cli::try_parse_from([
+            OsString::from("bench"),
+            OsString::from("plot"),
+            OsString::from_vec(b"-\xff".to_vec()),
+            OsString::from("/res"),
+        ])
+        .is_err()
+    );
+
+    // Exit codes and formatted Display diagnostics via `run_with_args`
+    let (parse_code, parse_error) = run_with_args(["bench"])
+        .await
+        .expect_err("missing subcommand must fail");
+    assert_eq!(parse_code, 2);
+    let rendered = parse_error.to_string();
+    assert!(rendered.contains("Missing subcommand\n\n"));
+    assert!(rendered.contains("Usage: ristretto_interpreter_bench <COMMAND>"));
+
+    let (runtime_code, _runtime_error) = run_with_args(["bench", "plot", "/nonexistent-path-1380"])
+        .await
+        .expect_err("missing summary.json must fail at runtime");
+    assert_eq!(runtime_code, 1);
+
+    Ok(())
+}

@@ -1,27 +1,55 @@
 use anstyle::{AnsiColor, Style};
-use clap::builder::Styles;
-use clap::{ArgAction, ArgGroup, Parser, ValueEnum};
 use ristretto_vm::{
     AssertionConfiguration, JavaAgent, JdwpOptions, JvmtiAgentSpec, ShareMode, parse_memory_size,
 };
 use std::env;
 use std::ffi::{OsStr, OsString};
+use std::fmt;
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 
 const CYAN: Style = AnsiColor::Cyan.on_default();
-const GREEN: Style = AnsiColor::Green.on_default();
 const GREEN_BOLD: Style = AnsiColor::Green.on_default().bold();
 const RED_BOLD: Style = AnsiColor::Red.on_default().bold();
-const YELLOW: Style = AnsiColor::Yellow.on_default();
-const STYLES: Styles = Styles::styled()
-    .header(GREEN_BOLD)
-    .usage(GREEN_BOLD)
-    .literal(CYAN)
-    .placeholder(CYAN)
-    .error(RED_BOLD)
-    .valid(GREEN)
-    .invalid(YELLOW);
+
+/// Error returned when command-line arguments cannot be parsed or validated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseError {
+    message: String,
+}
+
+impl ParseError {
+    fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+
+    /// Prints the diagnostic to stderr and exits the process with code `2`.
+    #[expect(
+        clippy::print_stderr,
+        reason = "CLI argument parse errors are reported on stderr"
+    )]
+    pub fn exit(&self) -> ! {
+        let is_terminal = io::stderr().is_terminal();
+        let error_style = if is_terminal { RED_BOLD } else { Style::new() };
+        eprintln!(
+            "{}error:{} {}",
+            error_style.render(),
+            error_style.render_reset(),
+            self.message
+        );
+        std::process::exit(2)
+    }
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ParseError {}
 
 /// Verification mode for class files.
 ///
@@ -29,7 +57,7 @@ const STYLES: Styles = Styles::styled()
 /// - `-Xverify:all` - Verify all classes
 /// - `-Xverify:remote` - Verify only classes loaded from network (default)
 /// - `-Xverify:none` - Skip verification entirely
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VerifyMode {
     /// Verify all classes.
     All,
@@ -40,8 +68,21 @@ pub enum VerifyMode {
     None,
 }
 
+impl VerifyMode {
+    fn parse(value: &str) -> Result<Self, ParseError> {
+        match value {
+            "all" => Ok(Self::All),
+            "remote" => Ok(Self::Remote),
+            "none" => Ok(Self::None),
+            other => Err(ParseError::new(format!(
+                "Invalid -Xverify mode '{other}' (expected 'all', 'remote', or 'none')"
+            ))),
+        }
+    }
+}
+
 /// Finalization mode (JEP 421 `--finalization=enabled|disabled`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FinalizationMode {
     /// Enable object finalization (default).
     #[default]
@@ -50,8 +91,20 @@ pub enum FinalizationMode {
     Disabled,
 }
 
+impl FinalizationMode {
+    fn parse(value: &str) -> Result<Self, ParseError> {
+        match value {
+            "enabled" => Ok(Self::Enabled),
+            "disabled" => Ok(Self::Disabled),
+            other => Err(ParseError::new(format!(
+                "Invalid value '{other}' for '--finalization' (expected 'enabled' or 'disabled')"
+            ))),
+        }
+    }
+}
+
 /// Native access enforcement mode (JEP 472 `--illegal-native-access=allow|warn|deny`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IllegalNativeAccessMode {
     /// Allow restricted native access without warning.
     Allow,
@@ -61,880 +114,680 @@ pub enum IllegalNativeAccessMode {
     Deny,
 }
 
+impl IllegalNativeAccessMode {
+    fn parse(value: &str) -> Result<Self, ParseError> {
+        match value {
+            "allow" => Ok(Self::Allow),
+            "warn" => Ok(Self::Warn),
+            "deny" => Ok(Self::Deny),
+            other => Err(ParseError::new(format!(
+                "Invalid value '{other}' for '--illegal-native-access' (expected 'allow', 'warn', or 'deny')"
+            ))),
+        }
+    }
+}
+
+/// Extra (`-X`) JVM options.
 #[expect(clippy::struct_excessive_bools)]
-#[derive(Debug, Parser)]
+#[derive(Debug)]
 pub struct XOptions {
-    #[arg(short = 'X', help = "print help on extra options to the error stream")]
     pub x_help: bool,
-
-    #[arg(
-        long = "help-extra",
-        help = "print help on extra options to the output stream"
-    )]
     pub help_extra: bool,
-
-    #[arg(long = "Xbatch", hide = true, action = ArgAction::SetFalse)]
     pub batch_compilation: bool,
-
-    #[arg(long = "Xcomp", hide = true)]
     pub compilation: bool,
-
-    #[arg(long = "Xdebug", hide = true)]
     pub debug: bool,
-
-    #[arg(long = "Xint", hide = true)]
     pub interpreted: bool,
-
-    #[arg(long = "Xcheck-jni", hide = true, overrides_with = "check_jni")]
     pub check_jni: bool,
-
-    #[arg(long = "Xverify", hide = true, default_value = "remote", value_enum)]
     pub verify: VerifyMode,
-
-    #[arg(long = "Xshare", hide = true)]
     pub share: Option<String>,
-
-    #[arg(
-        long = "XstartOnFirstThread",
-        hide = true,
-        overrides_with = "start_on_first_thread"
-    )]
     pub start_on_first_thread: bool,
 }
 
-#[derive(Debug, Parser)]
-#[command(
-    name = "java",
-    about = "Ristretto JVM",
-    help_expected = false,
-    trailing_var_arg = true,
-    disable_help_flag = true,
-    after_help = "Assertion Options:\n  -ea[:<packagename>...|:<classname>]\n  -enableassertions[:<packagename>...|:<classname>]\n      enable assertions with specified granularity\n  -da[:<packagename>...|:<classname>]\n  -disableassertions[:<packagename>...|:<classname>]\n      disable assertions with specified granularity\n  -esa | -enablesystemassertions\n      enable system assertions\n  -dsa | -disablesystemassertions\n      disable system assertions"
-)]
-#[command(group(
-    ArgGroup::new("execution")
-        .args(&["mainclass", "jar", "module"])
-))]
-#[clap(styles=STYLES)]
+impl Default for XOptions {
+    fn default() -> Self {
+        Self {
+            x_help: false,
+            help_extra: false,
+            batch_compilation: true,
+            compilation: false,
+            debug: false,
+            interpreted: false,
+            check_jni: false,
+            verify: VerifyMode::Remote,
+            share: None,
+            start_on_first_thread: false,
+        }
+    }
+}
+
+/// Parsed command-line arguments for the `java` launcher.
+#[derive(Debug, Default)]
 pub struct Arguments {
-    #[arg(help = "the main class or Java source file to execute")]
     pub mainclass: Option<String>,
-
-    #[arg(
-        long = "source",
-        help = "launch a source file using the specified Java release",
-        requires = "mainclass",
-        conflicts_with_all = ["jar", "module"]
-    )]
     pub source: Option<String>,
-
-    #[arg(
-        long = "jar",
-        help = "execute a jar file",
-        conflicts_with = "mainclass"
-    )]
     pub jar: Option<OsString>,
-
-    #[arg(
-        short = 'm',
-        long = "module",
-        help = "execute module[/mainclass]",
-        conflicts_with_all = ["mainclass", "jar"]
-    )]
     pub module: Option<String>,
-
-    #[arg(
-        long = "classpath",
-        visible_aliases = ["cp", "class-path"],
-        help = "class search path of directories and zip/jar files"
-    )]
     pub classpath: Option<OsString>,
-
-    #[arg(
-        short = 'p',
-        long = "module-path",
-        help = "module path for modular JARs",
-        value_delimiter = if cfg!(windows) { ';' } else { ':' }
-    )]
     pub module_path: Option<Vec<OsString>>,
-
-    #[arg(
-        long = "upgrade-module-path",
-        help = "upgrade module path",
-        value_delimiter = if cfg!(windows) { ';' } else { ':' }
-    )]
     pub upgrade_module_path: Option<Vec<OsString>>,
-
-    #[arg(
-        long = "add-modules",
-        help = "additional root modules (e.g., ALL-DEFAULT, ALL-SYSTEM, or module names)",
-        value_delimiter = ','
-    )]
     pub add_modules: Option<Vec<String>>,
-
-    #[arg(
-        long = "limit-modules",
-        help = "limit observable modules",
-        value_delimiter = ','
-    )]
     pub limit_modules: Option<Vec<String>>,
-
-    #[arg(long = "add-reads", help = "add read edges (SOURCE=TARGET,...)")]
     pub add_reads: Option<Vec<String>>,
-
-    #[arg(long = "add-exports", help = "add exports (SOURCE/PACKAGE=TARGET,...)")]
     pub add_exports: Option<Vec<String>>,
-
-    #[arg(long = "add-opens", help = "add opens (SOURCE/PACKAGE=TARGET,...)")]
     pub add_opens: Option<Vec<String>>,
-
-    #[arg(long = "patch-module", help = "patch module (MODULE=PATH)")]
     pub patch_module: Option<Vec<String>>,
-
-    #[arg(short = 'D', help = "define a system property")]
     pub properties: Option<Vec<String>>,
-
-    #[arg(
-        help = "additional parameters to pass to the main class",
-        allow_hyphen_values = true
-    )]
     pub parameters: Option<Vec<String>>,
-
-    #[arg(
-        long = "enable-preview",
-        help = "allow classes to depend on preview features of this release"
-    )]
     pub enable_preview: bool,
-
-    #[arg(
-        long = "finalization",
-        default_value = "enabled",
-        value_enum,
-        help = "enable or disable object finalization (JEP 421)"
-    )]
     pub finalization: FinalizationMode,
-
-    #[arg(
-        long = "enable-native-access",
-        value_parser = clap::builder::NonEmptyStringValueParser::new(),
-        help = "allow code in modules (or ALL-UNNAMED) to perform restricted native operations"
-    )]
     pub enable_native_access: Option<Vec<String>>,
-
-    #[arg(
-        long = "illegal-native-access",
-        value_enum,
-        action = ArgAction::Append,
-        help = "configure handling of restricted native access (JEP 472)"
-    )]
     pub illegal_native_access: Vec<IllegalNativeAccessMode>,
-
-    #[arg(long = "version", help = "display the version of this tool")]
     pub version: bool,
-
-    #[arg(short = 'h', long = "help", help = "print help information")]
     pub help: bool,
-
-    #[command(flatten)]
     pub x_options: XOptions,
-
-    #[arg(skip)]
     pub assertions: AssertionConfiguration,
-
-    #[arg(skip)]
     pub java_agents: Vec<JavaAgent>,
-
-    #[arg(skip)]
     pub jdwp: Option<JdwpOptions>,
-
-    #[arg(skip)]
     pub native_agents: Vec<JvmtiAgentSpec>,
-
-    #[arg(skip)]
     pub vm_args: Vec<String>,
-
-    #[arg(skip)]
     pub max_heap_size: Option<usize>,
-
-    #[arg(skip)]
     pub initial_heap_size: Option<usize>,
-
-    #[arg(skip)]
     pub stack_size: Option<usize>,
-
-    #[arg(skip)]
     pub max_metaspace_size: Option<usize>,
-
-    #[arg(skip)]
     pub shared_archive_file: Option<PathBuf>,
 }
 
-struct PreprocessedArgs {
-    clap_args: Vec<OsString>,
-    trailing: Option<Vec<String>>,
-    assertions: AssertionConfiguration,
-    java_agents: Vec<JavaAgent>,
-    jdwp: Option<JdwpOptions>,
-    native_agents: Vec<JvmtiAgentSpec>,
-    vm_args: Vec<String>,
-    max_heap_size: Option<usize>,
-    initial_heap_size: Option<usize>,
-    stack_size: Option<usize>,
-    max_metaspace_size: Option<usize>,
-    shared_archive_file: Option<PathBuf>,
-}
-
 impl Arguments {
+    /// Parses process arguments from [`env::args_os()`], exiting with code `2` on error.
     pub fn parse() -> Self {
         Self::try_parse_args(env::args_os()).unwrap_or_else(|error| error.exit())
     }
 
-    /// Parses command line arguments using Java launcher option normalization and trailing
-    /// program-argument semantics for main classes, `-jar`, and `-m`/`--module`.
-    pub fn try_parse_args<I, T>(arguments: I) -> Result<Self, clap::Error>
+    /// Parses command-line arguments using Java launcher option semantics and trailing
+    /// program-argument preservation for main classes, `-jar`, and `-m`/`--module`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ParseError`] if an option is unrecognized, missing a required value, has an
+    /// invalid value, contains non-UTF-8 text where UTF-8 is required, or violates option
+    /// constraints (such as `--source` without a source file or `-Xms` exceeding `-Xmx`).
+    pub fn try_parse_args<I, T>(arguments: I) -> Result<Self, ParseError>
     where
         I: IntoIterator<Item = T>,
         T: Into<OsString>,
     {
         let raw: Vec<OsString> = arguments.into_iter().map(Into::into).collect();
-        if let Some(fast) = Self::try_parse_fast(&raw) {
-            return Ok(fast);
-        }
-        Self::try_parse_with_clap(raw)
-    }
+        let mut cli = Self::default();
+        let mut index = 1;
 
-    fn try_parse_with_clap(raw: Vec<OsString>) -> Result<Self, clap::Error> {
-        let preprocessed = Self::preprocess_and_split_args(raw)?;
-        if let (Some(initial), Some(max)) =
-            (preprocessed.initial_heap_size, preprocessed.max_heap_size)
-            && max > 0
-            && initial > max
-        {
-            return Err(clap::Error::raw(
-                clap::error::ErrorKind::ValueValidation,
-                format!("Initial heap size ({initial}) exceeds maximum heap size ({max})\n"),
-            ));
+        while let Some(raw_arg) = raw.get(index) {
+            if raw_arg == "--" {
+                if let Some(target) = raw.get(index + 1) {
+                    let mainclass = require_utf8(target, "main class")?;
+                    cli.mainclass = Some(mainclass.to_owned());
+                    cli.parameters = collect_trailing(&raw, index + 2)?;
+                }
+                break;
+            }
+
+            let Some(text) = raw_arg.to_str() else {
+                return Err(ParseError::new(format!(
+                    "Invalid UTF-8 in argument '{}'",
+                    raw_arg.to_string_lossy()
+                )));
+            };
+
+            if !text.starts_with('-') {
+                cli.mainclass = Some(text.to_owned());
+                cli.parameters = collect_trailing(&raw, index + 1)?;
+                break;
+            }
+
+            if let Some(next_index) = cli.try_parse_target_option(text, &raw, index)? {
+                cli.parameters = collect_trailing(&raw, next_index)?;
+                break;
+            }
+
+            index = cli.parse_option(text, &raw, index)?;
         }
-        let mut cli = Self::try_parse_from(preprocessed.clap_args)?;
-        cli.assertions = preprocessed.assertions;
-        cli.java_agents = preprocessed.java_agents;
-        cli.jdwp = preprocessed.jdwp;
-        cli.native_agents = preprocessed.native_agents;
-        cli.vm_args = preprocessed.vm_args;
-        cli.max_heap_size = preprocessed.max_heap_size;
-        cli.initial_heap_size = preprocessed.initial_heap_size;
-        cli.stack_size = preprocessed.stack_size;
-        cli.max_metaspace_size = preprocessed.max_metaspace_size;
-        cli.shared_archive_file = preprocessed.shared_archive_file;
-        if let Some(trailing) = preprocessed.trailing
-            && !trailing.is_empty()
-        {
-            cli.parameters.get_or_insert_with(Vec::new).extend(trailing);
-        }
+
+        cli.validate()?;
         Ok(cli)
     }
 
-    /// Fast zero-`clap` parser for standard `java` invocations (`-version`, `-cp`, `-Xint`,
-    /// `-Xshare:*`, `-XX:SharedArchiveFile=*`, `-Xmx`/`-Xms`/`-Xss`, `-D*`, `<MainClass> ...`).
-    ///
-    /// Returns `None` for any uncommon, duplicate, malformed, help, module, JAR, or agent flag so
-    /// `clap` handles full validation and error formatting identically.
+    /// Handles target-selecting options (`-jar`, `-m`, `--module`) whose argument terminates
+    /// launcher option parsing and treats all remaining arguments as application parameters.
+    fn try_parse_target_option(
+        &mut self,
+        text: &str,
+        raw: &[OsString],
+        index: usize,
+    ) -> Result<Option<usize>, ParseError> {
+        if matches!(text, "-jar" | "--jar") {
+            let target = next_os_value(raw, index, text)?;
+            self.jar = Some(target.clone());
+            return Ok(Some(index + 2));
+        }
+        if let Some(target) = text
+            .strip_prefix("-jar=")
+            .or_else(|| text.strip_prefix("--jar="))
+        {
+            self.jar = Some(OsString::from(target));
+            return Ok(Some(index + 1));
+        }
+        if matches!(text, "-m" | "--module") {
+            let target = next_utf8_value(raw, index, text)?;
+            self.module = Some(target.to_owned());
+            return Ok(Some(index + 2));
+        }
+        if let Some(target) = text
+            .strip_prefix("--module=")
+            .or_else(|| text.strip_prefix("-m="))
+        {
+            self.module = Some(target.to_owned());
+            return Ok(Some(index + 1));
+        }
+        if let Some(target) = text.strip_prefix("-m")
+            && !target.is_empty()
+        {
+            self.module = Some(target.to_owned());
+            return Ok(Some(index + 1));
+        }
+        Ok(None)
+    }
+
+    /// Parses a single launcher option starting at `index` and returns the next argument index.
     #[expect(
         clippy::too_many_lines,
-        reason = "single-pass zero-clap fast path covering common JVM launcher flags"
+        reason = "flat dispatch over JVM launcher flags keeps option handling easy to audit"
     )]
-    fn try_parse_fast(raw: &[OsString]) -> Option<Self> {
-        if raw.len() <= 1 {
-            return None;
+    fn parse_option(
+        &mut self,
+        text: &str,
+        raw: &[OsString],
+        index: usize,
+    ) -> Result<usize, ParseError> {
+        if self.assertions.apply_cli_flag(text) {
+            self.vm_args.push(text.to_owned());
+            return Ok(index + 1);
         }
-        let mut cli = Self {
-            mainclass: None,
-            source: None,
-            jar: None,
-            module: None,
-            classpath: None,
-            module_path: None,
-            upgrade_module_path: None,
-            add_modules: None,
-            limit_modules: None,
-            add_reads: None,
-            add_exports: None,
-            add_opens: None,
-            patch_module: None,
-            properties: None,
-            parameters: None,
-            enable_preview: false,
-            finalization: FinalizationMode::Enabled,
-            enable_native_access: None,
-            illegal_native_access: Vec::new(),
-            version: false,
-            help: false,
-            x_options: XOptions {
-                x_help: false,
-                help_extra: false,
-                batch_compilation: true,
-                compilation: false,
-                debug: false,
-                interpreted: false,
-                check_jni: false,
-                start_on_first_thread: false,
-                verify: VerifyMode::Remote,
-                share: None,
-            },
-            assertions: AssertionConfiguration::new(),
-            java_agents: Vec::new(),
-            jdwp: None,
-            native_agents: Vec::new(),
-            vm_args: Vec::new(),
-            max_heap_size: None,
-            initial_heap_size: None,
-            stack_size: None,
-            max_metaspace_size: None,
-            shared_archive_file: None,
-        };
-        let mut seen_verify = false;
-        let mut seen_batch = false;
-        let mut index = 1;
-        while let Some(raw_arg) = raw.get(index) {
-            let text = raw_arg.to_str()?;
-            if !text.starts_with('-') {
-                if text.is_empty() {
-                    return None;
-                }
-                // Fall back to clap if any trailing argument is non-UTF-8 so both parser paths
-                // behave identically on Unix non-UTF-8 arguments after `<MainClass>`.
-                if raw
-                    .get(index + 1..)
-                    .is_some_and(|slice| slice.iter().any(|arg| arg.to_str().is_none()))
-                {
-                    return None;
-                }
-                cli.mainclass = Some(text.to_owned());
-                cli.parameters = Self::collect_trailing(raw, index + 1);
-                break;
-            }
-            match text {
-                "-version" | "--version" => {
-                    if cli.version {
-                        return None;
-                    }
-                    cli.version = true;
-                    cli.vm_args.push(text.to_owned());
-                }
-                "-Xint" | "--Xint" => {
-                    if cli.x_options.interpreted {
-                        return None;
-                    }
-                    cli.x_options.interpreted = true;
-                    cli.vm_args.push(text.to_owned());
-                }
-                "-Xbatch" | "--Xbatch" => {
-                    if seen_batch {
-                        return None;
-                    }
-                    seen_batch = true;
-                    cli.x_options.batch_compilation = false;
-                    cli.vm_args.push(text.to_owned());
-                }
-                "-Xcomp" | "--Xcomp" => {
-                    if cli.x_options.compilation {
-                        return None;
-                    }
-                    cli.x_options.compilation = true;
-                    cli.vm_args.push(text.to_owned());
-                }
-                "-Xdebug" | "--Xdebug" => {
-                    if cli.x_options.debug {
-                        return None;
-                    }
-                    cli.x_options.debug = true;
-                    cli.vm_args.push(text.to_owned());
-                }
-                "-Xcheck:jni" | "--Xcheck-jni" => {
-                    cli.x_options.check_jni = true;
-                    cli.vm_args.push(text.to_owned());
-                }
-                "-Xverify" | "-Xverify:remote" | "--Xverify=remote" => {
-                    if seen_verify {
-                        return None;
-                    }
-                    seen_verify = true;
-                    cli.x_options.verify = VerifyMode::Remote;
-                    cli.vm_args.push(text.to_owned());
-                }
-                "-Xverify:all" | "--Xverify=all" => {
-                    if seen_verify {
-                        return None;
-                    }
-                    seen_verify = true;
-                    cli.x_options.verify = VerifyMode::All;
-                    cli.vm_args.push(text.to_owned());
-                }
-                "-Xverify:none" | "--Xverify=none" => {
-                    if seen_verify {
-                        return None;
-                    }
-                    seen_verify = true;
-                    cli.x_options.verify = VerifyMode::None;
-                    cli.vm_args.push(text.to_owned());
-                }
-                "-Xshare:off" | "-Xshare:auto" | "-Xshare:on" | "-Xshare:dump" => {
-                    if cli.x_options.share.is_some() {
-                        return None;
-                    }
-                    let mode = text.strip_prefix("-Xshare:")?;
-                    cli.x_options.share = Some(mode.to_owned());
-                    cli.vm_args.push(text.to_owned());
-                }
-                "-cp" | "--cp" | "-classpath" | "--classpath" | "-class-path" | "--class-path" => {
-                    if cli.classpath.is_some() {
-                        return None;
-                    }
-                    let val = raw.get(index + 1)?;
-                    if val.to_str().is_some_and(|s| s.starts_with('-')) {
-                        return None;
-                    }
-                    cli.classpath = Some(val.clone());
-                    cli.vm_args.push(text.to_owned());
-                    cli.vm_args.push(val.to_string_lossy().into_owned());
-                    index += 2;
-                    continue;
-                }
-                _ => {
-                    if let Some(cp_val) = text
-                        .strip_prefix("-cp=")
-                        .or_else(|| text.strip_prefix("--cp="))
-                        .or_else(|| text.strip_prefix("-classpath="))
-                        .or_else(|| text.strip_prefix("--classpath="))
-                        .or_else(|| text.strip_prefix("-class-path="))
-                        .or_else(|| text.strip_prefix("--class-path="))
-                    {
-                        if cli.classpath.is_some() {
-                            return None;
-                        }
-                        cli.classpath = Some(OsString::from(cp_val));
-                        cli.vm_args.push(text.to_owned());
-                    } else if let Some(spec) = text.strip_prefix("-XX:SharedArchiveFile=") {
-                        if spec.is_empty() {
-                            return None;
-                        }
-                        cli.shared_archive_file = Some(PathBuf::from(spec));
-                        cli.vm_args.push(text.to_owned());
-                    } else if let Some(spec) = text.strip_prefix("-Xmx") {
-                        let bytes = parse_memory_size(spec).ok()?;
-                        cli.max_heap_size = Some(bytes);
-                        cli.vm_args.push(text.to_owned());
-                    } else if let Some(spec) = text.strip_prefix("-Xms") {
-                        let bytes = parse_memory_size(spec).ok()?;
-                        cli.initial_heap_size = Some(bytes);
-                        cli.vm_args.push(text.to_owned());
-                    } else if let Some(spec) = text.strip_prefix("-Xss") {
-                        let bytes = parse_memory_size(spec).ok()?;
-                        cli.stack_size = Some(bytes);
-                        cli.vm_args.push(text.to_owned());
-                    } else if let Some(spec) = text.strip_prefix("-XX:MaxMetaspaceSize=") {
-                        let bytes = parse_memory_size(spec).ok()?;
-                        cli.max_metaspace_size = Some(bytes);
-                        cli.vm_args.push(text.to_owned());
-                    } else if let Some(prop) = text.strip_prefix("-D")
-                        && !prop.is_empty()
-                        && !prop.starts_with('=')
-                    {
-                        cli.properties
-                            .get_or_insert_with(Vec::new)
-                            .push(prop.to_owned());
-                        cli.vm_args.push(text.to_owned());
-                    } else {
-                        return None;
-                    }
-                }
-            }
-            index += 1;
+
+        if let Some(next_index) = self.try_parse_agent_option(text, index)? {
+            return Ok(next_index);
         }
-        if let (Some(initial), Some(max)) = (cli.initial_heap_size, cli.max_heap_size)
+
+        if let Some(next_index) = self.try_parse_x_option(text, raw, index)? {
+            return Ok(next_index);
+        }
+
+        match text {
+            "-version" | "--version" => {
+                self.version = true;
+                self.vm_args.push(text.to_owned());
+                Ok(index + 1)
+            }
+            "-h" | "-help" | "--help" | "-?" => {
+                self.help = true;
+                self.vm_args.push(text.to_owned());
+                Ok(index + 1)
+            }
+            "--enable-preview" => {
+                self.enable_preview = true;
+                self.vm_args.push(text.to_owned());
+                Ok(index + 1)
+            }
+            "-cp" | "--cp" | "-classpath" | "--classpath" | "-class-path" | "--class-path" => {
+                let value = next_os_value(raw, index, text)?;
+                self.classpath = Some(value.clone());
+                self.vm_args.push(text.to_owned());
+                self.vm_args.push(value.to_string_lossy().into_owned());
+                Ok(index + 2)
+            }
+            "--source" => {
+                let value = next_utf8_value(raw, index, text)?;
+                self.source = Some(value.to_owned());
+                self.vm_args.push(text.to_owned());
+                self.vm_args.push(value.to_owned());
+                Ok(index + 2)
+            }
+            "-p" | "--module-path" => {
+                let value = next_os_value(raw, index, text)?;
+                extend_os_paths(&mut self.module_path, value);
+                self.vm_args.push(text.to_owned());
+                self.vm_args.push(value.to_string_lossy().into_owned());
+                Ok(index + 2)
+            }
+            "--upgrade-module-path" => {
+                let value = next_os_value(raw, index, text)?;
+                extend_os_paths(&mut self.upgrade_module_path, value);
+                self.vm_args.push(text.to_owned());
+                self.vm_args.push(value.to_string_lossy().into_owned());
+                Ok(index + 2)
+            }
+            "--add-modules" => {
+                let value = next_utf8_value(raw, index, text)?;
+                extend_csv(&mut self.add_modules, value);
+                self.vm_args.push(text.to_owned());
+                self.vm_args.push(value.to_owned());
+                Ok(index + 2)
+            }
+            "--limit-modules" => {
+                let value = next_utf8_value(raw, index, text)?;
+                extend_csv(&mut self.limit_modules, value);
+                self.vm_args.push(text.to_owned());
+                self.vm_args.push(value.to_owned());
+                Ok(index + 2)
+            }
+            "--add-reads" => {
+                let value = next_utf8_value(raw, index, text)?;
+                push_opt(&mut self.add_reads, value.to_owned());
+                self.vm_args.push(text.to_owned());
+                self.vm_args.push(value.to_owned());
+                Ok(index + 2)
+            }
+            "--add-exports" => {
+                let value = next_utf8_value(raw, index, text)?;
+                push_opt(&mut self.add_exports, value.to_owned());
+                self.vm_args.push(text.to_owned());
+                self.vm_args.push(value.to_owned());
+                Ok(index + 2)
+            }
+            "--add-opens" => {
+                let value = next_utf8_value(raw, index, text)?;
+                push_opt(&mut self.add_opens, value.to_owned());
+                self.vm_args.push(text.to_owned());
+                self.vm_args.push(value.to_owned());
+                Ok(index + 2)
+            }
+            "--patch-module" => {
+                let value = next_utf8_value(raw, index, text)?;
+                push_opt(&mut self.patch_module, value.to_owned());
+                self.vm_args.push(text.to_owned());
+                self.vm_args.push(value.to_owned());
+                Ok(index + 2)
+            }
+            "-D" => {
+                let value = next_utf8_value(raw, index, text)?;
+                validate_system_property(value, text)?;
+                push_opt(&mut self.properties, value.to_owned());
+                self.vm_args.push(text.to_owned());
+                self.vm_args.push(value.to_owned());
+                Ok(index + 2)
+            }
+            "--finalization" => {
+                let value = next_utf8_value(raw, index, text)?;
+                self.finalization = FinalizationMode::parse(value)?;
+                self.vm_args.push(text.to_owned());
+                self.vm_args.push(value.to_owned());
+                Ok(index + 2)
+            }
+            "--enable-native-access" => {
+                let value = next_utf8_value(raw, index, text)?;
+                if value.is_empty() {
+                    return Err(ParseError::new("Empty value for '--enable-native-access'"));
+                }
+                push_opt(&mut self.enable_native_access, value.to_owned());
+                self.vm_args.push(text.to_owned());
+                self.vm_args.push(value.to_owned());
+                Ok(index + 2)
+            }
+            "--illegal-native-access" => {
+                let value = next_utf8_value(raw, index, text)?;
+                self.illegal_native_access
+                    .push(IllegalNativeAccessMode::parse(value)?);
+                self.vm_args.push(text.to_owned());
+                self.vm_args.push(value.to_owned());
+                Ok(index + 2)
+            }
+            _ => self.parse_inline_value_option(text, index),
+        }
+    }
+
+    /// Parses `-javaagent:`, `-agentlib:`, `-agentpath:`, and `-Xrunjdwp:` flags.
+    fn try_parse_agent_option(
+        &mut self,
+        text: &str,
+        index: usize,
+    ) -> Result<Option<usize>, ParseError> {
+        if let Some(spec) = text.strip_prefix("-javaagent:") {
+            let (jar_path, options) = match spec.split_once('=') {
+                Some((jar, opts)) => (jar, Some(opts.to_owned())),
+                None => (spec, None),
+            };
+            if !jar_path.is_empty() {
+                self.java_agents
+                    .push(JavaAgent::new(PathBuf::from(jar_path), options));
+            }
+            self.vm_args.push(text.to_owned());
+            return Ok(Some(index + 1));
+        }
+
+        if let Some(spec) = text.strip_prefix("-agentlib:") {
+            let (lib_name, opts) = match spec.split_once('=') {
+                Some((name, opts)) => (name, Some(opts)),
+                None => (spec, None),
+            };
+            if lib_name == "jdwp" {
+                let parsed = JdwpOptions::parse(opts.unwrap_or(""))
+                    .map_err(|error| ParseError::new(error.to_string()))?;
+                self.jdwp = Some(parsed);
+            } else {
+                let agent = JvmtiAgentSpec::parse_agentlib(spec)
+                    .map_err(|error| ParseError::new(error.to_string()))?;
+                self.native_agents.push(agent);
+            }
+            self.vm_args.push(text.to_owned());
+            return Ok(Some(index + 1));
+        }
+
+        if let Some(spec) = text.strip_prefix("-agentpath:") {
+            let agent = JvmtiAgentSpec::parse_agentpath(spec)
+                .map_err(|error| ParseError::new(error.to_string()))?;
+            self.native_agents.push(agent);
+            self.vm_args.push(text.to_owned());
+            return Ok(Some(index + 1));
+        }
+
+        if let Some(spec) = text.strip_prefix("-Xrunjdwp:") {
+            let parsed =
+                JdwpOptions::parse(spec).map_err(|error| ParseError::new(error.to_string()))?;
+            self.jdwp = Some(parsed);
+            self.vm_args.push(text.to_owned());
+            return Ok(Some(index + 1));
+        }
+
+        Ok(None)
+    }
+
+    /// Parses `-X*`, `--X*`, `--help-extra`, and `-XX:*` JVM options.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single match covering all -X and -XX options"
+    )]
+    fn try_parse_x_option(
+        &mut self,
+        text: &str,
+        raw: &[OsString],
+        index: usize,
+    ) -> Result<Option<usize>, ParseError> {
+        match text {
+            "-X" => {
+                self.x_options.x_help = true;
+                self.vm_args.push(text.to_owned());
+                return Ok(Some(index + 1));
+            }
+            "--help-extra" => {
+                self.x_options.help_extra = true;
+                self.vm_args.push(text.to_owned());
+                return Ok(Some(index + 1));
+            }
+            "-Xbatch" | "--Xbatch" => {
+                self.x_options.batch_compilation = false;
+                self.vm_args.push(text.to_owned());
+                return Ok(Some(index + 1));
+            }
+            "-Xcomp" | "--Xcomp" => {
+                self.x_options.compilation = true;
+                self.vm_args.push(text.to_owned());
+                return Ok(Some(index + 1));
+            }
+            "-Xdebug" | "--Xdebug" => {
+                self.x_options.debug = true;
+                self.vm_args.push(text.to_owned());
+                return Ok(Some(index + 1));
+            }
+            "-Xint" | "--Xint" => {
+                self.x_options.interpreted = true;
+                self.vm_args.push(text.to_owned());
+                return Ok(Some(index + 1));
+            }
+            "-Xcheck:jni" | "--Xcheck-jni" => {
+                self.x_options.check_jni = true;
+                self.vm_args.push(text.to_owned());
+                return Ok(Some(index + 1));
+            }
+            "-XstartOnFirstThread" | "--XstartOnFirstThread" => {
+                self.x_options.start_on_first_thread = true;
+                self.vm_args.push(text.to_owned());
+                return Ok(Some(index + 1));
+            }
+            "-Xverify" => {
+                self.x_options.verify = VerifyMode::Remote;
+                self.vm_args.push(text.to_owned());
+                return Ok(Some(index + 1));
+            }
+            "--Xverify" => {
+                let value = next_utf8_value(raw, index, text)?;
+                self.x_options.verify = VerifyMode::parse(value)?;
+                self.vm_args.push(text.to_owned());
+                self.vm_args.push(value.to_owned());
+                return Ok(Some(index + 2));
+            }
+            "--Xshare" => {
+                let value = next_utf8_value(raw, index, text)?;
+                self.set_share_mode(value)?;
+                self.vm_args.push(text.to_owned());
+                self.vm_args.push(value.to_owned());
+                return Ok(Some(index + 2));
+            }
+            _ => {}
+        }
+
+        if let Some(mode) = text
+            .strip_prefix("-Xverify:")
+            .or_else(|| text.strip_prefix("--Xverify="))
+        {
+            self.x_options.verify = VerifyMode::parse(mode)?;
+            self.vm_args.push(text.to_owned());
+            return Ok(Some(index + 1));
+        }
+
+        if let Some(mode) = text
+            .strip_prefix("-Xshare:")
+            .or_else(|| text.strip_prefix("--Xshare="))
+        {
+            self.set_share_mode(mode)?;
+            self.vm_args.push(text.to_owned());
+            return Ok(Some(index + 1));
+        }
+
+        if let Some(spec) = text.strip_prefix("-Xmx") {
+            let bytes = parse_memory_size(spec).map_err(|error| {
+                ParseError::new(format!("Invalid maximum heap size '{text}': {error}"))
+            })?;
+            self.max_heap_size = Some(bytes);
+            self.vm_args.push(text.to_owned());
+            return Ok(Some(index + 1));
+        }
+
+        if let Some(spec) = text.strip_prefix("-Xms") {
+            let bytes = parse_memory_size(spec).map_err(|error| {
+                ParseError::new(format!("Invalid initial heap size '{text}': {error}"))
+            })?;
+            self.initial_heap_size = Some(bytes);
+            self.vm_args.push(text.to_owned());
+            return Ok(Some(index + 1));
+        }
+
+        if let Some(spec) = text.strip_prefix("-Xss") {
+            let bytes = parse_memory_size(spec).map_err(|error| {
+                ParseError::new(format!("Invalid thread stack size '{text}': {error}"))
+            })?;
+            self.stack_size = Some(bytes);
+            self.vm_args.push(text.to_owned());
+            return Ok(Some(index + 1));
+        }
+
+        if let Some(spec) = text.strip_prefix("-XX:MaxMetaspaceSize=") {
+            let bytes = parse_memory_size(spec).map_err(|error| {
+                ParseError::new(format!("Invalid maximum metaspace size '{text}': {error}"))
+            })?;
+            self.max_metaspace_size = Some(bytes);
+            self.vm_args.push(text.to_owned());
+            return Ok(Some(index + 1));
+        }
+
+        if let Some(spec) = text.strip_prefix("-XX:SharedArchiveFile=") {
+            if spec.is_empty() {
+                return Err(ParseError::new("Empty path for -XX:SharedArchiveFile="));
+            }
+            self.shared_archive_file = Some(PathBuf::from(spec));
+            self.vm_args.push(text.to_owned());
+            return Ok(Some(index + 1));
+        }
+
+        Ok(None)
+    }
+
+    /// Parses inline `option=value`, `-D<prop>`, and `-p<path>` option forms.
+    fn parse_inline_value_option(&mut self, text: &str, index: usize) -> Result<usize, ParseError> {
+        if let Some(value) = text
+            .strip_prefix("-cp=")
+            .or_else(|| text.strip_prefix("--cp="))
+            .or_else(|| text.strip_prefix("-classpath="))
+            .or_else(|| text.strip_prefix("--classpath="))
+            .or_else(|| text.strip_prefix("-class-path="))
+            .or_else(|| text.strip_prefix("--class-path="))
+        {
+            self.classpath = Some(OsString::from(value));
+            self.vm_args.push(text.to_owned());
+            return Ok(index + 1);
+        }
+
+        if let Some(value) = text.strip_prefix("--source=") {
+            self.source = Some(value.to_owned());
+            self.vm_args.push(text.to_owned());
+            return Ok(index + 1);
+        }
+
+        if let Some(value) = text
+            .strip_prefix("--module-path=")
+            .or_else(|| text.strip_prefix("-p="))
+        {
+            extend_os_paths(&mut self.module_path, OsStr::new(value));
+            self.vm_args.push(text.to_owned());
+            return Ok(index + 1);
+        }
+
+        if let Some(value) = text.strip_prefix("-p")
+            && !value.is_empty()
+        {
+            extend_os_paths(&mut self.module_path, OsStr::new(value));
+            self.vm_args.push(text.to_owned());
+            return Ok(index + 1);
+        }
+
+        if let Some(value) = text.strip_prefix("--upgrade-module-path=") {
+            extend_os_paths(&mut self.upgrade_module_path, OsStr::new(value));
+            self.vm_args.push(text.to_owned());
+            return Ok(index + 1);
+        }
+
+        if let Some(value) = text.strip_prefix("--add-modules=") {
+            extend_csv(&mut self.add_modules, value);
+            self.vm_args.push(text.to_owned());
+            return Ok(index + 1);
+        }
+
+        if let Some(value) = text.strip_prefix("--limit-modules=") {
+            extend_csv(&mut self.limit_modules, value);
+            self.vm_args.push(text.to_owned());
+            return Ok(index + 1);
+        }
+
+        if let Some(value) = text.strip_prefix("--add-reads=") {
+            push_opt(&mut self.add_reads, value.to_owned());
+            self.vm_args.push(text.to_owned());
+            return Ok(index + 1);
+        }
+
+        if let Some(value) = text.strip_prefix("--add-exports=") {
+            push_opt(&mut self.add_exports, value.to_owned());
+            self.vm_args.push(text.to_owned());
+            return Ok(index + 1);
+        }
+
+        if let Some(value) = text.strip_prefix("--add-opens=") {
+            push_opt(&mut self.add_opens, value.to_owned());
+            self.vm_args.push(text.to_owned());
+            return Ok(index + 1);
+        }
+
+        if let Some(value) = text.strip_prefix("--patch-module=") {
+            push_opt(&mut self.patch_module, value.to_owned());
+            self.vm_args.push(text.to_owned());
+            return Ok(index + 1);
+        }
+
+        if let Some(prop) = text.strip_prefix("-D") {
+            validate_system_property(prop, text)?;
+            push_opt(&mut self.properties, prop.to_owned());
+            self.vm_args.push(text.to_owned());
+            return Ok(index + 1);
+        }
+
+        if let Some(value) = text.strip_prefix("--finalization=") {
+            self.finalization = FinalizationMode::parse(value)?;
+            self.vm_args.push(text.to_owned());
+            return Ok(index + 1);
+        }
+
+        if let Some(value) = text.strip_prefix("--enable-native-access=") {
+            if value.is_empty() {
+                return Err(ParseError::new("Empty value for '--enable-native-access'"));
+            }
+            push_opt(&mut self.enable_native_access, value.to_owned());
+            self.vm_args.push(text.to_owned());
+            return Ok(index + 1);
+        }
+
+        if let Some(value) = text.strip_prefix("--illegal-native-access=") {
+            self.illegal_native_access
+                .push(IllegalNativeAccessMode::parse(value)?);
+            self.vm_args.push(text.to_owned());
+            return Ok(index + 1);
+        }
+
+        Err(ParseError::new(format!("Unrecognized option: '{text}'")))
+    }
+
+    fn set_share_mode(&mut self, mode: &str) -> Result<(), ParseError> {
+        match mode {
+            "off" | "auto" | "on" | "dump" => {
+                self.x_options.share = Some(mode.to_owned());
+                Ok(())
+            }
+            other => Err(ParseError::new(format!(
+                "Invalid -Xshare mode '{other}' (expected 'off', 'auto', 'on', or 'dump')"
+            ))),
+        }
+    }
+
+    fn validate(&self) -> Result<(), ParseError> {
+        if let (Some(initial), Some(max)) = (self.initial_heap_size, self.max_heap_size)
             && max > 0
             && initial > max
         {
-            return None;
+            return Err(ParseError::new(format!(
+                "Initial heap size ({initial}) exceeds maximum heap size ({max})"
+            )));
         }
-        Some(cli)
-    }
-
-    fn collect_trailing(arguments: &[OsString], start: usize) -> Option<Vec<String>> {
-        arguments
-            .get(start..)
-            .filter(|s| !s.is_empty())
-            .map(|slice| {
-                slice
-                    .iter()
-                    .map(|arg| arg.to_string_lossy().into_owned())
-                    .collect()
-            })
-    }
-
-    /// Returns `true` if a normalized launcher option expects a separate following value token.
-    fn option_takes_value(option: &str) -> bool {
-        matches!(
-            option,
-            "--source"
-                | "--jar"
-                | "-m"
-                | "--module"
-                | "--classpath"
-                | "--cp"
-                | "--class-path"
-                | "-p"
-                | "--module-path"
-                | "--upgrade-module-path"
-                | "--add-modules"
-                | "--limit-modules"
-                | "--add-reads"
-                | "--add-exports"
-                | "--add-opens"
-                | "--patch-module"
-                | "-D"
-                | "--finalization"
-                | "--enable-native-access"
-                | "--illegal-native-access"
-                | "--Xverify"
-                | "--Xshare"
-        )
-    }
-
-    /// Preprocesses the command line arguments to replace short options with long options,
-    /// capture raw JVM runtime arguments, `-javaagent` specs, and ordered assertion directives,
-    /// and split off trailing application arguments after `-jar` or `-m`/`--module`.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "single-pass launcher argument normalizer handling assertions, javaagents, and target splitting"
-    )]
-    fn preprocess_and_split_args(
-        arguments: Vec<OsString>,
-    ) -> Result<PreprocessedArgs, clap::Error> {
-        let mut assertions = AssertionConfiguration::new();
-        let mut java_agents = Vec::new();
-        let mut jdwp = None;
-        let mut native_agents = Vec::new();
-        let mut vm_args = Vec::new();
-        let mut max_heap_size = None;
-        let mut initial_heap_size = None;
-        let mut stack_size = None;
-        let mut max_metaspace_size = None;
-        let mut shared_archive_file = None;
-        let Some(program) = arguments.first() else {
-            return Ok(PreprocessedArgs {
-                clap_args: arguments,
-                trailing: None,
-                assertions,
-                java_agents,
-                jdwp,
-                native_agents,
-                vm_args,
-                max_heap_size,
-                initial_heap_size,
-                stack_size,
-                max_metaspace_size,
-                shared_archive_file,
-            });
-        };
-
-        let mut clap_args = Vec::with_capacity(arguments.len() + 1);
-        clap_args.push(program.clone());
-        let mut option_value = false;
-        let mut index = 1;
-
-        while let Some(raw_arg) = arguments.get(index) {
-            if option_value {
-                vm_args.push(raw_arg.to_string_lossy().into_owned());
-                clap_args.push(raw_arg.clone());
-                option_value = false;
-                index += 1;
-                continue;
+        if self.source.is_some() {
+            if self.jar.is_some() {
+                return Err(ParseError::new("'--source' cannot be used with '-jar'"));
             }
-            if raw_arg == "--" {
-                if let Some(rest) = arguments.get(index..) {
-                    clap_args.extend_from_slice(rest);
-                }
-                break;
-            }
-            if !raw_arg.to_string_lossy().starts_with('-') {
-                // Stop clap from consuming recognized options belonging to the program.
-                clap_args.push(OsString::from("--"));
-                if let Some(rest) = arguments.get(index..) {
-                    clap_args.extend_from_slice(rest);
-                }
-                break;
-            }
-            if let Some(flag) = raw_arg.to_str()
-                && assertions.apply_cli_flag(flag)
-            {
-                vm_args.push(flag.to_owned());
-                index += 1;
-                continue;
-            }
-            if let Some(flag) = raw_arg.to_str()
-                && let Some(spec) = flag.strip_prefix("-javaagent:")
-            {
-                let (jar_path, options) = match spec.split_once('=') {
-                    Some((jar, opts)) => (jar, Some(opts.to_owned())),
-                    None => (spec, None),
-                };
-                if !jar_path.is_empty() {
-                    java_agents.push(JavaAgent::new(PathBuf::from(jar_path), options));
-                }
-                vm_args.push(flag.to_owned());
-                index += 1;
-                continue;
-            }
-            if let Some(flag) = raw_arg.to_str()
-                && let Some(spec) = flag.strip_prefix("-agentlib:")
-            {
-                let (lib_name, opts) = match spec.split_once('=') {
-                    Some((name, opts)) => (name, Some(opts)),
-                    None => (spec, None),
-                };
-                if lib_name == "jdwp" {
-                    let parsed = JdwpOptions::parse(opts.unwrap_or("")).map_err(|error| {
-                        clap::Error::raw(
-                            clap::error::ErrorKind::ValueValidation,
-                            format!("{error}\n"),
-                        )
-                    })?;
-                    jdwp = Some(parsed);
-                } else {
-                    let agent = JvmtiAgentSpec::parse_agentlib(spec).map_err(|error| {
-                        clap::Error::raw(
-                            clap::error::ErrorKind::ValueValidation,
-                            format!("{error}\n"),
-                        )
-                    })?;
-                    native_agents.push(agent);
-                }
-                vm_args.push(flag.to_owned());
-                index += 1;
-                continue;
-            }
-            if let Some(flag) = raw_arg.to_str()
-                && let Some(spec) = flag.strip_prefix("-agentpath:")
-            {
-                let agent = JvmtiAgentSpec::parse_agentpath(spec).map_err(|error| {
-                    clap::Error::raw(
-                        clap::error::ErrorKind::ValueValidation,
-                        format!("{error}\n"),
-                    )
-                })?;
-                native_agents.push(agent);
-                vm_args.push(flag.to_owned());
-                index += 1;
-                continue;
-            }
-            if let Some(flag) = raw_arg.to_str()
-                && let Some(spec) = flag.strip_prefix("-Xrunjdwp:")
-            {
-                let parsed = JdwpOptions::parse(spec).map_err(|error| {
-                    clap::Error::raw(
-                        clap::error::ErrorKind::ValueValidation,
-                        format!("{error}\n"),
-                    )
-                })?;
-                jdwp = Some(parsed);
-                vm_args.push(flag.to_owned());
-                index += 1;
-                continue;
-            }
-            if let Some(flag) = raw_arg.to_str()
-                && let Some(spec) = flag.strip_prefix("-Xmx")
-            {
-                let bytes = parse_memory_size(spec).map_err(|error| {
-                    clap::Error::raw(
-                        clap::error::ErrorKind::ValueValidation,
-                        format!("Invalid maximum heap size '{flag}': {error}\n"),
-                    )
-                })?;
-                max_heap_size = Some(bytes);
-                vm_args.push(flag.to_owned());
-                index += 1;
-                continue;
-            }
-            if let Some(flag) = raw_arg.to_str()
-                && let Some(spec) = flag.strip_prefix("-Xms")
-            {
-                let bytes = parse_memory_size(spec).map_err(|error| {
-                    clap::Error::raw(
-                        clap::error::ErrorKind::ValueValidation,
-                        format!("Invalid initial heap size '{flag}': {error}\n"),
-                    )
-                })?;
-                initial_heap_size = Some(bytes);
-                vm_args.push(flag.to_owned());
-                index += 1;
-                continue;
-            }
-            if let Some(flag) = raw_arg.to_str()
-                && let Some(spec) = flag.strip_prefix("-Xss")
-            {
-                let bytes = parse_memory_size(spec).map_err(|error| {
-                    clap::Error::raw(
-                        clap::error::ErrorKind::ValueValidation,
-                        format!("Invalid thread stack size '{flag}': {error}\n"),
-                    )
-                })?;
-                stack_size = Some(bytes);
-                vm_args.push(flag.to_owned());
-                index += 1;
-                continue;
-            }
-            if let Some(flag) = raw_arg.to_str()
-                && let Some(spec) = flag.strip_prefix("-XX:MaxMetaspaceSize=")
-            {
-                let bytes = parse_memory_size(spec).map_err(|error| {
-                    clap::Error::raw(
-                        clap::error::ErrorKind::ValueValidation,
-                        format!("Invalid maximum metaspace size '{flag}': {error}\n"),
-                    )
-                })?;
-                max_metaspace_size = Some(bytes);
-                vm_args.push(flag.to_owned());
-                index += 1;
-                continue;
-            }
-            if let Some(flag) = raw_arg.to_str()
-                && let Some(spec) = flag.strip_prefix("-XX:SharedArchiveFile=")
-            {
-                if spec.is_empty() {
-                    return Err(clap::Error::raw(
-                        clap::error::ErrorKind::ValueValidation,
-                        "Empty path for -XX:SharedArchiveFile=\n",
-                    ));
-                }
-                shared_archive_file = Some(PathBuf::from(spec));
-                vm_args.push(flag.to_owned());
-                index += 1;
-                continue;
-            }
-            if let Some(flag) = raw_arg.to_str()
-                && let Some(prop) = flag.strip_prefix("-D")
-                && prop.starts_with('=')
-            {
-                return Err(clap::Error::raw(
-                    clap::error::ErrorKind::ValueValidation,
-                    format!("Invalid system property '{flag}': empty property key\n"),
+            if self.module.is_some() {
+                return Err(ParseError::new(
+                    "'--source' cannot be used with '-m'/'--module'",
                 ));
             }
-
-            let raw_text = raw_arg.to_string_lossy().into_owned();
-            let mut normalized = raw_arg.clone();
-            Self::normalize_option(&mut normalized);
-
-            // Everything after the launch target belongs to the Java application.
-            if let Some(option) = normalized.to_str() {
-                if matches!(option, "--jar" | "-m" | "--module") {
-                    clap_args.push(normalized);
-                    if let Some(target) = arguments.get(index + 1) {
-                        clap_args.push(target.clone());
-                    }
-                    let trailing = Self::collect_trailing(&arguments, index + 2);
-                    return Ok(PreprocessedArgs {
-                        clap_args,
-                        trailing,
-                        assertions,
-                        java_agents,
-                        jdwp,
-                        native_agents,
-                        vm_args,
-                        max_heap_size,
-                        initial_heap_size,
-                        stack_size,
-                        max_metaspace_size,
-                        shared_archive_file,
-                    });
-                }
-                if option.starts_with("--jar=")
-                    || option.starts_with("--module=")
-                    || option.starts_with("-m=")
-                    || (option.starts_with("-m") && option.len() > 2)
-                {
-                    clap_args.push(normalized);
-                    let trailing = Self::collect_trailing(&arguments, index + 1);
-                    return Ok(PreprocessedArgs {
-                        clap_args,
-                        trailing,
-                        assertions,
-                        java_agents,
-                        jdwp,
-                        native_agents,
-                        vm_args,
-                        max_heap_size,
-                        initial_heap_size,
-                        stack_size,
-                        max_metaspace_size,
-                        shared_archive_file,
-                    });
-                }
-                option_value = Self::option_takes_value(option);
-            }
-
-            vm_args.push(raw_text);
-            clap_args.push(normalized);
-            index += 1;
-        }
-
-        Ok(PreprocessedArgs {
-            clap_args,
-            trailing: None,
-            assertions,
-            java_agents,
-            jdwp,
-            native_agents,
-            vm_args,
-            max_heap_size,
-            initial_heap_size,
-            stack_size,
-            max_metaspace_size,
-            shared_archive_file,
-        })
-    }
-
-    fn normalize_option(argument: &mut OsString) {
-        match argument.as_os_str() {
-            s if s == OsStr::new("-help") => *argument = OsString::from("-h"),
-            s if s == OsStr::new("-cp") => *argument = OsString::from("--cp"),
-            s if s == OsStr::new("-classpath") => *argument = OsString::from("--classpath"),
-            s if s == OsStr::new("-class-path") => *argument = OsString::from("--class-path"),
-            s if s == OsStr::new("-jar") => *argument = OsString::from("--jar"),
-            s if s == OsStr::new("-version") => *argument = OsString::from("--version"),
-            s if s == OsStr::new("-Xbatch") => *argument = OsString::from("--Xbatch"),
-            s if s == OsStr::new("-Xcomp") => *argument = OsString::from("--Xcomp"),
-            s if s == OsStr::new("-Xdebug") => *argument = OsString::from("--Xdebug"),
-            s if s == OsStr::new("-Xint") => *argument = OsString::from("--Xint"),
-            s if s == OsStr::new("-Xcheck:jni") => *argument = OsString::from("--Xcheck-jni"),
-            s if s == OsStr::new("-Xverify") || s == OsStr::new("-Xverify:remote") => {
-                *argument = OsString::from("--Xverify=remote");
-            }
-            s if s == OsStr::new("-Xverify:all") => *argument = OsString::from("--Xverify=all"),
-            s if s == OsStr::new("-Xverify:none") => {
-                *argument = OsString::from("--Xverify=none");
-            }
-            s if s == OsStr::new("-Xshare:off") => *argument = OsString::from("--Xshare=off"),
-            s if s == OsStr::new("-Xshare:auto") => *argument = OsString::from("--Xshare=auto"),
-            s if s == OsStr::new("-Xshare:on") => *argument = OsString::from("--Xshare=on"),
-            s if s == OsStr::new("-Xshare:dump") => *argument = OsString::from("--Xshare=dump"),
-            s if s == OsStr::new("-XstartOnFirstThread") => {
-                *argument = OsString::from("--XstartOnFirstThread");
-            }
-            _ => {
-                // Rewrite single-dash `=` forms (`-jar=app.jar`, `-classpath=a:b`, etc.).
-                if let Some(text) = argument.to_str() {
-                    for prefix in ["-jar=", "-classpath=", "-class-path=", "-cp="] {
-                        if text.starts_with(prefix) {
-                            *argument = OsString::from(format!("-{text}"));
-                            break;
-                        }
-                    }
-                }
+            if self.mainclass.is_none() {
+                return Err(ParseError::new("'--source' requires a Java source file"));
             }
         }
+        Ok(())
     }
+
     /// Resolves the configured `-Xshare:{off,auto,on,dump}` option to a [`ShareMode`].
     #[must_use]
     pub fn share_mode(&self) -> Option<ShareMode> {
@@ -948,90 +801,276 @@ impl Arguments {
     }
 }
 
-/// Prints help for the X options.
+fn require_utf8<'a>(value: &'a OsStr, context: &str) -> Result<&'a str, ParseError> {
+    value.to_str().ok_or_else(|| {
+        ParseError::new(format!(
+            "Invalid UTF-8 in {context}: '{}'",
+            value.to_string_lossy()
+        ))
+    })
+}
+
+fn next_os_value<'a>(
+    raw: &'a [OsString],
+    index: usize,
+    option: &str,
+) -> Result<&'a OsString, ParseError> {
+    raw.get(index + 1)
+        .ok_or_else(|| ParseError::new(format!("Option '{option}' requires a value")))
+}
+
+fn next_utf8_value<'a>(
+    raw: &'a [OsString],
+    index: usize,
+    option: &str,
+) -> Result<&'a str, ParseError> {
+    let value = next_os_value(raw, index, option)?;
+    require_utf8(value, option)
+}
+
+fn collect_trailing(
+    arguments: &[OsString],
+    start: usize,
+) -> Result<Option<Vec<String>>, ParseError> {
+    let Some(slice) = arguments.get(start..) else {
+        return Ok(None);
+    };
+    if slice.is_empty() {
+        return Ok(None);
+    }
+    let mut values = Vec::with_capacity(slice.len());
+    for arg in slice {
+        values.push(require_utf8(arg, "program argument")?.to_owned());
+    }
+    Ok(Some(values))
+}
+
+fn validate_system_property(prop: &str, flag: &str) -> Result<(), ParseError> {
+    if prop.is_empty() || prop.starts_with('=') {
+        return Err(ParseError::new(format!(
+            "Invalid system property '{flag}': empty property key"
+        )));
+    }
+    Ok(())
+}
+
+fn push_opt<T>(slot: &mut Option<Vec<T>>, value: T) {
+    slot.get_or_insert_with(Vec::new).push(value);
+}
+
+fn extend_csv(slot: &mut Option<Vec<String>>, value: &str) {
+    let target = slot.get_or_insert_with(Vec::new);
+    target.extend(value.split(',').map(str::to_owned));
+}
+
+fn extend_os_paths(slot: &mut Option<Vec<OsString>>, value: &OsStr) {
+    let target = slot.get_or_insert_with(Vec::new);
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        for part in value.as_bytes().split(|&byte| byte == b':') {
+            target.push(OsStr::from_bytes(part).to_os_string());
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let wide: Vec<u16> = value.encode_wide().collect();
+        for part in wide.split(|&unit| unit == u16::from(b';')) {
+            target.push(OsString::from_wide(part));
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        for part in value.to_string_lossy().split(':') {
+            target.push(OsString::from(part));
+        }
+    }
+}
+
+/// Prints standard launcher usage and option help.
+///
+/// # Errors
+///
+/// Returns an [`io::Error`] if writing to `output` fails.
+pub fn print_help(output: impl Write + IsTerminal) -> io::Result<()> {
+    let is_terminal = output.is_terminal();
+    write_help(output, is_terminal)
+}
+
+const HELP_OPTIONS: &[(&str, &str)] = &[
+    (
+        "-cp, -classpath, --class-path <path>",
+        "class search path of directories and zip/jar files",
+    ),
+    ("-p, --module-path <path>", "module path for modular JARs"),
+    ("--upgrade-module-path <path>", "upgrade module path"),
+    (
+        "--add-modules <module>[,...]",
+        "additional root modules (e.g., ALL-DEFAULT, ALL-SYSTEM, or module names)",
+    ),
+    ("--limit-modules <module>[,...]", "limit observable modules"),
+    (
+        "--add-reads <source>=<target>[,...]",
+        "add read edges between modules",
+    ),
+    (
+        "--add-exports <module>/<package>=<target>[,...]",
+        "add package exports",
+    ),
+    (
+        "--add-opens <module>/<package>=<target>[,...]",
+        "add package opens for deep reflection",
+    ),
+    (
+        "--patch-module <module>=<path>",
+        "override or augment a module with classes and resources",
+    ),
+    ("-D<name>=<value>", "define a system property"),
+    ("-jar <jarfile>", "execute a jar file"),
+    ("-m, --module <module>[/<mainclass>]", "execute a module"),
+    (
+        "--source <version>",
+        "launch a source file using the specified Java release",
+    ),
+    (
+        "--enable-preview",
+        "allow classes to depend on preview features of this release",
+    ),
+    (
+        "--finalization <enabled|disabled>",
+        "enable or disable object finalization (JEP 421)",
+    ),
+    (
+        "--enable-native-access <module>",
+        "allow code in modules (or ALL-UNNAMED) to perform restricted native operations",
+    ),
+    (
+        "--illegal-native-access <allow|warn|deny>",
+        "configure handling of restricted native access (JEP 472)",
+    ),
+    ("-version, --version", "display the version of this tool"),
+    ("-h, -help, --help, -?", "print help information"),
+    ("-X", "print help on extra options to the error stream"),
+    (
+        "--help-extra",
+        "print help on extra options to the output stream",
+    ),
+];
+
+fn write_help(mut output: impl Write, is_terminal: bool) -> io::Result<()> {
+    let header = if is_terminal {
+        GREEN_BOLD
+    } else {
+        Style::new()
+    };
+    let literal = if is_terminal { CYAN } else { Style::new() };
+    let h = header.render();
+    let hr = header.render_reset();
+    let l = literal.render();
+    let lr = literal.render_reset();
+
+    writeln!(output, "Ristretto JVM\n")?;
+    writeln!(
+        output,
+        "{h}Usage:{hr} {l}java{lr} [options] <mainclass> [args...]"
+    )?;
+    writeln!(
+        output,
+        "   or  {l}java{lr} [options] {l}-jar{lr} <jarfile> [args...]"
+    )?;
+    writeln!(
+        output,
+        "   or  {l}java{lr} [options] {l}-m{lr} <module>[/<mainclass>] [args...]"
+    )?;
+    writeln!(
+        output,
+        "   or  {l}java{lr} [options] <sourcefile> [args...]\n"
+    )?;
+    writeln!(output, "{h}Options:{hr}")?;
+    for (option, description) in HELP_OPTIONS {
+        writeln!(output, "  {l}{option}{lr}")?;
+        writeln!(output, "      {description}")?;
+    }
+    writeln!(output, "\n{h}Assertion Options:{hr}")?;
+    writeln!(output, "  {l}-ea[:<packagename>...|:<classname>]{lr}")?;
+    writeln!(
+        output,
+        "  {l}-enableassertions[:<packagename>...|:<classname>]{lr}"
+    )?;
+    writeln!(output, "      enable assertions with specified granularity")?;
+    writeln!(output, "  {l}-da[:<packagename>...|:<classname>]{lr}")?;
+    writeln!(
+        output,
+        "  {l}-disableassertions[:<packagename>...|:<classname>]{lr}"
+    )?;
+    writeln!(
+        output,
+        "      disable assertions with specified granularity"
+    )?;
+    writeln!(output, "  {l}-esa | -enablesystemassertions{lr}")?;
+    writeln!(output, "      enable system assertions")?;
+    writeln!(output, "  {l}-dsa | -disablesystemassertions{lr}")?;
+    writeln!(output, "      disable system assertions")
+}
+
+/// Prints help for the extra (`-X`) JVM options.
+///
+/// # Errors
+///
+/// Returns an [`io::Error`] if writing to `output` fails.
 pub fn print_x_help(output: impl Write + IsTerminal) -> io::Result<()> {
     let is_terminal = output.is_terminal();
     write_x_help(output, is_terminal)
 }
 
 fn write_x_help(mut output: impl Write, is_terminal: bool) -> io::Result<()> {
-    let literal_style = if is_terminal {
-        *STYLES.get_literal()
-    } else {
-        Style::new()
-    };
+    let literal_style = if is_terminal { CYAN } else { Style::new() };
+    let l = literal_style.render();
+    let lr = literal_style.render_reset();
 
-    // Use literal style for option names to match clap's styling
-    writeln!(
-        output,
-        "    {}-Xbatch{}           disable background compilation",
-        literal_style.render(),
-        literal_style.render_reset()
-    )?;
-    writeln!(
-        output,
-        "    {}-Xcheck:jni{}       perform additional checks for JNI functions",
-        literal_style.render(),
-        literal_style.render_reset()
-    )?;
-    writeln!(
-        output,
-        "    {}-Xcomp{}            forces compilation of methods on first invocation",
-        literal_style.render(),
-        literal_style.render_reset()
-    )?;
-    writeln!(
-        output,
-        "    {}-Xdebug{}           does nothing. provided for backward compatibility.",
-        literal_style.render(),
-        literal_style.render_reset()
-    )?;
-    writeln!(
-        output,
-        "    {}-Xint{}             interpreted mode execution only",
-        literal_style.render(),
-        literal_style.render_reset()
-    )?;
-    writeln!(
-        output,
-        "    {}-Xms<size>{}        set initial Java heap size",
-        literal_style.render(),
-        literal_style.render_reset()
-    )?;
-    writeln!(
-        output,
-        "    {}-Xmx<size>{}        set maximum Java heap size (0 = unlimited)",
-        literal_style.render(),
-        literal_style.render_reset()
-    )?;
-    writeln!(
-        output,
-        "    {}-Xss<size>{}        set Java thread stack size",
-        literal_style.render(),
-        literal_style.render_reset()
-    )?;
-    writeln!(
-        output,
-        "    {}-XstartOnFirstThread{} run the main() method on the first (AppKit) thread",
-        literal_style.render(),
-        literal_style.render_reset()
-    )?;
-    writeln!(
-        output,
-        "    {}-Xverify{}          sets the mode of the bytecode verifier",
-        literal_style.render(),
-        literal_style.render_reset()
-    )
+    for (option, description) in [
+        ("-Xbatch          ", "disable background compilation"),
+        (
+            "-Xcheck:jni      ",
+            "perform additional checks for JNI functions",
+        ),
+        (
+            "-Xcomp           ",
+            "forces compilation of methods on first invocation",
+        ),
+        (
+            "-Xdebug          ",
+            "does nothing. provided for backward compatibility.",
+        ),
+        ("-Xint            ", "interpreted mode execution only"),
+        ("-Xms<size>       ", "set initial Java heap size"),
+        (
+            "-Xmx<size>       ",
+            "set maximum Java heap size (0 = unlimited)",
+        ),
+        ("-Xss<size>       ", "set Java thread stack size"),
+        (
+            "-XstartOnFirstThread",
+            "run the main() method on the first (AppKit) thread",
+        ),
+        (
+            "-Xverify         ",
+            "sets the mode of the bytecode verifier",
+        ),
+    ] {
+        writeln!(output, "    {l}{option}{lr} {description}")?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::CommandFactory;
     use ristretto_classfile::JAVA_25;
 
     #[test]
-    fn preserve_source_program_arguments() -> Result<(), clap::Error> {
+    fn preserve_source_program_arguments() -> Result<(), ParseError> {
         let source_version = JAVA_25.java().to_string();
         let arguments = [
             "java",
@@ -1065,7 +1104,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_short_jar_and_preserve_program_arguments() -> Result<(), clap::Error> {
+    fn parse_short_jar_and_preserve_program_arguments() -> Result<(), ParseError> {
         let cli = Arguments::try_parse_args([
             "java",
             "-Dfoo=bar",
@@ -1094,7 +1133,7 @@ mod tests {
     }
 
     #[test]
-    fn single_dash_jar_and_classpath_with_shielded_app_flags() -> Result<(), clap::Error> {
+    fn single_dash_jar_and_classpath_with_shielded_app_flags() -> Result<(), ParseError> {
         let cli = Arguments::try_parse_args([
             "java",
             "-classpath",
@@ -1134,7 +1173,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_module_and_preserve_program_arguments() -> Result<(), clap::Error> {
+    fn parse_module_and_preserve_program_arguments() -> Result<(), ParseError> {
         let cli = Arguments::try_parse_args([
             "java",
             "-classpath",
@@ -1155,7 +1194,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_equals_jar_and_preserve_program_arguments() -> Result<(), clap::Error> {
+    fn parse_equals_jar_and_preserve_program_arguments() -> Result<(), ParseError> {
         let cli = Arguments::try_parse_args(["java", "--jar=app.jar", "--flag", "value"])?;
         assert_eq!(Some(OsStr::new("app.jar")), cli.jar.as_deref());
         assert_eq!(
@@ -1166,7 +1205,7 @@ mod tests {
     }
 
     #[test]
-    fn module_target_shields_trailing_program_flags() -> Result<(), clap::Error> {
+    fn module_target_shields_trailing_program_flags() -> Result<(), ParseError> {
         for argv in [
             vec!["java", "-m", "my.mod/com.Main", "--version", "-h", "arg1"],
             vec![
@@ -1184,6 +1223,8 @@ mod tests {
                 "-h",
                 "arg1",
             ],
+            vec!["java", "-m=my.mod/com.Main", "--version", "-h", "arg1"],
+            vec!["java", "-mmy.mod/com.Main", "--version", "-h", "arg1"],
         ] {
             let cli = Arguments::try_parse_args(argv)?;
             assert_eq!(Some("my.mod/com.Main"), cli.module.as_deref());
@@ -1199,13 +1240,13 @@ mod tests {
     }
 
     #[test]
-    fn launcher_rejects_research_heap_options() -> Result<(), clap::Error> {
+    fn launcher_rejects_research_heap_options() -> Result<(), ParseError> {
         for option in [
             "--canonical-native=Caller.enter=Target.run",
             "--canonical-class=Node",
         ] {
-            assert!(Arguments::try_parse_from(["java", option, "Caller"]).is_err());
-            let cli = Arguments::try_parse_from(["java", "Caller", option])?;
+            assert!(Arguments::try_parse_args(["java", option, "Caller"]).is_err());
+            let cli = Arguments::try_parse_args(["java", "Caller", option])?;
             assert_eq!(
                 cli.parameters.as_deref(),
                 Some([option.to_owned()].as_slice())
@@ -1215,7 +1256,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_assertion_flags_in_order_and_capture_runtime_arguments() -> Result<(), clap::Error> {
+    fn parse_assertion_flags_in_order_and_capture_runtime_arguments() -> Result<(), ParseError> {
         let cli = Arguments::try_parse_args([
             "java",
             "-Dfoo=bar",
@@ -1270,7 +1311,7 @@ mod tests {
     }
 
     #[test]
-    fn capture_runtime_arguments_before_jar_and_module_targets() -> Result<(), clap::Error> {
+    fn capture_runtime_arguments_before_jar_and_module_targets() -> Result<(), ParseError> {
         let jar_cli =
             Arguments::try_parse_args(["java", "-Dkey=val", "-ea", "-jar", "app.jar", "-da"])?;
         assert_eq!(jar_cli.vm_args, vec!["-Dkey=val", "-ea"]);
@@ -1293,7 +1334,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_jdwp_and_native_agent_flags() -> Result<(), clap::Error> {
+    fn parse_jdwp_and_native_agent_flags() -> Result<(), ParseError> {
         let cli = Arguments::try_parse_args([
             "java",
             "-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=127.0.0.1:5005",
@@ -1323,7 +1364,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_xdebug_and_xrunjdwp() -> Result<(), clap::Error> {
+    fn parse_xdebug_and_xrunjdwp() -> Result<(), ParseError> {
         let cli = Arguments::try_parse_args([
             "java",
             "-Xdebug",
@@ -1348,7 +1389,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_memory_and_stack_flags() -> Result<(), clap::Error> {
+    fn parse_memory_and_stack_flags() -> Result<(), ParseError> {
         let cli = Arguments::try_parse_args([
             "java",
             "-Xms8m",
@@ -1401,58 +1442,74 @@ mod tests {
     }
 
     #[test]
-    fn parse_check_jni_and_native_access_flags() -> Result<(), clap::Error> {
+    fn parse_check_jni_and_native_access_flags() -> Result<(), ParseError> {
         let cli = Arguments::try_parse_args([
             "java",
             "-Xcheck:jni",
             "--enable-native-access=ALL-UNNAMED",
+            "--enable-native-access",
+            "my.mod",
+            "--illegal-native-access=allow",
             "--illegal-native-access=warn",
-            "--illegal-native-access=deny",
+            "--illegal-native-access",
+            "deny",
             "Main",
         ])?;
         assert!(cli.x_options.check_jni);
         assert_eq!(
             cli.enable_native_access,
-            Some(vec!["ALL-UNNAMED".to_owned()])
+            Some(vec!["ALL-UNNAMED".to_owned(), "my.mod".to_owned()])
         );
         assert_eq!(
             cli.illegal_native_access,
-            vec![IllegalNativeAccessMode::Warn, IllegalNativeAccessMode::Deny]
-        );
-        assert_eq!(
-            cli.vm_args,
             vec![
-                "-Xcheck:jni",
-                "--enable-native-access=ALL-UNNAMED",
-                "--illegal-native-access=warn",
-                "--illegal-native-access=deny",
+                IllegalNativeAccessMode::Allow,
+                IllegalNativeAccessMode::Warn,
+                IllegalNativeAccessMode::Deny,
             ]
         );
         Ok(())
     }
 
     #[test]
-    fn reject_invalid_illegal_native_access_mode() {
-        assert!(
-            Arguments::try_parse_args(["java", "--illegal-native-access=bogus", "Main"]).is_err()
-        );
-        assert!(
-            Arguments::try_parse_args(["java", "--illegal-native-access", "invalid", "Main"])
-                .is_err()
-        );
+    fn reject_invalid_native_access_and_finalization_modes() {
+        for argv in [
+            vec!["java", "--illegal-native-access=bogus", "Main"],
+            vec!["java", "--illegal-native-access", "invalid", "Main"],
+            vec!["java", "--enable-native-access=", "Main"],
+            vec!["java", "--enable-native-access", "", "Main"],
+            vec!["java", "--finalization=invalid", "Main"],
+            vec!["java", "--finalization", "nope", "Main"],
+            vec!["java", "-Xverify:bogus", "Main"],
+            vec!["java", "--Xverify", "bogus", "Main"],
+            vec!["java", "-Xshare:bogus", "Main"],
+            vec!["java", "--Xshare", "bogus", "Main"],
+        ] {
+            let err = Arguments::try_parse_args(argv.clone())
+                .expect_err(&format!("expected failure for {argv:?}"));
+            assert_ne!(err.to_string(), "");
+        }
     }
 
     #[test]
-    fn repeated_check_jni_succeeds_and_empty_enable_native_access_rejected()
-    -> Result<(), clap::Error> {
-        let cli = Arguments::try_parse_args(["java", "-Xcheck:jni", "-Xcheck:jni", "Main"])?;
-        assert!(cli.x_options.check_jni);
-        assert!(Arguments::try_parse_args(["java", "--enable-native-access=", "Main"]).is_err());
+    fn parse_finalization_and_source_validation() -> Result<(), ParseError> {
+        let enabled = Arguments::try_parse_args(["java", "--finalization", "enabled", "Main"])?;
+        assert_eq!(enabled.finalization, FinalizationMode::Enabled);
+        let disabled = Arguments::try_parse_args(["java", "--finalization=disabled", "Main"])?;
+        assert_eq!(disabled.finalization, FinalizationMode::Disabled);
+
+        let src_eq = Arguments::try_parse_args(["java", "--source=25", "Hello.java"])?;
+        assert_eq!(src_eq.source.as_deref(), Some("25"));
+        assert_eq!(src_eq.mainclass.as_deref(), Some("Hello.java"));
+
+        assert!(Arguments::try_parse_args(["java", "--source", "25"]).is_err());
+        assert!(Arguments::try_parse_args(["java", "--source", "25", "-jar", "a.jar"]).is_err());
+        assert!(Arguments::try_parse_args(["java", "--source", "25", "-m", "m/Main"]).is_err());
         Ok(())
     }
 
     #[test]
-    fn parse_cds_share_and_archive_flags() -> Result<(), clap::Error> {
+    fn parse_cds_share_and_archive_flags() -> Result<(), ParseError> {
         let cli = Arguments::try_parse_args([
             "java",
             "-Xshare:on",
@@ -1476,9 +1533,9 @@ mod tests {
             Some(PathBuf::from("classes.rcds"))
         );
 
-        let off = Arguments::try_parse_args(["java", "-Xshare:off", "Main"])?;
+        let off = Arguments::try_parse_args(["java", "--Xshare=off", "Main"])?;
         assert_eq!(off.share_mode(), Some(ShareMode::Off));
-        let auto = Arguments::try_parse_args(["java", "-Xshare:auto", "Main"])?;
+        let auto = Arguments::try_parse_args(["java", "--Xshare", "auto", "Main"])?;
         assert_eq!(auto.share_mode(), Some(ShareMode::Auto));
         let default = Arguments::try_parse_args(["java", "Main"])?;
         assert_eq!(default.share_mode(), None);
@@ -1488,18 +1545,18 @@ mod tests {
     }
 
     #[test]
-    fn parse_start_on_first_thread_flag() -> Result<(), clap::Error> {
+    fn parse_start_on_first_thread_flag() -> Result<(), ParseError> {
         let cli = Arguments::try_parse_args([
             "java",
             "-XstartOnFirstThread",
-            "-XstartOnFirstThread",
+            "--XstartOnFirstThread",
             "Main",
             "--demo",
         ])?;
         assert!(cli.x_options.start_on_first_thread);
         assert_eq!(
             cli.vm_args,
-            vec!["-XstartOnFirstThread", "-XstartOnFirstThread"]
+            vec!["-XstartOnFirstThread", "--XstartOnFirstThread"]
         );
         assert_eq!(cli.mainclass.as_deref(), Some("Main"));
         assert_eq!(cli.parameters, Some(vec!["--demo".to_owned()]));
@@ -1515,165 +1572,97 @@ mod tests {
     }
 
     #[test]
-    fn fast_parser_matches_clap_and_option_table_is_complete() -> Result<(), clap::Error> {
-        let command = Arguments::command();
-        for arg in command.get_arguments() {
-            let takes = arg.get_action().takes_values();
-            if let Some(long) = arg.get_long() {
-                assert_eq!(
-                    Arguments::option_takes_value(&format!("--{long}")),
-                    takes,
-                    "mismatch for --{long}"
-                );
-            }
-            if let Some(aliases) = arg.get_all_aliases() {
-                for alias in aliases {
-                    assert_eq!(
-                        Arguments::option_takes_value(&format!("--{alias}")),
-                        takes,
-                        "mismatch for --{alias}"
-                    );
-                }
-            }
-            if let Some(short) = arg.get_short() {
-                assert_eq!(
-                    Arguments::option_takes_value(&format!("-{short}")),
-                    takes,
-                    "mismatch for -{short}"
-                );
-            }
-        }
-
-        let cases: &[&[&str]] = &[
-            &["java", "--version"],
-            &["java", "-version"],
-            &["java", "-Xint", "-cp", "classes", "HelloWorld"],
-            &[
-                "java",
-                "-Xint",
-                "-Xshare:on",
-                "-XX:SharedArchiveFile=/tmp/hw.rcds",
-                "-cp",
-                "classes",
-                "HelloWorld",
-                "--arg1",
-                "-v",
-            ],
-            &[
-                "java",
-                "-Xms8m",
-                "-Xmx64m",
-                "-Xss512k",
-                "-XX:MaxMetaspaceSize=32m",
-                "-Dfoo=bar",
-                "-Dbaz=1",
-                "-Xbatch",
-                "-Xverify:none",
-                "-classpath=a;b",
-                "Main",
-                "p1",
-            ],
-        ];
-        for argv in cases {
-            let raw: Vec<OsString> = argv.iter().map(OsString::from).collect();
-            let fast = Arguments::try_parse_fast(&raw).expect("expected fast path hit");
-            let clap = Arguments::try_parse_with_clap(raw)?;
-            assert_eq!(format!("{fast:?}"), format!("{clap:?}"), "case {argv:?}");
-        }
+    fn parse_all_x_classpath_module_and_inline_variants() -> Result<(), ParseError> {
+        let cli = Arguments::try_parse_args([
+            "java",
+            "-Xbatch",
+            "-Xcomp",
+            "-Xdebug",
+            "-Xint",
+            "-Xcheck:jni",
+            "--Xcheck-jni",
+            "-Xverify",
+            "-Xverify:remote",
+            "--Xverify=all",
+            "--Xverify",
+            "none",
+            "-cp=a",
+            "--cp=b",
+            "-classpath=c",
+            "--classpath=d",
+            "-class-path=e",
+            "--class-path=f",
+            "-p",
+            "m1",
+            "-p=m2",
+            "-pm3",
+            "--module-path=m4",
+            "--upgrade-module-path=u1",
+            "--add-modules=mod1,mod2",
+            "--limit-modules=java.base,java.sql",
+            "--add-reads=a=b",
+            "--add-exports=a/p=b",
+            "--add-opens=a/p=b",
+            "--patch-module=a=dir",
+            "-D",
+            "k1=v1",
+            "-Dk2=v2",
+            "--enable-preview",
+            "-version",
+            "-help",
+            "-?",
+            "-X",
+            "--help-extra",
+            "Main",
+        ])?;
+        assert!(!cli.x_options.batch_compilation);
+        assert!(cli.x_options.compilation);
+        assert!(cli.x_options.debug);
+        assert!(cli.x_options.interpreted);
+        assert!(cli.x_options.check_jni);
+        assert_eq!(cli.x_options.verify, VerifyMode::None);
+        assert_eq!(cli.classpath.as_deref(), Some(OsStr::new("f")));
+        assert_eq!(
+            cli.module_path,
+            Some(vec![
+                OsString::from("m1"),
+                OsString::from("m2"),
+                OsString::from("m3"),
+                OsString::from("m4"),
+            ])
+        );
+        assert_eq!(cli.upgrade_module_path, Some(vec![OsString::from("u1")]));
+        assert_eq!(cli.add_modules, Some(vec!["mod1".into(), "mod2".into()]));
+        assert_eq!(
+            cli.limit_modules,
+            Some(vec!["java.base".into(), "java.sql".into()])
+        );
+        assert_eq!(cli.add_reads, Some(vec!["a=b".into()]));
+        assert_eq!(cli.add_exports, Some(vec!["a/p=b".into()]));
+        assert_eq!(cli.add_opens, Some(vec!["a/p=b".into()]));
+        assert_eq!(cli.patch_module, Some(vec!["a=dir".into()]));
+        assert_eq!(cli.properties, Some(vec!["k1=v1".into(), "k2=v2".into()]));
+        assert!(cli.enable_preview);
+        assert!(cli.version);
+        assert!(cli.help);
+        assert!(cli.x_options.x_help);
+        assert!(cli.x_options.help_extra);
+        assert_eq!(cli.mainclass.as_deref(), Some("Main"));
         Ok(())
     }
 
     #[test]
-    fn fast_parser_covers_all_flags_and_fallbacks() -> Result<(), clap::Error> {
-        let fast_cases: &[&[&str]] = &[
-            &["java", "-Xcomp", "-Xdebug", "-Xcheck:jni", "Main"],
-            &["java", "--Xcomp", "--Xdebug", "--Xcheck-jni", "Main"],
-            &["java", "-Xverify", "Main"],
-            &["java", "-Xverify:remote", "Main"],
-            &["java", "--Xverify=remote", "Main"],
-            &["java", "-Xverify:all", "Main"],
-            &["java", "--Xverify=all", "Main"],
-            &["java", "--Xverify=none", "Main"],
-            &["java", "-Xshare:off", "Main"],
-            &["java", "-Xshare:auto", "Main"],
-            &["java", "-Xshare:dump", "Main"],
-            &["java", "--cp", "a", "Main"],
-            &["java", "-classpath", "a", "Main"],
-            &["java", "--classpath", "a", "Main"],
-            &["java", "-class-path", "a", "Main"],
-            &["java", "--class-path", "a", "Main"],
-            &["java", "-cp=a", "Main"],
-            &["java", "--cp=a", "Main"],
-            &["java", "--classpath=a", "Main"],
-            &["java", "-class-path=a", "Main"],
-            &["java", "--class-path=a", "Main"],
-            &["java", "--Xint", "--Xbatch", "Main"],
-        ];
-        for argv in fast_cases {
-            let raw: Vec<OsString> = argv.iter().map(OsString::from).collect();
-            let fast = Arguments::try_parse_fast(&raw).expect("expected fast path hit");
-            let clap = Arguments::try_parse_with_clap(raw)?;
-            assert_eq!(format!("{fast:?}"), format!("{clap:?}"), "case {argv:?}");
-        }
-
-        let fallback_cases: &[&[&str]] = &[
-            &[],
-            &["java", ""],
-            &["java", "-version", "-version"],
-            &["java", "-Xint", "-Xint", "Main"],
-            &["java", "-Xbatch", "-Xbatch", "Main"],
-            &["java", "-Xcomp", "-Xcomp", "Main"],
-            &["java", "-Xdebug", "-Xdebug", "Main"],
-            &["java", "-Xverify", "-Xverify:all", "Main"],
-            &["java", "-Xverify:all", "-Xverify:none", "Main"],
-            &["java", "-Xverify:none", "-Xverify", "Main"],
-            &["java", "-Xshare:off", "-Xshare:on", "Main"],
-            &["java", "-cp", "a", "-cp", "b", "Main"],
-            &["java", "-cp", "-Xint", "Main"],
-            &["java", "-cp=a", "-cp=b", "Main"],
-            &["java", "-XX:SharedArchiveFile=", "Main"],
-            &["java", "-Xmxnotanumber", "Main"],
-            &["java", "-Xmsnotanumber", "Main"],
-            &["java", "-Xssnotanumber", "Main"],
-            &["java", "-XX:MaxMetaspaceSize=bad", "Main"],
-            &["java", "-D", "Main"],
-            &["java", "-D=value", "Main"],
-            &["java", "-Xms64m", "-Xmx32m", "Main"],
-            &["java", "-ea", "Main"],
-        ];
-        for argv in fallback_cases {
-            let raw: Vec<OsString> = argv.iter().map(OsString::from).collect();
-            assert!(
-                Arguments::try_parse_fast(&raw).is_none(),
-                "expected fast parser fallback for {argv:?}"
-            );
-        }
-        assert!(Arguments::try_parse_args(["java", "-D=value", "Main"]).is_err());
-        assert!(Arguments::try_parse_args(["java", "-ea", "-D=value", "Main"]).is_err());
-        #[cfg(unix)]
-        {
-            use std::os::unix::ffi::OsStringExt;
-            let raw = vec![
-                OsString::from("java"),
-                OsString::from("Main"),
-                OsString::from_vec(vec![0xFF, 0xFE]),
-            ];
-            assert!(Arguments::try_parse_fast(&raw).is_none());
-            assert!(Arguments::try_parse_args(raw).is_err());
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn preprocess_edge_cases_agents_and_double_dash() -> Result<(), clap::Error> {
+    fn edge_cases_agents_double_dash_missing_values_and_utf8() -> Result<(), ParseError> {
         // Empty arguments vec
-        let empty = Arguments::preprocess_and_split_args(Vec::new())?;
-        assert_eq!(empty.clap_args, Vec::<OsString>::new());
+        let empty = Arguments::try_parse_args(Vec::<OsString>::new())?;
+        assert!(empty.mainclass.is_none());
 
-        // Double dash `--` stops option parsing
+        // Double dash `--` stops option parsing (with and without target)
         let dd = Arguments::try_parse_args(["java", "--", "Main", "-version"])?;
         assert_eq!(dd.mainclass.as_deref(), Some("Main"));
         assert_eq!(dd.parameters, Some(vec!["-version".to_owned()]));
+        let dd_empty = Arguments::try_parse_args(["java", "--"])?;
+        assert!(dd_empty.mainclass.is_none());
 
         // `-javaagent` with `=options` and with empty jar path
         let agent = Arguments::try_parse_args([
@@ -1693,44 +1682,48 @@ mod tests {
             None
         );
 
-        // Invalid `-agentlib:` and `-agentpath:` specs
-        assert!(Arguments::try_parse_args(["java", "-agentlib:", "Main"]).is_err());
-        assert!(Arguments::try_parse_args(["java", "-agentpath:", "Main"]).is_err());
+        // Invalid `-agentlib:`, `-agentpath:`, `-D`, missing values, unknown flags
+        for argv in [
+            vec!["java", "-agentlib:", "Main"],
+            vec!["java", "-agentpath:", "Main"],
+            vec!["java", "-jar"],
+            vec!["java", "-m"],
+            vec!["java", "-cp"],
+            vec!["java", "-D"],
+            vec!["java", "-D=value", "Main"],
+            vec!["java", "-D", "=value", "Main"],
+            vec!["java", "-ea", "-unknown=1", "Main"],
+        ] {
+            assert!(
+                Arguments::try_parse_args(argv.clone()).is_err(),
+                "expected error for {argv:?}"
+            );
+        }
 
-        // Missing value after `-jar` / `-m`
-        assert!(Arguments::try_parse_args(["java", "-jar"]).is_err());
-        assert!(Arguments::try_parse_args(["java", "-m"]).is_err());
-
-        // `-help` normalization and `-cp=` / `-classpath=` / `-class-path=` through clap path
-        let help = Arguments::try_parse_args(["java", "-help"])?;
-        assert!(help.help);
-        let cp_eq =
-            Arguments::try_parse_with_clap(["java", "-cp=a", "Main"].map(OsString::from).to_vec())?;
-        assert_eq!(cp_eq.classpath.as_deref(), Some(OsStr::new("a")));
-        let unknown_eq = Arguments::try_parse_with_clap(
-            ["java", "-ea", "-unknown=1", "Main"]
-                .map(OsString::from)
-                .to_vec(),
-        );
-        assert!(unknown_eq.is_err());
-
-        // Non-UTF-8 option starting with `-`
+        // Non-UTF-8 option and trailing program argument
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStringExt;
-            let raw = vec![
+            let raw_opt = vec![
                 OsString::from("java"),
                 OsString::from_vec(vec![b'-', 0xFF]),
                 OsString::from("Main"),
             ];
-            assert!(Arguments::try_parse_args(raw).is_err());
+            assert!(Arguments::try_parse_args(raw_opt).is_err());
+
+            let raw_param = vec![
+                OsString::from("java"),
+                OsString::from("Main"),
+                OsString::from_vec(vec![0xFF, 0xFE]),
+            ];
+            assert!(Arguments::try_parse_args(raw_param).is_err());
         }
 
         Ok(())
     }
 
     #[test]
-    fn print_x_help_terminal_styling_and_write_errors() {
+    fn print_help_and_x_help_terminal_styling_and_write_errors() {
         struct FakeWriter {
             fail_on_write: Option<usize>,
             writes: usize,
@@ -1753,44 +1746,60 @@ mod tests {
             }
         }
 
-        // Public print_x_help with a real File (implements Write + IsTerminal)
         #[cfg(target_family = "wasm")]
         let dir = tempfile::tempdir_in(env::var("TMPDIR").unwrap_or_else(|_| "/tmp".to_string()))
             .expect("tempdir");
         #[cfg(not(target_family = "wasm"))]
         let dir = tempfile::tempdir().expect("tempdir");
-        let help_path = dir.path().join("xhelp.txt");
-        let file = std::fs::File::create(&help_path).expect("create file");
-        print_x_help(file).expect("print_x_help to file");
+
+        let help_path = dir.path().join("help.txt");
+        print_help(std::fs::File::create(&help_path).expect("create help")).expect("print_help");
+        let help_text = std::fs::read_to_string(&help_path).expect("read help");
+        assert!(help_text.contains("Usage:"));
+        assert!(help_text.contains("-jar <jarfile>"));
+
+        let xhelp_path = dir.path().join("xhelp.txt");
+        print_x_help(std::fs::File::create(&xhelp_path).expect("create xhelp"))
+            .expect("print_x_help");
         assert!(
-            std::fs::read_to_string(&help_path)
-                .expect("read file")
+            std::fs::read_to_string(&xhelp_path)
+                .expect("read xhelp")
                 .contains("-Xbatch")
         );
 
-        // Terminal output uses ANSI styling
-        let mut tty = FakeWriter {
-            fail_on_write: None,
-            writes: 0,
-            buf: Vec::new(),
-        };
-        write_x_help(&mut tty, true).expect("tty x help");
-        let rendered = String::from_utf8(tty.buf).expect("utf8");
-        assert!(rendered.contains("-Xbatch"));
-        assert!(rendered.contains("-Xverify"));
-        let total_writes = tty.writes;
-
-        // Failing at every write call propagates IO error cleanly across every writeln!
-        for fail_idx in 0..total_writes {
-            let mut failing = FakeWriter {
-                fail_on_write: Some(fail_idx),
+        for is_tty in [false, true] {
+            let mut help_buf = FakeWriter {
+                fail_on_write: None,
                 writes: 0,
                 buf: Vec::new(),
             };
-            assert!(
-                write_x_help(&mut failing, true).is_err(),
-                "expected failure at write {fail_idx}"
-            );
+            write_help(&mut help_buf, is_tty).expect("write_help");
+            let rendered = String::from_utf8(help_buf.buf).expect("utf8");
+            assert!(rendered.contains("Usage:"));
+            assert!(rendered.contains("-enableassertions"));
+
+            let mut x_buf = FakeWriter {
+                fail_on_write: None,
+                writes: 0,
+                buf: Vec::new(),
+            };
+            write_x_help(&mut x_buf, is_tty).expect("write_x_help");
+            let x_rendered = String::from_utf8(x_buf.buf).expect("utf8");
+            assert!(x_rendered.contains("-Xbatch"));
+            assert!(x_rendered.contains("-Xverify"));
+            if is_tty {
+                for fail_idx in 0..x_buf.writes {
+                    let mut failing = FakeWriter {
+                        fail_on_write: Some(fail_idx),
+                        writes: 0,
+                        buf: Vec::new(),
+                    };
+                    assert!(
+                        write_x_help(&mut failing, true).is_err(),
+                        "expected failure at write {fail_idx}"
+                    );
+                }
+            }
         }
     }
 }

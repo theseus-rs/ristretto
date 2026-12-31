@@ -36,7 +36,6 @@ mod version;
 static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use argument::Arguments;
-use clap::CommandFactory;
 use ristretto_gc::GarbageCollector;
 use ristretto_vm::Error::{InternalError, Throwable};
 use ristretto_vm::{
@@ -94,7 +93,7 @@ fn main() -> Result<()> {
 
 fn handle_info_flags(cli: &Arguments) -> Result<bool> {
     if cli.help {
-        Arguments::command().print_help()?;
+        argument::print_help(std::io::stdout().lock())?;
         return Ok(true);
     }
 
@@ -656,12 +655,11 @@ fn process_error(error: Error) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::Parser;
 
     #[tokio::test]
     async fn test_common_main_no_parameters_error() -> Result<()> {
         let parameters: Vec<String> = Vec::new();
-        let cli = Arguments::parse_from(parameters);
+        let cli = Arguments::try_parse_args(parameters).expect("empty args");
         let mut vm_holder = None;
         let result = common_main(cli, &mut vm_holder).await;
         assert!(result.is_err());

@@ -134,7 +134,6 @@ fn parse_patch(spec: &str) -> Option<ModulePatch> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::Parser;
 
     #[test]
     fn test_parse_read_valid() {
@@ -204,8 +203,6 @@ mod tests {
             "/mods",
             "--upgrade-module-path",
             "/upgrade",
-            "--module",
-            "my.module/com.example.Main",
             "--add-modules",
             "java.sql",
             "--limit-modules",
@@ -218,8 +215,10 @@ mod tests {
             "java.base/java.lang.reflect=ALL-UNNAMED",
             "--patch-module",
             "java.base=/patch",
+            "--module",
+            "my.module/com.example.Main",
         ];
-        let mut cli = Arguments::parse_from(args);
+        let mut cli = Arguments::try_parse_args(args).unwrap();
         let builder = ConfigurationBuilder::new();
         let builder = apply_module_configuration(&mut cli, builder);
         let config = builder.build().unwrap();
@@ -286,7 +285,7 @@ mod tests {
             "--patch-module",
             "invalid",
         ];
-        let mut cli = Arguments::parse_from(args);
+        let mut cli = Arguments::try_parse_args(args).unwrap();
         let builder = ConfigurationBuilder::new();
         let builder = apply_module_configuration(&mut cli, builder);
         let config = builder.build().unwrap();
@@ -317,7 +316,7 @@ mod tests {
             "--add-opens",
             "java.base/java.lang=my.mod,ALL-UNNAMED",
         ];
-        let mut cli = Arguments::parse_from(args);
+        let mut cli = Arguments::try_parse_args(args).unwrap();
         let builder = apply_module_configuration(&mut cli, ConfigurationBuilder::new());
         let config = builder.build().unwrap();
 

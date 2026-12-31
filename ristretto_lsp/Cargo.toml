@@ -28,7 +28,6 @@ workspace = true
 
 [dependencies]
 ahash = { workspace = true }
-clap = { workspace = true, features = ["derive"], optional = true }
 dirs = { workspace = true, optional = true }
 lsp-types = { workspace = true }
 ristretto_compiler = { path = "../ristretto_compiler", version = "0.37.0" }
@@ -57,7 +56,6 @@ name = "lsp"
 [features]
 default = ["cli", "tls-rustls-aws-lc-rs"]
 cli = [
-    "dep:clap",
     "dep:dirs",
     "dep:ristretto_pom",
     "dep:ristretto_resolver",

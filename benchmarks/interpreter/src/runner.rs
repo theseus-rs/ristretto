@@ -15,7 +15,6 @@ use crate::process::{self, Environment};
 use crate::report::{empty_directory, write_json, write_report};
 use crate::statistics::{RNG_NAME, Random, put, sample_median};
 use crate::workloads::{WORKLOADS, Workload};
-use clap::Args;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -24,43 +23,28 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-#[derive(Args, Debug, Serialize)]
+#[derive(Debug, Serialize)]
 pub struct Options {
     /// `OpenJDK` installation used by both runtimes.
-    #[arg(long)]
-    jdk_home: PathBuf,
-    #[arg(long)]
-    ristretto: Option<PathBuf>,
-    #[arg(long)]
-    output: Option<PathBuf>,
-    #[arg(long, default_value_t = 5)]
-    forks: usize,
-    #[arg(long, default_value_t = 5)]
-    samples: usize,
-    #[arg(long, default_value_t = 3)]
-    warmups: usize,
-    #[arg(long, default_value_t = 20.0)]
-    target_ms: f64,
-    #[arg(long, default_value_t = 120.0)]
-    timeout: f64,
-    #[arg(long, default_value_t = 15)]
-    startup_runs: usize,
-    #[arg(long, default_value_t = 1729)]
-    seed: u32,
-    #[arg(long, default_value_t = 20_260_912)]
-    order_seed: u64,
+    pub(crate) jdk_home: PathBuf,
+    pub(crate) ristretto: Option<PathBuf>,
+    pub(crate) output: Option<PathBuf>,
+    pub(crate) forks: usize,
+    pub(crate) samples: usize,
+    pub(crate) warmups: usize,
+    pub(crate) target_ms: f64,
+    pub(crate) timeout: f64,
+    pub(crate) startup_runs: usize,
+    pub(crate) seed: u32,
+    pub(crate) order_seed: u64,
     /// Comma-separated workload names; always includes the timing control.
-    #[arg(long)]
-    benchmarks: Option<String>,
+    pub(crate) benchmarks: Option<String>,
     /// Reuse exact work counts from a previous run with identical classes, JDK library and seed.
-    #[arg(long)]
-    calibration_from: Option<PathBuf>,
+    pub(crate) calibration_from: Option<PathBuf>,
     /// Use an already built release Ristretto binary.
-    #[arg(long)]
-    skip_build: bool,
+    pub(crate) skip_build: bool,
     /// Compatibility smoke test: one fork/sample/warmup, 1 ms, three startup runs.
-    #[arg(long)]
-    quick: bool,
+    pub(crate) quick: bool,
 }
 
 fn now() -> String {
