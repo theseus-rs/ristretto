@@ -21,6 +21,7 @@ fast-path JIT**, and **client-side WebAssembly (`wasm32-wasip3`)** execution.
 > [JVM Playground](https://theseus-rs.github.io/ristretto/playground/) (Java 8–25, Kotlin, Groovy,
 > Scala 2 & 3, Clojure) · [Interactive JShell](https://theseus-rs.github.io/ristretto/jshell/) ·
 > [Browser Desktop](https://theseus-rs.github.io/ristretto/desktop/) (AWT, Swing, SwingSet, Applets &amp; JNLP) ·
+> [DOOM](https://theseus-rs.github.io/ristretto/doom/) (JPC x86 Emulator) ·
 > [CLI & Docs](https://theseus-rs.github.io/ristretto/)
 
 ## Why Ristretto?
@@ -124,9 +125,11 @@ tables, normalized charts, and peak RSS comparisons, and
 Try the [JVM playground](https://theseus-rs.github.io/ristretto/playground/) to compile and run
 Java, Kotlin, Groovy, Scala, and Clojure entirely in your browser, without installing a JDK.
 [JShell](https://theseus-rs.github.io/ristretto/jshell/) evaluates Java snippets, expressions, and
-methods in a persistent interactive session, and the
+methods in a persistent interactive session,
 [Browser Desktop](https://theseus-rs.github.io/ristretto/desktop/) runs interactive AWT, Swing,
-SwingSet, Applets (with LiveConnect `JSObject`), and JNLP Web Start apps directly on HTML5 Canvas.
+SwingSet, Applets (with LiveConnect `JSObject`), and JNLP Web Start apps directly on HTML5 Canvas,
+and [DOOM](https://theseus-rs.github.io/ristretto/doom/) plays Shareware DOOM v1.9 inside the
+pure-Java JPC x86 emulator on Ristretto WebAssembly.
 
 The complete Ristretto JDK toolchain (all 20 CLI tools) can be installed with a single command:
 

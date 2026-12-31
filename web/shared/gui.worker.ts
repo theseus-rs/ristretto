@@ -1,30 +1,10 @@
-import { createDesktopEngine } from '../shared/engine';
-import { loadAppAsset, loadRuntime } from '../shared/runtime';
-import type { JavaVersion } from '../shared/protocol';
+import { createDesktopEngine } from './engine';
+import type { GuiLaunchCommand, GuiWorkerCommand, StagedFile } from './gui-protocol';
+import { loadAppAsset, loadRuntime } from './runtime';
+import type { JavaVersion } from './protocol';
 
-type StagedFile = { path: string; bytes: Uint8Array };
-
-type LaunchCommand = {
-  type: 'launch';
-  launchId: number;
-  javaVersion: JavaVersion;
-  kind: 'swing' | 'awt' | 'applet' | 'jnlp' | 'jar';
-  mainClass: string;
-  args?: string[];
-  entryFile?: string;
-  runtimeApp?: { id: string; filename: string; label: string };
-  viewportWidth: number;
-  viewportHeight: number;
-  allowRemoteFetch: boolean;
-  trustAll: boolean;
-  files: StagedFile[];
-  remoteUrl?: string;
-};
-
-type WorkerCommand =
-  LaunchCommand | { type: 'event'; eventJson: string } | { type: 'stop'; launchId?: number };
-
-type PendingControl = { type: 'stop'; launchId?: number } | { type: 'launch'; msg: LaunchCommand };
+type PendingControl =
+  { type: 'stop'; launchId?: number } | { type: 'launch'; msg: GuiLaunchCommand };
 
 let engine: Awaited<ReturnType<typeof createDesktopEngine>> | null = null;
 let loadedVersion: JavaVersion | null = null;
@@ -136,7 +116,7 @@ async function fetchRemoteFiles(remoteUrl: string): Promise<StagedFile[]> {
   return staged;
 }
 
-async function handleLaunch(msg: LaunchCommand) {
+async function handleLaunch(msg: GuiLaunchCommand) {
   currentLaunchId = msg.launchId;
   try {
     if (!engine || loadedVersion !== msg.javaVersion) {
@@ -144,15 +124,18 @@ async function handleLaunch(msg: LaunchCommand) {
         type: 'status',
         launchId: msg.launchId,
         text: `Loading Java ${msg.javaVersion} runtime…`,
+        progress: 0,
       });
       const assets = await loadRuntime(
         msg.javaVersion,
         ({ loaded, total }) => {
-          const pct = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 0;
+          const ratio = total > 0 ? Math.min(1, loaded / total) : 0;
+          const pct = Math.round(ratio * 100);
           self.postMessage({
             type: 'status',
             launchId: msg.launchId,
             text: `Loading Java ${msg.javaVersion} runtime (${pct}%)…`,
+            progress: ratio,
           });
         },
         'java',
@@ -183,13 +166,16 @@ async function handleLaunch(msg: LaunchCommand) {
         type: 'status',
         launchId: msg.launchId,
         text: `Loading ${app.label}…`,
+        progress: 0,
       });
       const bytes = await loadAppAsset(app.id, ({ loaded, total }) => {
-        const pct = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 0;
+        const ratio = total > 0 ? Math.min(1, loaded / total) : 0;
+        const pct = Math.round(ratio * 100);
         self.postMessage({
           type: 'status',
           launchId: msg.launchId,
           text: `Loading ${app.label} (${pct}%)…`,
+          progress: ratio,
         });
       });
       if (pendingControl !== null) return;
@@ -417,7 +403,7 @@ async function step() {
   }
 }
 
-self.onmessage = (event: MessageEvent<WorkerCommand>) => {
+self.onmessage = (event: MessageEvent<GuiWorkerCommand>) => {
   const msg = event.data;
   if (msg.type === 'event') {
     if (polling && pendingControl === null) {

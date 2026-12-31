@@ -603,19 +603,4 @@ public class JnlpNotesApp {
     },
     files: [],
   },
-  {
-    id: 'jpc-doom',
-    label: 'DOOM Shareware v1.9 (JPC x86)',
-    kind: 'jar',
-    description:
-      'Boots FreeDOS inside the JPC x86 emulator and automatically launches Shareware DOOM v1.9 with Sound Blaster and AdLib audio.',
-    mainClass: 'org.ristretto.jpc.RistrettoJpcLauncher',
-    args: ['--doom'],
-    runtimeApp: {
-      id: 'jpc',
-      filename: 'jpc.jar',
-      label: 'JPC x86 Emulator',
-    },
-    files: [],
-  },
 ];

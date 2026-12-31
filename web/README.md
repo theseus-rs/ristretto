@@ -1,9 +1,11 @@
 # JVM languages in the browser
 
 [Open the playground](https://theseus-rs.github.io/ristretto/playground/),
-[open JShell](https://theseus-rs.github.io/ristretto/jshell/), or
+[open JShell](https://theseus-rs.github.io/ristretto/jshell/),
 [open Desktop](https://theseus-rs.github.io/ristretto/desktop/) (AWT, Swing, SwingSet, Applets +
-LiveConnect, and JNLP / Java Web Start). The dropdown beside **ristretto /**
+LiveConnect, and JNLP / Java Web Start), or
+[play DOOM](https://theseus-rs.github.io/ristretto/doom/) (Shareware DOOM v1.9 inside the JPC x86
+emulator). The dropdown beside **ristretto /**
 switches between pages. Everything runs entirely on your device using Ristretto WebAssembly and
 a reduced Corretto JDK, with no execution server.
 
@@ -52,8 +54,10 @@ npm test
 npm run preview
 ```
 
-Open `http://127.0.0.1:4173/ristretto/jshell/` or
-`http://127.0.0.1:4173/ristretto/playground/`. For frontend development, use `npm run dev` after
+Open `http://127.0.0.1:4173/ristretto/playground/`,
+`http://127.0.0.1:4173/ristretto/jshell/`,
+`http://127.0.0.1:4173/ristretto/desktop/`, or
+`http://127.0.0.1:4173/ristretto/doom/`. For frontend development, use `npm run dev` after
 building the runtime. Rebuild the runtime after Rust or Java bridge changes. Run
 `npm run format:check` to check formatting.
 

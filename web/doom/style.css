@@ -1,0 +1,328 @@
+.doom-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  overflow: hidden;
+  background: var(--page);
+  color: var(--text);
+}
+
+.doom-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  padding: 0.55rem 1rem;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.doom-toolbar-group,
+.doom-toolbar-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.doom-toolbar button {
+  font: inherit;
+  font-size: 0.84rem;
+  font-weight: 600;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  padding: 0.36rem 0.72rem;
+  cursor: pointer;
+}
+
+.doom-toolbar button:hover:enabled {
+  background: var(--tint);
+}
+
+.doom-toolbar button.primary {
+  background: var(--primary);
+  color: var(--on-primary);
+  border-color: transparent;
+}
+
+.doom-toolbar button.primary:hover:enabled {
+  background: var(--primary-hover);
+}
+
+.doom-toolbar button.danger {
+  color: var(--error);
+}
+
+.doom-toolbar button.danger:hover:enabled {
+  background: var(--error-bg);
+}
+
+.doom-toolbar button[aria-pressed='true'] {
+  background: var(--tint);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.doom-toolbar button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.doom-speed {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.78rem;
+  font-weight: 600;
+  padding: 0.2rem 0.5rem;
+  border-radius: 999px;
+  background: var(--tint);
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+
+.doom-status {
+  font-size: 0.8rem;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.doom-stage-wrap {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+  background:
+    radial-gradient(circle at 50% 35%, rgba(185, 28, 28, 0.14), transparent 55%),
+    radial-gradient(circle at 50% 85%, rgba(15, 23, 42, 0.65), transparent 65%), #090d14;
+}
+
+.doom-stage {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12px;
+  overflow: auto;
+}
+
+.doom-empty-hint {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.65rem;
+  color: rgba(241, 245, 249, 0.9);
+  text-align: center;
+  padding: 2rem;
+  pointer-events: none;
+}
+
+.doom-empty-hint h2 {
+  margin: 0;
+  font-size: 1.35rem;
+  letter-spacing: -0.02em;
+}
+
+.doom-empty-hint p {
+  margin: 0;
+  max-width: 46ch;
+  font-size: 0.9rem;
+  color: rgba(203, 213, 225, 0.88);
+}
+
+.doom-empty-hint progress {
+  width: min(260px, 70vw);
+  height: 6px;
+}
+
+.doom-stage .awt-window {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  max-width: 100%;
+  max-height: 100%;
+  border-radius: 8px;
+  overflow: hidden;
+  box-shadow: 0 20px 54px rgba(0, 0, 0, 0.58);
+  border: 1px solid rgba(148, 163, 184, 0.32);
+  background: #0f172a;
+}
+
+.doom-stage .awt-window.focused {
+  border-color: rgba(137, 198, 155, 0.72);
+  box-shadow: 0 22px 60px rgba(0, 0, 0, 0.68);
+}
+
+.doom-stage .awt-window.undecorated {
+  position: absolute;
+  border-radius: 4px;
+  border: none;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+}
+
+.doom-stage .awt-titlebar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  height: 30px;
+  padding: 0 0.65rem;
+  background: linear-gradient(180deg, #334155, #1e293b);
+  color: #f8fafc;
+  font-size: 0.8rem;
+  font-weight: 600;
+  user-select: none;
+  cursor: default;
+}
+
+.doom-stage .awt-window.focused .awt-titlebar {
+  background: linear-gradient(180deg, #2a6b42, #1e5633);
+}
+
+.doom-stage .awt-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.doom-stage .awt-win-controls {
+  display: flex;
+  gap: 0.3rem;
+}
+
+.doom-stage .awt-win-btn {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: none;
+  background: rgba(255, 255, 255, 0.18);
+  color: #fff;
+  font-size: 11px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+}
+
+.doom-stage .awt-win-btn.close:hover {
+  background: #ef4444;
+}
+
+.doom-stage .awt-canvas {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  background: #000000;
+  outline: none;
+  image-rendering: pixelated;
+}
+
+.doom-stage-wrap:fullscreen {
+  background: #000000;
+}
+
+.doom-stage-wrap:fullscreen .doom-stage {
+  padding: 0;
+  overflow: hidden;
+}
+
+.doom-stage-wrap:fullscreen .awt-window {
+  border-radius: 0;
+  border: none;
+  box-shadow: none;
+  width: min(100vw, calc(100vh * 736 / 444));
+  max-height: 100vh;
+}
+
+.doom-stage-wrap:fullscreen .awt-titlebar {
+  display: none !important;
+}
+
+.doom-stage-wrap:fullscreen .awt-canvas {
+  width: 100%;
+  height: auto;
+  max-height: 100vh;
+  object-fit: contain;
+}
+
+.doom-controls-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem 1rem;
+  padding: 0.45rem 1rem;
+  border-top: 1px solid var(--border);
+  background: var(--surface-2);
+  font-size: 0.76rem;
+  color: var(--muted);
+}
+
+.doom-control-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  white-space: nowrap;
+}
+
+.doom-controls-bar kbd {
+  padding: 2px 6px;
+  font-size: 0.72rem;
+}
+
+.doom-console-drawer {
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.doom-console-drawer summary {
+  cursor: pointer;
+  padding: 0.4rem 1rem;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--muted);
+  user-select: none;
+}
+
+.doom-console-output {
+  margin: 0;
+  padding: 0.5rem 1rem 0.75rem;
+  max-height: 160px;
+  overflow: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.78rem;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  background: var(--page);
+}
+
+@media (max-width: 900px) {
+  :root[data-playground='doom'] #app {
+    height: 100dvh;
+    min-height: 560px;
+  }
+}
+
+@media (max-width: 640px) {
+  .doom-toolbar {
+    padding: 0.5rem 0.75rem;
+  }
+  .doom-toolbar button {
+    font-size: 0.78rem;
+    padding: 0.32rem 0.55rem;
+  }
+  .doom-controls-bar {
+    display: none;
+  }
+  .doom-stage {
+    padding: 6px;
+  }
+}

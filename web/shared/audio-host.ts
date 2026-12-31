@@ -1,3 +1,5 @@
+import type { GuiAudioChunk } from './gui-protocol';
+
 /**
  * Browser Web Audio host receiving interleaved float32 PCM chunks and MIDI messages from the
  * Ristretto WASI runner's `HostBridgeDisplayBackend` audio bridge.
@@ -5,6 +7,7 @@
 export class DesktopAudioHost {
   private ctx: AudioContext | null = null;
   private nextStartTime = 0;
+  private muted = false;
   private activeSources = new Set<AudioBufferSourceNode>();
   private activeOscillators = new Map<number, { osc: OscillatorNode; gain: GainNode }>();
 
@@ -25,10 +28,72 @@ export class DesktopAudioHost {
   }
 
   public unlock(): void {
+    if (this.muted) return;
     this.ensureContext();
   }
 
+  public isMuted(): boolean {
+    return this.muted;
+  }
+
+  public setMuted(muted: boolean): void {
+    if (this.muted === muted) return;
+    this.muted = muted;
+    if (muted) {
+      this.stop();
+    } else {
+      this.unlock();
+    }
+  }
+
+  public isRunning(): boolean {
+    return !this.muted && this.ctx?.state === 'running';
+  }
+
+  public playChunks(chunks: readonly GuiAudioChunk[]): void {
+    if (this.muted || chunks.length === 0) return;
+    let pendingPcmRate = 0;
+    let pendingPcmChannels = 0;
+    let pendingPcmBuffers: Float32Array[] = [];
+    let pendingPcmLength = 0;
+    const flushPendingPcm = () => {
+      if (pendingPcmBuffers.length === 0) return;
+      if (pendingPcmBuffers.length === 1) {
+        this.playPcm(pendingPcmRate, pendingPcmChannels, pendingPcmBuffers[0]);
+      } else {
+        const merged = new Float32Array(pendingPcmLength);
+        let offset = 0;
+        for (const buf of pendingPcmBuffers) {
+          merged.set(buf, offset);
+          offset += buf.length;
+        }
+        this.playPcm(pendingPcmRate, pendingPcmChannels, merged);
+      }
+      pendingPcmBuffers = [];
+      pendingPcmLength = 0;
+    };
+    for (const chunk of chunks) {
+      if (chunk.kind === 'pcm') {
+        if (
+          pendingPcmBuffers.length > 0 &&
+          (chunk.sampleRate !== pendingPcmRate || chunk.channels !== pendingPcmChannels)
+        ) {
+          flushPendingPcm();
+        }
+        pendingPcmRate = chunk.sampleRate;
+        pendingPcmChannels = chunk.channels;
+        pendingPcmBuffers.push(chunk.pcm);
+        pendingPcmLength += chunk.pcm.length;
+      } else {
+        flushPendingPcm();
+        this.handleMidi(chunk.midi);
+      }
+    }
+    flushPendingPcm();
+  }
+
   public playPcm(sampleRate: number, channels: number, samples: Float32Array): void {
+    if (this.muted) return;
     const ctx = this.ensureContext();
     if (!ctx || channels <= 0 || samples.length === 0) return;
     if (ctx.state !== 'running') {
@@ -80,6 +145,7 @@ export class DesktopAudioHost {
   }
 
   public handleMidi(message: Uint8Array): void {
+    if (this.muted) return;
     const ctx = this.ensureContext();
     if (!ctx || message.length < 2) return;
     const status = message[0] & 0xf0;

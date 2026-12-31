@@ -16,8 +16,11 @@ variables and methods, and experiment with Java in a persistent interactive sess
 
 [Open Desktop](https://theseus-rs.github.io/ristretto/desktop/) to run full AWT, Swing (including
 the SwingSet showcase), Applets (with `netscape.javascript.JSObject` LiveConnect), and JNLP / Java
-Web Start applications directly on an interactive browser canvas. Switch between all three pages
-with the dropdown beside the Ristretto name.
+Web Start applications directly on an interactive browser canvas.
+
+[Play DOOM](https://theseus-rs.github.io/ristretto/doom/) to run Shareware DOOM v1.9 inside the
+pure-Java JPC x86 PC emulator on Ristretto WebAssembly with Wasm JIT and Web Audio. Switch between
+all four pages with the dropdown beside the Ristretto name.
 
 ### Why Ristretto?
 
