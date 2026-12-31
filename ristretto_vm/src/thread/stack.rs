@@ -306,7 +306,7 @@ struct InterpretedTarget {
 /// inspection (`Thread::frames`, `current_frame`, `AccessController`, etc.) occurs.
 #[cfg(all(
     not(target_family = "wasm"),
-    any(target_endian = "little", target_arch = "powerpc64"),
+    target_endian = "little",
     target_pointer_width = "64",
     not(any(
         target_arch = "mips",
@@ -326,7 +326,7 @@ pub(crate) struct LazyShadowSegment {
 /// Undo action returned by `Thread::push_lazy_shadow_segment` and consumed on `Drop`.
 #[cfg(all(
     not(target_family = "wasm"),
-    any(target_endian = "little", target_arch = "powerpc64"),
+    target_endian = "little",
     target_pointer_width = "64",
     not(any(
         target_arch = "mips",
@@ -347,7 +347,7 @@ pub(crate) struct JavaStack {
     pub(crate) entries: Vec<StackEntry>,
     #[cfg(all(
         not(target_family = "wasm"),
-        any(target_endian = "little", target_arch = "powerpc64"),
+        target_endian = "little",
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -385,7 +385,7 @@ impl JavaStack {
             entries: Vec::with_capacity(initial_cap),
             #[cfg(all(
                 not(target_family = "wasm"),
-                any(target_endian = "little", target_arch = "powerpc64"),
+                target_endian = "little",
                 target_pointer_width = "64",
                 not(any(
                     target_arch = "mips",
@@ -755,7 +755,7 @@ impl JavaStack {
     ) -> Vec<Arc<Frame>> {
         #[cfg(all(
             not(target_family = "wasm"),
-            any(target_endian = "little", target_arch = "powerpc64"),
+            target_endian = "little",
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -818,7 +818,7 @@ impl JavaStack {
         let entries = self.entries.get(start_depth..).unwrap_or(&[]);
         #[cfg(all(
             not(target_family = "wasm"),
-            any(target_endian = "little", target_arch = "powerpc64"),
+            target_endian = "little",
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -880,7 +880,7 @@ impl JavaStack {
     pub(super) fn current_frame_materialized(&self, thread: &Weak<Thread>) -> Result<Arc<Frame>> {
         #[cfg(all(
             not(target_family = "wasm"),
-            any(target_endian = "little", target_arch = "powerpc64"),
+            target_endian = "little",
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -916,7 +916,7 @@ impl JavaStack {
     pub(super) fn materialized_frame_count(&self) -> usize {
         #[cfg(all(
             not(target_family = "wasm"),
-            any(target_endian = "little", target_arch = "powerpc64"),
+            target_endian = "little",
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1210,7 +1210,7 @@ pub(super) enum DispatchResult {
 #[cfg(any(
     target_family = "wasm",
     all(
-        any(target_endian = "little", target_arch = "powerpc64"),
+        target_endian = "little",
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -1237,7 +1237,7 @@ pub(super) enum InterpreterExit {
     #[cfg(any(
         target_family = "wasm",
         all(
-            any(target_endian = "little", target_arch = "powerpc64"),
+            target_endian = "little",
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1729,5 +1729,29 @@ mod tests {
         stack.recycle(f2, Some(FrameState::default()));
         assert!(!stack.free_frames.is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn java_stack_initial_capacity_is_bounded() {
+        let max_slots = crate::configuration::DEFAULT_MAX_JAVA_STACK_SIZE
+            / crate::configuration::JAVA_STACK_SLOT_SIZE;
+        let max_entries = max_slots.saturating_add(STACK_OVERFLOW_RESERVE_SLOTS);
+        let expected_cap = if cfg!(target_arch = "powerpc64") {
+            max_entries.min(64)
+        } else {
+            max_entries.min(4_096)
+        };
+        let stack = JavaStack::new(max_slots);
+        assert_eq!(stack.entries.capacity(), expected_cap);
+        assert!(stack.entries.capacity() < max_entries);
+
+        let small_stack = JavaStack::new(16);
+        let small_max_entries = 16 + STACK_OVERFLOW_RESERVE_SLOTS;
+        let expected_small_cap = if cfg!(target_arch = "powerpc64") {
+            small_max_entries.min(64)
+        } else {
+            small_max_entries.min(4_096)
+        };
+        assert_eq!(small_stack.entries.capacity(), expected_small_cap);
     }
 }
