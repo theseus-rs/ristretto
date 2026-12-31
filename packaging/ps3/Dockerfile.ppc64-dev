@@ -1,0 +1,204 @@
+# Cross-compilation and QEMU PowerPC 970 / Cell PPE verification container for Ristretto PS3.
+# Provides:
+#   - ELFv1 big-endian glibc toolchain (gcc-powerpc64-linux-gnu, binutils-powerpc64-linux-gnu)
+#   - ELFv2 big-endian static musl sysroot (clang + lld + musl 1.2.5 built with -mabi=elfv2)
+#   - qemu-ppc64 (user-mode with `-cpu 970` strict Power ISA 2.02 validation)
+#   - qemu-system-ppc64 (full 256 MiB system emulation)
+#   - Rust 1.101.0 with powerpc64-unknown-linux-gnu target and rust-src (for musl -Z build-std)
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    git \
+    make \
+    pkg-config \
+    python3 \
+    xz-utils \
+    file \
+    gcc \
+    g++ \
+    libc6-dev \
+    gcc-powerpc64-linux-gnu \
+    g++-powerpc64-linux-gnu \
+    binutils-powerpc64-linux-gnu \
+    libc6-dev-ppc64-cross \
+    clang \
+    lld \
+    llvm \
+    qemu-user \
+    qemu-system-ppc \
+    cpio \
+    && rm -rf /var/lib/apt/lists/*
+
+# Build a clean ELFv2 big-endian musl 1.2.5 sysroot for static powerpc64-unknown-linux-musl builds.
+ARG MUSL_VERSION=1.2.5
+RUN set -eux; \
+    mkdir -p /tmp/musl-build /opt/ppc64-musl; \
+    curl -fsSL "https://musl.libc.org/releases/musl-${MUSL_VERSION}.tar.gz" -o /tmp/musl.tar.gz; \
+    tar -xzf /tmp/musl.tar.gz -C /tmp/musl-build; \
+    cd "/tmp/musl-build/musl-${MUSL_VERSION}"; \
+    CC="clang --target=powerpc64-unknown-linux-musl -mcpu=970 -mabi=elfv2 -fuse-ld=lld" \
+    AR=llvm-ar \
+    RANLIB=llvm-ranlib \
+    CFLAGS="-O2 -fno-pie" \
+    LDFLAGS="-fuse-ld=lld" \
+    ./configure \
+        --target=powerpc64-unknown-linux-musl \
+        --prefix=/opt/ppc64-musl \
+        --disable-shared \
+        --enable-static; \
+    make -j"$(nproc)" AR=llvm-ar RANLIB=llvm-ranlib; \
+    make install AR=llvm-ar RANLIB=llvm-ranlib; \
+    rm -rf /tmp/musl-build /tmp/musl.tar.gz
+
+# Install a thin clang+lld wrapper for Cargo's powerpc64-unknown-linux-musl linker/CC.
+# Isolates completely from Ubuntu's glibc cross-toolchain so headers, crt*.o, and libc.a come
+# strictly from our ELFv2 /opt/ppc64-musl sysroot.
+RUN cat <<'EOF' > /usr/local/bin/ppc64-musl-cc
+#!/usr/bin/env bash
+set -euo pipefail
+RES_DIR="$(clang -print-resource-dir)"
+exec clang \
+    --target=powerpc64-unknown-linux-musl \
+    --gcc-toolchain=/nonexistent \
+    -mcpu=970 \
+    -mabi=elfv2 \
+    -fuse-ld=lld \
+    --sysroot=/opt/ppc64-musl \
+    -isystem /opt/ppc64-musl/include \
+    -isystem "${RES_DIR}/include" \
+    -B/opt/ppc64-musl/lib \
+    -L/opt/ppc64-musl/lib \
+    -static \
+    -no-pie \
+    -Wno-unused-command-line-argument \
+    "$@"
+EOF
+RUN chmod +x /usr/local/bin/ppc64-musl-cc && \
+    ln -sf /usr/bin/llvm-ar /usr/local/bin/powerpc64-unknown-linux-musl-ar && \
+    ln -sf /usr/bin/llvm-ranlib /usr/local/bin/powerpc64-unknown-linux-musl-ranlib && \
+    clang --target=powerpc64-unknown-linux-musl -mcpu=970 -mabi=elfv2 -c -x c /dev/null -o /opt/ppc64-musl/lib/crtbeginT.o && \
+    cp /opt/ppc64-musl/lib/crtbeginT.o /opt/ppc64-musl/lib/crtbegin.o && \
+    cp /opt/ppc64-musl/lib/crtbeginT.o /opt/ppc64-musl/lib/crtbeginS.o && \
+    cp /opt/ppc64-musl/lib/crtbeginT.o /opt/ppc64-musl/lib/crtend.o && \
+    cp /opt/ppc64-musl/lib/crtbeginT.o /opt/ppc64-musl/lib/crtendS.o && \
+    llvm-ar rcs /opt/ppc64-musl/lib/libgcc_eh.a /opt/ppc64-musl/lib/crtbeginT.o && \
+    llvm-ar rcs /opt/ppc64-musl/lib/libgcc.a /opt/ppc64-musl/lib/crtbeginT.o && \
+    printf '#include <stdio.h>\nint main(void){puts("ppc64-musl-elfv2-ok");return 0;}\n' > /tmp/t.c && \
+    ppc64-musl-cc /tmp/t.c -o /tmp/t && \
+    file /tmp/t && \
+    qemu-ppc64 -cpu 970 /tmp/t && \
+    powerpc64-linux-gnu-gcc -mcpu=970 /tmp/t.c -o /tmp/t_gnu && \
+    file /tmp/t_gnu && \
+    qemu-ppc64 -cpu power8 -L /usr/powerpc64-linux-gnu /tmp/t_gnu && \
+    rm -f /tmp/t.c /tmp/t /tmp/t_gnu
+
+# Fetch Debian Ports ppc64 (strict PowerPC 970 / ISA 2.01 baseline) runtime libc6 + libasound2
+# so ELFv1 glibc binaries can ALSO execute under strict `qemu-ppc64 -cpu 970` and cross-link ALSA.
+RUN <<'SCRIPT'
+set -eux
+mkdir -p /opt/ppc64-debian-sysroot /tmp/deb-ppc64
+curl -fsSL https://deb.debian.org/debian-ports/dists/unstable/main/binary-ppc64/Packages.xz \
+    | xz -dc > /tmp/deb-ppc64/Packages
+python3 - <<'PY'
+import pathlib, urllib.request, subprocess
+
+base = "https://deb.debian.org/debian-ports/"
+pkgs = {}
+cur = {}
+for line in pathlib.Path("/tmp/deb-ppc64/Packages").read_text(errors="replace").splitlines():
+    if not line:
+        if "Package" in cur and "Filename" in cur:
+            pkgs[cur["Package"]] = cur["Filename"]
+        cur = {}
+    elif ":" in line and not line[0].isspace():
+        k, v = line.split(":", 1)
+        cur[k.strip()] = v.strip()
+if "Package" in cur and "Filename" in cur:
+    pkgs[cur["Package"]] = cur["Filename"]
+
+wanted = ["libc6", "libgcc-s1", "libasound2t64", "libasound2-dev"]
+for name in wanted:
+    fn = pkgs.get(name)
+    if not fn:
+        raise SystemExit(f"Missing Debian Ports ppc64 package: {name}")
+    url = base + fn
+    out = f"/tmp/deb-ppc64/{name}.deb"
+    print(f"Downloading {url}")
+    urllib.request.urlretrieve(url, out)
+    subprocess.run(["dpkg-deb", "-x", out, "/opt/ppc64-debian-sysroot"], check=True)
+PY
+# Ensure /lib64/ld64.so.1 exists inside the Debian sysroot (merged-usr layout).
+if [ ! -e /opt/ppc64-debian-sysroot/lib64 ] && [ -d /opt/ppc64-debian-sysroot/usr/lib64 ]; then
+    ln -s usr/lib64 /opt/ppc64-debian-sysroot/lib64
+fi
+if [ ! -e /opt/ppc64-debian-sysroot/lib ] && [ -d /opt/ppc64-debian-sysroot/usr/lib ]; then
+    ln -s usr/lib /opt/ppc64-debian-sysroot/lib
+fi
+# Copy ALSA headers & pkg-config metadata into /opt/ppc64-alsa for cross-linking cpal/alsa-sys.
+mkdir -p /opt/ppc64-alsa/lib/pkgconfig /opt/ppc64-alsa/include
+cp -a /opt/ppc64-debian-sysroot/usr/include/alsa /opt/ppc64-alsa/include/
+cp -a /opt/ppc64-debian-sysroot/usr/lib/powerpc64-linux-gnu/libasound* /opt/ppc64-alsa/lib/
+cp -a /opt/ppc64-debian-sysroot/usr/lib/powerpc64-linux-gnu/pkgconfig/alsa.pc /opt/ppc64-alsa/lib/pkgconfig/
+sed -i 's|^prefix=.*|prefix=/opt/ppc64-alsa|; s|^libdir=.*|libdir=/opt/ppc64-alsa/lib|; s|^includedir=.*|includedir=/opt/ppc64-alsa/include|' \
+    /opt/ppc64-alsa/lib/pkgconfig/alsa.pc
+# Verify ELFv1 glibc binary runs cleanly under STRICT qemu-ppc64 -cpu 970 with Debian sysroot!
+printf '#include <stdio.h>\nint main(void){puts("ppc64-gnu-elfv1-cpu970-ok");return 0;}\n' > /tmp/t.c
+powerpc64-linux-gnu-gcc -mcpu=970 /tmp/t.c -o /tmp/t_gnu
+qemu-ppc64 -cpu 970 -L /opt/ppc64-debian-sysroot /tmp/t_gnu
+rm -rf /tmp/deb-ppc64 /tmp/t.c /tmp/t_gnu
+SCRIPT
+
+# Install Rust 1.101.0 matching rust-toolchain.toml + powerpc64-unknown-linux-gnu + rust-src.
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:$PATH
+
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- \
+    -y --profile minimal --default-toolchain 1.101.0 \
+    --component rust-src,llvm-tools-preview \
+    --target powerpc64-unknown-linux-gnu
+
+# Default QEMU user-mode settings: enforce strict PowerPC 970 (Power ISA 2.02 + VMX, Cell PPE safe)
+# and point QEMU_LD_PREFIX to the cross glibc sysroot.
+ENV QEMU_CPU=970 \
+    QEMU_LD_PREFIX=/opt/ppc64-debian-sysroot \
+    PKG_CONFIG_ALLOW_CROSS=1 \
+    PKG_CONFIG_PATH_powerpc64_unknown_linux_gnu=/opt/ppc64-alsa/lib/pkgconfig \
+    CARGO_TARGET_POWERPC64_UNKNOWN_LINUX_GNU_LINKER=powerpc64-linux-gnu-gcc \
+    CARGO_TARGET_POWERPC64_UNKNOWN_LINUX_GNU_RUNNER="qemu-ppc64 -cpu 970 -L /opt/ppc64-debian-sysroot" \
+    CARGO_TARGET_POWERPC64_UNKNOWN_LINUX_MUSL_LINKER=ppc64-musl-cc \
+    CARGO_TARGET_POWERPC64_UNKNOWN_LINUX_MUSL_RUNNER="qemu-ppc64 -cpu 970"
+
+# Provide static libunwind.a stub for panic=abort static musl links (-lunwind).
+RUN <<'SCRIPT'
+set -eux
+cat <<'EOF' > /tmp/unwind_stub.c
+#include <stdint.h>
+typedef int (*_Unwind_Trace_Fn)(void *, void *);
+int _Unwind_Backtrace(_Unwind_Trace_Fn fn, void *arg) { (void)fn; (void)arg; return 5; }
+uintptr_t _Unwind_GetIP(void *ctx) { (void)ctx; return 0; }
+uintptr_t _Unwind_GetIPInfo(void *ctx, int *ip_before_insn) { (void)ctx; if (ip_before_insn) *ip_before_insn = 0; return 0; }
+uintptr_t _Unwind_GetRegionStart(void *ctx) { (void)ctx; return 0; }
+uintptr_t _Unwind_GetCFA(void *ctx) { (void)ctx; return 0; }
+void *_Unwind_FindEnclosingFunction(void *pc) { (void)pc; return 0; }
+void _Unwind_Resume(void *exc) { (void)exc; __builtin_trap(); }
+int _Unwind_RaiseException(void *exc) { (void)exc; __builtin_trap(); }
+void _Unwind_DeleteException(void *exc) { (void)exc; }
+uintptr_t _Unwind_GetGR(void *ctx, int reg) { (void)ctx; (void)reg; return 0; }
+void _Unwind_SetGR(void *ctx, int reg, uintptr_t val) { (void)ctx; (void)reg; (void)val; }
+void _Unwind_SetIP(void *ctx, uintptr_t val) { (void)ctx; (void)val; }
+uintptr_t _Unwind_GetLanguageSpecificData(void *ctx) { (void)ctx; return 0; }
+uintptr_t _Unwind_GetDataRelBase(void *ctx) { (void)ctx; return 0; }
+uintptr_t _Unwind_GetTextRelBase(void *ctx) { (void)ctx; return 0; }
+EOF
+clang --target=powerpc64-unknown-linux-musl --gcc-toolchain=/nonexistent -mcpu=970 -mabi=elfv2 \
+    -isystem /opt/ppc64-musl/include -O2 -c /tmp/unwind_stub.c -o /tmp/unwind_stub.o
+llvm-ar rcs /opt/ppc64-musl/lib/libunwind.a /tmp/unwind_stub.o
+rm -f /tmp/unwind_stub.c /tmp/unwind_stub.o
+SCRIPT
+
+WORKDIR /workspace

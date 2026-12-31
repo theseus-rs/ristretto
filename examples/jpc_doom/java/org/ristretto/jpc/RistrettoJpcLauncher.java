@@ -26,6 +26,10 @@ import java.awt.image.DataBufferInt;
 import java.awt.image.DirectColorModel;
 import java.awt.image.Raster;
 import java.awt.image.WritableRaster;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.List;
@@ -85,7 +89,38 @@ public final class RistrettoJpcLauncher {
     private Thread execThread;
     private Thread displayThread;
 
-    private static String[] buildJpcArgs(Mode mode, String fda, String hda, String boot) {
+    private static String extractResourceToDisk(String memSpec, File diskDir) throws IOException {
+        if (memSpec == null || !memSpec.startsWith("mem:")) {
+            return memSpec;
+        }
+        String resPath = memSpec.substring(4);
+        String fileName = new File(resPath).getName();
+        if (!diskDir.exists() && !diskDir.mkdirs()) {
+            throw new IOException("Failed to create disk directory: " + diskDir);
+        }
+        File target = new File(diskDir, fileName);
+        if (target.isFile() && target.length() > 0L) {
+            return target.getAbsolutePath();
+        }
+        InputStream in = RistrettoJpcLauncher.class.getClassLoader().getResourceAsStream(resPath);
+        if (in == null) {
+            return memSpec;
+        }
+        try (InputStream src = in; FileOutputStream out = new FileOutputStream(target)) {
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = src.read(buf)) >= 0) {
+                if (n > 0) {
+                    out.write(buf, 0, n);
+                }
+            }
+        }
+        return target.getAbsolutePath();
+    }
+
+    private static String[] buildJpcArgs(
+            Mode mode, String fda, String hda, String boot, boolean fileBackedDisks, File diskDir)
+            throws IOException {
         String resolvedFda = fda;
         String resolvedHda = hda;
         String resolvedBoot = boot;
@@ -119,6 +154,16 @@ public final class RistrettoJpcLauncher {
             }
         }
 
+        if (fileBackedDisks) {
+            // Omitting the `mem:` prefix causes upstream JPC's `DriveSet` to open a
+            // `FileBackedSeekableIODevice`, avoiding the ~32 MiB RAM copy of `doom.img`.
+            File dir = (diskDir != null)
+                ? diskDir
+                : new File(System.getProperty("java.io.tmpdir", "/tmp"), "ristretto-jpc-disks");
+            resolvedFda = extractResourceToDisk(resolvedFda, dir);
+            resolvedHda = extractResourceToDisk(resolvedHda, dir);
+        }
+
         List<String> list = new ArrayList<String>();
         if (resolvedFda != null && !resolvedFda.isEmpty()) {
             list.add("-fda");
@@ -140,7 +185,13 @@ public final class RistrettoJpcLauncher {
         return arch.startsWith("wasm");
     }
 
-    private static void configureSoundOptions(boolean soundEnabled, Integer ipsOverride) {
+    private static boolean isPpc64() {
+        String arch = System.getProperty("os.arch", "");
+        return arch.equals("ppc64") || arch.equals("powerpc64");
+    }
+
+    private static void configureSoundOptions(
+            boolean soundEnabled, Integer ipsOverride, Integer audioRateOverride) {
         List<String> opts = new ArrayList<String>();
         if (ipsOverride != null && ipsOverride.intValue() > 0) {
             opts.add("-ips");
@@ -150,13 +201,17 @@ public final class RistrettoJpcLauncher {
             opts.add("-sound");
             opts.add("-midi-device");
             opts.add("none");
-            if (isWasm()) {
-                // 22.05 kHz halves OPL3 FM synthesis and mixer work in browser WASM while
-                // preserving full DOOM Sound Blaster (11 kHz) and AdLib fidelity.
+            int rate = (audioRateOverride != null && audioRateOverride.intValue() > 0)
+                ? audioRateOverride.intValue()
+                : ((isWasm() || isPpc64()) ? 22050 : 0);
+            if (rate > 0) {
+                // 22.05 kHz halves OPL3 FM synthesis and mixer work on WASM and PS3 Cell PPE
+                // while preserving full DOOM Sound Blaster (11 kHz) and AdLib fidelity.
+                String rateStr = String.valueOf(rate);
                 opts.add("-mixer_rate");
-                opts.add("22050");
+                opts.add(rateStr);
                 opts.add("-oplrate");
-                opts.add("22050");
+                opts.add(rateStr);
             }
             opts.add("-mixer_java-buffer");
             opts.add("17640");
@@ -165,14 +220,23 @@ public final class RistrettoJpcLauncher {
     }
 
     private RistrettoJpcLauncher(
-            Mode mode, String fda, String hda, String boot, boolean soundEnabled, Integer ipsOverride)
+            Mode mode,
+            String fda,
+            String hda,
+            String boot,
+            boolean soundEnabled,
+            Integer ipsOverride,
+            Integer audioRateOverride,
+            boolean borderless,
+            boolean fileBackedDisks,
+            File diskDir)
             throws Exception {
         this.mode = mode;
         this.doomRequested = (mode == Mode.DOOM);
         this.doomStage = 0;
 
-        configureSoundOptions(soundEnabled, ipsOverride);
-        String[] jpcArgs = buildJpcArgs(mode, fda, hda, boot);
+        configureSoundOptions(soundEnabled, ipsOverride, audioRateOverride);
+        String[] jpcArgs = buildJpcArgs(mode, fda, hda, boot, fileBackedDisks, diskDir);
         this.pc = new PC(new VirtualClock(), jpcArgs, Calendar.getInstance());
         this.vga = (DefaultVGACard) pc.getComponent(VGACard.class);
         this.keyboard = (Keyboard) pc.getComponent(Keyboard.class);
@@ -211,7 +275,7 @@ public final class RistrettoJpcLauncher {
         };
         // DefaultVGACard already renders into a complete offscreen buffer; skip Swing's extra copy.
         this.monitor.setDoubleBuffered(false);
-        if (isWasm()) {
+        if (isWasm() || isPpc64() || borderless) {
             this.monitor.setMouseCaptureEnabled(false);
         }
 
@@ -297,10 +361,18 @@ public final class RistrettoJpcLauncher {
         });
 
         this.frame.getContentPane().setLayout(new BorderLayout());
-        this.frame.getContentPane().add(toolbar, BorderLayout.NORTH);
-        this.frame.getContentPane().add(screenHost, BorderLayout.CENTER);
-        this.frame.setSize(736, 444);
-        this.frame.setLocation(24, 20);
+        if (borderless) {
+            this.frame.setUndecorated(true);
+            this.frame.getContentPane().setBackground(Color.BLACK);
+            this.frame.getContentPane().add(screenHost, BorderLayout.CENTER);
+            this.frame.setSize(640, 400);
+            this.frame.setLocation(0, 0);
+        } else {
+            this.frame.getContentPane().add(toolbar, BorderLayout.NORTH);
+            this.frame.getContentPane().add(screenHost, BorderLayout.CENTER);
+            this.frame.setSize(736, 444);
+            this.frame.setLocation(24, 20);
+        }
         this.frame.setVisible(true);
         this.monitor.requestFocusInWindow();
     }
@@ -580,12 +652,15 @@ public final class RistrettoJpcLauncher {
             String boot,
             String screenshotPath,
             boolean soundEnabled,
-            Integer ipsOverride)
+            Integer ipsOverride,
+            Integer audioRateOverride,
+            boolean fileBackedDisks,
+            File diskDir)
             throws Exception {
         long t0 = System.currentTimeMillis();
         long lastPoll = t0;
-        configureSoundOptions(soundEnabled, ipsOverride);
-        String[] jpcArgs = buildJpcArgs(mode, fda, hda, boot);
+        configureSoundOptions(soundEnabled, ipsOverride, audioRateOverride);
+        String[] jpcArgs = buildJpcArgs(mode, fda, hda, boot, fileBackedDisks, diskDir);
         PC pc = new PC(new VirtualClock(), jpcArgs, Calendar.getInstance());
         DefaultVGACard vga = (DefaultVGACard) pc.getComponent(VGACard.class);
         Keyboard kbd = (Keyboard) pc.getComponent(Keyboard.class);
@@ -594,7 +669,18 @@ public final class RistrettoJpcLauncher {
 
         int stage = 0;
         long totalInstr = 0;
-        long timeoutMs = (mode == Mode.DOOM) ? 240_000L : 120_000L;
+        long defaultTimeoutMs = (mode == Mode.DOOM) ? 240_000L : 120_000L;
+        long timeoutMs = Long.getLong("ristretto.jpc.headlessTimeoutMs", defaultTimeoutMs);
+        String envTimeout = System.getenv("RISTRETTO_JPC_HEADLESS_TIMEOUT_SEC");
+        if (envTimeout != null && !envTimeout.isEmpty()) {
+            try {
+                long sec = Long.parseLong(envTimeout.trim());
+                if (sec >= 10) {
+                    timeoutMs = sec * 1000L;
+                }
+            } catch (NumberFormatException ignored) {
+            }
+        }
         boolean passed = false;
 
         for (int iter = 0; iter < 2_000_000; iter++) {
@@ -731,8 +817,12 @@ public final class RistrettoJpcLauncher {
         String boot = null;
         String screenshotPath = null;
         boolean headlessTest = false;
+        boolean borderless = false;
+        Boolean fileBackedOverride = null;
+        File diskDir = null;
         Boolean soundOverride = null;
         Integer ipsOverride = null;
+        Integer audioRateOverride = null;
 
         for (int i = 0; i < args.length; i++) {
             String arg = args[i];
@@ -744,12 +834,22 @@ public final class RistrettoJpcLauncher {
                 mode = Mode.FREEDOS;
             } else if ("--headless-test".equals(arg)) {
                 headlessTest = true;
+            } else if ("--borderless".equals(arg)) {
+                borderless = true;
+            } else if ("--file-backed-disks".equals(arg)) {
+                fileBackedOverride = Boolean.TRUE;
+            } else if ("--mem-disks".equals(arg)) {
+                fileBackedOverride = Boolean.FALSE;
+            } else if ("--disk-dir".equals(arg) && i + 1 < args.length) {
+                diskDir = new File(args[++i]);
             } else if ("--sound".equals(arg) || "-sound".equals(arg)) {
                 soundOverride = Boolean.TRUE;
             } else if ("--no-sound".equals(arg)) {
                 soundOverride = Boolean.FALSE;
             } else if ("--ips".equals(arg) && i + 1 < args.length) {
                 ipsOverride = Integer.valueOf(args[++i]);
+            } else if ("--audio-rate".equals(arg) && i + 1 < args.length) {
+                audioRateOverride = Integer.valueOf(args[++i]);
             } else if ("--fda".equals(arg) && i + 1 < args.length) {
                 fda = args[++i];
             } else if ("--hda".equals(arg) && i + 1 < args.length) {
@@ -762,14 +862,20 @@ public final class RistrettoJpcLauncher {
         }
 
         boolean soundEnabled = (soundOverride != null) ? soundOverride.booleanValue() : (mode == Mode.DOOM);
+        boolean fileBackedDisks = (fileBackedOverride != null)
+            ? fileBackedOverride.booleanValue()
+            : isPpc64();
 
         if (headlessTest) {
-            System.exit(runHeadlessTest(mode, fda, hda, boot, screenshotPath, soundEnabled, ipsOverride));
+            System.exit(runHeadlessTest(
+                mode, fda, hda, boot, screenshotPath, soundEnabled, ipsOverride,
+                audioRateOverride, fileBackedDisks, diskDir));
             return;
         }
 
-        RistrettoJpcLauncher launcher =
-                new RistrettoJpcLauncher(mode, fda, hda, boot, soundEnabled, ipsOverride);
+        RistrettoJpcLauncher launcher = new RistrettoJpcLauncher(
+            mode, fda, hda, boot, soundEnabled, ipsOverride, audioRateOverride,
+            borderless, fileBackedDisks, diskDir);
         launcher.start();
     }
 }

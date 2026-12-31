@@ -7,9 +7,26 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(
+    feature = "mimalloc",
+    not(miri),
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "powerpc64"
+    ),
+    any(
+        all(target_os = "windows", target_env = "msvc"),
+        target_os = "macos",
+        all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
+    )
+))]
+#[global_allocator]
+static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[cfg(all(not(target_family = "wasm"), feature = "download"))]
 mod assets;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(not(target_family = "wasm"), feature = "download"))]
 mod fat16;
 
 #[cfg(target_family = "wasm")]
@@ -17,30 +34,226 @@ fn main() {}
 
 #[cfg(not(target_family = "wasm"))]
 fn main() -> ristretto_vm::Result<()> {
+    ristretto_vm::tune_native_allocator();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(all(target_os = "linux", target_env = "musl"))]
+    {
+        // musl reports only the currently mapped portion of the initial thread's stack.
+        // Run the launcher on a spawned thread with known bounds for stack checks.
+        std::thread::Builder::new()
+            .name("jpc-main".to_owned())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || run_launcher(args))?
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "musl")))]
+    run_launcher(args)
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[cfg_attr(
+    not(feature = "gui"),
+    expect(
+        clippy::needless_pass_by_value,
+        reason = "args is moved into the 'static run_with_gui closure when gui is enabled"
+    )
+)]
+fn run_launcher(args: Vec<String>) -> ristretto_vm::Result<()> {
     if args.iter().any(|a| a == "--headless-test") {
         launch_headless(&args)
     } else {
-        ristretto_vm::run_with_gui(move |backend| launch_gui(backend, &args))
+        #[cfg(feature = "gui")]
+        {
+            ristretto_vm::run_with_gui(move |backend| launch_gui(backend, &args))
+        }
+        #[cfg(not(feature = "gui"))]
+        {
+            launch_headless(&args)
+        }
     }
 }
 
 #[cfg(not(target_family = "wasm"))]
-#[tokio::main]
-async fn launch_gui(
+fn build_tokio_runtime() -> ristretto_vm::Result<tokio::runtime::Runtime> {
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    if std::env::var_os("TOKIO_WORKER_THREADS").is_none()
+        && std::thread::available_parallelism().is_ok_and(|n| n.get() < 2)
+    {
+        builder.worker_threads(2);
+    }
+    let stack_size = if cfg!(target_arch = "powerpc64") {
+        4 * 1024 * 1024
+    } else {
+        8 * 1024 * 1024
+    };
+    Ok(builder.thread_stack_size(stack_size).enable_all().build()?)
+}
+
+#[cfg(all(not(target_family = "wasm"), feature = "gui"))]
+fn launch_gui(
     display_backend: std::sync::Arc<dyn ristretto_types::DisplayBackend>,
     args: &[String],
 ) -> ristretto_vm::Result<()> {
-    let vm = start_jpc(Some(display_backend), args).await?;
-    vm.wait_for_non_daemon_threads().await?;
-    Ok(())
+    let runtime = build_tokio_runtime()?;
+    runtime.block_on(async move {
+        let vm = start_jpc(Some(display_backend), args).await?;
+        vm.wait_for_non_daemon_threads().await?;
+        Ok(())
+    })
 }
 
 #[cfg(not(target_family = "wasm"))]
-#[tokio::main]
-async fn launch_headless(args: &[String]) -> ristretto_vm::Result<()> {
-    let _vm = start_jpc(None, args).await?;
-    Ok(())
+fn launch_headless(args: &[String]) -> ristretto_vm::Result<()> {
+    let runtime = build_tokio_runtime()?;
+    runtime.block_on(async move {
+        let _vm = start_jpc(None, args).await?;
+        Ok(())
+    })
+}
+
+#[cfg(not(target_family = "wasm"))]
+struct HostCliOptions {
+    java_home: Option<std::path::PathBuf>,
+    jar_path: Option<std::path::PathBuf>,
+    xmx_mib: Option<usize>,
+    java_args: Vec<String>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn parse_host_cli(args: &[String]) -> HostCliOptions {
+    let mut java_home = std::env::var_os("JAVA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from);
+    let mut jar_path = std::env::var_os("RISTRETTO_JPC_JAR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from);
+    let mut xmx_mib: Option<usize> = cfg!(target_arch = "powerpc64").then_some(96);
+    let mut java_args = Vec::with_capacity(args.len());
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--java-home" => {
+                if let Some(val) = iter.next() {
+                    java_home = Some(std::path::PathBuf::from(val));
+                } else {
+                    java_args.push(arg.clone());
+                }
+            }
+            "--jar" => {
+                if let Some(val) = iter.next() {
+                    jar_path = Some(std::path::PathBuf::from(val));
+                } else {
+                    java_args.push(arg.clone());
+                }
+            }
+            "--xmx" => {
+                if let Some(val) = iter.next() {
+                    if let Ok(mib) = val.parse::<usize>()
+                        && mib >= 16
+                    {
+                        xmx_mib = Some(mib);
+                    }
+                } else {
+                    java_args.push(arg.clone());
+                }
+            }
+            other => {
+                java_args.push(other.to_owned());
+            }
+        }
+    }
+    HostCliOptions {
+        java_home,
+        jar_path,
+        xmx_mib,
+        java_args,
+    }
+}
+
+#[cfg(all(not(target_family = "wasm"), not(feature = "download")))]
+fn find_cached_jpc_jar() -> Option<std::path::PathBuf> {
+    let cache_dir = dirs::home_dir()?.join(".ristretto").join("jpc");
+    let entries = std::fs::read_dir(cache_dir).ok()?;
+    let mut jars: Vec<std::path::PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("jpc-doom"))
+                && p.extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
+        })
+        .collect();
+    jars.sort();
+    jars.pop()
+}
+
+/// Streams bundled DOS/DOOM disk images out of `jar_path` directly to `disk_dir` using an 8 KiB
+/// copy buffer before booting the JVM when `--file-backed-disks` is active.
+///
+/// Avoids decompressing 16 MiB disk images into temporary Rust `Vec<u8>` + Java `byte[]` buffers
+/// through `ClassLoader.getResourceAsStream` on 256 MiB targets such as `PlayStation` 3 Linux.
+#[cfg(not(target_family = "wasm"))]
+fn preextract_file_backed_disks(jar_path: &std::path::Path, java_args: &[String]) {
+    if !java_args.iter().any(|a| a == "--file-backed-disks") {
+        return;
+    }
+    let mut disk_dir = std::env::temp_dir().join("ristretto-jpc-disks");
+    let mut is_freedos = false;
+    let mut is_linux = false;
+    let mut iter = java_args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--disk-dir" => {
+                if let Some(dir) = iter.next() {
+                    disk_dir = std::path::PathBuf::from(dir);
+                }
+            }
+            "--freedos" => is_freedos = true,
+            "--linux" => is_linux = true,
+            _ => {}
+        }
+    }
+    let entries: &[&str] = if is_linux {
+        &["resources/images/linux.img"]
+    } else if is_freedos {
+        &[
+            "resources/images/freedos14.img",
+            "resources/images/freedos-hda.img",
+        ]
+    } else {
+        &["resources/images/floppy.img", "resources/images/doom.img"]
+    };
+
+    if std::fs::create_dir_all(&disk_dir).is_err() {
+        return;
+    }
+    let Ok(file) = std::fs::File::open(jar_path) else {
+        return;
+    };
+    let Ok(mut archive) = zip::ZipArchive::new(file) else {
+        return;
+    };
+    for &entry_path in entries {
+        let Some(file_name) = std::path::Path::new(entry_path).file_name() else {
+            continue;
+        };
+        let target = disk_dir.join(file_name);
+        if target.is_file() && std::fs::metadata(&target).is_ok_and(|m| m.len() > 0) {
+            continue;
+        }
+        let Ok(mut src) = archive.by_name(entry_path) else {
+            continue;
+        };
+        let Ok(mut dst) = std::fs::File::create(&target) else {
+            continue;
+        };
+        if std::io::copy(&mut src, &mut dst).is_err() {
+            let _ = std::fs::remove_file(&target);
+        }
+    }
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -50,17 +263,58 @@ async fn start_jpc(
 ) -> ristretto_vm::Result<std::sync::Arc<ristretto_vm::VM>> {
     use ristretto_vm::{ConfigurationBuilder, Error, VM};
 
-    let (java_home, _, _) = ristretto_classloader::runtime::version_class_loader(
-        ristretto_classloader::DEFAULT_JAVA_VERSION,
-    )
-    .await?;
-    let jar_path = assets::ensure_jpc_jar(&java_home)
-        .await
-        .map_err(Error::InternalError)?;
+    let cli = parse_host_cli(args);
+
+    #[cfg(feature = "download")]
+    let java_home = if let Some(explicit) = cli.java_home {
+        explicit
+    } else {
+        let (home, _, _) = ristretto_classloader::runtime::version_class_loader(
+            ristretto_classloader::DEFAULT_JAVA_VERSION,
+        )
+        .await?;
+        home
+    };
+    #[cfg(not(feature = "download"))]
+    let Some(java_home) = cli.java_home else {
+        return Err(Error::InternalError(
+            "offline jpc_doom build requires --java-home <path> or JAVA_HOME".to_owned(),
+        ));
+    };
+
+    let jar_path = if let Some(explicit) = cli.jar_path {
+        explicit
+    } else {
+        #[cfg(feature = "download")]
+        {
+            assets::ensure_jpc_jar(&java_home)
+                .await
+                .map_err(Error::InternalError)?
+        }
+        #[cfg(not(feature = "download"))]
+        {
+            find_cached_jpc_jar().ok_or_else(|| {
+                Error::InternalError(
+                    "offline jpc_doom build requires --jar <path> or RISTRETTO_JPC_JAR".to_owned(),
+                )
+            })?
+        }
+    };
+
+    preextract_file_backed_disks(&jar_path, &cli.java_args);
 
     let mut builder = ConfigurationBuilder::new()
         .java_home(java_home)
         .jar(jar_path);
+    if let Some(xmx_mib) = cli.xmx_mib {
+        let max_bytes = xmx_mib.saturating_mul(1024 * 1024);
+        let gc = ristretto_gc::GarbageCollector::with_config(
+            ristretto_gc::ConfigurationBuilder::new()
+                .max_heap_bytes(max_bytes)
+                .build(),
+        );
+        builder = builder.garbage_collector(gc);
+    }
     if let Some(backend) = display_backend {
         builder = builder.display_backend(backend);
     } else {
@@ -69,14 +323,14 @@ async fn start_jpc(
 
     let config = builder.build()?;
     let vm = VM::new(config).await?;
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let arg_refs: Vec<&str> = cli.java_args.iter().map(String::as_str).collect();
     match vm.invoke_main(&arg_refs).await {
         Ok(_) | Err(Error::Exit(0)) => Ok(vm),
         Err(err) => Err(err),
     }
 }
 
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(all(test, not(target_family = "wasm"), feature = "gui"))]
 mod tests {
     use super::*;
     use ristretto_types::DisplayBackend;
