@@ -149,9 +149,12 @@ fn emit_compare_string_to_const_ascii(
             let v0 = builder
                 .ins()
                 .load(types::I32, MemFlagsData::trusted(), val, hdr);
-            let v1 = builder
-                .ins()
-                .load(types::I32, MemFlagsData::trusted(), val, hdr + tail_off);
+            let v1 = builder.ins().load(
+                types::I32,
+                MemFlagsData::trusted().with_aligned(false),
+                val,
+                hdr + tail_off,
+            );
             let want0 = int_imm([b[0], b[1], b[2], b[3]]);
             let want1 = int_imm([b[t], b[t + 1], b[t + 2], b[t + 3]]);
             let x0 = builder.ins().bxor_imm_s(v0, i64::from(want0));
@@ -651,6 +654,7 @@ pub(super) fn emit_string_substring_fast_path(
     builder.ins().brif(ge8, copy8_blk, &[], copy_small, &[]);
 
     // `8 <= sub_len <= 64`: 8-byte loop + overlapping final 8 bytes at `sub_len - 8`.
+    let unaligned = MemFlagsData::trusted().with_aligned(false);
     builder.switch_to_block(copy8_blk);
     let limit8 = builder.ins().iadd_imm_s(sub_len_ptr, -8);
     let zero_p = builder.ins().iconst(ptr_type, 0);
@@ -668,20 +672,16 @@ pub(super) fn emit_string_substring_fast_path(
     builder.switch_to_block(body8);
     let s8 = builder.ins().iadd(src_base, off);
     let d8 = builder.ins().iadd(dst_base, off);
-    let w = builder
-        .ins()
-        .load(types::I64, MemFlagsData::trusted(), s8, 0);
-    builder.ins().store(MemFlagsData::trusted(), w, d8, 0);
+    let w = builder.ins().load(types::I64, unaligned, s8, 0);
+    builder.ins().store(unaligned, w, d8, 0);
     let next_o = builder.ins().iadd_imm_s(off, 8);
     builder.ins().jump(loop8, &[BlockArg::Value(next_o)]);
 
     builder.switch_to_block(tail8);
     let ts8 = builder.ins().iadd(src_base, limit8);
     let td8 = builder.ins().iadd(dst_base, limit8);
-    let tw = builder
-        .ins()
-        .load(types::I64, MemFlagsData::trusted(), ts8, 0);
-    builder.ins().store(MemFlagsData::trusted(), tw, td8, 0);
+    let tw = builder.ins().load(types::I64, unaligned, ts8, 0);
+    builder.ins().store(unaligned, tw, td8, 0);
     builder.ins().jump(after_copy, &[]);
 
     // `2 <= sub_len <= 7`: overlapping 4-byte or 2-byte pair.
@@ -697,34 +697,20 @@ pub(super) fn emit_string_substring_fast_path(
     let t4 = builder.ins().iadd_imm_s(sub_len_ptr, -4);
     let s4_1 = builder.ins().iadd(src_base, t4);
     let d4_1 = builder.ins().iadd(dst_base, t4);
-    let v4_0 = builder
-        .ins()
-        .load(types::I32, MemFlagsData::trusted(), src_base, 0);
-    let v4_1 = builder
-        .ins()
-        .load(types::I32, MemFlagsData::trusted(), s4_1, 0);
-    builder
-        .ins()
-        .store(MemFlagsData::trusted(), v4_0, dst_base, 0);
-    builder.ins().store(MemFlagsData::trusted(), v4_1, d4_1, 0);
+    let v4_0 = builder.ins().load(types::I32, unaligned, src_base, 0);
+    let v4_1 = builder.ins().load(types::I32, unaligned, s4_1, 0);
+    builder.ins().store(unaligned, v4_0, dst_base, 0);
+    builder.ins().store(unaligned, v4_1, d4_1, 0);
     builder.ins().jump(after_copy, &[]);
 
     builder.switch_to_block(copy2);
     let t2 = builder.ins().iadd_imm_s(sub_len_ptr, -2);
     let s2_1 = builder.ins().iadd(src_base, t2);
     let d2_1 = builder.ins().iadd(dst_base, t2);
-    let v2_0 = builder
-        .ins()
-        .uload16(types::I32, MemFlagsData::trusted(), src_base, 0);
-    let v2_1 = builder
-        .ins()
-        .uload16(types::I32, MemFlagsData::trusted(), s2_1, 0);
-    builder
-        .ins()
-        .istore16(MemFlagsData::trusted(), v2_0, dst_base, 0);
-    builder
-        .ins()
-        .istore16(MemFlagsData::trusted(), v2_1, d2_1, 0);
+    let v2_0 = builder.ins().uload16(types::I32, unaligned, src_base, 0);
+    let v2_1 = builder.ins().uload16(types::I32, unaligned, s2_1, 0);
+    builder.ins().istore16(unaligned, v2_0, dst_base, 0);
+    builder.ins().istore16(unaligned, v2_1, d2_1, 0);
     builder.ins().jump(after_copy, &[]);
 
     // Publish `byte[]` header + `obj_start_bitmap`, then initialize and publish `String`.

@@ -5318,6 +5318,7 @@ dependencies = [
  "indexmap",
  "libc",
  "libm",
+ "portable-atomic",
  "regalloc2",
  "ristretto_classfile",
  "target-lexicon",

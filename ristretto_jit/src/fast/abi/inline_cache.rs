@@ -2,11 +2,12 @@
 
 use super::{FastIcTable, FastValueKind};
 use ahash::AHashMap;
+use portable_atomic::AtomicU64;
 use std::any::Any;
 use std::fmt::{Debug, Formatter};
 use std::mem::offset_of;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 /// Metadata for a single inlined callee frame inside a [`FastFunction`](super::FastFunction).
 ///

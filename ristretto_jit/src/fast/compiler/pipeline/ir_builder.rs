@@ -19,7 +19,7 @@ use crate::Error::{InternalError, InvalidBlockAddress, UnsupportedMethod};
 use crate::Result;
 use crate::control_flow_graph::{self, StackType};
 use crate::fast::abi::{
-    AbiLayout, DeoptSite, FastFieldKind, FastIcTable, FastJitContext, FastValueKind, FlatHeapAbi,
+    DeoptSite, FastFieldKind, FastIcTable, FastJitContext, FastValueKind, FlatHeapAbi,
     MAX_FAST_CALL_DEPTH, MAX_REG_ARGS,
 };
 use crate::fast::arena::HelperDecls;
@@ -323,7 +323,7 @@ pub(crate) fn build_fast_ir(
     let scope_analyses = precount.scope_analyses;
 
     let ptr_type = target_isa.pointer_type();
-    let abi = AbiLayout::for_ptr_type(ptr_type);
+    let abi = target_isa.abi_layout();
     let call_conv = target_isa.default_call_conv();
 
     // Build function signature:
@@ -1135,6 +1135,7 @@ pub(crate) fn build_fast_ir(
                 .ok_or_else(|| InternalError("missing synchronized receiver".to_owned()))?;
             emit_inline_thin_monitorenter(
                 &mut builder,
+                abi,
                 ctx_ptr,
                 heap,
                 this_obj,
@@ -1546,6 +1547,7 @@ pub(crate) fn build_fast_ir(
         } else {
             emit_inline_thin_monitorexit(
                 &mut builder,
+                abi,
                 ctx_ptr,
                 heap,
                 monitor_obj,

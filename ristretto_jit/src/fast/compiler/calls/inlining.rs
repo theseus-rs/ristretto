@@ -19,7 +19,7 @@ use crate::Error::{InternalError, InvalidBlockAddress};
 use crate::Result;
 use crate::control_flow_graph::{self, StackType};
 use crate::fast::abi::{
-    AbiLayout, DeoptFrameDesc, DeoptReason, DeoptSite, FastIcTable, FastJitContext, FastValueKind,
+    DeoptFrameDesc, DeoptReason, DeoptSite, FastIcTable, FastJitContext, FastValueKind,
     FlatHeapAbi, MAX_REG_ARGS,
 };
 use crate::fast::wasm_backend::CompileTarget;
@@ -133,7 +133,7 @@ pub(super) fn emit_inlined_callee<'a>(
     };
 
     let ptr_type = builder.func.dfg.value_type(ctx_ptr);
-    let abi = AbiLayout::for_ptr_type(ptr_type);
+    let abi = isa.abi_layout();
     let callee_pool = &callee_cf.constant_pool;
     let (callee_entry, callee_blocks, callee_ref_params) = control_flow_graph::get_blocks_for_ptr(
         builder,
@@ -263,6 +263,7 @@ pub(super) fn emit_inlined_callee<'a>(
     let (body_return_block, mut sync_throw_block) = if let Some(sync_obj) = sync_monitor_obj {
         emit_inline_thin_monitorenter(
             builder,
+            abi,
             ctx_ptr,
             heap,
             sync_obj,
@@ -605,6 +606,7 @@ pub(super) fn emit_inlined_callee<'a>(
             let ret_val = builder.block_params(body_return_block).first().copied();
             emit_inline_thin_monitorexit(
                 builder,
+                abi,
                 ctx_ptr,
                 heap,
                 sync_obj,
@@ -668,6 +670,7 @@ pub(super) fn emit_inlined_callee<'a>(
             }
             emit_inline_thin_monitorexit(
                 builder,
+                abi,
                 ctx_ptr,
                 heap,
                 sync_obj,

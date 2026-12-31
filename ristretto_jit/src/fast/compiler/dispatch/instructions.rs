@@ -588,6 +588,7 @@ pub(super) fn emit_instruction(
                 emit.begin_coop_site(builder);
                 emit_inline_thin_monitorenter(
                     builder,
+                    emit.abi,
                     ctx_ptr,
                     heap,
                     obj,
@@ -623,6 +624,7 @@ pub(super) fn emit_instruction(
                 let shadow = emit.shadow;
                 emit_inline_thin_monitorexit(
                     builder,
+                    emit.abi,
                     ctx_ptr,
                     heap,
                     obj,

@@ -578,12 +578,24 @@ pub(super) fn emit_aastore(
     let arr_hi = builder.ins().ishl_imm_s(arr_tid64, 32);
     let val_tid64 = builder.ins().uextend(types::I64, val_tid);
     let packed = builder.ins().bor(arr_hi, val_tid64);
-    let pair0 = builder.ins().load(
-        types::I64,
-        MemFlagsData::trusted().with_volatile(true),
-        ic_ptr,
-        0,
-    );
+    let pair0 = if emit.abi.is_32bit() && !emit.abi.is_wasm32 {
+        // On 32-bit native targets without hardware 64-bit atomics (e.g. MIPS32/R5900),
+        // `AastoreIc::pair0` is backed by `portable_atomic::AtomicU64`; a plain `I64` load
+        // would lower to two unlocked 32-bit `lw` instructions and could tear a packed
+        // `(arr_type_id << 32) | val_type_id` entry across concurrent IC updates.
+        builder.ins().atomic_load(
+            types::I64,
+            MemFlagsData::trusted().with_volatile(true),
+            ic_ptr,
+        )
+    } else {
+        builder.ins().load(
+            types::I64,
+            MemFlagsData::trusted().with_volatile(true),
+            ic_ptr,
+            0,
+        )
+    };
     let hit0 = builder.ins().icmp(IntCC::Equal, packed, pair0);
     builder.ins().brif(hit0, store_fast, &[], ic_check_1, &[]);
 
@@ -591,12 +603,20 @@ pub(super) fn emit_aastore(
     let pair1_addr = builder
         .ins()
         .iadd_imm_s(ic_ptr, i64::from(AastoreIc::PAIR1_OFFSET));
-    let pair1 = builder.ins().load(
-        types::I64,
-        MemFlagsData::trusted().with_volatile(true),
-        pair1_addr,
-        0,
-    );
+    let pair1 = if emit.abi.is_32bit() && !emit.abi.is_wasm32 {
+        builder.ins().atomic_load(
+            types::I64,
+            MemFlagsData::trusted().with_volatile(true),
+            pair1_addr,
+        )
+    } else {
+        builder.ins().load(
+            types::I64,
+            MemFlagsData::trusted().with_volatile(true),
+            pair1_addr,
+            0,
+        )
+    };
     let hit1 = builder.ins().icmp(IntCC::Equal, packed, pair1);
     builder.ins().brif(hit1, store_fast, &[], slow_block, &[]);
 

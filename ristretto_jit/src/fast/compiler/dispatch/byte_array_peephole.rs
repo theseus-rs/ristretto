@@ -435,9 +435,15 @@ pub(super) fn try_emit_combined_byte_array_access(
         builder.switch_to_block(ba_ok);
     }
 
-    // Overflow-proof combined range check: `u64(idx as u32) + width <=_u u64(len as u32)`.
-    // Since Java array `len` is always in `0..=i32::MAX`, negative `idx` zero-extends to
-    // `>= 2^31` and always fails, while `idx + width` cannot overflow `u64`.
+    // Overflow-proof 32-bit combined range check:
+    //   `bound = smax(len - (width - 1), 0)`
+    //   `(idx as u32) < (bound as u32)`
+    // Because Java array `len` is always in `0..=i32::MAX` and `width` is `2` or `4`:
+    // - If `len < width`, `bound == 0`, so unsigned `<` rejects all `idx`.
+    // - If `idx < 0`, `(idx as u32) >= 2^31 > bound`, so unsigned `<` rejects it.
+    // - Otherwise `0 <= idx <= len - width`, i.e., `idx + width <= len` with zero overflow.
+    // Stays purely 32-bit (eliminating 64-bit `Add64`/`Cmp64` on 32-bit MIPS32/Wasm32 targets)
+    // and lets Cranelift LICM hoist `bound` out of hot JPC memory-access loops.
     let len = if let Some(cached) = emit.barrier_elision.known_array_length(arr_val) {
         cached
     } else {
@@ -448,12 +454,10 @@ pub(super) fn try_emit_combined_byte_array_access(
             emit.heap.aux_offset as i32,
         )
     };
-    let idx_u64 = builder.ins().uextend(types::I64, idx);
-    let end_u64 = builder.ins().iadd_imm_s(idx_u64, width);
-    let len_u64 = builder.ins().uextend(types::I64, len);
-    let in_bounds = builder
-        .ins()
-        .icmp(IntCC::UnsignedLessThanOrEqual, end_u64, len_u64);
+    let len_adj = builder.ins().iadd_imm_s(len, -(width - 1));
+    let zero32 = builder.ins().iconst(types::I32, 0);
+    let bound = builder.ins().smax(len_adj, zero32);
+    let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, idx, bound);
     builder
         .ins()
         .brif(in_bounds, fast_block, &[], slow_block, &[]);
@@ -461,11 +465,14 @@ pub(super) fn try_emit_combined_byte_array_access(
     builder.seal_block(slow_block);
 
     // Fast path: single unaligned little-endian 16-bit or 32-bit linear-memory load/store.
+    // Mark `aligned = false` so strict-alignment targets (MIPS32 / PS2 R5900) emit `lwl`/`lwr`
+    // and `swl`/`swr` rather than trapping `lw`/`sw` on arbitrary `byte[]` indices.
     builder.switch_to_block(fast_block);
     let idx_ptr = i32_to_ptr_unsigned(builder, emit.ptr_type, idx);
     let elem_addr = builder.ins().iadd(arr_val, idx_ptr);
     let hdr_off = emit.heap.header_size as i32;
     let is_be = emit.isa.is_big_endian();
+    let unaligned = MemFlagsData::trusted().with_aligned(false);
     match op {
         CombinedByteArrayOp::LoadLe32 {
             idx_local,
@@ -474,7 +481,7 @@ pub(super) fn try_emit_combined_byte_array_access(
         } => {
             let raw = builder
                 .ins()
-                .load(types::I32, MemFlagsData::trusted(), elem_addr, hdr_off);
+                .load(types::I32, unaligned, elem_addr, hdr_off);
             // On big-endian PPC64, `bswap(load_i32)` fuses into a single hardware `lwbrx`!
             let loaded = if is_be { builder.ins().bswap(raw) } else { raw };
             let next_idx = builder.ins().iadd_imm_s(idx, 3);
@@ -489,10 +496,9 @@ pub(super) fn try_emit_combined_byte_array_access(
         } => {
             let loaded = if is_be {
                 // On big-endian PPC64, `bswap(load_i16)` fuses into a single hardware `lhbrx`!
-                let raw16 =
-                    builder
-                        .ins()
-                        .load(types::I16, MemFlagsData::trusted(), elem_addr, hdr_off);
+                let raw16 = builder
+                    .ins()
+                    .load(types::I16, unaligned, elem_addr, hdr_off);
                 let le16 = builder.ins().bswap(raw16);
                 if unsigned {
                     builder.ins().uextend(types::I32, le16)
@@ -502,11 +508,11 @@ pub(super) fn try_emit_combined_byte_array_access(
             } else if unsigned {
                 builder
                     .ins()
-                    .uload16(types::I32, MemFlagsData::trusted(), elem_addr, hdr_off)
+                    .uload16(types::I32, unaligned, elem_addr, hdr_off)
             } else {
                 builder
                     .ins()
-                    .sload16(types::I32, MemFlagsData::trusted(), elem_addr, hdr_off)
+                    .sload16(types::I32, unaligned, elem_addr, hdr_off)
             };
             let next_idx = builder.ins().iadd_imm_s(idx, 1);
             locals.set_int(builder, idx_local, next_idx)?;
@@ -522,7 +528,7 @@ pub(super) fn try_emit_combined_byte_array_access(
             let store_val = if is_be { builder.ins().bswap(val) } else { val };
             builder
                 .ins()
-                .store(MemFlagsData::trusted(), store_val, elem_addr, hdr_off);
+                .store(unaligned, store_val, elem_addr, hdr_off);
             let next_idx = builder.ins().iadd_imm_s(idx, 3);
             let next_val = builder.ins().sshr_imm_s(val, 24);
             locals.set_int(builder, idx_local, next_idx)?;
@@ -538,13 +544,9 @@ pub(super) fn try_emit_combined_byte_array_access(
                 // On big-endian PPC64, `store_i16(bswap(val16))` fuses into hardware `sthbrx`!
                 let val16 = builder.ins().ireduce(types::I16, val);
                 let le16 = builder.ins().bswap(val16);
-                builder
-                    .ins()
-                    .store(MemFlagsData::trusted(), le16, elem_addr, hdr_off);
+                builder.ins().store(unaligned, le16, elem_addr, hdr_off);
             } else {
-                builder
-                    .ins()
-                    .istore16(MemFlagsData::trusted(), val, elem_addr, hdr_off);
+                builder.ins().istore16(unaligned, val, elem_addr, hdr_off);
             }
             let next_idx = builder.ins().iadd_imm_s(idx, 1);
             locals.set_int(builder, idx_local, next_idx)?;

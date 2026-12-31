@@ -44,10 +44,13 @@ pub const MAX_REG_ARGS: usize = 6;
 /// (must match `ristretto_gc::FAST_CLASS_MIRROR_SLOTS`).
 #[cfg(miri)]
 pub const FAST_CLASS_MIRROR_SLOTS: usize = 256;
+/// Compact 4096-entry flat fast table on 32-bit MIPS (matches `ristretto_gc::FAST_CLASS_MIRROR_SLOTS`).
+#[cfg(all(not(miri), target_arch = "mips"))]
+pub const FAST_CLASS_MIRROR_SLOTS: usize = 4096;
 /// Number of flat `type_id` slots cached in [`FastJitContext::class_mirrors`],
 /// [`FastJitContext::instance_meta`], and [`FastJitContext::primary_displays`]
 /// (must match `ristretto_gc::FAST_CLASS_MIRROR_SLOTS`).
-#[cfg(not(miri))]
+#[cfg(all(not(miri), not(target_arch = "mips")))]
 pub const FAST_CLASS_MIRROR_SLOTS: usize = 32768;
 
 /// Number of primary superclass display entries per `type_id` (`[u32; 8]` = 32 bytes/row,
@@ -620,15 +623,18 @@ impl AbiLayout {
         static_ic_cell_ptr: 8,
     };
 
-    /// Selects the ABI layout matching a Cranelift pointer type (`I32` vs `I64`).
+    /// Exact 32-bit native ABI layout (MIPS32 O32 LE — same 32-bit struct offsets as [`Self::WASM32`]
+    /// with full multi-threaded native safepoints, fences, and atomics).
+    pub const NATIVE32: Self = Self {
+        is_wasm32: false,
+        ..Self::WASM32
+    };
+
+    /// Returns `true` when target pointers are 32 bits wide (`WASM32` or `NATIVE32`).
     #[inline]
     #[must_use]
-    pub fn for_ptr_type(ptr_type: cranelift::prelude::Type) -> Self {
-        if ptr_type == cranelift::prelude::types::I32 {
-            Self::WASM32
-        } else {
-            Self::NATIVE64
-        }
+    pub const fn is_32bit(self) -> bool {
+        self.ptr_bytes == 4
     }
 
     /// Byte offset of `CallIcPic::fns[slot]` for this target pointer width.
