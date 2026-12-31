@@ -1,6 +1,8 @@
 //! Ristretto `javaws` (Java Web Start) CLI entry point.
 
 #![forbid(unsafe_code)]
+// Nightly build-std targets need more depth to resolve the VM thread and frame bounds.
+#![recursion_limit = "256"]
 #![expect(
     clippy::print_stdout,
     reason = "CLI prints help, trust prompts, and version diagnostics"

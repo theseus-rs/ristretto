@@ -1061,7 +1061,8 @@ impl DisplayBackend for VirtualDisplayBackend {
         if let Some(ev) = queue.pop_front() {
             return Some(ev);
         }
-        if timeout_ms == 0 {
+        // A single-threaded WebAssembly host can deliver events only after we return.
+        if timeout_ms == 0 || cfg!(all(target_family = "wasm", not(target_feature = "atomics"))) {
             return None;
         }
         let _ = self

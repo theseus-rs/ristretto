@@ -41,9 +41,9 @@ mod tests {
     use crate::control_flow_graph::StackType;
     use crate::local_variables::LocalVariables;
     use crate::operand_stack::OperandStack;
-    use crate::test::create_function_builder_contexts;
     use ahash::AHashMap;
-    use cranelift::frontend::FunctionBuilder;
+    use cranelift::codegen::ir::Function;
+    use cranelift::frontend::{FunctionBuilder, FunctionBuilderContext};
     use cranelift::prelude::{InstBuilder, types};
     use ristretto_classfile::attributes::{LookupSwitch, TableSwitch};
     use ristretto_classfile::{ConstantPool, JavaStr};
@@ -54,8 +54,9 @@ mod tests {
         reason = "exercises all uncovered float, double, long, integer, reference, convert, stack, and debug helpers"
     )]
     fn test_instruction_helpers_scalar_wide_stack_and_debug() -> Result<()> {
-        let (mut module_ctx, mut fn_ctx) = create_function_builder_contexts()?;
-        let mut b = FunctionBuilder::new(&mut module_ctx.func, &mut fn_ctx);
+        let mut function = Function::new();
+        let mut fn_ctx = FunctionBuilderContext::new();
+        let mut b = FunctionBuilder::new(&mut function, &mut fn_ctx);
         let entry = b.create_block();
         b.switch_to_block(entry);
 
@@ -212,8 +213,9 @@ mod tests {
             i16,
         ) -> Result<()>;
 
-        let (mut module_ctx, mut fn_ctx) = create_function_builder_contexts()?;
-        let mut b = FunctionBuilder::new(&mut module_ctx.func, &mut fn_ctx);
+        let mut function = Function::new();
+        let mut fn_ctx = FunctionBuilderContext::new();
+        let mut b = FunctionBuilder::new(&mut function, &mut fn_ctx);
         let entry = b.create_block();
         let target_blk = b.create_block();
         b.switch_to_block(entry);

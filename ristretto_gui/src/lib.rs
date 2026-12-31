@@ -112,14 +112,15 @@ mod tests {
 
     #[test]
     fn test_headful_detection_and_default_backend() {
-        let detected = detect_headful_environment();
         let has_default = has_default_headful_backend();
         #[cfg(all(
             feature = "native",
             not(target_family = "wasm"),
             not(target_os = "macos")
         ))]
-        assert_eq!(has_default, detected);
+        assert_eq!(has_default, detect_headful_environment());
+        #[cfg(target_family = "wasm")]
+        assert!(!detect_headful_environment());
         #[cfg(not(all(
             feature = "native",
             not(target_family = "wasm"),

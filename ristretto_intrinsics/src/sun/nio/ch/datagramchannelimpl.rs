@@ -333,7 +333,6 @@ pub async fn disconnect_0<T: Thread + 'static>(
             unsafe {
                 let mut addr: libc::sockaddr_storage = std::mem::zeroed();
                 addr.ss_family = libc::AF_UNSPEC as libc::sa_family_t;
-                // On macOS, connect(AF_UNSPEC) may return EAFNOSUPPORT; ignore it
                 let result = libc::connect(
                     cloned_socket.as_raw_fd(),
                     std::ptr::from_ref(&addr).cast::<libc::sockaddr>(),
@@ -372,6 +371,11 @@ pub async fn disconnect_0<T: Thread + 'static>(
     .await
     .map_err(|e| InternalError(format!("disconnect: spawn: {e}")))?;
     if let Err(error) = result {
+        // disconnectx reports ENOTCONN when the datagram socket is already disconnected.
+        #[cfg(target_os = "macos")]
+        if error.kind() == std::io::ErrorKind::NotConnected {
+            return Ok(None);
+        }
         #[cfg(all(unix, not(target_os = "macos")))]
         if error.kind() == std::io::ErrorKind::AddrNotAvailable {
             return Ok(None);

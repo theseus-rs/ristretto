@@ -940,7 +940,7 @@ mod tests {
             get_string_region(env, s16, 2, 5, reg16.as_mut_ptr());
             assert!(guard.env_box().take_pending_exception().is_some());
 
-            let mut reg8 = [0i8; 32];
+            let mut reg8: [c_char; 32] = [0; 32];
             get_string_utf_region(env, s16, 0, 4, reg8.as_mut_ptr());
             get_string_utf_region(env, s16, -1, 2, reg8.as_mut_ptr());
             assert!(guard.env_box().take_pending_exception().is_some());

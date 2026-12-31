@@ -1732,7 +1732,10 @@ impl Compiler {
                 target_os = "solaris"
             ))
         )),
-        allow(clippy::unused_self)
+        expect(
+            clippy::unused_self,
+            reason = "no JNI trampolines on interpreter-only targets"
+        )
     )]
     pub(crate) fn invalidate_jni_trampolines_for_class(&self, class_ptr: usize) {
         #[cfg(all(
@@ -1785,7 +1788,10 @@ impl Compiler {
                 target_os = "solaris"
             ))
         )),
-        allow(clippy::unused_self)
+        expect(
+            clippy::unused_self,
+            reason = "no JNI trampolines on interpreter-only targets"
+        )
     )]
     pub(crate) fn invalidate_all_jni_trampolines(&self) {
         #[cfg(all(

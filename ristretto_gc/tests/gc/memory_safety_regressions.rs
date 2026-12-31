@@ -442,6 +442,7 @@ fn concurrent_compare_exchange_referent_barrier_preserves_witness_and_card_mark(
     // 1. Concurrent witness shading on CAS mismatch (`shade_witness_on_fail = true`):
     //    when CAS fails against an unrooted referent during concurrent marking, shading the
     //    witness under `reference_lock` must keep both the witness AND its child alive.
+    let mutator = gc.register_context();
     for round in 0..30u64 {
         let mut refs = Vec::new();
         for i in 0..16u64 {
@@ -484,22 +485,26 @@ fn concurrent_compare_exchange_referent_barrier_preserves_witness_and_card_mark(
             });
             let mut kept = Vec::new();
             for &(ref_hdr, _, tag) in &refs {
-                // Deliberately pass `dummy_hdr` as expected so CAS fails and returns the current
-                // referent witness shaded under `reference_lock`.
-                // SAFETY: `ref_hdr` is rooted in `refs` for the entire scope.
-                if let Err(witness) = unsafe {
-                    gc_ref.compare_exchange_referent_barrier(
-                        ref_hdr,
-                        16,
-                        dummy_hdr,
-                        std::ptr::null_mut(),
-                        true,
-                    )
-                } && !witness.is_null()
-                {
-                    let root = gc_ref.root_flat_header(witness);
-                    kept.push((ref_hdr, witness, root, tag));
-                }
+                // Stay attached from the failed CAS through root publication. If marking
+                // starts between them, the root scan must wait for this mutator's handshake.
+                mutator.with(|| {
+                    // Deliberately pass `dummy_hdr` as expected so CAS fails and returns the current
+                    // referent witness shaded under `reference_lock`.
+                    // SAFETY: `ref_hdr` is rooted in `refs` for the entire scope.
+                    if let Err(witness) = unsafe {
+                        gc_ref.compare_exchange_referent_barrier(
+                            ref_hdr,
+                            16,
+                            dummy_hdr,
+                            std::ptr::null_mut(),
+                            true,
+                        )
+                    } && !witness.is_null()
+                    {
+                        let root = gc_ref.root_flat_header(witness);
+                        kept.push((ref_hdr, witness, root, tag));
+                    }
+                });
             }
             collector.join().expect("collector joined");
             kept

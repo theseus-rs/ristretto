@@ -1176,10 +1176,14 @@ mod tests {
             short,
         );
 
-        // Loopback TCP echo reaches ConnectionRefused (or Ok) -> Ok(true).
-        let loopback =
-            tcp_echo_reachable(InetAddressValue::V4(Ipv4Addr::LOCALHOST), None, 0, short);
-        assert!(matches!(loopback, Ok(true)));
+        // Windows retries a refused loopback connection before reporting ConnectionRefused.
+        let loopback = tcp_echo_reachable(
+            InetAddressValue::V4(Ipv4Addr::LOCALHOST),
+            None,
+            0,
+            std::time::Duration::from_secs(5),
+        );
+        assert!(matches!(loopback, Ok(true)), "{loopback:?}");
 
         // Unbindable TEST-NET-2 source address fails bind -> Err.
         let bad_bind = tcp_echo_reachable(
