@@ -373,9 +373,16 @@ pub(crate) struct JavaStack {
 
 impl JavaStack {
     pub(super) fn new(max_slots: usize) -> Self {
-        let entry_capacity = max_slots.saturating_add(STACK_OVERFLOW_RESERVE_SLOTS);
+        // Reserve modest initial Vec capacity so idle JVM/AWT/audio threads do not eagerly commit
+        // ~13 MiB each for `max_slots` empty `StackEntry` slots (critical on 256 MiB PS3 Linux).
+        let max_entries = max_slots.saturating_add(STACK_OVERFLOW_RESERVE_SLOTS);
+        let initial_cap = if cfg!(target_arch = "powerpc64") {
+            max_entries.min(64)
+        } else {
+            max_entries.min(4_096)
+        };
         Self {
-            entries: Vec::with_capacity(entry_capacity),
+            entries: Vec::with_capacity(initial_cap),
             #[cfg(all(
                 not(target_family = "wasm"),
                 target_endian = "little",
@@ -1722,5 +1729,29 @@ mod tests {
         stack.recycle(f2, Some(FrameState::default()));
         assert!(!stack.free_frames.is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn java_stack_initial_capacity_is_bounded() {
+        let max_slots = crate::configuration::DEFAULT_MAX_JAVA_STACK_SIZE
+            / crate::configuration::JAVA_STACK_SLOT_SIZE;
+        let max_entries = max_slots.saturating_add(STACK_OVERFLOW_RESERVE_SLOTS);
+        let expected_cap = if cfg!(target_arch = "powerpc64") {
+            max_entries.min(64)
+        } else {
+            max_entries.min(4_096)
+        };
+        let stack = JavaStack::new(max_slots);
+        assert_eq!(stack.entries.capacity(), expected_cap);
+        assert!(stack.entries.capacity() < max_entries);
+
+        let small_stack = JavaStack::new(16);
+        let small_max_entries = 16 + STACK_OVERFLOW_RESERVE_SLOTS;
+        let expected_small_cap = if cfg!(target_arch = "powerpc64") {
+            small_max_entries.min(64)
+        } else {
+            small_max_entries.min(4_096)
+        };
+        assert_eq!(small_stack.entries.capacity(), expected_small_cap);
     }
 }

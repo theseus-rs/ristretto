@@ -24,6 +24,7 @@ pub use generator::{
 };
 
 use ahash::{AHashMap, RandomState};
+use std::sync::Arc;
 
 use crate::attributes::{self, StackFrame};
 use crate::class_file::ClassFile;
@@ -58,8 +59,9 @@ pub struct DecodedFrame {
     /// Bytecode offset of this frame.
     pub offset: u16,
 
-    /// Local variable types.
-    pub locals: Vec<VerificationType>,
+    /// Local variable types, shared via `Arc` across consecutive `Same*` frames to avoid O(N²)
+    /// memory spikes on large `StackMapTable` attributes.
+    pub locals: Arc<[VerificationType]>,
 
     /// Operand stack types.
     pub stack: Vec<VerificationType>,
@@ -119,16 +121,17 @@ impl DecodedStackMapTable {
         let mut frames = AHashMap::with_capacity_and_hasher(stack_frames.len(), RandomState::new());
         let mut offsets = Vec::with_capacity(stack_frames.len());
 
-        let mut current_locals = initial_frame.locals.clone();
-        while current_locals.last() == Some(&VerificationType::Top)
-            && !current_locals
+        let mut init_locals = initial_frame.locals.clone();
+        while init_locals.last() == Some(&VerificationType::Top)
+            && !init_locals
                 .iter()
                 .rev()
                 .nth(1)
                 .is_some_and(VerificationType::is_category2)
         {
-            current_locals.pop();
+            init_locals.pop();
         }
+        let mut current_locals: Arc<[VerificationType]> = Arc::from(init_locals);
         let mut prev_offset: Option<u16> = None;
 
         for stack_frame in stack_frames {
@@ -303,13 +306,13 @@ pub(super) fn validate_format(frames: &[StackFrame], class_file: &ClassFile<'_>)
 fn decode_frame(
     offset: u16,
     stack_frame: &StackFrame,
-    current_locals: &[VerificationType],
+    current_locals: &Arc<[VerificationType]>,
     class_file: &ClassFile<'_>,
     _max_stack: u16,
-) -> Result<(DecodedFrame, Vec<VerificationType>)> {
+) -> Result<(DecodedFrame, Arc<[VerificationType]>)> {
     let (frame_type, locals, stack) = match stack_frame {
         StackFrame::SameFrame { .. } | StackFrame::SameFrameExtended { .. } => {
-            (FrameType::Same, current_locals.to_vec(), Vec::new())
+            (FrameType::Same, Arc::clone(current_locals), Vec::new())
         }
 
         StackFrame::SameLocals1StackItemFrame { stack, .. }
@@ -317,7 +320,7 @@ fn decode_frame(
             let stack_types = expand_locals(stack, class_file)?;
             (
                 FrameType::SameLocals1StackItem,
-                current_locals.to_vec(),
+                Arc::clone(current_locals),
                 stack_types,
             )
         }
@@ -342,7 +345,11 @@ fn decode_frame(
                 removed += 1;
             }
 
-            (FrameType::Chop(u8::try_from(k)?), new_locals, Vec::new())
+            (
+                FrameType::Chop(u8::try_from(k)?),
+                Arc::from(new_locals),
+                Vec::new(),
+            )
         }
 
         StackFrame::AppendFrame { locals, .. } => {
@@ -357,19 +364,19 @@ fn decode_frame(
                 }
             }
 
-            (FrameType::Append, new_locals, Vec::new())
+            (FrameType::Append, Arc::from(new_locals), Vec::new())
         }
 
         StackFrame::FullFrame { locals, stack, .. } => {
             let new_locals = expand_locals(locals, class_file)?;
             let stack_types = expand_locals(stack, class_file)?;
-            (FrameType::Full, new_locals, stack_types)
+            (FrameType::Full, Arc::from(new_locals), stack_types)
         }
     };
 
     let decoded = DecodedFrame {
         offset,
-        locals: locals.clone(),
+        locals: Arc::clone(&locals),
         stack,
         frame_type,
     };

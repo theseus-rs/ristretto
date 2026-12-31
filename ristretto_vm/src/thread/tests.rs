@@ -464,10 +464,6 @@ async fn test_deep_interpreted_recursion_uses_java_stack() -> Result<()> {
     let (_vm, thread) = interpreted_test_thread().await?;
     let class = recursive_test_class(&thread).await?;
     let method = class.try_get_method("recurse", "(I)I")?;
-    let (stack_pointer, stack_capacity) = {
-        let stack = thread.stack.read();
-        (stack.entries.as_ptr(), stack.entries.capacity())
-    };
 
     let result = thread
         .try_execute(&class, &method, &[Value::Int(4_000)])
@@ -475,12 +471,12 @@ async fn test_deep_interpreted_recursion_uses_java_stack() -> Result<()> {
 
     assert_eq!(Value::Int(4_000), result);
     assert!(thread.frames()?.is_empty());
-    {
+    let (stack_pointer, stack_capacity) = {
         let stack = thread.stack.read();
         assert_eq!(0, stack.used_slots);
-        assert_eq!(stack_pointer, stack.entries.as_ptr());
-        assert_eq!(stack_capacity, stack.entries.capacity());
-    }
+        assert!(stack.entries.capacity() >= 4_001);
+        (stack.entries.as_ptr(), stack.entries.capacity())
+    };
 
     let result = thread
         .try_execute(&class, &method, &[Value::Int(4_000)])

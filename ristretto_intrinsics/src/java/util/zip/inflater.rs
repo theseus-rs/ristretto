@@ -8,9 +8,18 @@ use ristretto_gc::sync::RwLock;
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Thread;
 use ristretto_types::{Parameters, Result, VM};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+
+/// Maximum per-thread scratch buffer capacity retained between `Inflater` calls (64 KiB).
+const MAX_RETAINED_SCRATCH_BYTES: usize = 65_536;
+
+thread_local! {
+    static INFLATE_SCRATCH: RefCell<(Vec<u8>, Vec<u8>)> =
+        const { RefCell::new((Vec::new(), Vec::new())) };
+}
 
 const ADLER32_MOD: u32 = 65_521;
 
@@ -121,41 +130,42 @@ pub fn get_adler<T: Thread + 'static>(
     Ok(Some(Value::Int(context.adler32.cast_signed())))
 }
 
-fn read_input_array(
+fn read_input_array_into(
     input_ref: Option<ristretto_classloader::GcObject>,
     input_off: usize,
     input_len: usize,
-) -> Result<Vec<u8>> {
+    dest: &mut Vec<u8>,
+) -> Result<()> {
     let Some(input_ref) = input_ref else {
         return Err(ristretto_types::JavaError::NullPointerException(Some(
             "input array is null".to_string(),
         ))
         .into());
     };
+    dest.clear();
     if input_len == 0 {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let guard = input_ref.as_reference()?;
     let bytes = guard.as_byte_vec_ref()?;
     let input_end = checked_array_end(input_off, input_len, bytes.len())?;
-    Ok(
-        bounds::range(bytes, input_off..input_end, "Inflater input")?
-            .iter()
-            .map(|b| {
-                #[expect(clippy::cast_sign_loss)]
-                let v = *b as u8;
-                v
-            })
-            .collect(),
-    )
+    let slice = bounds::range(bytes, input_off..input_end, "Inflater input")?;
+    dest.reserve(slice.len());
+    dest.extend(slice.iter().map(|b| {
+        #[expect(clippy::cast_sign_loss)]
+        let v = *b as u8;
+        v
+    }));
+    Ok(())
 }
 
-fn inflate_core<T: Thread + 'static>(
+fn inflate_core_into<T: Thread + 'static>(
     thread: &Arc<T>,
     handle: i64,
     input_bytes: &[u8],
     output_len: usize,
-) -> Result<(Vec<u8>, usize, i64)> {
+    output_buffer: &mut Vec<u8>,
+) -> Result<(usize, i64)> {
     let state = get_inflater_state(thread)?;
     let mut guard = state.handles.write();
     let Some(context) = guard.get_mut(&handle) else {
@@ -165,13 +175,13 @@ fn inflate_core<T: Thread + 'static>(
         .into());
     };
 
-    let mut output_buffer = vec![0u8; output_len];
+    output_buffer.clear();
+    output_buffer.resize(output_len, 0);
     let before_in = context.decompress.total_in();
     let before_out = context.decompress.total_out();
-    let result =
-        context
-            .decompress
-            .decompress(input_bytes, &mut output_buffer, FlushDecompress::None);
+    let result = context
+        .decompress
+        .decompress(input_bytes, output_buffer, FlushDecompress::None);
 
     let (status, need_dict) = match result {
         Ok(status) => (Some(status), false),
@@ -201,7 +211,7 @@ fn inflate_core<T: Thread + 'static>(
             context.adler32 = 1;
             context.reset_adler_on_output = false;
         }
-        let slice = bounds::range_to(&output_buffer, ..written, "Inflater adler32 output")?;
+        let slice = bounds::range_to(output_buffer, ..written, "Inflater adler32 output")?;
         context.adler32 = update_adler32(context.adler32, slice);
     }
 
@@ -212,6 +222,46 @@ fn inflate_core<T: Thread + 'static>(
     if need_dict {
         packed |= 1i64 << 63;
     }
+    Ok((written, packed))
+}
+
+fn trim_scratch(buf: &mut Vec<u8>) {
+    buf.clear();
+    if buf.capacity() > MAX_RETAINED_SCRATCH_BYTES {
+        buf.shrink_to(MAX_RETAINED_SCRATCH_BYTES);
+    }
+}
+
+struct InflateScratchGuard<'a> {
+    scratch: std::cell::RefMut<'a, (Vec<u8>, Vec<u8>)>,
+}
+
+impl Drop for InflateScratchGuard<'_> {
+    fn drop(&mut self) {
+        trim_scratch(&mut self.scratch.0);
+        trim_scratch(&mut self.scratch.1);
+    }
+}
+
+fn read_input_array(
+    input_ref: Option<ristretto_classloader::GcObject>,
+    input_off: usize,
+    input_len: usize,
+) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    read_input_array_into(input_ref, input_off, input_len, &mut out)?;
+    Ok(out)
+}
+
+fn inflate_core<T: Thread + 'static>(
+    thread: &Arc<T>,
+    handle: i64,
+    input_bytes: &[u8],
+    output_len: usize,
+) -> Result<(Vec<u8>, usize, i64)> {
+    let mut output_buffer = Vec::new();
+    let (written, packed) =
+        inflate_core_into(thread, handle, input_bytes, output_len, &mut output_buffer)?;
     Ok((output_buffer, written, packed))
 }
 
@@ -502,23 +552,28 @@ pub fn inflate_bytes_bytes<T: Thread + 'static>(
         0
     };
 
-    let input_bytes = read_input_array(input_ref, input_off, input_len)?;
-    let (output_buffer, bytes_written, packed) =
-        inflate_core(&thread, handle, &input_bytes, output_len)?;
-
-    if bytes_written > 0 {
-        let Some(output_ref) = output_ref else {
-            return Err(ristretto_types::JavaError::NullPointerException(Some(
-                "output array is null".to_string(),
-            ))
-            .into());
+    INFLATE_SCRATCH.with(|cell| {
+        let mut guard = InflateScratchGuard {
+            scratch: cell.borrow_mut(),
         };
-        let mut guard = output_ref.as_reference_mut()?;
-        let output_bytes = guard.as_byte_vec_mut()?;
-        copy_output_bytes(output_bytes, output_off, &output_buffer, bytes_written)?;
-    }
+        let (scratch_in, scratch_out) = &mut *guard.scratch;
+        read_input_array_into(input_ref, input_off, input_len, scratch_in)?;
+        let (bytes_written, packed) =
+            inflate_core_into(&thread, handle, scratch_in, output_len, scratch_out)?;
 
-    Ok(Some(Value::Long(packed)))
+        if bytes_written > 0 {
+            let Some(output_ref) = output_ref else {
+                return Err(ristretto_types::JavaError::NullPointerException(Some(
+                    "output array is null".to_string(),
+                ))
+                .into());
+            };
+            let mut output_guard = output_ref.as_reference_mut()?;
+            let output_bytes = output_guard.as_byte_vec_mut()?;
+            copy_output_bytes(output_bytes, output_off, scratch_out, bytes_written)?;
+        }
+        Ok(Some(Value::Long(packed)))
+    })
 }
 
 #[intrinsic_method("java/util/zip/Inflater.init(Z)J", Any)]
@@ -1487,6 +1542,44 @@ mod tests {
         for ptr in [wrong_addr, dict_addr, raw_addr] {
             vm.native_memory().free(ptr);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_inflate_bytes_bytes_trims_scratch_on_error() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let gc = thread.vm()?.garbage_collector().clone();
+        let handle = init(thread.clone(), Parameters::new(vec![Value::Int(0)]))?
+            .expect("handle")
+            .as_i64()?;
+
+        let oversized_len = MAX_RETAINED_SCRATCH_BYTES * 2;
+        let corrupt_input = Value::new_object(&gc, Reference::from(vec![-1i8; oversized_len]));
+        let output = Value::new_object(&gc, Reference::from(vec![0i8; 16]));
+
+        let result = inflate_bytes_bytes(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Long(handle),
+                corrupt_input,
+                Value::Int(0),
+                Value::Int(i32::try_from(oversized_len)?),
+                output,
+                Value::Int(0),
+                Value::Int(i32::try_from(oversized_len)?),
+            ]),
+        );
+        assert!(result.is_err());
+
+        INFLATE_SCRATCH.with(|cell| {
+            let scratch = cell.borrow();
+            assert_eq!(scratch.0, [] as [u8; 0]);
+            assert_eq!(scratch.1, [] as [u8; 0]);
+            assert!(scratch.0.capacity() <= MAX_RETAINED_SCRATCH_BYTES);
+            assert!(scratch.1.capacity() <= MAX_RETAINED_SCRATCH_BYTES);
+        });
+
+        end(thread, Parameters::new(vec![Value::Long(handle)]))?;
         Ok(())
     }
 }

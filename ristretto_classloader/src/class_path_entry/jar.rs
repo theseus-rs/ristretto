@@ -232,6 +232,35 @@ impl PartialEq for Jar {
     }
 }
 
+/// Underlying seekable reader for a [`ZipArchive`], streaming local JAR files directly from the
+/// OS page cache instead of pinning a full duplicate `Vec<u8>` in anonymous memory.
+#[derive(Debug)]
+enum ArchiveReader {
+    #[cfg(not(target_family = "wasm"))]
+    File(io::BufReader<fs::File>),
+    Memory(io::Cursor<Vec<u8>>),
+}
+
+impl io::Read for ArchiveReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            #[cfg(not(target_family = "wasm"))]
+            Self::File(file) => file.read(buf),
+            Self::Memory(cursor) => cursor.read(buf),
+        }
+    }
+}
+
+impl io::Seek for ArchiveReader {
+    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+        match self {
+            #[cfg(not(target_family = "wasm"))]
+            Self::File(file) => file.seek(pos),
+            Self::Memory(cursor) => cursor.seek(pos),
+        }
+    }
+}
+
 /// The source of the archive.
 #[expect(clippy::struct_field_names)]
 #[derive(Debug)]
@@ -239,7 +268,7 @@ struct Archive {
     path: Option<PathBuf>,
     url: Option<String>,
     bytes: Option<Arc<[u8]>>,
-    zip_archive: Option<ZipArchive<io::Cursor<Vec<u8>>>>,
+    zip_archive: Option<ZipArchive<ArchiveReader>>,
     is_module: Option<bool>,
     has_signature_files: Option<bool>,
     has_class_entries: Option<bool>,
@@ -301,15 +330,25 @@ impl Archive {
         target_family = "wasm",
         expect(clippy::unused_async, clippy::unused_async_trait_impl)
     )]
-    async fn zip_archive(&mut self) -> Result<&mut ZipArchive<io::Cursor<Vec<u8>>>> {
+    async fn zip_archive(&mut self) -> Result<&mut ZipArchive<ArchiveReader>> {
         if let Some(ref mut zip_archive) = self.zip_archive {
             return Ok(zip_archive);
         }
 
         if let Some(path) = &self.path {
-            let bytes = fs::read(path)?;
-            let cursor = io::Cursor::new(bytes);
-            let archive = ZipArchive::new(cursor)?;
+            #[cfg(not(target_family = "wasm"))]
+            let archive = {
+                let file = fs::File::open(path)?;
+                ZipArchive::new(ArchiveReader::File(io::BufReader::new(file)))?
+            };
+            #[cfg(target_family = "wasm")]
+            let archive = {
+                // On WASI/JS each `File::read`/`seek` allocates a new JS `readViaStream` handle
+                // and chunk buffers; read the archive once into Wasm memory so `ZipArchive`
+                // parses entries without hostcall churn or V8 heap exhaustion.
+                let bytes = fs::read(path)?;
+                ZipArchive::new(ArchiveReader::Memory(io::Cursor::new(bytes)))?
+            };
             self.zip_archive = Some(archive);
         } else if let Some(url) = &self.url {
             #[cfg(not(target_family = "wasm"))]
@@ -318,7 +357,7 @@ impl Archive {
                 let response = client.get(url).send().await?.error_for_status()?;
                 let bytes = response.bytes().await?.to_vec();
                 let cursor = io::Cursor::new(bytes);
-                let archive = ZipArchive::new(cursor)?;
+                let archive = ZipArchive::new(ArchiveReader::Memory(cursor))?;
                 self.zip_archive = Some(archive);
             }
             #[cfg(target_family = "wasm")]
@@ -328,7 +367,7 @@ impl Archive {
         } else if let Some(bytes) = &self.bytes {
             let bytes = bytes.to_vec();
             let cursor = io::Cursor::new(bytes);
-            let archive = ZipArchive::new(cursor)?;
+            let archive = ZipArchive::new(ArchiveReader::Memory(cursor))?;
             self.bytes = None;
             self.zip_archive = Some(archive);
         }
