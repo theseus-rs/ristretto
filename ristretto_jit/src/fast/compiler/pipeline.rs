@@ -42,7 +42,8 @@ use wasm_bundle::build_wasm_module_bytes;
 
 #[cfg(not(any(
     target_family = "wasm",
-    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little")
 )))]
 use super::ENABLE_VERIFIER;
 use super::NoInline;
@@ -53,7 +54,8 @@ use super::{
 use super::{jit_cos, jit_drem, jit_frem, jit_sin};
 #[cfg(not(any(
     target_family = "wasm",
-    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little")
 )))]
 use crate::Error::UnsupportedTargetISA;
 use crate::Error::{InternalError, InvalidBlockAddress};
@@ -69,6 +71,7 @@ use crate::fast::abi::{JNI_DIRECT_STATE_SIZE, JniDirectEnvLayout, JniPrimitiveKi
 use crate::fast::arena::HelperDecls;
 #[cfg(not(target_family = "wasm"))]
 use crate::fast::arena::{ArenaStats, SharedJitArena};
+use crate::fast::mips_backend::{CompiledMipsCode, Mips32Target, compile_clif_to_mips};
 use crate::fast::ppc64_backend::{
     CompiledPpc64Code, Ppc64Abi, Ppc64BeTarget, compile_clif_to_ppc64,
 };
@@ -82,12 +85,14 @@ use cranelift::codegen::ir::{ArgumentExtension, ArgumentPurpose};
 use cranelift::codegen::ir::{BlockArg, MemFlagsData, StackSlotData, StackSlotKind, UserFuncName};
 #[cfg(not(any(
     target_family = "wasm",
-    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little")
 )))]
 use cranelift::codegen::isa::TargetIsa;
 #[cfg(not(any(
     target_family = "wasm",
-    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little")
 )))]
 use cranelift::codegen::settings::Flags;
 use cranelift::prelude::*;
@@ -100,7 +105,8 @@ use std::sync::{Arc, Mutex};
 
 #[cfg(not(any(
     target_family = "wasm",
-    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little")
 )))]
 fn build_isa_flags(is_x86_64: bool, fast_tier1: bool) -> Result<Flags> {
     let mut flag_builder = settings::builder();
@@ -160,7 +166,8 @@ pub(crate) struct BuiltFastIr {
 
 #[cfg(not(any(
     target_family = "wasm",
-    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little")
 )))]
 struct CompiledFastIr {
     signature: Signature,
@@ -201,7 +208,8 @@ impl FastCompiler {
     /// Returns an error if the host ISA is unsupported or Cranelift flag setup fails.
     #[cfg(not(any(
         target_family = "wasm",
-        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+        all(target_arch = "mips", target_endian = "little")
     )))]
     pub fn new() -> Result<Self> {
         static HOST_TARGET_ISA: std::sync::OnceLock<Arc<dyn TargetIsa>> =
@@ -259,6 +267,24 @@ impl FastCompiler {
         })
     }
 
+    /// Creates a new MIPS32 little-endian O32 (PlayStation 2 R5900 compatible, pure soft-float)
+    /// [`FastCompiler`].
+    ///
+    /// # Errors
+    /// Returns an error if Cranelift flag setup fails.
+    #[cfg(all(target_arch = "mips", target_endian = "little"))]
+    pub fn new() -> Result<Self> {
+        let tier1_target = Mips32Target::new(false)?;
+        let tier2_target = Mips32Target::new(true)?;
+        Ok(Self {
+            tier1_target,
+            tier2_target,
+            arena_slot: Arc::new(Mutex::new(None)),
+            stats: Arc::new(ArenaStats::default()),
+            ic_tables: Arc::new(Mutex::new(Vec::new())),
+        })
+    }
+
     /// Creates a new WebAssembly [`FastCompiler`] backed by `wasm_host`.
     ///
     /// # Errors
@@ -306,7 +332,8 @@ impl FastCompiler {
 
     #[cfg(not(any(
         target_family = "wasm",
-        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+        all(target_arch = "mips", target_endian = "little")
     )))]
     fn get_or_init_arena(
         &self,
@@ -357,6 +384,34 @@ impl FastCompiler {
             )?));
         }
         let arena = Arc::new(SharedJitArena::new_ppc64(
+            &self.tier2_target,
+            helper_symbols,
+            Arc::clone(&self.stats),
+        )?);
+        *slot = Some(Arc::clone(&arena));
+        Ok(arena)
+    }
+
+    #[cfg(all(target_arch = "mips", target_endian = "little"))]
+    fn get_or_init_arena(
+        &self,
+        helper_symbols: &[(&str, *const u8)],
+    ) -> Result<Arc<SharedJitArena>> {
+        let mut slot = self
+            .arena_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = slot.as_ref() {
+            if existing.matches_symbols(helper_symbols) {
+                return Ok(Arc::clone(existing));
+            }
+            return Ok(Arc::new(SharedJitArena::new_mips(
+                &self.tier2_target,
+                helper_symbols,
+                Arc::clone(&self.stats),
+            )?));
+        }
+        let arena = Arc::new(SharedJitArena::new_mips(
             &self.tier2_target,
             helper_symbols,
             Arc::clone(&self.stats),
@@ -429,7 +484,8 @@ impl FastCompiler {
     /// Returns an error if the bytecode is unsupported or Cranelift compilation fails.
     #[cfg(not(any(
         target_family = "wasm",
-        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+        all(target_arch = "mips", target_endian = "little")
     )))]
     pub fn compile_with_inliner(
         &self,
@@ -622,6 +678,121 @@ impl FastCompiler {
             BundleEntryFacts::default(),
         )?;
         let compiled = compile_clif_to_ppc64(&mut built.module_ctx, &ppc_target)?;
+        Ok((compiled, built.arg_kinds, built.return_kind, built.ic_table))
+    }
+
+    /// Compiles `method` into a live MIPS32 O32 LE (PlayStation 2 R5900 compatible, pure
+    /// soft-float) [`FastFunction`].
+    ///
+    /// # Errors
+    /// Returns an error if the bytecode is unsupported, MIPS lowering fails, or arena publishing fails.
+    #[cfg(all(target_arch = "mips", target_endian = "little"))]
+    pub fn compile_with_inliner(
+        &self,
+        class_file: &ClassFile<'_>,
+        method: &Method,
+        declaring_class_ptr: usize,
+        method_ptr: usize,
+        heap: FlatHeapAbi,
+        helper_symbols: &[(&str, *const u8)],
+        inliner: &dyn InlineProvider,
+    ) -> Result<FastFunction> {
+        let arena = self.get_or_init_arena(helper_symbols)?;
+        let code_insns = method
+            .attributes
+            .iter()
+            .find_map(|attr| {
+                if let Attribute::Code { code, .. } = attr {
+                    Some(code.len())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        let mips_target =
+            if inliner.is_tier2() || inliner.use_wide_inline_budget() || code_insns <= 48 {
+                &self.tier2_target
+            } else {
+                &self.tier1_target
+            };
+        let mut built = build_fast_ir(
+            CompileTarget::Mips32Le(mips_target),
+            arena.helper_decls(),
+            class_file,
+            method,
+            declaring_class_ptr,
+            method_ptr,
+            heap,
+            inliner,
+            None,
+            None,
+            BundleEntryFacts::default(),
+        )?;
+        let compiled = compile_clif_to_mips(&mut built.module_ctx, mips_target)?;
+        let code = arena.publish_mips_function(&compiled)?;
+
+        let tier = if inliner.is_mega_specialized() {
+            if inliner.mega_profile_threshold().is_none() {
+                4
+            } else {
+                3
+            }
+        } else if inliner.is_tier2() {
+            2
+        } else {
+            1
+        };
+        self.track_ic_table(&built.ic_table);
+        Ok(FastFunction::new(
+            code,
+            compiled.code.len(),
+            built.arg_kinds,
+            built.return_kind,
+            built.ic_table,
+            arena,
+        )
+        .with_tier(tier))
+    }
+
+    /// Compiles `method` into standalone MIPS32 O32 LE (`PlayStation` 2 R5900 compatible) machine
+    /// code without requiring a live MIPS host.
+    ///
+    /// Available on all targets so `x86_64` tests and the PS2 Emotion Engine R5900 static
+    /// cycle/hazard analyzer (`mips_jpc_model`) can compile real JVM bytecode methods, verify
+    /// strict R5900 ISA compliance, and model PS2/PCSX2 DOOM performance offline.
+    ///
+    /// # Errors
+    /// Returns an error if the bytecode is unsupported or MIPS lowering fails.
+    pub fn compile_mips_code_with_inliner(
+        class_file: &ClassFile<'_>,
+        method: &Method,
+        declaring_class_ptr: usize,
+        method_ptr: usize,
+        heap: FlatHeapAbi,
+        inliner: &dyn InlineProvider,
+    ) -> Result<(
+        CompiledMipsCode,
+        Vec<FastValueKind>,
+        FastValueKind,
+        Arc<FastIcTable>,
+    )> {
+        let mips_target =
+            Mips32Target::new(inliner.is_tier2() || inliner.use_wide_inline_budget())?;
+        let helper_decls = HelperDecls::for_target(CompileTarget::Mips32Le(&mips_target))?;
+        let mut built = build_fast_ir(
+            CompileTarget::Mips32Le(&mips_target),
+            &helper_decls,
+            class_file,
+            method,
+            declaring_class_ptr,
+            method_ptr,
+            heap,
+            inliner,
+            None,
+            None,
+            BundleEntryFacts::default(),
+        )?;
+        let compiled = compile_clif_to_mips(&mut built.module_ctx, &mips_target)?;
         Ok((compiled, built.arg_kinds, built.return_kind, built.ic_table))
     }
 
@@ -859,7 +1030,8 @@ impl FastCompiler {
     /// synchronized/unsupported, or Cranelift compilation fails.
     #[cfg(not(any(
         target_family = "wasm",
-        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+        all(target_arch = "mips", target_endian = "little")
     )))]
     pub fn compile_osr(
         &self,
@@ -942,6 +1114,52 @@ impl FastCompiler {
         )?;
         let compiled = compile_clif_to_ppc64(&mut built.module_ctx, &self.tier2_target)?;
         let code = arena.publish_ppc64_function(&compiled)?;
+
+        self.track_ic_table(&built.ic_table);
+        Ok(FastFunction::new(
+            code,
+            compiled.code.len(),
+            built.arg_kinds,
+            built.return_kind,
+            built.ic_table,
+            arena,
+        ))
+    }
+
+    /// Compiles an On-Stack Replacement (OSR) loop-header entry point for `method` starting at
+    /// bytecode offset `osr_bci` into a live MIPS32 O32 LE [`FastFunction`].
+    ///
+    /// # Errors
+    /// Returns an error if `osr_bci` is invalid, MIPS lowering fails, or arena publishing fails.
+    #[cfg(all(target_arch = "mips", target_endian = "little"))]
+    pub fn compile_osr(
+        &self,
+        class_file: &ClassFile<'_>,
+        method: &Method,
+        declaring_class_ptr: usize,
+        method_ptr: usize,
+        osr_bci: usize,
+        local_kinds: &[FastValueKind],
+        heap: FlatHeapAbi,
+        helper_symbols: &[(&str, *const u8)],
+        inliner: &dyn InlineProvider,
+    ) -> Result<FastFunction> {
+        let arena = self.get_or_init_arena(helper_symbols)?;
+        let mut built = build_fast_ir(
+            CompileTarget::Mips32Le(&self.tier2_target),
+            arena.helper_decls(),
+            class_file,
+            method,
+            declaring_class_ptr,
+            method_ptr,
+            heap,
+            inliner,
+            Some((osr_bci, local_kinds)),
+            None,
+            BundleEntryFacts::default(),
+        )?;
+        let compiled = compile_clif_to_mips(&mut built.module_ctx, &self.tier2_target)?;
+        let code = arena.publish_mips_function(&compiled)?;
 
         self.track_ic_table(&built.ic_table);
         Ok(FastFunction::new(
@@ -1087,7 +1305,10 @@ impl FastCompiler {
         identity_hash_fast_path: bool,
     ) -> Result<FastFunction> {
         let arena = self.get_or_init_arena(helper_symbols)?;
-        #[cfg(not(all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")))]
+        #[cfg(not(any(
+            all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+            all(target_arch = "mips", target_endian = "little")
+        )))]
         let (code, code_bytes) = {
             let target_isa = self.target_isa.as_ref();
             let (signature, mut module_ctx) = build_sync_intrinsic_trampoline_ir(
@@ -1136,6 +1357,19 @@ impl FastCompiler {
             )?;
             let compiled = compile_clif_to_ppc64(&mut module_ctx, &self.tier2_target)?;
             let code = arena.publish_ppc64_function(&compiled)?;
+            (code, compiled.code.len())
+        };
+        #[cfg(all(target_arch = "mips", target_endian = "little"))]
+        let (code, code_bytes) = {
+            let (_signature, mut module_ctx) = build_sync_intrinsic_trampoline_ir(
+                CompileTarget::Mips32Le(&self.tier2_target),
+                arena.helper_decls(),
+                arg_kinds.len(),
+                desc_ptr,
+                identity_hash_fast_path,
+            )?;
+            let compiled = compile_clif_to_mips(&mut module_ctx, &self.tier2_target)?;
+            let code = arena.publish_mips_function(&compiled)?;
             (code, compiled.code.len())
         };
 
@@ -1197,11 +1431,34 @@ impl FastCompiler {
         owner: Arc<dyn Any + Send + Sync>,
         helper_symbols: &[(&str, *const u8)],
     ) -> Result<FastFunction> {
+        #[cfg(all(target_arch = "mips", target_endian = "little"))]
+        {
+            // The MIPS32 JIT backend passes all float/double values in integer GPRs (soft-float
+            // O32). Decline direct native JNI calls with `jfloat`/`jdouble` parameters or return
+            // values so hard-float `mipsel-unknown-linux-gnu` C libraries safely fall back to the
+            // standard JNI bridge instead of mismatching `$f12`/`$f14`/`$f0` vs `$a0..$a3`/`$v0`.
+            let has_fp = matches!(
+                return_kind,
+                Some(JniPrimitiveKind::Float | JniPrimitiveKind::Double)
+            ) || param_kinds
+                .iter()
+                .any(|k| matches!(k, JniPrimitiveKind::Float | JniPrimitiveKind::Double));
+            if has_fp {
+                return Err(InternalError(
+                    "mips32 direct JNI trampoline declines float/double C-ABI signatures".into(),
+                ));
+            }
+        }
         let arena = self.get_or_init_arena(helper_symbols)?;
-        #[cfg(not(all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")))]
+        #[cfg(not(any(
+            all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+            all(target_arch = "mips", target_endian = "little")
+        )))]
         let target = CompileTarget::Native(self.target_isa.as_ref());
         #[cfg(all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"))]
         let target = CompileTarget::Ppc64Be(&self.tier2_target);
+        #[cfg(all(target_arch = "mips", target_endian = "little"))]
+        let target = CompileTarget::Mips32Le(&self.tier2_target);
         let ptr_type = target.pointer_type();
         let call_conv = target.default_call_conv();
         let arity = param_kinds.len();
@@ -1724,7 +1981,10 @@ impl FastCompiler {
             )));
         }
 
-        #[cfg(not(all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")))]
+        #[cfg(not(any(
+            all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+            all(target_arch = "mips", target_endian = "little")
+        )))]
         let (code, code_bytes) = {
             let target_isa = self.target_isa.as_ref();
             let mut ctrl_plane = codegen::control::ControlPlane::default();
@@ -1759,6 +2019,13 @@ impl FastCompiler {
             let _ = &signature;
             let compiled = compile_clif_to_ppc64(&mut module_ctx, &self.tier2_target)?;
             let code = arena.publish_ppc64_function(&compiled)?;
+            (code, compiled.code.len())
+        };
+        #[cfg(all(target_arch = "mips", target_endian = "little"))]
+        let (code, code_bytes) = {
+            let _ = &signature;
+            let compiled = compile_clif_to_mips(&mut module_ctx, &self.tier2_target)?;
+            let code = arena.publish_mips_function(&compiled)?;
             (code, compiled.code.len())
         };
 
@@ -2221,7 +2488,8 @@ pub(super) fn emit_exception_dispatches(
 
 #[cfg(not(any(
     target_family = "wasm",
-    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little")
 )))]
 fn compile_to_ir_and_code(
     target_isa: &dyn TargetIsa,

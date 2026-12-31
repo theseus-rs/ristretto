@@ -1,18 +1,33 @@
-#[cfg(not(all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")))]
+#[cfg(not(any(
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little")
+)))]
 use crate::Error::UnsupportedTargetISA;
 use crate::Result;
 use cranelift::codegen::Context;
-#[cfg(not(all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")))]
+#[cfg(not(any(
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little")
+)))]
 use cranelift::codegen::settings::{self, Flags};
 use cranelift::frontend::FunctionBuilderContext;
-#[cfg(not(all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")))]
+#[cfg(not(any(
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little")
+)))]
 use cranelift::jit::{JITBuilder, JITModule};
-#[cfg(not(all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")))]
+#[cfg(not(any(
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little")
+)))]
 use cranelift::module::{Module, default_libcall_names};
 
 /// Returns the objects needed to construct a `FunctionBuilder`.
 pub(crate) fn create_function_builder_contexts() -> Result<(Context, FunctionBuilderContext)> {
-    #[cfg(not(all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")))]
+    #[cfg(not(any(
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+        all(target_arch = "mips", target_endian = "little")
+    )))]
     {
         let isa_builder = cranelift::native::builder().map_err(UnsupportedTargetISA)?;
         let flag_builder = settings::builder();
@@ -24,7 +39,10 @@ pub(crate) fn create_function_builder_contexts() -> Result<(Context, FunctionBui
         let function_context = FunctionBuilderContext::new();
         Ok((module_context, function_context))
     }
-    #[cfg(all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"))]
+    #[cfg(any(
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+        all(target_arch = "mips", target_endian = "little")
+    ))]
     {
         Ok((Context::new(), FunctionBuilderContext::new()))
     }
