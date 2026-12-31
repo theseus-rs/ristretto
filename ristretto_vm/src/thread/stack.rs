@@ -306,7 +306,7 @@ struct InterpretedTarget {
 /// inspection (`Thread::frames`, `current_frame`, `AccessController`, etc.) occurs.
 #[cfg(all(
     not(target_family = "wasm"),
-    target_endian = "little",
+    any(target_endian = "little", target_arch = "powerpc64"),
     target_pointer_width = "64",
     not(any(
         target_arch = "mips",
@@ -326,7 +326,7 @@ pub(crate) struct LazyShadowSegment {
 /// Undo action returned by `Thread::push_lazy_shadow_segment` and consumed on `Drop`.
 #[cfg(all(
     not(target_family = "wasm"),
-    target_endian = "little",
+    any(target_endian = "little", target_arch = "powerpc64"),
     target_pointer_width = "64",
     not(any(
         target_arch = "mips",
@@ -347,7 +347,7 @@ pub(crate) struct JavaStack {
     pub(crate) entries: Vec<StackEntry>,
     #[cfg(all(
         not(target_family = "wasm"),
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -373,12 +373,19 @@ pub(crate) struct JavaStack {
 
 impl JavaStack {
     pub(super) fn new(max_slots: usize) -> Self {
-        let entry_capacity = max_slots.saturating_add(STACK_OVERFLOW_RESERVE_SLOTS);
+        // Reserve modest initial Vec capacity so idle JVM/AWT/audio threads do not eagerly commit
+        // ~13 MiB each for `max_slots` empty `StackEntry` slots (critical on 256 MiB PS3 Linux).
+        let max_entries = max_slots.saturating_add(STACK_OVERFLOW_RESERVE_SLOTS);
+        let initial_cap = if cfg!(target_arch = "powerpc64") {
+            max_entries.min(64)
+        } else {
+            max_entries.min(4_096)
+        };
         Self {
-            entries: Vec::with_capacity(entry_capacity),
+            entries: Vec::with_capacity(initial_cap),
             #[cfg(all(
                 not(target_family = "wasm"),
-                target_endian = "little",
+                any(target_endian = "little", target_arch = "powerpc64"),
                 target_pointer_width = "64",
                 not(any(
                     target_arch = "mips",
@@ -748,7 +755,7 @@ impl JavaStack {
     ) -> Vec<Arc<Frame>> {
         #[cfg(all(
             not(target_family = "wasm"),
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -811,7 +818,7 @@ impl JavaStack {
         let entries = self.entries.get(start_depth..).unwrap_or(&[]);
         #[cfg(all(
             not(target_family = "wasm"),
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -873,7 +880,7 @@ impl JavaStack {
     pub(super) fn current_frame_materialized(&self, thread: &Weak<Thread>) -> Result<Arc<Frame>> {
         #[cfg(all(
             not(target_family = "wasm"),
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -909,7 +916,7 @@ impl JavaStack {
     pub(super) fn materialized_frame_count(&self) -> usize {
         #[cfg(all(
             not(target_family = "wasm"),
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -1203,7 +1210,7 @@ pub(super) enum DispatchResult {
 #[cfg(any(
     target_family = "wasm",
     all(
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -1230,7 +1237,7 @@ pub(super) enum InterpreterExit {
     #[cfg(any(
         target_family = "wasm",
         all(
-            target_endian = "little",
+            any(target_endian = "little", target_arch = "powerpc64"),
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",

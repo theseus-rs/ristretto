@@ -16,22 +16,19 @@ pub async fn get_native_map<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
+    // Copying a full ~140 MiB JDK `lib/modules` image into a Java heap `byte[]` would waste
+    // most of the GC heap (and OOM immediately on 256 MiB targets like PS3 Linux or 32-bit Wasm).
+    // Returning `null` follows OpenJDK's `BasicImageReader` contract so it cleanly falls back to
+    // `FileChannel` random access for large images while still mapping small test images directly.
+    const MAX_INLINE_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
+
     let name = parameters.pop()?;
     let path = name.as_string()?;
 
-    #[cfg(target_family = "wasm")]
-    {
-        // On 32-bit WebAssembly without native `mmap`, copying a full ~140 MiB JDK `modules` image
-        // into a Java `byte[]` wastes most of the GC heap and exceeds WASI single-read hostcall
-        // limits. Returning `null` follows OpenJDK's `BasicImageReader` contract so it cleanly
-        // falls back to `FileChannel` random access for large images while still mapping small
-        // test images directly.
-        const WASM_MAX_INLINE_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
-        let meta = std::fs::metadata(&path)
-            .map_err(|e| JavaError::IoException(format!("Failed to read file '{path}': {e}")))?;
-        if meta.len() > WASM_MAX_INLINE_IMAGE_BYTES {
-            return Ok(Some(Value::Object(None)));
-        }
+    let meta = std::fs::metadata(&path)
+        .map_err(|e| JavaError::IoException(format!("Failed to read file '{path}': {e}")))?;
+    if meta.len() > MAX_INLINE_IMAGE_BYTES {
+        return Ok(Some(Value::Object(None)));
     }
 
     let bytes = std::fs::read(&path)
