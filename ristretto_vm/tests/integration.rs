@@ -41,7 +41,8 @@ mod cds_archive;
         target_endian = "little",
         not(any(target_os = "dragonfly", target_os = "solaris"))
     ),
-    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little", target_os = "linux")
 ))]
 #[path = "integration/fast_jit.rs"]
 mod fast_jit;
@@ -73,7 +74,8 @@ mod jfr;
         target_endian = "little",
         not(any(target_os = "dragonfly", target_os = "solaris"))
     ),
-    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little", target_os = "linux")
 ))]
 #[path = "integration/jit_gc_stress.rs"]
 mod jit_gc_stress;
@@ -95,7 +97,8 @@ mod security_manager;
         target_endian = "little",
         not(any(target_os = "dragonfly", target_os = "solaris"))
     ),
-    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little", target_os = "linux")
 ))]
 #[path = "integration/tier2_jit.rs"]
 mod tier2_jit;
@@ -113,7 +116,8 @@ mod tier2_jit;
             all(target_os = "windows", target_arch = "aarch64")
         ))
     ),
-    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little", target_os = "linux")
 ))]
 #[path = "integration/vector_api.rs"]
 mod vector_api;

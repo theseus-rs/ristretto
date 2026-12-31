@@ -660,8 +660,12 @@ fn preload_speculative_and_cha_targets(
         if depth <= 8 {
             let mega_top_k: usize = if cfg!(target_family = "wasm") {
                 384
-            } else if cfg!(all(target_arch = "powerpc64", target_endian = "big")) {
-                // Keep Tier-4 megamorphic bundles compact for Cell PPE's 32 KiB L1I / 512 KiB L2.
+            } else if cfg!(any(
+                all(target_arch = "powerpc64", target_endian = "big"),
+                all(target_arch = "mips", target_endian = "little")
+            )) {
+                // Keep Tier-4 megamorphic bundles compact for Cell PPE's 32 KiB L1I and
+                // PS2 R5900's 16 KiB L1I (no L2 cache).
                 24
             } else {
                 48

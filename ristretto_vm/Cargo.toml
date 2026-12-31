@@ -48,7 +48,7 @@ libloading = { workspace = true }
 stacker = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "net", "time"] }
 
-[target.'cfg(all(not(target_family = "wasm"), any(target_endian = "little", target_arch = "powerpc64"), not(target_os = "dragonfly"), not(any(target_arch = "mips", target_arch = "mips64"))))'.dependencies]
+[target.'cfg(all(not(target_family = "wasm"), any(target_endian = "little", target_arch = "powerpc64"), not(target_os = "dragonfly"), not(target_arch = "mips64")))'.dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [dev-dependencies]

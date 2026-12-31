@@ -429,7 +429,8 @@ async fn virtual_thread_wait_interrupt_caught_and_uncaught_stack_trace() -> Resu
             all(target_os = "windows", target_arch = "aarch64")
         ))
     ),
-    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little", target_os = "linux")
 ))]
 #[expect(
     clippy::panic_in_result_fn,
@@ -498,7 +499,8 @@ async fn jit_monitor_enter_exit_and_exception_unwind() -> Result<()> {
             all(target_os = "windows", target_arch = "aarch64")
         ))
     ),
-    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little", target_os = "linux")
 ))]
 #[expect(
     clippy::panic_in_result_fn,

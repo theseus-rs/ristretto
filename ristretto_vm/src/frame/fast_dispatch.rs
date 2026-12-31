@@ -1374,6 +1374,11 @@ pub(crate) fn run_fast_sync_loop(
                                             target_os = "linux"
                                         ),
                                         all(
+                                            target_arch = "mips",
+                                            target_endian = "little",
+                                            target_os = "linux"
+                                        ),
+                                        all(
                                             target_endian = "little",
                                             target_pointer_width = "64",
                                             not(any(
@@ -1397,6 +1402,11 @@ pub(crate) fn run_fast_sync_loop(
                                         all(
                                             target_arch = "powerpc64",
                                             target_endian = "big",
+                                            target_os = "linux"
+                                        ),
+                                        all(
+                                            target_arch = "mips",
+                                            target_endian = "little",
                                             target_os = "linux"
                                         ),
                                         all(

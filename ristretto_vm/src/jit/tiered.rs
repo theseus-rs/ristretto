@@ -384,7 +384,11 @@ impl Compiler {
 
     #[cfg(not(target_family = "wasm"))]
     pub(super) fn bg_worker_config() -> (usize, usize) {
-        if cfg!(all(target_arch = "powerpc64", target_endian = "big")) {
+        if cfg!(all(target_arch = "mips", target_endian = "little")) {
+            // Single JIT worker with a lean 2 MiB stack keeps peak RSS bounded on 128 MiB / 32 MiB
+            // PlayStation 2 Linux without starving the single-core R5900 mutator.
+            (1, 2 * 1024 * 1024)
+        } else if cfg!(all(target_arch = "powerpc64", target_endian = "big")) {
             // Keep one PPE SMT thread dedicated to the mutator and avoid parallel Cranelift peak RSS
             // on 256 MiB PlayStation 3 Linux.
             (1, 4 * 1024 * 1024)

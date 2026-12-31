@@ -31,6 +31,7 @@ use std::sync::{Arc, OnceLock};
 #[cfg(any(
     target_family = "wasm",
     all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -46,6 +47,7 @@ pub(crate) const JIT_FLAG_JDK: u8 = 1 << 0;
 #[cfg(any(
     target_family = "wasm",
     all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -61,6 +63,7 @@ pub(crate) const JIT_FLAG_CLINIT: u8 = 1 << 1;
 #[cfg(any(
     target_family = "wasm",
     all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -76,6 +79,7 @@ pub(crate) const JIT_FLAG_VECTOR_SUPPORT: u8 = 1 << 2;
 #[cfg(any(
     target_family = "wasm",
     all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -113,6 +117,7 @@ pub(crate) struct CachedRegMethod {
         not(target_family = "wasm"),
         any(
             all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+            all(target_arch = "mips", target_endian = "little", target_os = "linux"),
             all(
                 target_endian = "little",
                 target_pointer_width = "64",
@@ -130,6 +135,7 @@ pub(crate) struct CachedRegMethod {
     #[cfg(any(
         target_family = "wasm",
         all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+        all(target_arch = "mips", target_endian = "little", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -179,6 +185,7 @@ impl CachedRegMethod {
             not(target_family = "wasm"),
             any(
                 all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+                all(target_arch = "mips", target_endian = "little", target_os = "linux"),
                 all(
                     target_endian = "little",
                     target_pointer_width = "64",
@@ -205,6 +212,7 @@ impl CachedRegMethod {
                 not(target_family = "wasm"),
                 any(
                     all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+                    all(target_arch = "mips", target_endian = "little", target_os = "linux"),
                     all(
                         target_endian = "little",
                         target_pointer_width = "64",
@@ -221,6 +229,7 @@ impl CachedRegMethod {
             #[cfg(any(
                 target_family = "wasm",
                 all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+                all(target_arch = "mips", target_endian = "little", target_os = "linux"),
                 all(
                     target_endian = "little",
                     target_pointer_width = "64",
@@ -494,6 +503,7 @@ impl RegVmCache {
     #[cfg(any(
         target_family = "wasm",
         all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+        all(target_arch = "mips", target_endian = "little", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -758,6 +768,7 @@ fn cached_references_unloaded(
 #[cfg(any(
     target_family = "wasm",
     all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
