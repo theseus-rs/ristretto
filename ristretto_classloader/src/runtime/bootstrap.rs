@@ -577,6 +577,54 @@ async fn extract_archive(
     }
 }
 
+/// Repacks a JDK `lib/modules` (`JImage`) file in place to `target_endian` if its current byte
+/// order differs.
+///
+/// `OpenJDK`'s own Java-level `jdk.internal.jimage.BasicImageReader` reads `lib/modules` in host
+/// native byte order, so big-endian hosts (such as `PowerPC64` / PS3 Linux and s390x) require a
+/// big-endian `lib/modules` even though `ristretto_jimage` itself accepts either endianness.
+///
+/// Returns `Ok(true)` if the image was repacked, or `Ok(false)` if it already matched
+/// `target_endian`.
+///
+/// # Errors
+///
+/// Returns an error if reading, repacking, or atomically replacing the `JImage` file fails.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+pub fn repack_jimage_endian(
+    modules_path: &Path,
+    target_endian: ristretto_jimage::Endian,
+) -> Result<bool> {
+    let image = ristretto_jimage::Image::from_file(modules_path)
+        .map_err(|error| Error::ArchiveError(error.to_string()))?;
+    if image.endian() == target_endian {
+        return Ok(false);
+    }
+
+    let mut writer = ristretto_jimage::ImageWriter::new()
+        .endian(target_endian)
+        .compression(ristretto_jimage::Compression::None);
+    for resource_result in &image {
+        let resource = resource_result.map_err(|error| Error::ArchiveError(error.to_string()))?;
+        let full_name = resource.full_name();
+        if ristretto_jimage::is_tree_info_resource(&full_name) {
+            continue;
+        }
+        writer
+            .add_resource(&full_name, resource.data().to_vec())
+            .map_err(|error| Error::ArchiveError(error.to_string()))?;
+    }
+    drop(image);
+
+    let parent = modules_path.parent().unwrap_or_else(|| Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    writer
+        .write_to(&mut tmp)
+        .map_err(|error| Error::ArchiveError(error.to_string()))?;
+    tmp.persist(modules_path).map_err(|error| error.error)?;
+    Ok(true)
+}
+
 /// Synchronously extract a downloaded runtime archive from disk into a temporary sibling directory
 /// and atomically rename the extracted root into `out_dir/<version>`.
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
@@ -629,6 +677,17 @@ fn extract_archive_sync(
             "No directory found in archive".to_string(),
         ));
     };
+
+    // On big-endian hosts (e.g. PowerPC64 / PS3 Linux, s390x), downloaded Corretto x64 archives
+    // ship a little-endian `lib/modules` JImage. Repack it once during extraction to big-endian so
+    // OpenJDK's Java-side `BasicImageReader` can read boot module resources natively.
+    #[cfg(target_endian = "big")]
+    {
+        let modules_path = runtime_dir.join("lib").join("modules");
+        if modules_path.is_file() {
+            let _ = repack_jimage_endian(&modules_path, ristretto_jimage::Endian::Big)?;
+        }
+    }
 
     let installation_dir = out_dir.join(version);
 
@@ -1251,6 +1310,37 @@ mod tests {
         assert!(base_pos.is_some() && xml_pos.is_some());
         assert!(base_pos < xml_pos);
         assert!(!rendered.contains("README.txt"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_repack_jimage_endian_converts_le_to_be_and_is_idempotent() -> Result<()> {
+        let dir = TempDir::new()?;
+        let path = dir.path().join("modules");
+        let mut writer = ristretto_jimage::ImageWriter::new()
+            .endian(ristretto_jimage::Endian::Little)
+            .compression(ristretto_jimage::Compression::ZIP_DEFAULT);
+        writer
+            .add_resource("/java.base/demo/Hello.txt", b"hello-ppc64".to_vec())
+            .map_err(|error| Error::ArchiveError(error.to_string()))?;
+        let mut file = std::fs::File::create(&path)?;
+        writer
+            .write_to(&mut file)
+            .map_err(|error| Error::ArchiveError(error.to_string()))?;
+        drop(file);
+
+        assert!(repack_jimage_endian(&path, ristretto_jimage::Endian::Big)?);
+        let repacked = ristretto_jimage::Image::from_file(&path)
+            .map_err(|error| Error::ArchiveError(error.to_string()))?;
+        assert_eq!(repacked.endian(), ristretto_jimage::Endian::Big);
+        let res = repacked
+            .get_resource("/java.base/demo/Hello.txt")
+            .map_err(|error| Error::ArchiveError(error.to_string()))?;
+        assert_eq!(res.data(), b"hello-ppc64");
+        drop(repacked);
+
+        // Already big-endian: idempotent no-op.
+        assert!(!repack_jimage_endian(&path, ristretto_jimage::Endian::Big)?);
         Ok(())
     }
 

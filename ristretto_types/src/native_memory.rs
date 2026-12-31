@@ -240,7 +240,11 @@ const MAX_FREED_TOMBSTONES: usize = 16_384;
 /// FFM upcall marshalling buffers or libc `malloc`), preventing false-positive use-after-free
 /// errors. When a tombstone is evicted, its range is removed before the buffer is dropped.
 #[cfg(not(target_family = "wasm"))]
-const MAX_FREED_QUARANTINE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_FREED_QUARANTINE_BYTES: usize = if cfg!(target_arch = "powerpc64") {
+    4 * 1024 * 1024
+} else {
+    16 * 1024 * 1024
+};
 const MAPPING_ALIGNMENT: u16 = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
     16_384
 } else {

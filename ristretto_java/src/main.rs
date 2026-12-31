@@ -25,7 +25,11 @@ mod version;
 #[cfg(all(
     feature = "mimalloc",
     not(miri),
-    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "powerpc64"
+    ),
     any(
         all(target_os = "windows", target_env = "msvc"),
         target_os = "macos",
@@ -129,12 +133,12 @@ fn launch(
 
     #[cfg(all(
         not(target_family = "wasm"),
-        target_endian = "little",
+        any(target_endian = "little", target_arch = "powerpc64"),
         not(target_os = "dragonfly"),
         not(any(target_arch = "mips", target_arch = "mips64"))
     ))]
     let runtime = {
-        // Multi-threaded Tokio scheduling with an 8 MiB worker stack is required for both JIT
+        // Multi-threaded Tokio scheduling with a generous worker stack is required for both JIT
         // (`block_in_place` / non-yielding JIT loops) and `-Xint` (blocking JNI/FFM calls,
         // upcalls, and parallel interpreted Java threads), with at least 2 workers on
         // single-core hosts unless overridden via `TOKIO_WORKER_THREADS`.
@@ -144,14 +148,16 @@ fn launch(
         {
             builder.worker_threads(2);
         }
-        builder
-            .thread_stack_size(8 * 1024 * 1024)
-            .enable_all()
-            .build()?
+        let stack_size = if cfg!(target_arch = "powerpc64") {
+            4 * 1024 * 1024
+        } else {
+            8 * 1024 * 1024
+        };
+        builder.thread_stack_size(stack_size).enable_all().build()?
     };
     #[cfg(any(
         target_family = "wasm",
-        target_endian = "big",
+        all(target_endian = "big", not(target_arch = "powerpc64")),
         target_os = "dragonfly",
         target_arch = "mips",
         target_arch = "mips64"

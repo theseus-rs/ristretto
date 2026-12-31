@@ -21,6 +21,38 @@ const TIER_AVX512: u8 = 3;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 static X86_SIMD_TIER: AtomicU8 = AtomicU8::new(TIER_UNINIT);
 
+/// Cached runtime AltiVec/VMX capability on `powerpc64` Linux (`0` = uninit, `1` = scalar, `2` = VMX).
+#[cfg(all(target_arch = "powerpc64", target_os = "linux", not(miri)))]
+static PPC64_VMX_STATE: AtomicU8 = AtomicU8::new(0);
+
+#[cfg(all(target_arch = "powerpc64", target_os = "linux", not(miri)))]
+#[inline]
+fn ppc64_has_vmx() -> bool {
+    const AT_HWCAP: libc::c_ulong = 16;
+    const PPC_FEATURE_HAS_ALTIVEC: libc::c_ulong = 0x1000_0000;
+    let cached = PPC64_VMX_STATE.load(Ordering::Relaxed);
+    if cached != 0 {
+        return cached == 2;
+    }
+    // SAFETY: `getauxval(AT_HWCAP)` is a read-only process-wide kernel auxv lookup on Linux.
+    let hwcap = unsafe { libc::getauxval(AT_HWCAP) };
+    let has = (hwcap & PPC_FEATURE_HAS_ALTIVEC) != 0;
+    PPC64_VMX_STATE.store(if has { 2 } else { 1 }, Ordering::Relaxed);
+    has
+}
+
+/// 16-byte aligned 128-bit vector buffer for Power ISA 2.02 VMX `lvx`/`stvx` instructions.
+#[cfg(all(target_arch = "powerpc64", target_os = "linux", not(miri)))]
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct VmxAligned16([u8; 16]);
+
+/// 16-byte aligned 64-byte buffer for 4 × 128-bit VMX operations.
+#[cfg(all(target_arch = "powerpc64", target_os = "linux", not(miri)))]
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct VmxAligned64([u64; 8]);
+
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline]
 fn x86_simd_tier() -> u8 {
@@ -78,10 +110,20 @@ pub(crate) fn page_bitmap_diff(seen: &[u64; 8], scanned: &[u64; 8], out: &mut [u
         // SAFETY: `simd128` is enabled on this `wasm32` target.
         unsafe { page_bitmap_diff_wasm(seen, scanned, out) }
     }
+    #[cfg(all(target_arch = "powerpc64", target_os = "linux", not(miri)))]
+    {
+        if ppc64_has_vmx() {
+            // SAFETY: `ppc64_has_vmx()` verified `PPC_FEATURE_HAS_ALTIVEC` via `AT_HWCAP`.
+            unsafe { page_bitmap_diff_vmx(seen, scanned, out) }
+        } else {
+            page_bitmap_diff_scalar(seen, scanned, out)
+        }
+    }
     #[cfg(not(any(
         all(target_arch = "x86_64", not(miri)),
         all(target_arch = "aarch64", target_feature = "neon", not(miri)),
-        all(target_arch = "wasm32", target_feature = "simd128", not(miri))
+        all(target_arch = "wasm32", target_feature = "simd128", not(miri)),
+        all(target_arch = "powerpc64", target_os = "linux", not(miri))
     )))]
     page_bitmap_diff_scalar(seen, scanned, out)
 }
@@ -286,10 +328,22 @@ pub(crate) fn sweep_bitmaps_compute(
             sweep_bitmaps_wasm(starts, marks, preserve, out_live);
         }
     }
+    #[cfg(all(target_arch = "powerpc64", target_os = "linux", not(miri)))]
+    {
+        if ppc64_has_vmx() {
+            // SAFETY: `ppc64_has_vmx()` verified `PPC_FEATURE_HAS_ALTIVEC`.
+            unsafe {
+                sweep_bitmaps_vmx(starts, marks, preserve, out_live);
+            }
+        } else {
+            sweep_bitmaps_scalar(starts, marks, preserve, out_live);
+        }
+    }
     #[cfg(not(any(
         all(target_arch = "x86_64", not(miri)),
         all(target_arch = "aarch64", target_feature = "neon", not(miri)),
-        all(target_arch = "wasm32", target_feature = "simd128", not(miri))
+        all(target_arch = "wasm32", target_feature = "simd128", not(miri)),
+        all(target_arch = "powerpc64", target_os = "linux", not(miri))
     )))]
     sweep_bitmaps_scalar(starts, marks, preserve, out_live);
 }
@@ -468,10 +522,25 @@ pub(crate) unsafe fn visit_dirty_cards(
             visit_dirty_cards_wasm(cards, len, clean_byte, &mut on_dirty);
         }
     }
+    #[cfg(all(target_arch = "powerpc64", target_os = "linux", not(miri)))]
+    {
+        if ppc64_has_vmx() {
+            // SAFETY: caller guarantees `cards..cards+len` readable; VMX verified via `AT_HWCAP`.
+            unsafe {
+                visit_dirty_cards_vmx(cards, len, clean_byte, &mut on_dirty);
+            }
+        } else {
+            // SAFETY: caller guarantees `cards..cards+len` readable.
+            unsafe {
+                visit_dirty_cards_scalar(cards, len, clean_byte, &mut on_dirty);
+            }
+        }
+    }
     #[cfg(not(any(
         all(target_arch = "x86_64", not(miri)),
         all(target_arch = "aarch64", target_feature = "neon", not(miri)),
-        all(target_arch = "wasm32", target_feature = "simd128", not(miri))
+        all(target_arch = "wasm32", target_feature = "simd128", not(miri)),
+        all(target_arch = "powerpc64", target_os = "linux", not(miri))
     )))]
     // SAFETY: caller guarantees `cards..cards+len` readable.
     unsafe {
@@ -528,6 +597,7 @@ pub(crate) unsafe fn visit_dirty_cards_scalar(
     all(target_arch = "x86_64", not(miri)),
     all(target_arch = "aarch64", target_feature = "neon", not(miri)),
     all(target_arch = "wasm32", target_feature = "simd128", not(miri)),
+    all(target_arch = "powerpc64", target_os = "linux", not(miri)),
 ))]
 #[inline]
 unsafe fn snapshot_atomic_cards<const N: usize>(cards: *const AtomicU8) -> [u8; N] {
@@ -771,12 +841,37 @@ pub(crate) unsafe fn scan_ref_slots(
             scan_ref_slots_neon(slots, len, &mut on_non_null);
         }
     }
+    #[cfg(all(
+        target_arch = "powerpc64",
+        target_os = "linux",
+        target_pointer_width = "64",
+        not(miri)
+    ))]
+    {
+        if ppc64_has_vmx() {
+            // SAFETY: caller guarantees `slots..slots+len` readable; VMX verified via `AT_HWCAP`.
+            unsafe {
+                scan_ref_slots_vmx(slots, len, &mut on_non_null);
+            }
+        } else {
+            // SAFETY: caller guarantees `slots..slots+len` readable.
+            unsafe {
+                scan_ref_slots_scalar(slots, len, &mut on_non_null);
+            }
+        }
+    }
     #[cfg(not(any(
         all(target_arch = "x86_64", target_pointer_width = "64", not(miri)),
         all(
             target_arch = "aarch64",
             target_pointer_width = "64",
             target_feature = "neon",
+            not(miri)
+        ),
+        all(
+            target_arch = "powerpc64",
+            target_os = "linux",
+            target_pointer_width = "64",
             not(miri)
         )
     )))]
@@ -834,6 +929,12 @@ pub(crate) unsafe fn scan_ref_slots_scalar(
         target_arch = "aarch64",
         target_pointer_width = "64",
         target_feature = "neon",
+        not(miri)
+    ),
+    all(
+        target_arch = "powerpc64",
+        target_os = "linux",
+        target_pointer_width = "64",
         not(miri)
     ),
 ))]
@@ -1000,6 +1101,247 @@ unsafe fn scan_ref_slots_neon(
                 on_non_null(c);
             }
         }
+    }
+}
+
+/// PowerPC64 Power ISA 2.02 VMX/AltiVec Green Tea bitmap diff (`out = seen & !scanned`).
+/// Uses 16-byte aligned stack staging so `lvx`/`stvx` never depend on caller alignment.
+#[cfg(all(target_arch = "powerpc64", target_os = "linux", not(miri)))]
+unsafe fn page_bitmap_diff_vmx(seen: &[u64; 8], scanned: &[u64; 8], out: &mut [u64; 8]) -> bool {
+    let s = VmxAligned64(*seen);
+    let c = VmxAligned64(*scanned);
+    let mut o = VmxAligned64([0u64; 8]);
+    let mut any_nonzero: u64;
+    // SAFETY: `s`, `c`, `o` are 16-byte aligned 64-byte structs (`4 × 16 B`); VMX verified via
+    // `AT_HWCAP`. Uses only volatile vector registers `v0..v5` and `cr6`.
+    unsafe {
+        std::arch::asm!(
+            ".machine push",
+            ".machine altivec",
+            "li {off}, 0",
+            "vxor 5, 5, 5",
+            "lvx 0, {off}, {s_ptr}",
+            "lvx 1, {off}, {c_ptr}",
+            "vandc 2, 0, 1",
+            "stvx 2, {off}, {o_ptr}",
+            "vor 5, 5, 2",
+            "li {off}, 16",
+            "lvx 0, {off}, {s_ptr}",
+            "lvx 1, {off}, {c_ptr}",
+            "vandc 2, 0, 1",
+            "stvx 2, {off}, {o_ptr}",
+            "vor 5, 5, 2",
+            "li {off}, 32",
+            "lvx 0, {off}, {s_ptr}",
+            "lvx 1, {off}, {c_ptr}",
+            "vandc 2, 0, 1",
+            "stvx 2, {off}, {o_ptr}",
+            "vor 5, 5, 2",
+            "li {off}, 48",
+            "lvx 0, {off}, {s_ptr}",
+            "lvx 1, {off}, {c_ptr}",
+            "vandc 2, 0, 1",
+            "stvx 2, {off}, {o_ptr}",
+            "vor 5, 5, 2",
+            "vxor 4, 4, 4",
+            "vcmpequw. 3, 5, 4",
+            "mfcr {res}",
+            ".machine pop",
+            s_ptr = in(reg) s.0.as_ptr(),
+            c_ptr = in(reg) c.0.as_ptr(),
+            o_ptr = in(reg) o.0.as_mut_ptr(),
+            off = out(reg) _,
+            res = out(reg) any_nonzero,
+            out("v0") _, out("v1") _, out("v2") _, out("v3") _, out("v4") _, out("v5") _,
+            out("cr6") _,
+            options(nostack),
+        );
+    }
+    *out = o.0;
+    // CR6 bit 0 (IBM bit 24, LSB bit 7 of CR) is set by `vcmpequw.` iff all 4 words equal zero.
+    (any_nonzero & (1 << 7)) == 0
+}
+
+/// PowerPC64 Power ISA 2.02 VMX/AltiVec sweep bitmap cleanup (`out = starts & (marks | preserve)`).
+#[cfg(all(target_arch = "powerpc64", target_os = "linux", not(miri)))]
+unsafe fn sweep_bitmaps_vmx(
+    starts: &[u64; 64],
+    marks: &[u64; 64],
+    preserve: Option<&[u64; 64]>,
+    out_live: &mut [u64; 64],
+) {
+    #[repr(C, align(16))]
+    struct VmxAligned512([u64; 64]);
+
+    let s = VmxAligned512(*starts);
+    let m = VmxAligned512(*marks);
+    let p = preserve.map(|arr| VmxAligned512(*arr));
+    let mut o = VmxAligned512([0u64; 64]);
+    let p_ptr = p.as_ref().map_or(std::ptr::null(), |v| v.0.as_ptr());
+
+    for byte_off in (0..512usize).step_by(16) {
+        if p_ptr.is_null() {
+            // SAFETY: `s`, `m`, `o` are 16-byte aligned 512-byte buffers; `byte_off < 512`.
+            unsafe {
+                std::arch::asm!(
+                    ".machine push",
+                    ".machine altivec",
+                    "lvx 0, {off}, {s_ptr}",
+                    "lvx 1, {off}, {m_ptr}",
+                    "vand 2, 0, 1",
+                    "stvx 2, {off}, {o_ptr}",
+                    ".machine pop",
+                    off = in(reg) byte_off,
+                    s_ptr = in(reg) s.0.as_ptr(),
+                    m_ptr = in(reg) m.0.as_ptr(),
+                    o_ptr = in(reg) o.0.as_mut_ptr(),
+                    out("v0") _, out("v1") _, out("v2") _,
+                    options(nostack, preserves_flags),
+                );
+            }
+        } else {
+            // SAFETY: `s`, `m`, `p`, `o` are 16-byte aligned 512-byte buffers; `byte_off < 512`.
+            unsafe {
+                std::arch::asm!(
+                    ".machine push",
+                    ".machine altivec",
+                    "lvx 0, {off}, {s_ptr}",
+                    "lvx 1, {off}, {m_ptr}",
+                    "lvx 3, {off}, {p_ptr}",
+                    "vor 1, 1, 3",
+                    "vand 2, 0, 1",
+                    "stvx 2, {off}, {o_ptr}",
+                    ".machine pop",
+                    off = in(reg) byte_off,
+                    s_ptr = in(reg) s.0.as_ptr(),
+                    m_ptr = in(reg) m.0.as_ptr(),
+                    p_ptr = in(reg) p_ptr,
+                    o_ptr = in(reg) o.0.as_mut_ptr(),
+                    out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+                    options(nostack, preserves_flags),
+                );
+            }
+        }
+    }
+    *out_live = o.0;
+}
+
+/// PowerPC64 Power ISA 2.02 VMX/AltiVec bulk dirty-card scanner (16 cards per vector compare).
+#[cfg(all(target_arch = "powerpc64", target_os = "linux", not(miri)))]
+unsafe fn visit_dirty_cards_vmx(
+    cards: *const AtomicU8,
+    len: usize,
+    clean_byte: u8,
+    on_dirty: &mut impl FnMut(usize),
+) {
+    let clean_vec = VmxAligned16([clean_byte; 16]);
+    let mut i = 0usize;
+    while i + 16 <= len {
+        // SAFETY: `i + 16 <= len`.
+        let buf = VmxAligned16(unsafe { snapshot_atomic_cards::<16>(cards.add(i)) });
+        let mut cr_val: u64;
+        // SAFETY: `buf` and `clean_vec` are 16-byte aligned; `vcmpequb.` sets CR6 bit 0 iff all
+        // 16 bytes match `clean_byte`.
+        unsafe {
+            std::arch::asm!(
+                ".machine push",
+                ".machine altivec",
+                "lvx 0, 0, {buf_ptr}",
+                "lvx 1, 0, {clean_ptr}",
+                "vcmpequb. 2, 0, 1",
+                "mfcr {cr}",
+                ".machine pop",
+                buf_ptr = in(reg) buf.0.as_ptr(),
+                clean_ptr = in(reg) clean_vec.0.as_ptr(),
+                cr = out(reg) cr_val,
+                out("v0") _, out("v1") _, out("v2") _,
+                out("cr6") _,
+                options(nostack, readonly),
+            );
+        }
+        if (cr_val & (1 << 7)) == 0 {
+            std::sync::atomic::fence(Ordering::Acquire);
+            for off in 0..16 {
+                // SAFETY: `i + off < len`.
+                if unsafe { (&*cards.add(i + off)).load(Ordering::Acquire) } != clean_byte {
+                    on_dirty(i + off);
+                }
+            }
+        }
+        i += 16;
+    }
+    if i < len {
+        // SAFETY: `i < len`.
+        unsafe {
+            visit_dirty_cards_scalar(cards.add(i), len - i, clean_byte, &mut |rel| {
+                on_dirty(i + rel);
+            });
+        }
+    }
+}
+
+/// PowerPC64 Power ISA 2.02 VMX/AltiVec non-null reference slot scanner (4 × 64-bit slots / iter).
+#[cfg(all(
+    target_arch = "powerpc64",
+    target_os = "linux",
+    target_pointer_width = "64",
+    not(miri)
+))]
+unsafe fn scan_ref_slots_vmx(
+    slots: *const AtomicPtr<ObjectHeader>,
+    len: usize,
+    on_non_null: &mut impl FnMut(*mut ObjectHeader),
+) {
+    #[repr(C, align(16))]
+    struct VmxAligned32([u64; 4]);
+
+    let mut i = 0usize;
+    while i + 4 <= len {
+        // SAFETY: `i + 4 <= len`.
+        let buf = VmxAligned32(unsafe { snapshot_atomic_ptrs::<4>(slots.add(i)) });
+        let mut cr_val: u64;
+        // SAFETY: `buf` is 16-byte aligned (32 bytes = 2 VMX vectors). `vor` collapses all 4
+        // 64-bit pointers into one 128-bit vector and `vcmpequw.` tests all-zero in 1 cycle.
+        unsafe {
+            std::arch::asm!(
+                ".machine push",
+                ".machine altivec",
+                "li {off}, 16",
+                "lvx 0, 0, {ptr}",
+                "lvx 1, {off}, {ptr}",
+                "vor 2, 0, 1",
+                "vxor 3, 3, 3",
+                "vcmpequw. 4, 2, 3",
+                "mfcr {cr}",
+                ".machine pop",
+                ptr = in(reg) buf.0.as_ptr(),
+                off = out(reg) _,
+                cr = out(reg) cr_val,
+                out("v0") _, out("v1") _, out("v2") _, out("v3") _, out("v4") _,
+                out("cr6") _,
+                options(nostack, readonly),
+            );
+        }
+        if (cr_val & (1 << 7)) == 0 {
+            for lane in 0..4 {
+                if buf.0[lane] != 0 {
+                    // SAFETY: `i + lane < len`.
+                    let child = unsafe { (&*slots.add(i + lane)).load(Ordering::Acquire) };
+                    if !child.is_null() {
+                        on_non_null(child);
+                    }
+                }
+            }
+        }
+        i += 4;
+    }
+    while i < len {
+        // SAFETY: `i < len`.
+        let child = unsafe { (&*slots.add(i)).load(Ordering::Acquire) };
+        if !child.is_null() {
+            on_non_null(child);
+        }
+        i += 1;
     }
 }
 

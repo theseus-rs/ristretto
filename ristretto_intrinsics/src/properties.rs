@@ -455,12 +455,14 @@ pub(crate) fn host_temp_dir() -> String {
     }
 }
 
-/// `OpenJDK` uses platform-specific spellings for the x86 architectures in `os.arch`.
+/// `OpenJDK` uses platform-specific spellings for some architectures in `os.arch`.
 fn java_os_arch<'a>(arch: &'a str, os: &str) -> &'a str {
     match (arch, os) {
         ("x86", "linux") => "i386",
         ("x86_64", "macos") => "x86_64",
         ("x86_64", _) => "amd64",
+        ("powerpc64", _) => "ppc64",
+        ("powerpc64le", _) => "ppc64le",
         _ => arch,
     }
 }
@@ -827,6 +829,8 @@ mod tests {
             ("x86_64", "windows", "amd64"),
             ("x86_64", "macos", "x86_64"),
             ("aarch64", "macos", "aarch64"),
+            ("powerpc64", "linux", "ppc64"),
+            ("powerpc64le", "linux", "ppc64le"),
         ] {
             assert_eq!(java_os_arch(arch, os), expected);
         }

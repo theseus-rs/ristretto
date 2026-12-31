@@ -35,16 +35,16 @@ tracing-subscriber = { workspace = true, features = ["env-filter"] }
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 os_info = { workspace = true }
 
-[target.'cfg(all(not(target_family = "wasm"), target_endian = "little", not(target_os = "dragonfly"), not(any(target_arch = "mips", target_arch = "mips64"))))'.dependencies]
+[target.'cfg(all(not(target_family = "wasm"), any(target_endian = "little", target_arch = "powerpc64"), not(target_os = "dragonfly"), not(any(target_arch = "mips", target_arch = "mips64"))))'.dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
 
-[target.'cfg(all(not(target_family = "wasm"), any(target_endian = "big", target_os = "dragonfly", target_arch = "mips", target_arch = "mips64")))'.dependencies]
+[target.'cfg(all(not(target_family = "wasm"), any(all(target_endian = "big", not(target_arch = "powerpc64")), target_os = "dragonfly", target_arch = "mips", target_arch = "mips64")))'.dependencies]
 tokio = { workspace = true, features = ["rt", "signal"] }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 tokio = { workspace = true, features = ["rt"] }
 
-[target.'cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(all(target_os = "windows", target_env = "msvc"), target_os = "macos", all(target_os = "linux", any(target_env = "gnu", target_env = "musl")))))'.dependencies]
+[target.'cfg(all(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "powerpc64"), any(all(target_os = "windows", target_env = "msvc"), target_os = "macos", all(target_os = "linux", any(target_env = "gnu", target_env = "musl")))))'.dependencies]
 mimalloc = { workspace = true, optional = true }
 
 [dev-dependencies]

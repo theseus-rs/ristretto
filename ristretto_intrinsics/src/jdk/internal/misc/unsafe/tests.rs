@@ -652,10 +652,7 @@ async fn test_page_size() -> Result<()> {
     let (_vm, thread) = crate::test::java11_thread().await.expect("thread");
     let value = page_size(thread, Parameters::default())?.expect("page_size");
     let page_size = value.as_i32()?;
-    assert_eq!(
-        i64::from(page_size),
-        ristretto_types::NativeMemory::PAGE_ALIGNMENT
-    );
+    assert_eq!(page_size, os_page_size());
     Ok(())
 }
 
