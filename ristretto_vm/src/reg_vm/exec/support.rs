@@ -1229,6 +1229,7 @@ pub(super) fn resolve_invoke_ic_miss(
     )) = intr
         && !tm.access_flags().contains(MethodAccessFlags::SYNCHRONIZED)
         && !tm.is_scoped_memory_access()
+        && !(tc.name() == "java/lang/Throwable" && tm.name() == "fillInStackTrace")
         && arg_len <= 8
     {
         Some(try_fast)

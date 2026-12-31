@@ -1,4 +1,5 @@
 use bitflags::bitflags;
+use std::sync::atomic::{AtomicBool, AtomicU8};
 
 bitflags! {
     /// File Mode Flags
@@ -29,49 +30,57 @@ pub struct FileHandle {
     pub file: tokio::fs::File,
     pub append: bool,
     pub mode: FileModeFlags,
+    /// Set when an un-flushed async `tokio::fs::File::write` may still be in flight.
+    pub tokio_write_pending: AtomicBool,
+    /// Cached `S_IFREG` probe for synchronous regular-file fast paths (`0`=unknown, `1`=regular, `2`=other).
+    pub regular_file_cache: AtomicU8,
+}
+
+impl FileHandle {
+    /// Creates a new [`FileHandle`] with clean synchronous fast-path state.
+    #[must_use]
+    pub fn new(
+        #[cfg(all(target_family = "wasm", not(target_os = "wasi")))] file: String,
+        #[cfg(target_os = "wasi")] file: std::fs::File,
+        #[cfg(not(target_family = "wasm"))] file: tokio::fs::File,
+        append: bool,
+        mode: FileModeFlags,
+    ) -> Self {
+        Self {
+            file,
+            append,
+            mode,
+            tokio_write_pending: AtomicBool::new(false),
+            regular_file_cache: AtomicU8::new(0),
+        }
+    }
 }
 
 #[cfg(target_os = "wasi")]
 impl From<(std::fs::File, FileModeFlags)> for FileHandle {
     fn from((file, mode): (std::fs::File, FileModeFlags)) -> Self {
-        Self {
-            file,
-            append: false,
-            mode,
-        }
+        Self::new(file, false, mode)
     }
 }
 
 #[cfg(not(target_family = "wasm"))]
 impl From<(tokio::fs::File, FileModeFlags)> for FileHandle {
     fn from((file, mode): (tokio::fs::File, FileModeFlags)) -> Self {
-        Self {
-            file,
-            append: false,
-            mode,
-        }
+        Self::new(file, false, mode)
     }
 }
 
 #[cfg(target_os = "wasi")]
 impl From<(std::fs::File, bool)> for FileHandle {
     fn from((file, append): (std::fs::File, bool)) -> Self {
-        Self {
-            file,
-            append,
-            mode: FileModeFlags::empty(),
-        }
+        Self::new(file, append, FileModeFlags::empty())
     }
 }
 
 #[cfg(not(target_family = "wasm"))]
 impl From<(tokio::fs::File, bool)> for FileHandle {
     fn from((file, append): (tokio::fs::File, bool)) -> Self {
-        Self {
-            file,
-            append,
-            mode: FileModeFlags::empty(),
-        }
+        Self::new(file, append, FileModeFlags::empty())
     }
 }
 

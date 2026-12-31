@@ -20,6 +20,8 @@ mod emit_ctx;
 mod fields;
 mod monitors;
 mod pipeline;
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use pipeline::jsr_expand::expand_jsr_subroutines;
 mod plan_types;
 mod shadow;
 
@@ -105,8 +107,9 @@ pub(crate) extern "C" fn jit_cos(a: f64) -> f64 {
 
 /// Maximum recursive bytecode inlining depth for Tier-2 hot callees (Tier-1 uses a leaner depth).
 const MAX_INLINE_DEPTH: usize = 5;
-/// Maximum total inlined bytecode instructions accumulated into a Tier-1 compiled method.
-const MAX_TOTAL_INLINE_INSTRUCTIONS: usize = 180;
+/// Maximum total inlined bytecode instructions accumulated into a Tier-1 compiled method
+/// (kept compact C1-style so cold/warm Tier-1 compiles drain rapidly before Tier-2 takes over).
+const MAX_TOTAL_INLINE_INSTRUCTIONS: usize = 64;
 /// Maximum total inlined bytecode instructions accumulated into a Tier-2 compiled method
 /// (keeps hot methods compact enough to stay resident inside the 32 KiB L1 instruction cache).
 const MAX_TOTAL_INLINE_INSTRUCTIONS_TIER2: usize = 420;
@@ -141,11 +144,12 @@ const fn inline_instruction_budget(depth: usize, is_tier2: bool, is_wasm32: bool
             _ => 24,
         }
     } else {
+        // Compact C1-style Tier-1 budgets on native hosts: inlines getters/setters/tiny wrappers
+        // while keeping Tier-1 IR small and compile latency ~5-8x faster than Tier-2.
         match depth {
-            0 => 64,
-            1 => 48,
-            2 => 32,
-            _ => 20,
+            0 => 24,
+            1 => 12,
+            _ => 8,
         }
     }
 }
@@ -527,6 +531,13 @@ pub trait InlineProvider {
         None
     }
 
+    /// Returns the flat byte offsets `(owner_offset, state_offset)` of
+    /// `jdk/internal/foreign/MemorySessionImpl`'s `owner` (`Thread`) and `state` (`int`) fields
+    /// (if linked on JDK 21+).
+    fn resolve_memory_session_layout(&self) -> Option<(u32, u32)> {
+        None
+    }
+
     /// Returns `true` if `caller_class_ptr` is `java/lang/ref/Reference` or
     /// `java/lang/ref/PhantomReference` (the only classes authorized to call private `refersTo0`).
     fn is_reference_refers_to0_owner(
@@ -554,6 +565,12 @@ pub trait InlineProvider {
     /// iff storing a `value_type_id` instance into an `array_type_id` array is guaranteed to
     /// succeed without throwing `ArrayStoreException`.
     fn is_array_store_compatible(&self, _array_type_id: u32, _value_type_id: u32) -> bool {
+        false
+    }
+
+    /// Returns `true` if `method_ptr` has repeatedly executed a `DeoptReason::ColdThrow` uncommon
+    /// trap at runtime and should compile its throw/catch paths inline instead of cutting them.
+    fn is_cold_throw_hot(&self, _method_ptr: usize) -> bool {
         false
     }
 
@@ -757,6 +774,8 @@ pub struct FastCompiler {
     #[cfg(not(target_family = "wasm"))]
     target_isa: OwnedTargetIsa,
     #[cfg(not(target_family = "wasm"))]
+    tier1_isa: OwnedTargetIsa,
+    #[cfg(not(target_family = "wasm"))]
     arena_slot: Arc<Mutex<Option<Arc<SharedJitArena>>>>,
     #[cfg(target_family = "wasm")]
     wasm_host: Arc<dyn crate::fast::abi::WasmJitHost>,
@@ -921,9 +940,12 @@ enum KnownIntrinsic {
     StringLatin1HashCode,
     StringEquals,
     ObjectInit,
+    ReferenceReachabilityFence,
     UnsafeLoadFence,
     UnsafeStoreFence,
     UnsafeFullFence,
+    VarHandleAcquireOrReleaseFence,
+    VarHandleFullFence,
 }
 
 /// Returns `true` if `target` is an `invokevirtual` targeting `java.lang.Object.getClass()`
@@ -1247,6 +1269,21 @@ fn classify_intrinsic(
         }
         (CallTarget::Special(_), b"java/lang/Object", b"<init>", b"()V") if object_init_noop => {
             Some(KnownIntrinsic::ObjectInit)
+        }
+        (
+            CallTarget::Static(_),
+            b"java/lang/ref/Reference",
+            b"reachabilityFence",
+            b"(Ljava/lang/Object;)V",
+        ) => Some(KnownIntrinsic::ReferenceReachabilityFence),
+        (
+            CallTarget::Static(_),
+            b"java/lang/invoke/VarHandle",
+            b"releaseFence" | b"acquireFence" | b"loadLoadFence" | b"storeStoreFence",
+            b"()V",
+        ) => Some(KnownIntrinsic::VarHandleAcquireOrReleaseFence),
+        (CallTarget::Static(_), b"java/lang/invoke/VarHandle", b"fullFence", b"()V") => {
+            Some(KnownIntrinsic::VarHandleFullFence)
         }
         (
             CallTarget::Virtual(_),

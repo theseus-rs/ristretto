@@ -177,6 +177,16 @@ impl<'a> CompileTarget<'a> {
         }
     }
 
+    /// Returns `true` when compiling natively with the fast Tier-1 ISA (`opt_level = "none"`).
+    #[inline]
+    pub(crate) fn is_fast_tier1_opt_none(self) -> bool {
+        match self {
+            #[cfg(not(target_family = "wasm"))]
+            Self::Native(isa) => isa.flags().opt_level() == settings::OptLevel::None,
+            Self::Wasm32(_) => false,
+        }
+    }
+
     #[inline]
     pub(crate) fn supports_simd_128(self) -> bool {
         match self {
@@ -204,6 +214,9 @@ pub(crate) fn optimize_shared_clif(ctx: &mut codegen::Context, flags: &Flags) ->
     ctx.compute_domtree();
     ctx.eliminate_unreachable_code(flags)
         .map_err(|e| InternalError(format!("CLIF unreachable elimination failed: {e}")))?;
+    if flags.opt_level() == settings::OptLevel::None {
+        return Ok(());
+    }
     ctx.remove_constant_phis(flags)
         .map_err(|e| InternalError(format!("CLIF constant-phi removal failed: {e}")))?;
     ctx.func.dfg.resolve_all_aliases();

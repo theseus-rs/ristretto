@@ -401,12 +401,25 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                                 Value::Object(Some(obj)) => obj.object_class().ok(),
                                 _ => None,
                             })
-                            .is_some_and(|c| c.is_unloadable());
+                            .is_some_and(|c| !super::target_safe_for_caller_ic(&caller_class, &c));
                     let static_uninitialized = invoke_kind == InvokeKind::Static
                         && !matches!(target_class.is_initialized(), Ok(true));
+                    let cross_loader_unloadable = !caller_class.is_unloadable()
+                        && (!super::target_safe_for_caller_ic(&caller_class, &target_class)
+                            || recv_unloadable);
+                    // Allow permanent callers (e.g. `java.util.stream`, `ForkJoinTask`, `HashMap`)
+                    // to cache unloadable virtual/interface receivers in `CallIc` (`PolymorphicFast`
+                    // / `MEGAMORPHIC` keyed by `recv_tid`, never `DirectFast`): `CallIc` retains
+                    // only `Arc<FastFunction>` (zero strong `GcObject` roots), and
+                    // `Compiler::on_classes_unloaded` resets all `CallIc` slots referencing any
+                    // unloaded `type_id` or evicted entry point before recycling `TypeTable` IDs.
                     let cache_target_in_ic = !static_uninitialized
-                        && (caller_class.is_unloadable()
-                            || (!target_class.is_unloadable() && !recv_unloadable));
+                        && (!cross_loader_unloadable
+                            || (recv_tid != 0
+                                && matches!(
+                                    invoke_kind,
+                                    InvokeKind::Virtual | InvokeKind::Interface
+                                )));
 
                     let static_devirt = invoke_kind == InvokeKind::Virtual
                         && (resolved
@@ -456,7 +469,7 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                                     && Arc::ptr_eq(&u.method, &target_method)
                             })
                         });
-                    let devirtualizable = static_devirt || cha_devirt;
+                    let devirtualizable = (static_devirt || cha_devirt) && !cross_loader_unloadable;
                     let ic_is_guarded_miss = ic_opt.is_some_and(CallIc::is_guarded_miss);
 
                     if recv_tid != 0
@@ -1024,13 +1037,18 @@ fn notify_call_ic_population(
                         // is retained by `ic_table.owners`.
                         unsafe { arc_method_from_ptr(site_method_ptr) }.definition(),
                     ));
-            if (cfg!(target_family = "wasm") && vm.configuration().batch_compilation())
+            let promote_compact_loop_now = !cfg!(target_family = "wasm")
+                && has_effective_loop
+                && root_method.code().len() <= 200
+                && !crate::jit::is_jdk_class_name(root_owner.class.name());
+            if (vm.configuration().batch_compilation() && !promote_compact_loop_now)
                 || (!cfg!(target_family = "wasm") && !has_effective_loop)
             {
-                // Defer loop-free Tier-1 -> Tier-2 promotion until the function crosses
-                // `FastIcTable::T1_PROMOTE_THRESHOLD` invocations (preventing cold 1-shot
-                // constructors/helpers from burning Tier-2 compile time while still promoting
-                // every hot Tier-1 method).
+                // Defer Tier-1 -> Tier-2 promotion until the function crosses its compiled
+                // invocation/backedge threshold (`T1_PROMOTE_THRESHOLD` /
+                // `T1_PROMOTE_LOOP_THRESHOLD` / `T1_PROMOTE_NATIVE_LOOP_BACKEDGE_THRESHOLD`),
+                // preventing cold 1-shot setup/merge methods from burning Tier-2 compile time
+                // while still promoting compact hot app loops promptly during short warmups.
                 compiler.register_reopt_candidate(&root_owner.class, &root_method);
             } else {
                 compiler.maybe_enqueue_tier2_from_ic(vm, &root_owner.class, &root_method);
@@ -1254,9 +1272,7 @@ async fn try_resolve_poly_varhandle_fast(
     parameters: &[Value],
     mh_dispatch_tbl: &MhDispatchTable,
 ) -> crate::Result<Option<ResolvedPolyMhFast>> {
-    if caller_class.is_unloadable() {
-        return Ok(None);
-    }
+    let caller_unloadable = caller_class.is_unloadable();
     let Some((mode_ordinal, access_type_ordinal)) = varhandle_access_mode_ordinals(method_name)
     else {
         return Ok(None);
@@ -1499,8 +1515,27 @@ async fn try_resolve_poly_varhandle_fast(
         return Ok(None);
     }
 
+    if !sig
+        .parameter_types
+        .iter()
+        .all(|cls| super::target_safe_for_caller_ic(caller_class, cls))
+        || !super::target_safe_for_caller_ic(caller_class, &sig.return_type)
+    {
+        return Ok(None);
+    }
+
     let fn_ptr = callee_fn.entry_point_addr();
-    let owner: Arc<dyn std::any::Any + Send + Sync> = Arc::new((callee_fn.clone(), vh_gc.clone()));
+    let owner: Arc<dyn std::any::Any + Send + Sync> = if caller_unloadable {
+        if !compiler.register_unloadable_ic_ref(
+            Arc::as_ptr(caller_class) as usize,
+            Value::Object(Some(vh_gc.clone())),
+        ) {
+            return Ok(None);
+        }
+        Arc::new(callee_fn.clone())
+    } else {
+        Arc::new((callee_fn.clone(), vh_gc.clone()))
+    };
     Ok(Some(ResolvedPolyMhFast {
         entry: MhDispatchEntry {
             key_ptr: vh_ptr,
@@ -1542,12 +1577,7 @@ async fn try_resolve_poly_mh_fast(
         .as_ref()
         .map_or(FastValueKind::Void, field_type_to_fast_kind);
     let caller_unloadable = caller_class.is_unloadable();
-    // Unloadable callers must not cache strong `GcObject` handles (`mh_gc`, `member_gc`,
-    // `cs_gc`, `const_objects`) in `FastIcTable::owners`, which would self-pin the caller's
-    // `ClassLoader` across Full GC.
-    if caller_unloadable {
-        return Ok(None);
-    }
+    let caller_cls_ptr = Arc::as_ptr(caller_class) as usize;
 
     match method_name {
         "invokeExact" | "invokeBasic" | "invoke" => {
@@ -1578,11 +1608,14 @@ async fn try_resolve_poly_mh_fast(
                     return Ok(None);
                 }
             }
-            if mh_gc.object_class().is_ok_and(|c| c.is_unloadable()) {
+            if !mh_gc
+                .object_class()
+                .is_ok_and(|c| super::target_safe_for_caller_ic(caller_class, &c))
+            {
                 return Ok(None);
             }
             if let Some(mt) = &actual_mt_val
-                && mh_compile::method_type_references_unloadable(thread, mt).await
+                && !mh_compile::method_type_safe_for_caller_ic(thread, caller_class, mt).await
             {
                 return Ok(None);
             }
@@ -1595,9 +1628,12 @@ async fn try_resolve_poly_mh_fast(
                     else {
                         return Ok(None);
                     };
-                    if !caller_unloadable
-                        && (cs_gc.object_class().is_ok_and(|c| c.is_unloadable())
-                            || target_gc.object_class().is_ok_and(|c| c.is_unloadable()))
+                    if !cs_gc
+                        .object_class()
+                        .is_ok_and(|c| super::target_safe_for_caller_ic(caller_class, &c))
+                        || !target_gc
+                            .object_class()
+                            .is_ok_and(|c| super::target_safe_for_caller_ic(caller_class, &c))
                     {
                         return Ok(None);
                     }
@@ -1633,13 +1669,51 @@ async fn try_resolve_poly_mh_fast(
                     (0usize, 0u32, 0usize, None)
                 };
 
+            let register_unloadable_mh_refs = |extra_obj: Option<&GcObject>,
+                                               thunk: Option<&Arc<mh_compile::MhThunkContext>>|
+             -> bool {
+                if !compiler
+                    .register_unloadable_ic_ref(caller_cls_ptr, Value::Object(Some(mh_gc.clone())))
+                {
+                    return false;
+                }
+                if let Some((cs_gc, target_gc)) = &cs_owner_pair
+                    && (!compiler.register_unloadable_ic_ref(
+                        caller_cls_ptr,
+                        Value::Object(Some(cs_gc.clone())),
+                    ) || !compiler.register_unloadable_ic_ref(
+                        caller_cls_ptr,
+                        Value::Object(Some(target_gc.clone())),
+                    ))
+                {
+                    return false;
+                }
+                if let Some(obj) = extra_obj
+                    && !compiler.register_unloadable_ic_ref(
+                        caller_cls_ptr,
+                        Value::Object(Some(obj.clone())),
+                    )
+                {
+                    return false;
+                }
+                if let Some(thunk) = thunk {
+                    for (chv, _) in thunk.const_objects.values() {
+                        if !compiler.register_unloadable_ic_chv(caller_cls_ptr, chv.clone()) {
+                            return false;
+                        }
+                    }
+                }
+                true
+            };
+
             match lowered {
                 LoweredMh::Constant { value } => {
                     let encoded = encode_opt_value(Some(value.clone()), ret_type.as_ref());
                     let const_gc = match value {
                         Value::Object(Some(obj)) => {
-                            if !caller_unloadable
-                                && obj.object_class().is_ok_and(|c| c.is_unloadable())
+                            if !obj
+                                .object_class()
+                                .is_ok_and(|c| super::target_safe_for_caller_ic(caller_class, &c))
                             {
                                 return Ok(None);
                             }
@@ -1647,8 +1721,14 @@ async fn try_resolve_poly_mh_fast(
                         }
                         _ => None,
                     };
-                    let owner: Arc<dyn std::any::Any + Send + Sync> =
-                        Arc::new((mh_gc.clone(), cs_owner_pair, const_gc));
+                    let owner: Arc<dyn std::any::Any + Send + Sync> = if caller_unloadable {
+                        if !register_unloadable_mh_refs(const_gc.as_ref(), None) {
+                            return Ok(None);
+                        }
+                        Arc::new(())
+                    } else {
+                        Arc::new((mh_gc.clone(), cs_owner_pair, const_gc))
+                    };
                     Ok(Some(ResolvedPolyMhFast {
                         entry: MhDispatchEntry {
                             key_ptr: mh_ptr,
@@ -1675,7 +1755,7 @@ async fn try_resolve_poly_mh_fast(
                     {
                         return Ok(None);
                     }
-                    if !caller_unloadable && target_class.is_unloadable() {
+                    if !super::target_safe_for_caller_ic(caller_class, &target_class) {
                         return Ok(None);
                     }
                     let intrinsic = vm
@@ -1707,8 +1787,14 @@ async fn try_resolve_poly_mh_fast(
                         flags |= MhDispatchEntry::FLAG_NULL_CHECK_ARG0;
                     }
                     let fn_ptr = callee_fn.entry_point_addr();
-                    let owner: Arc<dyn std::any::Any + Send + Sync> =
-                        Arc::new((callee_fn.clone(), mh_gc.clone(), cs_owner_pair));
+                    let owner: Arc<dyn std::any::Any + Send + Sync> = if caller_unloadable {
+                        if !register_unloadable_mh_refs(None, None) {
+                            return Ok(None);
+                        }
+                        Arc::new(callee_fn.clone())
+                    } else {
+                        Arc::new((callee_fn.clone(), mh_gc.clone(), cs_owner_pair))
+                    };
                     Ok(Some(ResolvedPolyMhFast {
                         entry: MhDispatchEntry {
                             key_ptr: mh_ptr,
@@ -1728,12 +1814,11 @@ async fn try_resolve_poly_mh_fast(
                     owner: thunk_owner,
                     method: thunk_method,
                 } => {
-                    if !caller_unloadable
-                        && thunk_owner
-                            .mh_thunk
-                            .as_ref()
-                            .is_some_and(|t| t.has_unloadable_refs)
-                    {
+                    if thunk_owner.mh_thunk.as_ref().is_some_and(|t| {
+                        t.referenced_classes
+                            .iter()
+                            .any(|c| !super::target_safe_for_caller_ic(caller_class, c))
+                    }) {
                         return Ok(None);
                     }
                     if thunk_method.parameters().len() != param_types.len()
@@ -1768,8 +1853,14 @@ async fn try_resolve_poly_mh_fast(
                         return Ok(None);
                     }
                     let fn_ptr = callee_fn.entry_point_addr();
-                    let owner: Arc<dyn std::any::Any + Send + Sync> =
-                        Arc::new((callee_fn.clone(), mh_gc.clone(), cs_owner_pair));
+                    let owner: Arc<dyn std::any::Any + Send + Sync> = if caller_unloadable {
+                        if !register_unloadable_mh_refs(None, thunk_owner.mh_thunk.as_ref()) {
+                            return Ok(None);
+                        }
+                        Arc::new(callee_fn.clone())
+                    } else {
+                        Arc::new((callee_fn.clone(), mh_gc.clone(), cs_owner_pair))
+                    };
                     Ok(Some(ResolvedPolyMhFast {
                         entry: MhDispatchEntry {
                             key_ptr: mh_ptr,
@@ -1812,7 +1903,9 @@ async fn try_resolve_poly_mh_fast(
             else {
                 return Ok(None);
             };
-            if mname.starts_with("interpret_") || ref_class.is_unloadable() {
+            if mname.starts_with("interpret_")
+                || !super::target_safe_for_caller_ic(caller_class, &ref_class)
+            {
                 return Ok(None);
             }
             let member_type = member_val
@@ -1821,7 +1914,8 @@ async fn try_resolve_poly_mh_fast(
                 .and_then(|o| o.value("type").ok())
                 .filter(|v| !v.is_null());
             if let Some(member_type) = &member_type
-                && mh_compile::member_type_references_unloadable(thread, member_type).await
+                && !mh_compile::member_type_safe_for_caller_ic(thread, caller_class, member_type)
+                    .await
             {
                 return Ok(None);
             }
@@ -1890,7 +1984,7 @@ async fn try_resolve_poly_mh_fast(
                         let Ok(recv_cls) = recv_gc.object_class() else {
                             return Ok(None);
                         };
-                        if recv_cls.is_unloadable() {
+                        if !super::target_safe_for_caller_ic(caller_class, &recv_cls) {
                             return Ok(None);
                         }
                         if !ref_class.is_assignable_from(&**thread, &recv_cls).await? {
@@ -1923,7 +2017,7 @@ async fn try_resolve_poly_mh_fast(
                     _ => return Ok(None),
                 };
 
-            if !caller_unloadable && target_class.is_unloadable() {
+            if !super::target_safe_for_caller_ic(caller_class, &target_class) {
                 return Ok(None);
             }
             let intrinsic = vm
@@ -1972,8 +2066,17 @@ async fn try_resolve_poly_mh_fast(
                 flags |= MhDispatchEntry::FLAG_NULL_CHECK_ARG0;
             }
             let fn_ptr = callee_fn.entry_point_addr();
-            let owner: Arc<dyn std::any::Any + Send + Sync> =
-                Arc::new((callee_fn.clone(), member_gc.clone()));
+            let owner: Arc<dyn std::any::Any + Send + Sync> = if caller_unloadable {
+                if !compiler.register_unloadable_ic_ref(
+                    caller_cls_ptr,
+                    Value::Object(Some(member_gc.clone())),
+                ) {
+                    return Ok(None);
+                }
+                Arc::new(callee_fn.clone())
+            } else {
+                Arc::new((callee_fn.clone(), member_gc.clone()))
+            };
             Ok(Some(ResolvedPolyMhFast {
                 entry: MhDispatchEntry {
                     key_ptr: member_ptr,

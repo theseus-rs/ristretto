@@ -551,6 +551,7 @@ struct Tier2Job {
 struct BgCompileQueue {
     high: std::collections::VecDeque<Tier2Job>,
     low: std::collections::VecDeque<Tier2Job>,
+    high_streak: u8,
     closed: bool,
 }
 
@@ -693,7 +694,7 @@ pub(crate) enum RecordedIndyTarget {
     ConstantObject {
         target_class: Arc<Class>,
         type_id: u32,
-        object: ristretto_classloader::GcObject,
+        object: ristretto_classloader::ClassHeapValue,
         encoded: u64,
     },
     /// Frozen `ConstantCallSite` targeting a direct method or compiled `MethodHandle`/`LambdaForm`
@@ -1467,6 +1468,22 @@ pub struct Compiler {
         )
     ))]
     deopt_counts: FastDashMap<usize, (usize, u32)>,
+    /// Methods whose `ColdThrow` uncommon traps fired repeatedly at runtime; recompiling these
+    /// methods disables `ColdThrow` cutting so hot exception-driven control flow stays in JIT.
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    ))]
+    cold_throw_hot_methods: CompactUsizeSet,
     /// Frozen `ConstantCallSite` `invokedynamic` resolutions keyed by `(caller_method_key, bci)`
     /// for Tier-2 direct lowering, call-site lambda specialization, and Escape Analysis.
     #[cfg(any(
@@ -1483,6 +1500,38 @@ pub struct Compiler {
         )
     ))]
     indy_targets: FastDashMap<(usize, usize), RecordedIndyTarget>,
+    /// Class-traced unrooted heap refs (`ClassHeapValue::Unrooted`) retained for compiled IC
+    /// tables and `RecordedIndyTarget`s belonging to unloadable classes, keyed by declaring
+    /// `Arc::as_ptr(&Class) as usize`. Traced on Young GC and conditionally on Full GC ONLY when
+    /// the owning class is reachable, so compiled ICs never self-pin custom `ClassLoader`s.
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    ))]
+    unloadable_ic_refs: FastDashMap<usize, Vec<ristretto_classloader::ClassHeapValue>>,
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    ))]
+    unloadable_ic_ref_count: std::sync::atomic::AtomicUsize,
     /// Cached immutable flat-heap layout of initialized bootstrap `java/lang/String`.
     #[cfg(any(
         target_family = "wasm",
@@ -1527,6 +1576,20 @@ pub struct Compiler {
         )
     ))]
     reference_referent_offset: std::sync::OnceLock<u32>,
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    ))]
+    memory_session_layout: std::sync::OnceLock<(u32, u32)>,
     /// Whether tiered threshold compilation is enabled (`false` = `-Xbatch`, compile on first call).
     batch_compilation_enabled: bool,
     /// Whether the compiler is in interpreted-only mode (`-Xint`).
@@ -1658,10 +1721,14 @@ impl Compiler {
                 tier2_tx: std::sync::Mutex::new(None),
                 shut_down: std::sync::atomic::AtomicBool::new(false),
                 deopt_counts: fast_dash_map(),
+                cold_throw_hot_methods: CompactUsizeSet::new(),
                 indy_targets: fast_dash_map(),
+                unloadable_ic_refs: fast_dash_map(),
+                unloadable_ic_ref_count: std::sync::atomic::AtomicUsize::new(0),
                 string_layout: std::sync::OnceLock::new(),
                 integer_layout: std::sync::OnceLock::new(),
                 reference_referent_offset: std::sync::OnceLock::new(),
+                memory_session_layout: std::sync::OnceLock::new(),
                 batch_compilation_enabled: batch_compilation,
                 interpreted,
                 bootstrapping: std::sync::atomic::AtomicBool::new(false),
@@ -1844,12 +1911,22 @@ impl Compiler {
                 return true;
             }
             if class.is_jdk_class() {
-                return (method.jit_gate_flags() & Method::JIT_GATE_FAST_COMPILED) != 0
-                    && self.has_fast_cache_entries()
-                    && self
-                        .fast_cache
-                        .get(&cache_key(method))
-                        .is_some_and(|entry| entry.function.is_some());
+                let flags = method.jit_gate_flags();
+                if (flags & Method::JIT_GATE_FAST_COMPILED) != 0 {
+                    return self.has_fast_cache_entries()
+                        && self
+                            .fast_cache
+                            .get(&cache_key(method))
+                            .is_some_and(|entry| entry.function.is_some());
+                }
+                if (flags & (Method::JIT_GATE_FAST_REJECTED | Method::JIT_GATE_TIER1_IN_FLIGHT))
+                    != 0
+                    || class.name().starts_with("jdk/internal/classfile/")
+                {
+                    return false;
+                }
+                let count = method.increment_jit_invocations();
+                return matches!(count, 64 | 128 | 256);
             }
             return true;
         }
@@ -1933,10 +2010,14 @@ impl Compiler {
             reopt_poll_active: std::sync::atomic::AtomicBool::new(false),
             shut_down: std::sync::atomic::AtomicBool::new(false),
             deopt_counts: FastDashMap::default(),
+            cold_throw_hot_methods: CompactUsizeSet::new(),
             indy_targets: FastDashMap::default(),
+            unloadable_ic_refs: FastDashMap::default(),
+            unloadable_ic_ref_count: std::sync::atomic::AtomicUsize::new(0),
             string_layout: std::sync::OnceLock::new(),
             integer_layout: std::sync::OnceLock::new(),
             reference_referent_offset: std::sync::OnceLock::new(),
+            memory_session_layout: std::sync::OnceLock::new(),
             batch_compilation_enabled: batch_compilation,
             interpreted,
             bootstrapping: std::sync::atomic::AtomicBool::new(false),
@@ -2064,6 +2145,11 @@ impl Compiler {
         {
             let _ = self.reference_referent_offset.set(off);
         }
+        if self.memory_session_layout.get().is_none()
+            && let Some(layout) = inliner::resolve_bootstrap_memory_session_layout(&self.cha)
+        {
+            let _ = self.memory_session_layout.set(layout);
+        }
     }
 
     /// Records a frozen `ConstantCallSite` constructor target (capturing lambda) for `(method_key, bci)`.
@@ -2086,7 +2172,145 @@ impl Compiler {
             });
     }
 
+    /// Registers an already-pinned `ClassHeapValue::Unrooted` reference owned by unloadable class
+    /// `class_ptr` (`Arc::as_ptr(&Class) as usize`), deduplicated by raw header pointer.
+    ///
+    /// Does not acquire `reference_processing_lock` (safe to call while holding
+    /// `retired_fast_functions`), shades `live_obj` under SATB after publishing, and returns
+    /// `live_obj` so the caller can drop it after releasing publication locks.
+    pub(crate) fn register_unloadable_ic_chv_pinned(
+        &self,
+        class_ptr: usize,
+        chv: ristretto_classloader::ClassHeapValue,
+        live_obj: ristretto_classloader::GcObject,
+    ) -> ristretto_classloader::GcObject {
+        let hdr = live_obj.header_ptr();
+        if class_ptr != 0 && !hdr.is_null() {
+            let unrooted = match chv {
+                ristretto_classloader::ClassHeapValue::Unrooted { .. } => chv,
+                ristretto_classloader::ClassHeapValue::Strong(_) => {
+                    ristretto_classloader::ClassHeapValue::unrooted(
+                        ristretto_classloader::Value::Object(Some(live_obj.clone())),
+                    )
+                }
+            };
+            let mut entry = self.unloadable_ic_refs.entry(class_ptr).or_default();
+            if !entry.iter().any(|existing| existing.raw_header() == hdr) {
+                entry.push(unrooted);
+                self.unloadable_ic_ref_count
+                    .fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
+            drop(entry);
+            if let Some(gc) = live_obj.collector().upgrade() {
+                gc.shade_flat_header(hdr);
+            }
+        }
+        live_obj
+    }
+
+    /// Registers a `ClassHeapValue::Unrooted` reference owned by unloadable class `class_ptr`
+    /// (`Arc::as_ptr(&Class) as usize`), deduplicated by raw header pointer.
+    ///
+    /// Upgrades `chv` under `reference_processing_lock` first to verify liveness, pin across
+    /// insertion, and shade under SATB/resurrection so an already-traced unloadable class in an
+    /// active Full GC cycle cannot miss the newly registered object.
+    ///
+    /// Returns `true` if registered (or already present), or `false` if `class_ptr` is zero or the
+    /// target object has already been cleared by GC.
+    pub(crate) fn register_unloadable_ic_chv(
+        &self,
+        class_ptr: usize,
+        chv: ristretto_classloader::ClassHeapValue,
+    ) -> bool {
+        if class_ptr == 0 {
+            return false;
+        }
+        let Some(ristretto_classloader::Value::Object(Some(live_obj))) = chv.to_value() else {
+            return false;
+        };
+        if live_obj.header_ptr().is_null() {
+            return false;
+        }
+        let live_obj = self.register_unloadable_ic_chv_pinned(class_ptr, chv, live_obj);
+        drop(live_obj);
+        true
+    }
+
+    /// Registers a heap object owned by unloadable class `class_ptr` (`Arc::as_ptr(&Class) as
+    /// usize`) as an unrooted class-traced GC reference (never a global root).
+    pub(crate) fn register_unloadable_ic_ref(
+        &self,
+        class_ptr: usize,
+        value: ristretto_classloader::Value,
+    ) -> bool {
+        if class_ptr == 0 {
+            return false;
+        }
+        let ristretto_classloader::Value::Object(Some(live_obj)) = value else {
+            return false;
+        };
+        if live_obj.header_ptr().is_null() {
+            return false;
+        }
+        let chv = ristretto_classloader::ClassHeapValue::unrooted(
+            ristretto_classloader::Value::Object(Some(live_obj.clone())),
+        );
+        let live_obj = self.register_unloadable_ic_chv_pinned(class_ptr, chv, live_obj);
+        drop(live_obj);
+        true
+    }
+
+    /// Traces all unrooted JIT IC heap references during Young GC (O(1) when empty).
+    pub(crate) fn trace_caches_for_young(
+        &self,
+        visit: &mut dyn FnMut(*mut ristretto_gc::ObjectHeader),
+    ) {
+        if self
+            .unloadable_ic_ref_count
+            .load(std::sync::atomic::Ordering::Acquire)
+            == 0
+        {
+            return;
+        }
+        for entry in &self.unloadable_ic_refs {
+            for chv in entry.value() {
+                let hdr = chv.raw_header();
+                if !hdr.is_null() {
+                    visit(hdr);
+                }
+            }
+        }
+    }
+
+    /// Traces unrooted JIT IC heap references owned by reachable unloadable class `class_ptr`
+    /// during Full GC marking (O(1) when empty).
+    pub(crate) fn trace_caches_for_class(
+        &self,
+        class_ptr: usize,
+        visit: &mut dyn FnMut(*mut ristretto_gc::ObjectHeader),
+    ) {
+        if self
+            .unloadable_ic_ref_count
+            .load(std::sync::atomic::Ordering::Acquire)
+            == 0
+        {
+            return;
+        }
+        if let Some(entry) = self.unloadable_ic_refs.get(&class_ptr) {
+            for chv in entry.value() {
+                let hdr = chv.raw_header();
+                if !hdr.is_null() {
+                    visit(hdr);
+                }
+            }
+        }
+    }
+
     /// Records a frozen `ConstantCallSite` constant object singleton (stateless lambda) for `(method_key, bci)`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "carries indy call-site key, class/type metadata, singleton value, and unrooted owner class"
+    )]
     pub(crate) fn record_indy_constant_object(
         &self,
         method_key: usize,
@@ -2095,13 +2319,22 @@ impl Compiler {
         type_id: u32,
         object: ristretto_classloader::GcObject,
         encoded: u64,
+        unrooted: bool,
+        owner_class_ptr: usize,
     ) {
+        let chv = ristretto_classloader::ClassHeapValue::from_value(
+            unrooted,
+            ristretto_classloader::Value::Object(Some(object)),
+        );
+        if unrooted && !self.register_unloadable_ic_chv(owner_class_ptr, chv.clone()) {
+            return;
+        }
         self.indy_targets
             .entry((method_key, bci))
             .or_insert(RecordedIndyTarget::ConstantObject {
                 target_class,
                 type_id,
-                object,
+                object: chv,
                 encoded,
             });
     }
@@ -2313,6 +2546,8 @@ impl Compiler {
         self.deopt_counts.retain(|method_ptr, (decl_ptr, _)| {
             !unloaded_class_ptrs.contains(decl_ptr) && !dropped_methods.contains(method_ptr)
         });
+        self.cold_throw_hot_methods
+            .retain(|method_ptr| !dropped_methods.contains(method_ptr));
         self.indy_targets.retain(|(method_ptr, _), target| {
             if dropped_methods.contains(method_ptr) {
                 return false;
@@ -2350,6 +2585,22 @@ impl Compiler {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|ptr| !unloaded_class_ptrs.contains(ptr));
+        if self
+            .unloadable_ic_ref_count
+            .load(std::sync::atomic::Ordering::Acquire)
+            != 0
+        {
+            let mut removed = 0usize;
+            for &class_ptr in unloaded_class_ptrs {
+                if let Some((_, vec)) = self.unloadable_ic_refs.remove(&class_ptr) {
+                    removed += vec.len();
+                }
+            }
+            if removed > 0 {
+                self.unloadable_ic_ref_count
+                    .fetch_sub(removed, std::sync::atomic::Ordering::Release);
+            }
+        }
         self.cha
             .write()
             .on_classes_unloaded(unloaded_class_ptrs, &dropped_methods);
@@ -2713,6 +2964,9 @@ impl Compiler {
         self.retired_target_map.clear();
         self.osr_bci_index.clear();
         self.indy_targets.clear();
+        self.unloadable_ic_refs.clear();
+        self.unloadable_ic_ref_count
+            .store(0, std::sync::atomic::Ordering::Release);
         self.retired_fast_functions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2880,6 +3134,21 @@ impl Compiler {
 
     /// Releases compiled function caches and cyclic IC owners during `VM::drop`.
     pub(crate) fn release_for_drop(&self) {}
+
+    /// Traces unrooted JIT IC heap references during Young GC (no-op without FastCompiler).
+    pub(crate) fn trace_caches_for_young(
+        &self,
+        _visit: &mut dyn FnMut(*mut ristretto_gc::ObjectHeader),
+    ) {
+    }
+
+    /// Traces unrooted JIT IC heap references for a reachable class during Full GC (no-op).
+    pub(crate) fn trace_caches_for_class(
+        &self,
+        _class_ptr: usize,
+        _visit: &mut dyn FnMut(*mut ristretto_gc::ObjectHeader),
+    ) {
+    }
 
     #[cfg(test)]
     pub(crate) fn retired_fast_functions_len(&self) -> usize {

@@ -89,6 +89,10 @@ pub struct Thread {
     id: u64,
     logical_thread_id: AtomicU64,
     vm: Weak<VM>,
+    finalization_enabled: bool,
+    monitor_registry: Option<Arc<ristretto_types::monitor::MonitorRegistry>>,
+    vm_metrics: Option<Arc<ristretto_types::VmMetrics>>,
+    vm_exit_state: Option<Arc<ristretto_types::VmExitState>>,
     thread: Weak<Self>,
     name: Arc<RwLock<String>>,
     carrier_object: Arc<RwLock<Value>>,
@@ -257,12 +261,29 @@ impl Thread {
         self.debug_exempt
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "initializes Thread fields, cached VM handles, GC context, and frame root scanner"
+    )]
     fn new_inner(vm: &Weak<VM>, id: u64, debug_exempt: bool) -> Arc<Self> {
         let vm_ref = vm.clone();
-        let max_stack_size = vm.upgrade().map_or(DEFAULT_MAX_JAVA_STACK_SIZE, |vm| {
-            vm.configuration().max_java_stack_size()
-        });
-        let gc_context = vm.upgrade().and_then(|vm| {
+        let vm_strong = vm.upgrade();
+        let max_stack_size = vm_strong
+            .as_ref()
+            .map_or(DEFAULT_MAX_JAVA_STACK_SIZE, |vm| {
+                vm.configuration().max_java_stack_size()
+            });
+        let finalization_enabled = vm_strong
+            .as_ref()
+            .is_some_and(|vm| ristretto_types::VM::finalization_enabled(vm.as_ref()));
+        let monitor_registry = vm_strong
+            .as_ref()
+            .map(|vm| Arc::clone(vm.monitor_registry_arc()));
+        let vm_metrics = vm_strong.as_ref().map(|vm| Arc::clone(vm.metrics_arc()));
+        let vm_exit_state = vm_strong
+            .as_ref()
+            .and_then(|vm| vm.cached_exit_state().cloned());
+        let gc_context = vm_strong.and_then(|vm| {
             let gc = vm.garbage_collector();
             gc.execution_contexts_enabled()
                 .then(|| gc.register_context())
@@ -274,6 +295,10 @@ impl Thread {
             id,
             logical_thread_id: AtomicU64::new(id),
             vm: vm_ref,
+            finalization_enabled,
+            monitor_registry,
+            vm_metrics,
+            vm_exit_state,
             thread: thread.clone(),
             name: Arc::new(RwLock::new(name)),
             carrier_object: Arc::new(RwLock::new(java_object.clone())),
@@ -1250,6 +1275,46 @@ impl ristretto_types::Thread for Thread {
         Self::vm(self)
     }
 
+    fn finalization_enabled(&self) -> bool {
+        self.finalization_enabled
+    }
+
+    fn monitor_registry(&self) -> Option<&ristretto_types::monitor::MonitorRegistry> {
+        self.monitor_registry.as_deref()
+    }
+
+    fn vm_metrics(&self) -> Option<&ristretto_types::VmMetrics> {
+        self.vm_metrics.as_deref()
+    }
+
+    fn vm_exit_state(&self) -> Option<&ristretto_types::VmExitState> {
+        self.vm_exit_state.as_deref()
+    }
+
+    fn set_carrier_thread_status_fast(&self, status_bits: i32) -> bool {
+        let Ok(guard) = self.carrier_object.try_read() else {
+            return false;
+        };
+        let Value::Object(Some(gc_obj)) = &*guard else {
+            return false;
+        };
+        let borrowed = ristretto_classloader::BorrowedObject::from_gc_object(gc_obj);
+        if let Some(Some(holder)) = borrowed.field_object_fast("holder")
+            && holder
+                .set_field_i32_fast("threadStatus", status_bits)
+                .is_some()
+        {
+            return true;
+        }
+        borrowed
+            .set_field_i32_fast("threadStatus", status_bits)
+            .is_some()
+    }
+
+    fn needs_thread_control_poll(&self) -> bool {
+        self.has_pending_stop() || self.thread_control.suspended.load(Ordering::Acquire)
+    }
+
     fn name(&self) -> ristretto_types::BoxFuture<'_, String> {
         Box::pin(async move { Self::name(self).await })
     }
@@ -1345,6 +1410,10 @@ impl ristretto_types::Thread for Thread {
         )))
     }
 
+    fn capture_backtrace_frames_sync(&self) -> Option<Vec<(Arc<Class>, Arc<Method>, usize)>> {
+        Self::capture_backtrace_frames_sync(self)
+    }
+
     fn try_unmount_for_wait(
         &self,
         monitor: Arc<ristretto_types::monitor::Monitor>,
@@ -1383,6 +1452,10 @@ impl ristretto_types::Thread for Thread {
 
     fn is_interrupted(&self, clear_interrupt: bool) -> bool {
         Self::is_interrupted(self, clear_interrupt)
+    }
+
+    fn interrupt_notify(&self) -> Option<&tokio::sync::Notify> {
+        Some(&self.park_state.sleep_notify)
     }
 
     fn sleep(&self, duration: Duration) -> ristretto_types::BoxFuture<'_, bool> {

@@ -1367,6 +1367,9 @@ mod tests {
             gc_slot_tlab_epoch: std::ptr::null(),
             instance_meta: std::ptr::null(),
             primary_displays: std::ptr::null(),
+            native_mem_regions: std::ptr::null(),
+            copy_memory_fast: std::ptr::null(),
+            native_mem_last_slot: 0,
         };
         for (func, offset) in &functions {
             // SAFETY: `func` still retains `Arc<SharedJitArena>` keeping code pages RX.
@@ -1518,6 +1521,9 @@ mod tests {
             gc_slot_tlab_epoch: std::ptr::null(),
             instance_meta: std::ptr::null(),
             primary_displays: std::ptr::null(),
+            native_mem_regions: std::ptr::null(),
+            copy_memory_fast: std::ptr::null(),
+            native_mem_last_slot: 0,
         };
         // SAFETY: `func` is a finalized native JIT function compiled in `compiler`'s arena.
         let out = unsafe { func.call_raw(&raw mut ctx, &[10]) };

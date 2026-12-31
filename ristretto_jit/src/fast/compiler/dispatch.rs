@@ -58,6 +58,7 @@ pub(super) fn emit_bytecode_loop(
         emit.inliner,
         emit.declaring_class_ptr,
         emit.method_kind_flags,
+        emit.in_init_method,
         emit.scope_id,
         emit.inline_plan,
         emit.scope_analyses,
@@ -150,7 +151,10 @@ pub(super) fn emit_bytecode_loop(
         .chain(emit.direct_aioobe_handlers.values())
         .copied()
         .collect();
-    let candidate_cut_pcs: ahash::AHashSet<usize> = if can_deopt_here && let Some(a) = analysis {
+    let candidate_cut_pcs: ahash::AHashSet<usize> = if can_deopt_here
+        && !emit.inliner.is_cold_throw_hot(emit.declaring_method_ptr)
+        && let Some(a) = analysis
+    {
         let mut cut: ahash::AHashSet<usize> = ahash::AHashSet::default();
         let mut idx = 0usize;
         while idx < instructions.len() {
@@ -206,7 +210,8 @@ pub(super) fn emit_bytecode_loop(
                             cut.insert(leader_pc);
                         }
                     }
-                } else if !direct_handler_blocks.contains(&blocks[&leader_pc])
+                } else if emit.abi.is_wasm32
+                    && !direct_handler_blocks.contains(&blocks[&leader_pc])
                     && let Some(&h_bi) = cfg.leader_index.get(&leader_pc)
                 {
                     // Inspect the cold subgraph reachable from this exception handler without

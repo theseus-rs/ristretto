@@ -354,6 +354,16 @@ impl Method {
         }
     }
 
+    /// Returns this method's 0-based index in its declaring `ClassFile::methods` table, if shared.
+    #[inline]
+    #[must_use]
+    pub const fn class_file_method_index(&self) -> Option<usize> {
+        match &self.definition {
+            MethodDefinition::Shared { index, .. } => Some(*index),
+            MethodDefinition::Owned(_) => None,
+        }
+    }
+
     /// Get the method access flags.
     #[must_use]
     pub fn access_flags(&self) -> &MethodAccessFlags {

@@ -1036,7 +1036,21 @@ impl GarbageCollector {
     ///
     /// # Errors
     /// Returns [`Error::OutOfMemory`] if `min_bytes` exceeds `max_heap_bytes` even after collection.
+    #[cfg(test)]
     pub(crate) fn prepare_tlab_refill(&self, min_bytes: usize, check_budget: bool) -> Result<()> {
+        self.prepare_tlab_refill_with_retire(min_bytes, check_budget, || {})
+    }
+
+    /// Ensures heap headroom (budget recovery + proactive pacing + bounded mutator assist),
+    /// invoking `retire_cached` strictly before entering synchronous collection recovery
+    /// (`make_room`) or mutator GC assist (`step`) so locally cached empty TLAB blocks are
+    /// returned to sweepable state before GC work runs.
+    pub(crate) fn prepare_tlab_refill_with_retire(
+        &self,
+        min_bytes: usize,
+        check_budget: bool,
+        retire_cached: impl FnOnce(),
+    ) -> Result<()> {
         let limit = self.config.max_heap_bytes;
         let has_cell_guards = crate::cell::has_guards();
         let live = self.managed_bytes.load(Ordering::Relaxed);
@@ -1045,6 +1059,7 @@ impl GarbageCollector {
             && !has_cell_guards
             && live.saturating_add(min_bytes) > limit
         {
+            retire_cached();
             self.make_room(min_bytes)?;
             return Ok(());
         }
@@ -1092,6 +1107,7 @@ impl GarbageCollector {
                         cycle.pending_young || cycle.pending_full
                     })));
         if assist_needed {
+            retire_cached();
             let steps = crate::pacing::PacingController::assist_steps_for_refill(
                 &self.config,
                 live,
@@ -1119,6 +1135,32 @@ impl GarbageCollector {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn acquire_empty_block_batch_with_recovery(
+        &self,
+        out: &mut [*mut BlockHeader],
+    ) -> Result<usize> {
+        let allow_batch = self.config.max_heap_bytes == usize::MAX
+            || self.config.max_heap_bytes >= 32 * 1024 * 1024;
+        if !allow_batch || out.len() <= 1 {
+            let blk = self.acquire_empty_block_with_recovery()?;
+            if let Some(slot) = out.first_mut() {
+                *slot = blk;
+                return Ok(1);
+            }
+            return Ok(0);
+        }
+        let tams = self.current_tams_cycle_id();
+        if let Ok(count) = self.arena.acquire_empty_block_batch(tams, out) {
+            return Ok(count);
+        }
+        let blk = self.acquire_empty_block_with_recovery()?;
+        if let Some(slot) = out.first_mut() {
+            *slot = blk;
+            return Ok(1);
+        }
+        Ok(0)
     }
 
     pub(crate) fn acquire_empty_block_with_recovery(&self) -> Result<*mut BlockHeader> {
@@ -1169,9 +1211,9 @@ impl GarbageCollector {
         let committed_trigger = effective_cap != usize::MAX
             && effective_cap >= BLOCK_SIZE * 4
             && self.arena.committed_blocks().saturating_mul(BLOCK_SIZE)
-                >= crate::pacing::mul_percent(effective_cap, 75);
+                >= crate::pacing::mul_percent(effective_cap, 82);
         // Require a minimum allocation debt before re-triggering a proactive occupancy/committed
-        // cycle so steady-state workloads with >75% committed blocks never thrash synchronous GC
+        // cycle so steady-state workloads with >82% committed blocks never thrash synchronous GC
         // on every 64 KiB TLAB refill (hard `max_heap_bytes` safety is enforced in `make_room()`).
         let min_proactive_debt = (debt_trigger / 4).min(effective_cap / 8).max(BLOCK_SIZE);
         if debt >= min_proactive_debt && (live >= occupancy_trigger || committed_trigger) {

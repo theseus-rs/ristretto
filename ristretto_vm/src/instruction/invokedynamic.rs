@@ -6145,8 +6145,9 @@ mod tests {
                 .await
                 .expect("compiled unloadable call");
             let arg = "ok".to_object(&thread).await?;
-            // First call lowers the BMH thunk, detects `const_objects` on an unloadable caller,
-            // and marks `IndyIc::SLOW_ONLY`.
+            // First call lowers the BMH thunk, registers `const_objects` via `unloadable_ic_refs`
+            // (`ClassHeapValue::Unrooted`) so custom-loader class unloading stays sound, and caches
+            // `IndyIc::DIRECT_FAST` without recompiling thunks on subsequent calls.
             let first = thread
                 .execute(&unloadable_caller, &unl_call, std::slice::from_ref(&arg))
                 .await?
@@ -6154,7 +6155,7 @@ mod tests {
                 .as_string()?;
             assert_eq!(first, "pre:ok");
             let unl_ic = unl_fn.ic_table().indys.first().expect("unloadable IndyIc");
-            assert_eq!(unl_ic.state_value(), IndyIc::SLOW_ONLY);
+            assert_eq!(unl_ic.state_value(), IndyIc::DIRECT_STATIC_FAST);
 
             // Warm past the JDK helper Tier-1/Tier-2 threshold so steady-state retirement count is stable.
             for _ in 0..25 {
@@ -6174,13 +6175,13 @@ mod tests {
                     .as_string()?;
                 assert_eq!(res, "pre:ok");
             }
-            assert_eq!(unl_ic.state_value(), IndyIc::SLOW_ONLY);
+            assert_eq!(unl_ic.state_value(), IndyIc::DIRECT_STATIC_FAST);
             assert!(
                 compiler
                     .retired_fast_functions_len()
                     .saturating_sub(retired_before)
                     <= 4,
-                "unloadable IndyIc::SLOW_ONLY must not recompile synthetic thunks on repeated calls"
+                "unloadable IndyIc must not recompile synthetic thunks on repeated calls"
             );
         }
         let _ = custom_loader;

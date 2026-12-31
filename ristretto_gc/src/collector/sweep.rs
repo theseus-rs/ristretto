@@ -1,8 +1,8 @@
 use super::{CollectionKind, CycleStage, GarbageCollector, lock};
 use crate::arena::{
     Arena, BLOCK_HEADER_SIZE, BLOCK_MASK, BLOCK_SIZE, BLOCK_STATE_ALLOCATING, BLOCK_STATE_FULL,
-    BlockHeader, CARD_DIRTY, DropEntry, GEN_MIXED, GEN_OLD, GEN_YOUNG, OLD_RECYCLE_LINE_LIMIT,
-    RECYCLE_LINE_LIMIT,
+    BlockHeader, CARD_DIRTY, DropEntry, FIRST_USABLE_LINE, GEN_MIXED, GEN_OLD, GEN_YOUNG,
+    MIN_PREFERRED_HOLE_BYTES, OLD_RECYCLE_LINE_LIMIT, RECYCLE_LINE_LIMIT,
 };
 use crate::header::{HEADER_SIZE, ObjectHeader, rust_type_descriptor};
 use crate::identity::ObjectId;
@@ -21,7 +21,20 @@ impl GarbageCollector {
     ) {
         let mut local_empty = Vec::new();
         let mut local_recyclable = Vec::new();
+        let mut local_small_recyclable = Vec::new();
         let mut local_old_recyclable = Vec::new();
+        let mut classify_recyclable = |blk: *mut BlockHeader, hdr: &BlockHeader| {
+            if hdr
+                .find_free_hole_at_least(FIRST_USABLE_LINE, MIN_PREFERRED_HOLE_BYTES)
+                .is_some()
+            {
+                local_recyclable.push(blk);
+            } else if hdr.next_free_hole(FIRST_USABLE_LINE).is_some() {
+                local_small_recyclable.push(blk);
+            } else {
+                hdr.state.store(BLOCK_STATE_FULL, Ordering::Release);
+            }
+        };
         let mut swept_objects = 0usize;
         let mut swept_bytes = 0usize;
         let mut promoted_objects = 0usize;
@@ -63,7 +76,7 @@ impl GarbageCollector {
                         local_empty.push(blk);
                     } else if hdr.count_old_lines() <= RECYCLE_LINE_LIMIT {
                         hdr.publish_swept_lines_with_old();
-                        local_recyclable.push(blk);
+                        classify_recyclable(blk, hdr);
                     } else {
                         hdr.state.store(BLOCK_STATE_FULL, Ordering::Release);
                     }
@@ -126,7 +139,7 @@ impl GarbageCollector {
                     if combined_live_lines <= OLD_RECYCLE_LINE_LIMIT {
                         hdr.merge_curr_into_old_lines(new_total_objs, new_total_bytes);
                         hdr.publish_swept_lines_with_old();
-                        local_recyclable.push(blk);
+                        classify_recyclable(blk, hdr);
                     } else {
                         hdr.publish_swept_lines_with_old();
                         hdr.clear_old_lines();
@@ -140,7 +153,7 @@ impl GarbageCollector {
                 } else {
                     hdr.publish_swept_lines_with_old();
                     if combined_live_lines <= RECYCLE_LINE_LIMIT {
-                        local_recyclable.push(blk);
+                        classify_recyclable(blk, hdr);
                     } else {
                         hdr.state.store(BLOCK_STATE_FULL, Ordering::Release);
                     }
@@ -225,19 +238,19 @@ impl GarbageCollector {
                 if current_gen == GEN_YOUNG {
                     hdr.publish_swept_lines();
                     if live_lines <= RECYCLE_LINE_LIMIT {
-                        local_recyclable.push(blk);
+                        classify_recyclable(blk, hdr);
                     } else {
                         hdr.state.store(BLOCK_STATE_FULL, Ordering::Release);
                     }
                 } else if live_lines <= OLD_RECYCLE_LINE_LIMIT {
-                    // Sparse old/mixed block (`<= 200/248` live lines): pin old lines in
-                    // `old_line_bitmap` and recycle free holes via `GEN_MIXED`!
+                    // Sparse old/mixed block (`<= OLD_RECYCLE_LINE_LIMIT/248` live lines): pin old
+                    // lines in `old_line_bitmap` and recycle free holes via `GEN_MIXED`!
                     old_live_bytes = old_live_bytes.saturating_add(live_bytes);
                     hdr.snapshot_old_lines(live_objs, live_bytes);
                     hdr.generation.store(GEN_MIXED, Ordering::Release);
                     hdr.age.store(0, Ordering::Relaxed);
                     hdr.publish_swept_lines();
-                    local_recyclable.push(blk);
+                    classify_recyclable(blk, hdr);
                 } else {
                     old_live_bytes = old_live_bytes.saturating_add(live_bytes);
                     hdr.clear_old_lines();
@@ -255,7 +268,8 @@ impl GarbageCollector {
 
         // Publish batch recyclable pools under one lock acquisition per sweep batch instead of
         // per block, eliminating sweep-worker mutex contention.
-        self.arena.push_recyclable_blocks(&local_recyclable);
+        self.arena
+            .push_recyclable_batches(&local_recyclable, &local_small_recyclable);
         self.arena.push_old_recyclable_blocks(&local_old_recyclable);
 
         // Apply batch sweep stats immediately.

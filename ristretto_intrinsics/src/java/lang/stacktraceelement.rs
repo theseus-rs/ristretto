@@ -92,11 +92,23 @@ pub async fn init_stack_trace_elements_1<T: Thread + 'static>(
 
 /// Common implementation for `init_stack_trace_elements`.
 ///
+enum DecodedBacktrace {
+    Compact {
+        classes: Vec<Value>,
+        method_and_pc: Vec<i32>,
+    },
+    Legacy(Vec<Value>),
+}
+
 /// The backtrace is an Object[] where each element is an Object[] containing:
 /// \[0\] = Class object
 /// \[1\] = method name (String)
 /// \[2\] = method descriptor (String)
 /// \[3\] = Integer (program counter/BCI)
+#[expect(
+    clippy::too_many_lines,
+    reason = "decodes both compact lazy and legacy backtrace arrays and populates StackTraceElement fields"
+)]
 async fn init_stack_trace_elements_impl<T: Thread + 'static>(
     thread: Arc<T>,
     stack_trace_ref: GcObject,
@@ -131,38 +143,113 @@ async fn init_stack_trace_elements_impl<T: Thread + 'static>(
         stack_trace_array.to_vec()
     };
 
-    let back_trace_elements = {
+    let decoded = {
         let back_trace_guard = back_trace.as_reference()?;
         let FlatReference::Array(back_trace_array) = &*back_trace_guard else {
             return Err(InternalError(
                 "Back trace object is not an object array".to_string(),
             ));
         };
-        if back_trace_array.len() < depth {
-            return Err(InternalError(format!(
-                "Back trace has {} frames but depth is {depth}",
-                back_trace_array.len()
-            )));
+        let compact = if back_trace_array.len() == 2
+            && let Some(classes_val) = back_trace_array.get(0)
+            && let Some(meta_val) = back_trace_array.get(1)
+            && !classes_val.is_null()
+            && !meta_val.is_null()
+            && let FlatReference::IntArray(meta_arr) = &*meta_val.as_reference()?
+            && let FlatReference::Array(classes_arr) = &*classes_val.as_reference()?
+        {
+            if classes_arr.len() < depth || meta_arr.len() < depth.saturating_mul(2) {
+                return Err(InternalError(format!(
+                    "Compact back trace has {} frames but depth is {depth}",
+                    classes_arr.len()
+                )));
+            }
+            let mut classes = Vec::with_capacity(depth);
+            for i in 0..depth {
+                classes.push(classes_arr.get(i).ok_or_else(|| {
+                    InternalError("Back trace depth changed while decoding".to_string())
+                })?);
+            }
+            let mut method_and_pc = Vec::with_capacity(depth.saturating_mul(2));
+            for i in 0..depth.saturating_mul(2) {
+                method_and_pc.push(meta_arr.get(i).copied().ok_or_else(|| {
+                    InternalError("Back trace metadata changed while decoding".to_string())
+                })?);
+            }
+            Some(DecodedBacktrace::Compact {
+                classes,
+                method_and_pc,
+            })
+        } else {
+            None
+        };
+
+        if let Some(compact) = compact {
+            compact
+        } else {
+            if back_trace_array.len() < depth {
+                return Err(InternalError(format!(
+                    "Back trace has {} frames but depth is {depth}",
+                    back_trace_array.len()
+                )));
+            }
+            let mut elements = Vec::with_capacity(depth);
+            for i in 0..depth {
+                elements.push(back_trace_array.get(i).ok_or_else(|| {
+                    InternalError("Back trace depth changed while decoding".to_string())
+                })?);
+            }
+            DecodedBacktrace::Legacy(elements)
         }
-        let mut elements = Vec::with_capacity(depth);
-        for i in 0..depth {
-            elements.push(back_trace_array.get(i).ok_or_else(|| {
-                InternalError("Back trace depth changed while decoding".to_string())
-            })?);
-        }
-        elements
     };
 
-    for (index, (element, back_trace_element)) in stack_trace_elements
-        .iter()
-        .zip(&back_trace_elements)
-        .enumerate()
-    {
-        if element.is_null() {
-            return Err(NullPointerException(None).into());
+    match decoded {
+        DecodedBacktrace::Compact {
+            classes,
+            method_and_pc,
+        } => {
+            for (index, (element, class_mirror)) in
+                stack_trace_elements.iter().zip(&classes).enumerate()
+            {
+                if element.is_null() {
+                    return Err(NullPointerException(None).into());
+                }
+                let method_idx = usize::try_from(*method_and_pc.get(index * 2).unwrap_or(&-1))
+                    .map_err(|_| {
+                        InternalError(format!(
+                            "Back trace frame at index {index} has invalid method index"
+                        ))
+                    })?;
+                let bci = *method_and_pc.get(index * 2 + 1).unwrap_or(&0);
+                let class = get_class_no_init(&thread, class_mirror).await?;
+                let method = class.method_at(method_idx).ok_or_else(|| {
+                    InternalError(format!(
+                        "Back trace frame at index {index} has out-of-range method index {method_idx}"
+                    ))
+                })?;
+                let frame = StackTraceFrame {
+                    class_mirror: class_mirror.clone(),
+                    class_name: class_mirror_name(class_mirror)?,
+                    method_name: method.name().to_string(),
+                    descriptor: Some(method.descriptor().to_string()),
+                    bytecode_index: Some(bci),
+                };
+                fill_stack_trace_element(&thread, element, &frame).await?;
+            }
         }
-        let frame = back_trace_frame(back_trace_element, index)?;
-        fill_stack_trace_element(&thread, element, &frame).await?;
+        DecodedBacktrace::Legacy(back_trace_elements) => {
+            for (index, (element, back_trace_element)) in stack_trace_elements
+                .iter()
+                .zip(&back_trace_elements)
+                .enumerate()
+            {
+                if element.is_null() {
+                    return Err(NullPointerException(None).into());
+                }
+                let frame = back_trace_frame(back_trace_element, index)?;
+                fill_stack_trace_element(&thread, element, &frame).await?;
+            }
+        }
     }
     Ok(None)
 }

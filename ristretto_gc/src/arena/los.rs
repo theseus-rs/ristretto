@@ -494,7 +494,7 @@ impl Arena {
         }
         if span.span_blocks == 1 && state.free_singles.len() < max_cached_singles && !do_decommit {
             state.free_singles.push(span.start_block);
-        } else if do_decommit || self.should_decommit_excess(state.initialized_blocks) {
+        } else if do_decommit {
             to_decommit.push((span.start_block, span.span_blocks));
         } else {
             state.free_spans_dirty = true;
@@ -753,7 +753,8 @@ impl Arena {
                         .contiguous
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let above_keep = self.should_decommit_excess(state.initialized_blocks);
+                    let above_keep =
+                        is_full && self.should_decommit_excess(state.initialized_blocks);
                     for &(block_idx, _, _, _) in chunk {
                         if state.free_singles_zeroed.len() < max_cached_singles {
                             state.free_singles_zeroed.push(block_idx);

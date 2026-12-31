@@ -76,6 +76,42 @@ pub trait Thread: Send + Sync {
     /// Returns an error if the VM cannot be accessed.
     fn vm(&self) -> Result<Arc<Self::Vm>>;
 
+    /// Lock-free cached `VM::finalization_enabled()` avoiding `Weak<VM>::upgrade()` + `Arc<VM>::drop()`
+    /// contention on hot `Object.<init>` / `Object.clone` fast paths.
+    fn finalization_enabled(&self) -> bool {
+        self.vm()
+            .is_ok_and(|vm| crate::vm::VM::finalization_enabled(vm.as_ref()))
+    }
+
+    /// Lock-free cached `&MonitorRegistry` avoiding `Weak<VM>::upgrade()` + `Arc<VM>::drop()`
+    /// contention on hot `Object.notify` / `Object.notifyAll` / `Object.wait0` fast paths.
+    fn monitor_registry(&self) -> Option<&crate::monitor::MonitorRegistry> {
+        None
+    }
+
+    /// Lock-free cached `&VmMetrics` avoiding `Weak<VM>::upgrade()` + `Arc<VM>::drop()`
+    /// contention on hot `Object.wait0` fast paths.
+    fn vm_metrics(&self) -> Option<&crate::VmMetrics> {
+        None
+    }
+
+    /// Lock-free cached `&VmExitState` avoiding `Weak<VM>::upgrade()` and `ResourceManager`
+    /// lookups on hot `Object.wait0` fast paths.
+    fn vm_exit_state(&self) -> Option<&crate::VmExitState> {
+        None
+    }
+
+    /// Zero-clone synchronous fast path updating the carrier `java.lang.Thread`'s `threadStatus`
+    /// field in place without cloning `Value` or bumping `Arc<GarbageCollector>` refcounts.
+    fn set_carrier_thread_status_fast(&self, _status_bits: i32) -> bool {
+        false
+    }
+
+    /// Lock-free fast check returning whether `poll_thread_control().await` needs to run.
+    fn needs_thread_control_poll(&self) -> bool {
+        true
+    }
+
     /// Get the name of the thread.
     fn name(&self) -> crate::BoxFuture<'_, String>;
 
@@ -210,6 +246,17 @@ pub trait Thread: Send + Sync {
         self.frames()
     }
 
+    /// Synchronously captures raw `(Class, Method, program_counter)` frames bounded by the
+    /// innermost virtual-thread continuation (bottom-to-top) without allocating `Arc<Frame>`
+    /// wrappers. Returns `None` if unsupported by this thread implementation.
+    #[expect(
+        clippy::type_complexity,
+        reason = "compact raw (Class, Method, pc) frame tuple for zero-Arc backtrace capture"
+    )]
+    fn capture_backtrace_frames_sync(&self) -> Option<Vec<(Arc<Class>, Arc<Method>, usize)>> {
+        None
+    }
+
     /// Attempt to unmount the currently mounted unpinned JDK 25 virtual thread for `Object.wait0`.
     ///
     /// Returns `Err(Error::ContinuationPreempt { advance_void_call: true })` if the virtual thread
@@ -267,6 +314,12 @@ pub trait Thread: Send + Sync {
 
     /// Check if the thread is interrupted.
     fn is_interrupted(&self, clear_interrupt: bool) -> bool;
+
+    /// Optional notification channel woken immediately when this thread is interrupted or stopped,
+    /// allowing `Object.wait` to avoid per-wait Tokio timer wheel polling.
+    fn interrupt_notify(&self) -> Option<&tokio::sync::Notify> {
+        None
+    }
 
     /// Sleep the thread for the specified duration.
     /// Returns `true` if the sleep was interrupted.
@@ -544,6 +597,30 @@ impl<T: Thread> Thread for Arc<T> {
         (**self).vm()
     }
 
+    fn finalization_enabled(&self) -> bool {
+        (**self).finalization_enabled()
+    }
+
+    fn monitor_registry(&self) -> Option<&crate::monitor::MonitorRegistry> {
+        (**self).monitor_registry()
+    }
+
+    fn vm_metrics(&self) -> Option<&crate::VmMetrics> {
+        (**self).vm_metrics()
+    }
+
+    fn vm_exit_state(&self) -> Option<&crate::VmExitState> {
+        (**self).vm_exit_state()
+    }
+
+    fn set_carrier_thread_status_fast(&self, status_bits: i32) -> bool {
+        (**self).set_carrier_thread_status_fast(status_bits)
+    }
+
+    fn needs_thread_control_poll(&self) -> bool {
+        (**self).needs_thread_control_poll()
+    }
+
     fn name(&self) -> crate::BoxFuture<'_, String> {
         (**self).name()
     }
@@ -631,6 +708,10 @@ impl<T: Thread> Thread for Arc<T> {
         (**self).frames_for_current_continuation(scope)
     }
 
+    fn capture_backtrace_frames_sync(&self) -> Option<Vec<(Arc<Class>, Arc<Method>, usize)>> {
+        (**self).capture_backtrace_frames_sync()
+    }
+
     fn try_unmount_for_wait(
         &self,
         monitor: Arc<Monitor>,
@@ -669,6 +750,10 @@ impl<T: Thread> Thread for Arc<T> {
 
     fn is_interrupted(&self, clear_interrupt: bool) -> bool {
         (**self).is_interrupted(clear_interrupt)
+    }
+
+    fn interrupt_notify(&self) -> Option<&tokio::sync::Notify> {
+        (**self).interrupt_notify()
     }
 
     fn sleep(&self, duration: Duration) -> crate::BoxFuture<'_, bool> {

@@ -377,7 +377,7 @@ pub async fn init_class_name<T: Thread + 'static>(
 }
 
 #[inline]
-fn with_mirror_class_fast<T: Thread + 'static, R>(
+pub(super) fn with_mirror_class_fast<T: Thread + 'static, R>(
     thread: &Arc<T>,
     mirror: BorrowedObject<'_>,
     f: impl FnOnce(&Class) -> R,

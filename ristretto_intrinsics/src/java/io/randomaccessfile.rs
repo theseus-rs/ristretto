@@ -1,13 +1,13 @@
 use crate::bounds;
-use crate::java::io::filedescriptor::file_descriptor_from_java_object;
 #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 use crate::java::io::filedescriptor::raw_file_descriptor;
+use crate::java::io::filedescriptor::{fd_from_stream_borrowed, file_descriptor_from_java_object};
 use crate::java::io::{filedescriptor, fileinputstream};
 use crate::sun::nio::fs::managed_files;
 use ristretto_classfile::JAVA_21;
 use ristretto_classfile::VersionSpecification::{Any, GreaterThanOrEqual, LessThanOrEqual};
 use ristretto_classfile::{JAVA_8, JAVA_17};
-use ristretto_classloader::{Reference, Value};
+use ristretto_classloader::{BorrowedReturn, BorrowedValue, Value};
 use ristretto_macros::intrinsic_method;
 #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
 use ristretto_types::JavaError::RuntimeException;
@@ -250,41 +250,151 @@ pub async fn open_0<T: Thread + 'static>(
     }
 }
 
-#[intrinsic_method("java/io/RandomAccessFile.read0()I", Any)]
+const SYNC_RAF_STACK_BUF: usize = 8192;
+
+/// Zero-allocation synchronous fast path for `RandomAccessFile.read0()I` on regular files.
+///
+/// # Errors
+/// Returns an `IoException` if the underlying read syscall fails.
+pub fn read_0_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [BorrowedValue::Object(Some(raf))] = args else {
+        return Ok(None);
+    };
+    let Some(fd) = fd_from_stream_borrowed(*raf) else {
+        return Ok(None);
+    };
+    let vm = thread.vm()?;
+    let mut byte = [0u8; 1];
+    let Some(res) = managed_files::try_read_sync(&*vm, fd, &mut byte) else {
+        return Ok(None);
+    };
+    let bytes_read = res.map_err(|error| IoException(error.to_string()))?;
+    let val = if bytes_read == 0 {
+        -1
+    } else {
+        i32::from(byte[0])
+    };
+    Ok(Some(BorrowedReturn::Int(val)))
+}
+
+#[intrinsic_method("java/io/RandomAccessFile.read0()I", Any, fast_sync = read_0_fast)]
 pub async fn read_0<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let random_access_fie = parameters.pop()?;
-    let bytes = Value::try_new_object_async(
-        thread.vm()?.garbage_collector(),
-        Reference::from(vec![0i8; 1]),
-    )
-    .await?;
-    let mut parameters = Parameters::default();
-    parameters.push(random_access_fie);
-    parameters.push(bytes.clone());
-    parameters.push_int(0); // offset
-    parameters.push_int(1); // length
-
-    let mut result = if let Some(Value::Int(read_result)) = read_bytes_0(thread, parameters).await?
-    {
-        read_result
-    } else {
-        -1 // Default to -1 if no byte is read
+    let random_access_file = parameters.pop()?;
+    let file_descriptor = {
+        let random_access_file = random_access_file.as_object_ref()?;
+        random_access_file.value("fd")?
     };
-    if result > 0 {
-        let bytes = bytes.as_byte_vec_ref()?;
-        let byte = bytes.first().copied().unwrap_or_default();
-        #[expect(clippy::cast_sign_loss)]
-        let byte = byte as u8;
-        result = i32::from(byte);
+    let vm = thread.vm()?;
+    let fd = file_descriptor_from_java_object(&vm, &file_descriptor)?;
+    if fd < 0 {
+        return Err(IoException("Stream Closed".to_string()).into());
+    }
+    let file_handles = vm.file_handles();
+    let mut file_handle = file_handles
+        .get_mut(&fd)
+        .await
+        .ok_or_else(|| IoException(format!("File handle not found: {fd}")))?;
+    let file = &mut file_handle.file;
+    let mut byte = [0u8; 1];
+    let bytes_read: usize;
+
+    #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
+    {
+        let _ = (file, &mut byte);
+        bytes_read = 0;
     }
 
+    #[cfg(target_os = "wasi")]
+    {
+        bytes_read = file
+            .read(&mut byte)
+            .map_err(|error| IoException(error.to_string()))?;
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    {
+        bytes_read = file
+            .read(&mut byte)
+            .await
+            .map_err(|error| IoException(error.to_string()))?;
+    }
+
+    let result = if bytes_read == 0 {
+        -1
+    } else {
+        i32::from(byte[0])
+    };
     Ok(Some(Value::Int(result)))
 }
 
-#[intrinsic_method("java/io/RandomAccessFile.readBytes([BII)I", LessThanOrEqual(JAVA_17))]
+/// Zero-allocation synchronous fast path for `RandomAccessFile.readBytes[0]([BII)I` on regular files.
+///
+/// # Errors
+/// Returns an `IoException` if the underlying read syscall fails.
+pub fn read_bytes_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [
+        BorrowedValue::Object(Some(raf)),
+        BorrowedValue::Object(Some(bytes)),
+        BorrowedValue::Int(raw_offset),
+        BorrowedValue::Int(raw_length),
+    ] = args
+    else {
+        return Ok(None);
+    };
+    let Some(byte_len) = bytes.byte_array_len_fast() else {
+        return Ok(None);
+    };
+    let Ok((offset, length)) = bounds::check_slice_bounds(*raw_offset, *raw_length, byte_len)
+    else {
+        return Ok(None);
+    };
+    if length > SYNC_RAF_STACK_BUF {
+        return Ok(None);
+    }
+    let Some(fd) = fd_from_stream_borrowed(*raf) else {
+        return Ok(None);
+    };
+    if fd < 0 {
+        return Ok(None);
+    }
+    if length == 0 {
+        return Ok(Some(BorrowedReturn::Int(0)));
+    }
+    let vm = thread.vm()?;
+    let mut stack_buf = [0u8; SYNC_RAF_STACK_BUF];
+    let Some(slice) = stack_buf.get_mut(..length) else {
+        return Ok(None);
+    };
+    let Some(res) = managed_files::try_read_sync(&*vm, fd, slice) else {
+        return Ok(None);
+    };
+    let bytes_read = res.map_err(|error| IoException(error.to_string()))?;
+    if bytes_read == 0 {
+        return Ok(Some(BorrowedReturn::Int(-1)));
+    }
+    let Some(read_slice) = slice.get(..bytes_read) else {
+        return Err(IoException("Read destination range overflow".to_string()).into());
+    };
+    if bytes.write_byte_array_slice(offset, read_slice).is_none() {
+        return Err(IoException("Read destination range overflow".to_string()).into());
+    }
+    Ok(Some(BorrowedReturn::Int(i32::try_from(bytes_read)?)))
+}
+
+#[intrinsic_method(
+    "java/io/RandomAccessFile.readBytes([BII)I",
+    LessThanOrEqual(JAVA_17),
+    fast_sync = read_bytes_fast
+)]
 pub async fn read_bytes<T: Thread + 'static>(
     thread: Arc<T>,
     parameters: Parameters,
@@ -294,7 +404,8 @@ pub async fn read_bytes<T: Thread + 'static>(
 
 #[intrinsic_method(
     "java/io/RandomAccessFile.readBytes0([BII)I",
-    GreaterThanOrEqual(JAVA_21)
+    GreaterThanOrEqual(JAVA_21),
+    fast_sync = read_bytes_fast
 )]
 pub async fn read_bytes_0<T: Thread + 'static>(
     thread: Arc<T>,
@@ -377,7 +488,36 @@ pub async fn read_bytes_0<T: Thread + 'static>(
     Ok(Some(Value::Int(bytes_read)))
 }
 
-#[intrinsic_method("java/io/RandomAccessFile.seek0(J)V", Any)]
+/// Zero-allocation synchronous fast path for `RandomAccessFile.seek0(J)V` on regular files.
+///
+/// # Errors
+/// Returns an `IoException` if the underlying `lseek` fails.
+pub fn seek_0_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [
+        BorrowedValue::Object(Some(raf)),
+        BorrowedValue::Long(pos_i64),
+    ] = args
+    else {
+        return Ok(None);
+    };
+    let Ok(pos) = u64::try_from(*pos_i64) else {
+        return Ok(None);
+    };
+    let Some(fd) = fd_from_stream_borrowed(*raf) else {
+        return Ok(None);
+    };
+    let vm = thread.vm()?;
+    let Some(res) = managed_files::try_seek_sync(&*vm, fd, pos) else {
+        return Ok(None);
+    };
+    res.map_err(|error| IoException(error.to_string()))?;
+    Ok(Some(BorrowedReturn::Void))
+}
+
+#[intrinsic_method("java/io/RandomAccessFile.seek0(J)V", Any, fast_sync = seek_0_fast)]
 pub async fn seek_0<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
@@ -487,27 +627,189 @@ pub async fn set_length_0<T: Thread + 'static>(
     Ok(None)
 }
 
-#[intrinsic_method("java/io/RandomAccessFile.write0(I)V", Any)]
+/// Zero-allocation synchronous fast path for `RandomAccessFile.write0(I)V` on regular files.
+///
+/// # Errors
+/// Returns an `IoException` if the underlying write syscall fails.
+pub fn write_0_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [
+        BorrowedValue::Object(Some(raf)),
+        BorrowedValue::Int(byte_i32),
+    ] = args
+    else {
+        return Ok(None);
+    };
+    let Some(fd) = fd_from_stream_borrowed(*raf) else {
+        return Ok(None);
+    };
+    let vm = thread.vm()?;
+    let byte = [byte_i32.to_le_bytes()[0]];
+    let Some(res) = managed_files::try_write_all_random_access_sync(&*vm, fd, &byte) else {
+        return Ok(None);
+    };
+    res.map_err(|error| IoException(error.to_string()))?;
+    Ok(Some(BorrowedReturn::Void))
+}
+
+#[intrinsic_method("java/io/RandomAccessFile.write0(I)V", Any, fast_sync = write_0_fast)]
 pub async fn write_0<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let byte = i8::from_ne_bytes([parameters.pop_int()?.to_le_bytes()[0]]);
+    let byte = [parameters.pop_int()?.to_le_bytes()[0]];
     let random_access_file = parameters.pop()?;
-    let bytes = Value::try_new_object_async(
-        thread.vm()?.garbage_collector(),
-        Reference::from(vec![byte]),
-    )
-    .await?;
-    let mut parameters = Parameters::default();
-    parameters.push(random_access_file);
-    parameters.push(bytes);
-    parameters.push_int(0); // offset
-    parameters.push_int(1); // length
-    write_bytes(thread, parameters).await
+    let file_descriptor = {
+        let random_access_file = random_access_file.as_object_ref()?;
+        random_access_file.value("fd")?
+    };
+    let vm = thread.vm()?;
+    let fd = file_descriptor_from_java_object(&vm, &file_descriptor)?;
+    if fd < 0 {
+        return Err(IoException("Stream Closed".to_string()).into());
+    }
+    let file_handles = vm.file_handles();
+    let mut file_handle = file_handles
+        .get_mut(&fd)
+        .await
+        .ok_or_else(|| IoException(format!("File handle not found: {fd}")))?;
+    if file_handle.mode == FileModeFlags::READ_ONLY {
+        #[cfg(target_os = "windows")]
+        let message = crate::java::io::filesystem::access_denied_message();
+        #[cfg(not(target_os = "windows"))]
+        let message = "Bad file descriptor";
+        return Err(IoException(message.to_string()).into());
+    }
+    let mode = file_handle.mode;
+
+    #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
+    {
+        let _ = (byte, &mut file_handle.file);
+    }
+
+    #[cfg(target_os = "wasi")]
+    {
+        file_handle
+            .file
+            .write_all(&byte)
+            .map_err(|error| IoException(error.to_string()))?;
+        file_handle
+            .file
+            .flush()
+            .map_err(|error| IoException(error.to_string()))?;
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    {
+        file_handle
+            .tokio_write_pending
+            .store(true, std::sync::atomic::Ordering::Release);
+        file_handle
+            .file
+            .write_all(&byte)
+            .await
+            .map_err(|error| IoException(error.to_string()))?;
+        file_handle
+            .file
+            .flush()
+            .await
+            .map_err(|error| IoException(error.to_string()))?;
+        file_handle
+            .tokio_write_pending
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    match mode {
+        FileModeFlags::SYNCHRONIZE_ALL => {
+            #[cfg(target_os = "wasi")]
+            file_handle
+                .file
+                .sync_all()
+                .map_err(|error| IoException(error.to_string()))?;
+            #[cfg(not(target_family = "wasm"))]
+            file_handle
+                .file
+                .sync_all()
+                .await
+                .map_err(|error| IoException(error.to_string()))?;
+        }
+        FileModeFlags::SYNCHRONIZE_DATA => {
+            #[cfg(target_os = "wasi")]
+            file_handle
+                .file
+                .sync_data()
+                .map_err(|error| IoException(error.to_string()))?;
+            #[cfg(not(target_family = "wasm"))]
+            file_handle
+                .file
+                .sync_data()
+                .await
+                .map_err(|error| IoException(error.to_string()))?;
+        }
+        _ => {}
+    }
+
+    Ok(None)
 }
 
-#[intrinsic_method("java/io/RandomAccessFile.writeBytes([BII)V", LessThanOrEqual(JAVA_17))]
+/// Zero-allocation synchronous fast path for `RandomAccessFile.writeBytes[0]([BII)V` on regular files.
+///
+/// # Errors
+/// Returns an `IoException` if the underlying write syscall fails.
+pub fn write_bytes_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [
+        BorrowedValue::Object(Some(raf)),
+        BorrowedValue::Object(Some(bytes)),
+        BorrowedValue::Int(raw_offset),
+        BorrowedValue::Int(raw_length),
+    ] = args
+    else {
+        return Ok(None);
+    };
+    let Some(byte_len) = bytes.byte_array_len_fast() else {
+        return Ok(None);
+    };
+    let Ok((offset, length)) = bounds::check_slice_bounds(*raw_offset, *raw_length, byte_len)
+    else {
+        return Ok(None);
+    };
+    if length > SYNC_RAF_STACK_BUF {
+        return Ok(None);
+    }
+    let Some(fd) = fd_from_stream_borrowed(*raf) else {
+        return Ok(None);
+    };
+    if fd < 0 {
+        return Ok(None);
+    }
+    if length == 0 {
+        return Ok(Some(BorrowedReturn::Void));
+    }
+    let mut stack_buf = [0u8; SYNC_RAF_STACK_BUF];
+    let Some(slice) = stack_buf.get_mut(..length) else {
+        return Ok(None);
+    };
+    if bytes.read_byte_array_slice(offset, slice).is_none() {
+        return Ok(None);
+    }
+    let vm = thread.vm()?;
+    let Some(res) = managed_files::try_write_all_random_access_sync(&*vm, fd, slice) else {
+        return Ok(None);
+    };
+    res.map_err(|error| IoException(error.to_string()))?;
+    Ok(Some(BorrowedReturn::Void))
+}
+
+#[intrinsic_method(
+    "java/io/RandomAccessFile.writeBytes([BII)V",
+    LessThanOrEqual(JAVA_17),
+    fast_sync = write_bytes_fast
+)]
 pub async fn write_bytes<T: Thread + 'static>(
     thread: Arc<T>,
     parameters: Parameters,
@@ -517,7 +819,8 @@ pub async fn write_bytes<T: Thread + 'static>(
 
 #[intrinsic_method(
     "java/io/RandomAccessFile.writeBytes0([BII)V",
-    GreaterThanOrEqual(JAVA_21)
+    GreaterThanOrEqual(JAVA_21),
+    fast_sync = write_bytes_fast
 )]
 #[expect(clippy::too_many_lines)]
 pub async fn write_bytes_0<T: Thread + 'static>(
@@ -551,6 +854,10 @@ pub async fn write_bytes_0<T: Thread + 'static>(
     }
 
     let file_handles = vm.file_handles();
+    #[cfg_attr(
+        all(target_family = "wasm", not(target_os = "wasi")),
+        expect(unused_mut, reason = "browser wasm target has no native file write")
+    )]
     let mut file_handle = file_handles
         .get_mut(&fd)
         .await
@@ -563,14 +870,12 @@ pub async fn write_bytes_0<T: Thread + 'static>(
         return Err(IoException(message.to_string()).into());
     }
     let mode = file_handle.mode;
-    let file = &mut file_handle.file;
 
     #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
     {
         let _ = length;
         let _ = offset;
         let _ = bytes;
-        let _ = file;
     }
 
     #[cfg(target_os = "wasi")]
@@ -579,9 +884,13 @@ pub async fn write_bytes_0<T: Thread + 'static>(
             .checked_add(length)
             .ok_or_else(|| IoException("Write source range overflow".to_string()))?;
         let source = bounds::range(&bytes, offset..end, "RandomAccessFile.write")?;
-        file.write_all(source)
+        file_handle
+            .file
+            .write_all(source)
             .map_err(|error| IoException(error.to_string()))?;
-        file.flush()
+        file_handle
+            .file
+            .flush()
             .map_err(|error| IoException(error.to_string()))?;
     }
 
@@ -591,12 +900,22 @@ pub async fn write_bytes_0<T: Thread + 'static>(
             .checked_add(length)
             .ok_or_else(|| IoException("Write source range overflow".to_string()))?;
         let source = bounds::range(&bytes, offset..end, "RandomAccessFile.write")?;
-        file.write_all(source)
+        file_handle
+            .tokio_write_pending
+            .store(true, std::sync::atomic::Ordering::Release);
+        file_handle
+            .file
+            .write_all(source)
             .await
             .map_err(|error| IoException(error.to_string()))?;
-        file.flush()
+        file_handle
+            .file
+            .flush()
             .await
             .map_err(|error| IoException(error.to_string()))?;
+        file_handle
+            .tokio_write_pending
+            .store(false, std::sync::atomic::Ordering::Release);
     }
 
     match mode {
@@ -608,21 +927,29 @@ pub async fn write_bytes_0<T: Thread + 'static>(
         }
         FileModeFlags::SYNCHRONIZE_ALL => {
             #[cfg(target_os = "wasi")]
-            file.sync_all()
+            file_handle
+                .file
+                .sync_all()
                 .map_err(|error| IoException(error.to_string()))?;
 
             #[cfg(not(target_family = "wasm"))]
-            file.sync_all()
+            file_handle
+                .file
+                .sync_all()
                 .await
                 .map_err(|error| IoException(error.to_string()))?;
         }
         FileModeFlags::SYNCHRONIZE_DATA => {
             #[cfg(target_os = "wasi")]
-            file.sync_data()
+            file_handle
+                .file
+                .sync_data()
                 .map_err(|error| IoException(error.to_string()))?;
 
             #[cfg(not(target_family = "wasm"))]
-            file.sync_data()
+            file_handle
+                .file
+                .sync_data()
                 .await
                 .map_err(|error| IoException(error.to_string()))?;
         }
@@ -636,6 +963,7 @@ pub async fn write_bytes_0<T: Thread + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ristretto_classloader::Reference;
 
     #[tokio::test]
     async fn test_init_ids() -> Result<()> {

@@ -11,8 +11,10 @@ use crate::resource_manager::ResourceManager;
 use crate::sandbox::SandboxPolicy;
 use crate::{Result, StringFactory};
 use ahash::AHashMap;
-use ristretto_classfile::{VerifyMode, Version};
-use ristretto_classloader::{BorrowedReturn, Class, ClassLoader, ClassPath, GcObject, Value};
+use ristretto_classfile::{JavaStr, VerifyMode, Version};
+use ristretto_classloader::{
+    BorrowedObject, BorrowedReturn, Class, ClassLoader, ClassPath, GcObject, Value,
+};
 use ristretto_gc::GarbageCollector;
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -189,6 +191,21 @@ pub trait VM: Send + Sync {
 
     /// Caches the materialized `java.lang.Class` mirror for a primitive array `type_id` (`1..=8`).
     fn cache_primitive_array_mirror(&self, _type_id: u32, _mirror: &GcObject) {}
+
+    /// Returns the cached flat-heap `type_id` for `[Ljava/lang/Object;`, or `0` if not yet cached.
+    fn cached_object_array_type_id(&self) -> u32 {
+        0
+    }
+
+    /// Synchronously interns `candidate` (a live `java.lang.String`) under `key` in the VM string
+    /// pool, returning the canonical interned `String` object without async dispatch.
+    fn try_intern_string_object_sync(
+        &self,
+        _key: &JavaStr,
+        _candidate: BorrowedObject<'_>,
+    ) -> Option<GcObject> {
+        None
+    }
 
     /// Get the file handles manager.
     fn file_handles(&self) -> &FileHandleManager;
@@ -391,6 +408,18 @@ impl<V: VM> VM for Arc<V> {
 
     fn cache_primitive_array_mirror(&self, type_id: u32, mirror: &GcObject) {
         (**self).cache_primitive_array_mirror(type_id, mirror);
+    }
+
+    fn cached_object_array_type_id(&self) -> u32 {
+        (**self).cached_object_array_type_id()
+    }
+
+    fn try_intern_string_object_sync(
+        &self,
+        key: &JavaStr,
+        candidate: BorrowedObject<'_>,
+    ) -> Option<GcObject> {
+        (**self).try_intern_string_object_sync(key, candidate)
     }
 
     fn thread_handles(&self) -> &HandleManager<u64, ThreadHandle<Self::ThreadType>> {

@@ -52,8 +52,10 @@ pub(crate) type ThunkMethodEntry = (Arc<Class>, Arc<Class>, Arc<Method>);
 /// authorized by `java.lang.invoke` when constructing the source `MethodHandle` graph.
 #[derive(Debug)]
 pub(crate) struct MhThunkContext {
-    /// Synthetic CP index (for `Ldc`/`Ldc_w`) -> `(live non-null GcObject, gc_type_id)`.
-    pub(crate) const_objects: AHashMap<u16, (GcObject, u32)>,
+    /// Synthetic CP index (for `Ldc`/`Ldc_w`) -> `(live non-null ClassHeapValue, gc_type_id)`.
+    /// Unloadable thunks store `ClassHeapValue::Unrooted` so `MhThunkContext` never creates a
+    /// global GC root that would self-pin the caller's custom `ClassLoader`.
+    pub(crate) const_objects: AHashMap<u16, (ristretto_classloader::ClassHeapValue, u32)>,
     /// Synthetic CP `Class` index -> pre-resolved `Arc<Class>` (including hidden/non-public classes).
     pub(crate) classes_by_cp: AHashMap<u16, Arc<Class>>,
     /// Synthetic CP `MethodRef`/`InterfaceMethodRef` index -> pre-resolved
@@ -205,15 +207,20 @@ struct PendingBranch {
     kind: BranchKind,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "emitter tracks independent unloadable-class, unrooted-constant, and side-effect flags"
+)]
 struct MhEmitter<'a> {
     thread: &'a Arc<Thread>,
     allow_unloadable: bool,
+    unrooted_const_objects: bool,
     pool: ConstantPool<'static>,
     code: Vec<Instruction>,
     next_local: u16,
     labels: Vec<Option<usize>>,
     pending_branches: Vec<PendingBranch>,
-    const_objects: AHashMap<u16, (GcObject, u32)>,
+    const_objects: AHashMap<u16, (ristretto_classloader::ClassHeapValue, u32)>,
     const_obj_dedup: AHashMap<usize, u16>,
     classes_by_cp: AHashMap<u16, Arc<Class>>,
     class_cp_dedup: AHashMap<usize, u16>,
@@ -232,6 +239,7 @@ impl<'a> MhEmitter<'a> {
     fn new(
         thread: &'a Arc<Thread>,
         allow_unloadable: bool,
+        unrooted_const_objects: bool,
         param_types: &[FieldType],
     ) -> crate::Result<(Self, Vec<MhVal>)> {
         let mut pool = ConstantPool::default();
@@ -251,6 +259,7 @@ impl<'a> MhEmitter<'a> {
         let emitter = Self {
             thread,
             allow_unloadable,
+            unrooted_const_objects,
             pool,
             code: Vec::with_capacity(64),
             next_local,
@@ -412,7 +421,11 @@ impl<'a> MhEmitter<'a> {
         let placeholder = format!("__mh_const_{tag}");
         let cp_idx = self.pool.add_string(&placeholder).ok()?;
         self.const_obj_dedup.insert(header_addr, cp_idx);
-        self.const_objects.insert(cp_idx, (obj.clone(), tid));
+        let chv = ristretto_classloader::ClassHeapValue::from_value(
+            self.unrooted_const_objects,
+            Value::Object(Some(obj.clone())),
+        );
+        self.const_objects.insert(cp_idx, (chv, tid));
         Some(cp_idx)
     }
 
@@ -2517,7 +2530,12 @@ async fn lower_method_handle_inner(
     }
 
     // 4. General recursive MethodHandle / LambdaForm bytecode lowering.
-    let (mut emitter, param_vals) = MhEmitter::new(thread, allow_unloadable, param_types)?;
+    let (mut emitter, param_vals) = MhEmitter::new(
+        thread,
+        allow_unloadable,
+        caller_class.is_unloadable(),
+        param_types,
+    )?;
     let ret_kind = BasicKind::from_opt_field_type(ret_type);
     let Some(res) = emitter
         .lower_mh(unwrapped, &param_vals, ret_kind, 0, false)
@@ -3555,6 +3573,106 @@ fn form_is_dynamic_invoker(bmh_obj: &ristretto_classloader::FlatObjectView<'_>) 
             .is_some_and(|(cls, mname)| {
                 cls == "java/lang/invoke/MethodHandle" && mname == "invokeBasic"
             })
+}
+
+/// Returns `true` if `mirror` represents a class safe to reference from `caller_class`'s IC
+/// (permanent or in the exact same unloadable defining `ClassLoader`).
+async fn class_mirror_safe_for_caller_ic(
+    thread: &Arc<Thread>,
+    caller_class: &Class,
+    mirror: &Value,
+) -> bool {
+    if mirror.is_null() {
+        return true;
+    }
+    match ristretto_intrinsics::java::lang::class::get_class_no_init(&**thread, mirror).await {
+        Ok(cls) => super::target_safe_for_caller_ic(caller_class, &cls),
+        Err(_) => false,
+    }
+}
+
+/// Returns `true` if every parameter and return `Class<?>` in `mt_val` is safe to reference from
+/// `caller_class`'s IC (permanent or same unloadable `ClassLoader`).
+pub(crate) async fn method_type_safe_for_caller_ic(
+    thread: &Arc<Thread>,
+    caller_class: &Class,
+    mt_val: &Value,
+) -> bool {
+    let mirrors: Vec<Value> = {
+        let Ok(mt_obj) = mt_val.as_object_ref() else {
+            return false;
+        };
+        if mt_obj.class().name() != "java/lang/invoke/MethodType" {
+            return false;
+        }
+        let mut out = Vec::new();
+        if let Ok(rtype) = mt_obj.value("rtype") {
+            out.push(rtype);
+        }
+        if let Ok(ptypes) = mt_obj.value("ptypes")
+            && let Ok(ptypes_ref) = ptypes.as_reference()
+            && let Ok((_, elems)) = ptypes_ref.as_class_vec_ref()
+        {
+            out.extend(elems);
+        }
+        out
+    };
+    for mirror in &mirrors {
+        if !class_mirror_safe_for_caller_ic(thread, caller_class, mirror).await {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns `true` if every `Class<?>` / `MethodType` referenced by `MemberName.type` is safe to
+/// reference from `caller_class`'s IC (permanent or same unloadable `ClassLoader`).
+pub(crate) async fn member_type_safe_for_caller_ic(
+    thread: &Arc<Thread>,
+    caller_class: &Class,
+    type_val: &Value,
+) -> bool {
+    if type_val.is_null() || type_val.as_string().is_ok() {
+        return true;
+    }
+    let obj_cname = type_val
+        .as_object_ref()
+        .ok()
+        .map(|obj| obj.class().name().to_owned());
+    if let Some(cname) = obj_cname {
+        if cname == "java/lang/invoke/MethodType" {
+            return method_type_safe_for_caller_ic(thread, caller_class, type_val).await;
+        }
+        if cname == "java/lang/Class" {
+            return class_mirror_safe_for_caller_ic(thread, caller_class, type_val).await;
+        }
+        return false;
+    }
+    let mirrors: Vec<Value> = {
+        let Ok(arr_ref) = type_val.as_reference() else {
+            return false;
+        };
+        let Ok((_, elems)) = arr_ref.as_class_vec_ref() else {
+            return false;
+        };
+        let mut out = Vec::new();
+        for elem in elems {
+            if let Ok(sub_ref) = elem.as_reference()
+                && let Ok((_, sub_elems)) = sub_ref.as_class_vec_ref()
+            {
+                out.extend(sub_elems);
+            } else {
+                out.push(elem);
+            }
+        }
+        out
+    };
+    for mirror in &mirrors {
+        if !class_mirror_safe_for_caller_ic(thread, caller_class, mirror).await {
+            return false;
+        }
+    }
+    true
 }
 
 /// Returns `true` if `mirror` represents an unloadable class (or cannot be resolved).
@@ -5382,7 +5500,7 @@ mod tests {
     #[tokio::test]
     async fn mh_emitter_primitives_push_val_and_locals() -> crate::Result<()> {
         let (_vm, thread) = crate::test::thread().await?;
-        let (mut emitter, _params) = MhEmitter::new(&thread, true, &[])?;
+        let (mut emitter, _params) = MhEmitter::new(&thread, true, true, &[])?;
 
         for kind in [
             BasicKind::Int,
@@ -6324,7 +6442,7 @@ mod tests {
         ];
         for (mh, ptypes, ret_kind) in lf_cases {
             let form = mh.as_object_ref()?.value("form")?;
-            let (mut em, pvals) = MhEmitter::new(&thread, true, &ptypes)?;
+            let (mut em, pvals) = MhEmitter::new(&thread, true, true, &ptypes)?;
             let _ = em
                 .lower_lambda_form(mh, form, &pvals, ret_kind, 0, false)
                 .await?;
@@ -6363,7 +6481,7 @@ mod tests {
             )
             .await?;
         let varargs_form = varargs_mh.as_object_ref()?.value("form")?;
-        let (mut em, pvals) = MhEmitter::new(&thread, true, std::slice::from_ref(&obj_ft))?;
+        let (mut em, pvals) = MhEmitter::new(&thread, true, true, std::slice::from_ref(&obj_ft))?;
         let _ = em
             .lower_lambda_form(
                 varargs_mh,
@@ -6383,7 +6501,7 @@ mod tests {
             )
             .await?;
         let id_form = id_int.as_object_ref()?.value("form")?;
-        let (mut em, pvals) = MhEmitter::new(&thread, true, std::slice::from_ref(&int_ft))?;
+        let (mut em, pvals) = MhEmitter::new(&thread, true, true, std::slice::from_ref(&int_ft))?;
         let _ = em
             .lower_lambda_form(id_int, id_form, &pvals, BasicKind::Int, 0, false)
             .await?;

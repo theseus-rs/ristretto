@@ -353,6 +353,7 @@ fn jvms_5_4_4_protected_field_and_method_inlining_rules() -> crate::Result<()> {
         methods_by_ptr: ahash::AHashMap::default(),
         stabilized_loop_callees: ahash::AHashSet::default(),
         object_array_type_id: 0,
+        pending_unloadable_ic_refs: std::sync::Mutex::new(Vec::new()),
     };
 
     let [
@@ -619,6 +620,7 @@ fn jvms_5_4_4_protected_field_and_method_inlining_rules() -> crate::Result<()> {
         methods_by_ptr: ahash::AHashMap::default(),
         stabilized_loop_callees: ahash::AHashSet::default(),
         object_array_type_id: 0,
+        pending_unloadable_ic_refs: std::sync::Mutex::new(Vec::new()),
     };
     let can_inline_cha = |caller_ptr: usize, cp_idx: u16| -> bool {
         let mut called = false;
@@ -765,6 +767,7 @@ fn has_constant_pool_patch_reports_live_patches_and_fails_closed() -> crate::Res
         stabilized_loop_callees: ahash::AHashSet::default(),
         has_bundled_mega_callee: false,
         object_array_type_id: 0,
+        pending_unloadable_ic_refs: std::sync::Mutex::new(Vec::new()),
     };
 
     assert!(!provider.has_constant_pool_patch(plain_ptr, 5));
@@ -874,6 +877,7 @@ fn resolve_exact_type_id_in_mh_thunk_rejects_non_bootstrap_and_cross_loader_clas
         stabilized_loop_callees: ahash::AHashSet::default(),
         has_bundled_mega_callee: false,
         object_array_type_id: 0,
+        pending_unloadable_ic_refs: std::sync::Mutex::new(Vec::new()),
     };
 
     // Non-bootstrap descriptor inside an MH thunk must return None even when a same-named
@@ -1013,6 +1017,7 @@ async fn vm_inline_provider_array_store_type_check_and_direct_virtual_coverage()
         stabilized_loop_callees: ahash::AHashSet::default(),
         has_bundled_mega_callee: false,
         object_array_type_id: obj_arr_tid,
+        pending_unloadable_ic_refs: std::sync::Mutex::new(Vec::new()),
     };
 
     // 1. is_array_store_compatible across all branches
@@ -1054,7 +1059,7 @@ async fn vm_inline_provider_array_store_type_check_and_direct_virtual_coverage()
     assert!(
         provider
             .resolve_type_check_target(caller_ptr, cp_int_arr)
-            .is_none()
+            .is_some_and(|r| r.is_exact_iff && r.target_type_id == ristretto_gc::TYPE_ID_INT_ARRAY)
     );
     assert!(
         provider
@@ -1182,6 +1187,7 @@ async fn vm_inline_provider_array_store_type_check_and_direct_virtual_coverage()
         stabilized_loop_callees: ahash::AHashSet::default(),
         has_bundled_mega_callee: false,
         object_array_type_id: obj_arr_tid,
+        pending_unloadable_ic_refs: std::sync::Mutex::new(Vec::new()),
     };
     // Hit via `methods_by_ptr` fast path in `with_bundled_callee`.
     assert!(
@@ -1231,5 +1237,143 @@ async fn vm_inline_provider_array_store_type_check_and_direct_virtual_coverage()
         ristretto_jit::fast::FAST_INVOKE_VIRTUAL,
         14
     ));
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end test covering buffered IC ref commit, permanent-root keying, cleared weak rejection, and unload cleanup"
+)]
+#[test]
+fn inline_provider_buffers_unloadable_ic_refs_until_commit_and_rejects_cleared() -> crate::Result<()>
+{
+    use ristretto_classloader::{ClassHeapValue, Reference, Value};
+    use ristretto_jit::fast::InlineProvider;
+
+    let gc = GarbageCollector::new();
+    let method_registry = MethodRegistry::new(&ristretto_classfile::JAVA_21)?;
+    let reg_vm_cache = crate::reg_vm::RegVmCache::default();
+    let compiler = Compiler::new(false, false).expect("JIT compiler enabled");
+
+    // Permanent root class inlining a weak hidden unloadable class.
+    let perm_root = build_final_class_in_loader(None, "test/PermRootInline")?;
+    let mut h_pool = ConstantPool::default();
+    let h_this = h_pool.add_class("test/WeakHiddenInline")?;
+    let weak_hidden = Class::from_hidden_with_options(
+        None,
+        ClassFile {
+            version: ristretto_classfile::JAVA_21,
+            access_flags: ClassAccessFlags::PUBLIC
+                | ClassAccessFlags::FINAL
+                | ClassAccessFlags::SUPER,
+            constant_pool: h_pool,
+            this_class: h_this,
+            ..Default::default()
+        },
+        99,
+        false,
+    )?;
+    weak_hidden.finalize_field_layout()?;
+    assert!(!perm_root.is_unloadable());
+    assert!(weak_hidden.is_unloadable());
+
+    let const_val = Value::new_object(&gc, Reference::from(vec![1i8, 2, 3, 4]));
+    let Value::Object(Some(const_obj)) = &const_val else {
+        panic!("expected managed object");
+    };
+    let const_hdr = const_obj.header_ptr();
+    let chv = ClassHeapValue::unrooted(const_val.clone());
+
+    let mut const_objects = ahash::AHashMap::default();
+    const_objects.insert(7u16, (chv.clone(), const_obj.type_id()));
+    let hidden_owner = Arc::new(crate::fast_jit::CompiledClassOwner {
+        class: weak_hidden.clone(),
+        class_file: weak_hidden.current_class_file(),
+        mh_thunk: Some(Arc::new(crate::fast_jit::mh_compile::MhThunkContext {
+            const_objects,
+            classes_by_cp: ahash::AHashMap::default(),
+            methods_by_cp: ahash::AHashMap::default(),
+            fields_by_cp: ahash::AHashMap::default(),
+            referenced_classes: vec![weak_hidden.clone()],
+            has_unloadable_refs: true,
+        })),
+    });
+    let hidden_owner_ptr = Arc::as_ptr(&hidden_owner) as usize;
+    let hidden_cls_ptr = Arc::as_ptr(&weak_hidden) as usize;
+    let perm_root_ptr = Arc::as_ptr(&perm_root) as usize;
+
+    let mut by_ptr = ahash::AHashMap::default();
+    by_ptr.insert(hidden_owner_ptr, hidden_owner);
+
+    let provider = VmInlineProvider {
+        ctx: InlineContext {
+            compiler: Some(&compiler),
+            gc: &gc,
+            string_pool: None,
+            method_registry: &method_registry,
+            reg_vm_cache: &reg_vm_cache,
+            verify_mode: ristretto_classfile::VerifyMode::None,
+            finalization_enabled: false,
+            can_redefine_classes: false,
+        },
+        allow_inlining: true,
+        is_tier2: true,
+        wide_inline_budget: true,
+        is_mega_specialized: false,
+        mega_profile_threshold: None,
+        root_class: perm_root,
+        root_method_key: 1,
+        root_compile_id: 1,
+        root_is_clinit_ptr: None,
+        by_ptr,
+        by_name: ahash::AHashMap::default(),
+        methods_by_ptr: ahash::AHashMap::default(),
+        indy_sites: ahash::AHashMap::default(),
+        speculative_by_site: ahash::AHashMap::default(),
+        megamorphic_sites: ahash::AHashSet::default(),
+        partial_megamorphic_sites: ahash::AHashSet::default(),
+        stabilized_loop_callees: ahash::AHashSet::default(),
+        has_bundled_mega_callee: false,
+        object_array_type_id: 0,
+        pending_unloadable_ic_refs: std::sync::Mutex::new(Vec::new()),
+    };
+
+    // Resolving const_object must NOT mutate `compiler.unloadable_ic_refs` before publication.
+    let resolved = provider.resolve_const_object(hidden_owner_ptr, 7);
+    assert!(resolved.is_some());
+    assert_eq!(
+        provider.pending_unloadable_class_ptrs(),
+        vec![hidden_cls_ptr]
+    );
+
+    let mut traced_before = Vec::new();
+    compiler.trace_caches_for_class(hidden_cls_ptr, &mut |h| traced_before.push(h));
+    assert_eq!(traced_before.len(), 0);
+
+    // Committing publishes under the unloadable `weak_hidden` class, never under permanent `perm_root`.
+    let pinned = provider.commit_pending_unloadable_ic_refs(&compiler);
+    drop(pinned);
+
+    let mut traced_perm = Vec::new();
+    compiler.trace_caches_for_class(perm_root_ptr, &mut |h| traced_perm.push(h));
+    assert_eq!(traced_perm.len(), 0);
+
+    let mut traced_hidden = Vec::new();
+    compiler.trace_caches_for_class(hidden_cls_ptr, &mut |h| traced_hidden.push(h));
+    assert_eq!(traced_hidden, vec![const_hdr]);
+
+    // Clearing the weak reference causes `register_unloadable_ic_chv` to reject it.
+    if let ClassHeapValue::Unrooted { weak, .. } = &chv {
+        weak.clear();
+    }
+    assert!(!compiler.register_unloadable_ic_chv(hidden_cls_ptr, chv));
+
+    // Clean up via `on_classes_unloaded`.
+    let mut unloaded = ahash::AHashSet::default();
+    unloaded.insert(hidden_cls_ptr);
+    compiler.on_classes_unloaded(&unloaded, &ahash::AHashSet::default());
+    let mut traced_after = Vec::new();
+    compiler.trace_caches_for_class(hidden_cls_ptr, &mut |h| traced_after.push(h));
+    assert_eq!(traced_after.len(), 0);
     Ok(())
 }

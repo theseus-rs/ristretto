@@ -1,7 +1,9 @@
 use crate::java::lang::thread::is_hidden_continuation_frame;
 use ristretto_classfile::VersionSpecification::{Any, LessThanOrEqual};
 use ristretto_classfile::{CONSTRUCTOR_NAME, JAVA_8, JAVA_11};
-use ristretto_classloader::{Object, Reference, Value};
+use ristretto_classloader::{
+    BorrowedReturn, BorrowedValue, FlatReference, GcObject, Object, Reference, Value,
+};
 use ristretto_macros::intrinsic_method;
 use ristretto_types::JavaObject;
 use ristretto_types::VM;
@@ -13,7 +15,131 @@ use std::sync::Arc;
 /// `-XX:MaxJavaStackTraceDepth=1024`).
 const MAX_STACK_TRACE_DEPTH: usize = 1024;
 
-#[intrinsic_method("java/lang/Throwable.fillInStackTrace(I)Ljava/lang/Throwable;", Any)]
+/// Synchronous zero-allocation-per-frame fast path for `Throwable.fillInStackTrace(I)` on Java 11+.
+///
+/// Captures the active continuation call stack directly into a compact `Object[2]` backtrace
+/// `[Object[] classMirrors, int[] methodIndexAndPc]` using only 3 TLAB array allocations (zero
+/// `Arc<Frame>`, zero `String` interning, zero boxed `Integer`, zero per-frame `Object[4]`).
+/// Falls back cleanly to [`fill_in_stack_trace`] for Java 8, uncached `Class` mirrors, redefined
+/// frames, or TLAB refill.
+///
+/// # Errors
+/// Returns an error if the VM cannot be accessed.
+pub fn fill_in_stack_trace_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [
+        BorrowedValue::Object(Some(throwable)),
+        BorrowedValue::Int(_dummy),
+    ] = args
+    else {
+        return Ok(None);
+    };
+    let vm = thread.vm()?;
+    if vm.java_major_version() < JAVA_11.java() {
+        return Ok(None);
+    }
+    let object_array_tid = vm.cached_object_array_type_id();
+    if object_array_tid == 0 {
+        return Ok(None);
+    }
+    let Some(throwable_class) = throwable.class_ref_fast() else {
+        return Ok(None);
+    };
+    let Some(frames) = thread.capture_backtrace_frames_sync() else {
+        return Ok(None);
+    };
+
+    let cap = frames.len().min(MAX_STACK_TRACE_DEPTH);
+    let mut kept_classes = Vec::with_capacity(cap);
+    let mut method_and_pc = Vec::with_capacity(cap.saturating_mul(2));
+    let mut skipping = true;
+
+    for (class, method, pc) in frames.iter().rev() {
+        if kept_classes.len() >= MAX_STACK_TRACE_DEPTH {
+            break;
+        }
+        if is_hidden_continuation_frame(class, method) {
+            continue;
+        }
+        if skipping {
+            let method_name_str = method.name();
+            if method_name_str == "fillInStackTrace" {
+                continue;
+            }
+            if method_name_str == CONSTRUCTOR_NAME
+                && (std::ptr::eq(Arc::as_ptr(class), throwable_class)
+                    || throwable_class.is_subclass_of(class).unwrap_or(false))
+            {
+                continue;
+            }
+            if class.name() == "java/lang/Throwable" {
+                continue;
+            }
+            skipping = false;
+        }
+
+        let Some(method_idx) = method.class_file_method_index() else {
+            return Ok(None);
+        };
+        if !class
+            .method_at(method_idx)
+            .is_some_and(|declared| Arc::ptr_eq(&declared, method))
+        {
+            return Ok(None);
+        }
+        let Ok(method_idx_i32) = i32::try_from(method_idx) else {
+            return Ok(None);
+        };
+        let Ok(pc_i32) = i32::try_from(*pc) else {
+            return Ok(None);
+        };
+        kept_classes.push(class);
+        method_and_pc.push(method_idx_i32);
+        method_and_pc.push(pc_i32);
+    }
+
+    let Ok(backtrace_depth) = i32::try_from(kept_classes.len()) else {
+        return Ok(None);
+    };
+    let collector = vm.garbage_collector();
+    let Some(classes_arr) =
+        GcObject::try_new_class_mirror_array_tlab(collector, object_array_tid, &kept_classes)
+    else {
+        return Ok(None);
+    };
+    let Some(method_and_pc_arr) =
+        GcObject::try_new_int_array_from_slice_tlab(collector, &method_and_pc)
+    else {
+        return Ok(None);
+    };
+    let Some(backtrace_arr) = GcObject::try_new_ref_array_pair_tlab(
+        collector,
+        object_array_tid,
+        &classes_arr,
+        &method_and_pc_arr,
+    ) else {
+        return Ok(None);
+    };
+
+    if throwable
+        .set_field_object_fast("backtrace", Some(&backtrace_arr))
+        .is_none()
+        || throwable
+            .set_field_i32_fast("depth", backtrace_depth)
+            .is_none()
+    {
+        return Ok(None);
+    }
+    Ok(Some(BorrowedReturn::Object(throwable.to_gc_object())))
+}
+
+#[intrinsic_method(
+    "java/lang/Throwable.fillInStackTrace(I)Ljava/lang/Throwable;",
+    Any,
+    fast_sync = fill_in_stack_trace_fast
+)]
 #[expect(clippy::too_many_lines)]
 pub async fn fill_in_stack_trace<T: Thread + 'static>(
     thread: Arc<T>,
@@ -75,20 +201,20 @@ pub async fn fill_in_stack_trace<T: Thread + 'static>(
         Some(Value::try_new_object_async(collector, reference).await?)
     };
 
-    // Create the backtrace
-    let _object_class = thread.class("java/lang/Object").await?;
+    // Create the compact backtrace `[Object[] classes, int[] methodIndexAndPc]` whenever every
+    // frame has a matching declared method index; fall back to legacy `Object[][4]` otherwise
+    // (e.g., synthetic or JVMTI-redefined frames).
     let object_array_class = thread.class("[Ljava/lang/Object;").await?;
-    let integer_class = thread.class("java/lang/Integer").await?;
-    let mut backtrace_elements = Vec::new();
-
     let throwable_class = {
         let obj = throwable.as_object_ref()?;
         obj.class().clone()
     };
+    let mut kept_frames = Vec::new();
+    let mut can_use_compact = true;
     let mut skipping = true;
 
     for frame in frames.iter().rev() {
-        if backtrace_elements.len() >= MAX_STACK_TRACE_DEPTH {
+        if kept_frames.len() >= MAX_STACK_TRACE_DEPTH {
             break;
         }
         let class = frame.class();
@@ -114,27 +240,63 @@ pub async fn fill_in_stack_trace<T: Thread + 'static>(
             skipping = false;
         }
 
-        let method_name = thread.intern_string(method_name_str).await?;
-        let method_descriptor = thread.intern_string(method.descriptor()).await?;
-        let program_counter = frame.program_counter();
-        let mut program_counter_value =
-            Object::new_in_async(collector, integer_class.clone()).await?;
-        program_counter_value.set_value("value", Value::Int(i32::try_from(program_counter)?))?;
-
-        let frame_info = vec![
-            class.to_object(&thread).await?,
-            method_name,
-            method_descriptor,
-            Value::try_new_object_async(collector, Reference::Object(program_counter_value))
-                .await?,
-        ];
-        let reference = Reference::try_from((object_array_class.clone(), frame_info))?;
-        let frame_info_array = Value::try_new_object_async(collector, reference).await?;
-        backtrace_elements.push(frame_info_array);
+        let compact_idx = method.class_file_method_index().filter(|&idx| {
+            class
+                .method_at(idx)
+                .is_some_and(|declared| Arc::ptr_eq(&declared, method))
+        });
+        if compact_idx.is_none() {
+            can_use_compact = false;
+        }
+        kept_frames.push((
+            class.clone(),
+            method.clone(),
+            frame.program_counter(),
+            compact_idx,
+        ));
     }
-    let backtrace_depth = i32::try_from(backtrace_elements.len())?;
-    let reference = Reference::try_from((object_array_class, backtrace_elements))?;
-    let backtrace = Value::try_new_object_async(collector, reference).await?;
+
+    let backtrace_depth = i32::try_from(kept_frames.len())?;
+    let backtrace = if can_use_compact {
+        let mut class_mirrors = Vec::with_capacity(kept_frames.len());
+        let mut method_and_pc = Vec::with_capacity(kept_frames.len().saturating_mul(2));
+        for (class, _method, program_counter, compact_idx) in &kept_frames {
+            class_mirrors.push(class.to_object(&thread).await?);
+            let method_idx = compact_idx.unwrap_or(0);
+            method_and_pc.push(i32::try_from(method_idx)?);
+            method_and_pc.push(i32::try_from(*program_counter)?);
+        }
+        let classes_ref = Reference::try_from((object_array_class.clone(), class_mirrors))?;
+        let classes_val = Value::try_new_object_async(collector, classes_ref).await?;
+        let meta_val =
+            Value::try_new_object_async(collector, Reference::from(method_and_pc)).await?;
+        let pair_ref = Reference::try_from((object_array_class, vec![classes_val, meta_val]))?;
+        Value::try_new_object_async(collector, pair_ref).await?
+    } else {
+        let integer_class = thread.class("java/lang/Integer").await?;
+        let mut backtrace_elements = Vec::with_capacity(kept_frames.len());
+        for (class, method, program_counter, _compact_idx) in &kept_frames {
+            let method_name = thread.intern_string(method.name()).await?;
+            let method_descriptor = thread.intern_string(method.descriptor()).await?;
+            let mut program_counter_value =
+                Object::new_in_async(collector, integer_class.clone()).await?;
+            program_counter_value
+                .set_value("value", Value::Int(i32::try_from(*program_counter)?))?;
+
+            let frame_info = vec![
+                class.to_object(&thread).await?,
+                method_name,
+                method_descriptor,
+                Value::try_new_object_async(collector, Reference::Object(program_counter_value))
+                    .await?,
+            ];
+            let reference = Reference::try_from((object_array_class.clone(), frame_info))?;
+            let frame_info_array = Value::try_new_object_async(collector, reference).await?;
+            backtrace_elements.push(frame_info_array);
+        }
+        let reference = Reference::try_from((object_array_class, backtrace_elements))?;
+        Value::try_new_object_async(collector, reference).await?
+    };
 
     {
         let mut throwable = throwable.as_object_mut()?;
@@ -161,6 +323,14 @@ pub fn get_stack_trace_depth<T: Thread + 'static>(
     let backtrace = throwable_ref.value("backtrace")?;
     if !backtrace.is_null() {
         let (_class, elements) = backtrace.as_class_vec_ref()?;
+        if let [classes_val, meta_val] = elements.as_slice()
+            && !meta_val.is_null()
+            && matches!(&*meta_val.as_reference()?, FlatReference::IntArray(_))
+        {
+            let (_cls, classes) = classes_val.as_class_vec_ref()?;
+            let depth = i32::try_from(classes.len())?;
+            return Ok(Some(Value::Int(depth)));
+        }
         let depth = i32::try_from(elements.len())?;
         return Ok(Some(Value::Int(depth)));
     }
@@ -173,6 +343,10 @@ pub fn get_stack_trace_depth<T: Thread + 'static>(
     Ok(Some(Value::Int(depth)))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "resolves stack trace elements from either compact lazy or legacy backtrace layouts"
+)]
 #[intrinsic_method(
     "java/lang/Throwable.getStackTraceElement(I)Ljava/lang/StackTraceElement;",
     LessThanOrEqual(JAVA_8)
@@ -192,6 +366,64 @@ pub async fn get_stack_trace_element<T: Thread + 'static>(
     };
     let index = usize::try_from(index)?;
     if !backtrace.is_null() {
+        let compact_entry = {
+            let (_class, elements) = backtrace.as_class_vec_ref()?;
+            if let [classes_val, meta_val] = elements.as_slice()
+                && !meta_val.is_null()
+                && let FlatReference::IntArray(meta) = &*meta_val.as_reference()?
+            {
+                let (_cls, classes) = classes_val.as_class_vec_ref()?;
+                let class_mirror = classes
+                    .get(index)
+                    .ok_or_else(|| {
+                        ristretto_types::Error::from(
+                            ristretto_types::JavaError::ArrayIndexOutOfBoundsException {
+                                index: i32::try_from(index).unwrap_or(i32::MAX),
+                                length: classes.len(),
+                            },
+                        )
+                    })?
+                    .clone();
+                let method_idx = usize::try_from(meta.get(index * 2).copied().unwrap_or(-1))
+                    .unwrap_or(usize::MAX);
+                let pc =
+                    usize::try_from(meta.get(index * 2 + 1).copied().unwrap_or(0)).unwrap_or(0);
+                Some((class_mirror, method_idx, pc))
+            } else {
+                None
+            }
+        };
+        if let Some((class_mirror, method_idx, pc)) = compact_entry {
+            let class = crate::java::lang::class::get_class_no_init(&thread, &class_mirror).await?;
+            let (method_name_str, line_number) = class.method_at(method_idx).map_or_else(
+                || (String::new(), -1),
+                |method| {
+                    let line = if method.is_native() {
+                        -2
+                    } else {
+                        i32::try_from(method.line_number(pc)).unwrap_or(-1)
+                    };
+                    (method.name().to_string(), line)
+                },
+            );
+            let stack_element_class = thread.class("java/lang/StackTraceElement").await?;
+            let mut element = Object::new(stack_element_class)?;
+            let declaring_class = thread.intern_string(&class.public_name()).await?;
+            let method_name_val = thread.intern_string(&method_name_str).await?;
+            element.set_value("declaringClass", declaring_class)?;
+            element.set_value("methodName", method_name_val)?;
+            if let Some(source_file) = class.source_file() {
+                let file_name = thread.intern_string(source_file).await?;
+                element.set_value("fileName", file_name)?;
+            }
+            element.set_value("lineNumber", Value::Int(line_number))?;
+            let vm = thread.vm()?;
+            return Ok(Some(
+                Value::try_new_object_async(vm.garbage_collector(), Reference::Object(element))
+                    .await?,
+            ));
+        }
+
         let frame_info = {
             let (_class, elements) = backtrace.as_class_vec_ref()?;
             elements

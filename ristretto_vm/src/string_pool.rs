@@ -48,6 +48,24 @@ impl StringPool {
             .map(|obj| Value::Object(Some(obj)))
     }
 
+    /// Synchronously interns a live Java `String` candidate under `key`, returning the existing
+    /// canonical pooled instance (with zero allocations) or publishing `candidate` itself into the
+    /// pool so `String.intern()` avoids both async dispatch and duplicate string allocation.
+    pub(crate) fn try_intern_borrowed_sync(
+        &self,
+        key: &JavaStr,
+        candidate: ristretto_classloader::BorrowedObject<'_>,
+    ) -> Option<ristretto_classloader::GcObject> {
+        if let Some(live) = self.lookup_live_object(key) {
+            return Some(live);
+        }
+        let value = Value::Object(Some(candidate.to_gc_object()));
+        match self.insert_or_get_live(key.to_java_string(), value) {
+            Value::Object(Some(obj)) => Some(obj),
+            _ => None,
+        }
+    }
+
     /// Synchronously resolves or interns a constant-pool `JavaStr` directly in the current
     /// thread's TLAB without leaving the interpreter sync loop or boxing an async future.
     ///

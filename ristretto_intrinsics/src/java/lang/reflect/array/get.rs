@@ -1,6 +1,6 @@
 use super::{get_array_element, illegal_argument, not_an_array, to_array_index};
 use ristretto_classfile::VersionSpecification::Any;
-use ristretto_classloader::{FlatReference, Value};
+use ristretto_classloader::{BorrowedReturn, BorrowedValue, FlatReference, Value};
 use ristretto_macros::intrinsic_method;
 use ristretto_types::JavaError::{ArrayIndexOutOfBoundsException, NullPointerException};
 use ristretto_types::{Parameters, Result, Thread};
@@ -303,7 +303,32 @@ pub fn get_int<T: Thread + 'static>(
     Ok(Some(value))
 }
 
-#[intrinsic_method("java/lang/reflect/Array.getLength(Ljava/lang/Object;)I", Any)]
+/// Zero-refcount fast path for `java/lang/reflect/Array.getLength(Ljava/lang/Object;)I`.
+///
+/// # Errors
+/// Returns an error if the array length overflows `i32`.
+pub fn get_length_fast<T: Thread + 'static>(
+    _thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [BorrowedValue::Object(Some(array))] = *args else {
+        return Ok(None);
+    };
+    if (ristretto_gc::TYPE_ID_BOOLEAN_ARRAY..=ristretto_gc::TYPE_ID_DOUBLE_ARRAY)
+        .contains(&array.type_id())
+        || array.is_reference_array()
+    {
+        let length = i32::try_from(array.array_length())?;
+        return Ok(Some(BorrowedReturn::Int(length)));
+    }
+    Ok(None)
+}
+
+#[intrinsic_method(
+    "java/lang/reflect/Array.getLength(Ljava/lang/Object;)I",
+    Any,
+    fast_sync = get_length_fast
+)]
 pub fn get_length<T: Thread + 'static>(
     _thread: Arc<T>,
     mut parameters: Parameters,

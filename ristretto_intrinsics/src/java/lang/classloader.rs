@@ -2,7 +2,9 @@ use crate::bounds;
 use crate::java::lang::class::{get_class, get_class_no_init};
 use ristretto_classfile::VersionSpecification::{Any, GreaterThan, LessThanOrEqual};
 use ristretto_classfile::{ClassFile, JAVA_8, JAVA_11, JAVA_PREVIEW_MINOR_VERSION, JavaStr};
-use ristretto_classloader::{Class, ClassLoader, GcObject, Object, Reference, Value};
+use ristretto_classloader::{
+    BorrowedReturn, BorrowedValue, Class, ClassLoader, GcObject, Object, Reference, Value,
+};
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Assignable;
 use ristretto_types::JavaError::{
@@ -963,9 +965,91 @@ pub async fn find_builtin_lib<T: Thread + 'static>(
     Ok(Some(Value::Object(None)))
 }
 
+/// Synchronous zero-allocation fast path for `ClassLoader.findLoadedClass0(String)Class`.
+///
+/// Checks the VM's `initiated_classes` table and already-registered `ClassLoader` caches without
+/// async suspension, returning cached `Class` mirrors (or `null` when not loaded). Falls back to
+/// [`find_loaded_class_0`] only when a custom loader or class mirror has not yet been initialized.
+///
+/// # Errors
+/// Returns an error if the VM or `ClassRegistry` cannot be accessed.
+pub fn find_loaded_class_0_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [
+        BorrowedValue::Object(java_loader),
+        BorrowedValue::Object(Some(name_str)),
+    ] = args
+    else {
+        return Ok(None);
+    };
+    let vm = thread.vm()?;
+    let registry = ClassRegistry::for_vm(&*vm)?;
+    let result = name_str.with_java_str_fast(|class_name_jstr| -> Option<BorrowedReturn> {
+        let class_name_str = class_name_jstr.as_str()?;
+        if let Some(loader_obj) = java_loader
+            && let Some(Value::Object(Some(class_obj))) =
+                registry.initiated_class_by_id(loader_obj.identity(), class_name_str)
+        {
+            return Some(BorrowedReturn::Object(class_obj));
+        }
+        let class_loader = ClassRegistry::try_loader_sync(&*vm, *java_loader)?;
+        let raw_bytes = class_name_jstr.as_bytes();
+        let class = if raw_bytes.contains(&b'.') {
+            if raw_bytes.len() <= 256 {
+                let mut internal_buf = [0u8; 256];
+                let dst = internal_buf.get_mut(..raw_bytes.len())?;
+                for (d, &s) in dst.iter_mut().zip(raw_bytes) {
+                    *d = if s == b'.' { b'/' } else { s };
+                }
+                let internal_jstr = JavaStr::from_mutf8(dst).ok()?;
+                if class_loader.loader_type().is_none() {
+                    class_loader.find_loaded_local_sync(internal_jstr)
+                } else {
+                    class_loader.find_loaded_sync(internal_jstr)
+                }
+            } else {
+                let mut internal_bytes = raw_bytes.to_vec();
+                for b in &mut internal_bytes {
+                    if *b == b'.' {
+                        *b = b'/';
+                    }
+                }
+                let internal_jstr = JavaStr::from_mutf8(&internal_bytes).ok()?;
+                if class_loader.loader_type().is_none() {
+                    class_loader.find_loaded_local_sync(internal_jstr)
+                } else {
+                    class_loader.find_loaded_sync(internal_jstr)
+                }
+            }
+        } else if class_loader.loader_type().is_none() {
+            class_loader.find_loaded_local_sync(class_name_jstr)
+        } else {
+            class_loader.find_loaded_sync(class_name_jstr)
+        };
+        let Some(class) = class else {
+            return Some(BorrowedReturn::Null);
+        };
+        if class.is_unloadable() {
+            let Value::Object(Some(obj)) = class.object().ok()?? else {
+                return None;
+            };
+            return Some(BorrowedReturn::Object(obj));
+        }
+        let hdr = class.cached_object_header();
+        if hdr.is_null() {
+            return None;
+        }
+        Some(BorrowedReturn::PinnedHeader(hdr))
+    });
+    Ok(result.flatten())
+}
+
 #[intrinsic_method(
     "java/lang/ClassLoader.findLoadedClass0(Ljava/lang/String;)Ljava/lang/Class;",
-    Any
+    Any,
+    fast_sync = find_loaded_class_0_fast
 )]
 pub async fn find_loaded_class_0<T: Thread + 'static>(
     thread: Arc<T>,

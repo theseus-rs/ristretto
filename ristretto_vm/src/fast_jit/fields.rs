@@ -887,6 +887,10 @@ fn populate_type_check_ic(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "handles both MH-thunk constant-pool upgrade/SATB shading and async constant-pool resolution with IC population"
+)]
 pub(super) extern "C" fn jit_fast_ldc_slow(
     ctx: *mut FastJitContext,
     bci: i32,
@@ -905,17 +909,59 @@ pub(super) extern "C" fn jit_fast_ldc_slow(
             let owner = unsafe { arc_owner_from_ptr(class_ptr) };
             if let Some(thunk) = &owner.mh_thunk
                 && let Ok(cp_index) = u16::try_from(cp_idx)
-                && let Some((obj, _)) = thunk.const_objects.get(&cp_index)
+                && let Some((chv, _)) = thunk.const_objects.get(&cp_index)
             {
-                let addr = obj.header_ptr() as usize as u64;
-                if addr != 0 && !ic_ptr.is_null() && !ic_table_ptr.is_null() {
+                // Always upgrade under `reference_processing_lock` first to verify liveness and
+                // fire the SATB resurrection barrier before exposing any raw header pointer to JIT
+                // code (even when `ic_ptr` is null or another thread already populated `ic.value`).
+                let Some(Value::Object(Some(live_obj))) = chv.to_value() else {
+                    record_error(
+                        jit_ctx,
+                        vm_ctx,
+                        bci,
+                        InternalError(format!(
+                            "MH thunk constant at cp_index {cp_index} was collected"
+                        )),
+                    );
+                    return 0;
+                };
+                let addr = live_obj.header_ptr() as usize as u64;
+                if addr == 0 {
+                    record_error(
+                        jit_ctx,
+                        vm_ctx,
+                        bci,
+                        InternalError(format!(
+                            "MH thunk constant at cp_index {cp_index} has null header"
+                        )),
+                    );
+                    return 0;
+                }
+                if !ic_ptr.is_null() && !ic_table_ptr.is_null() {
                     // SAFETY: `ic_ptr` and `ic_table_ptr` point to the caller's pinned `FastIcTable`.
                     let (ic, ic_table) = unsafe { (&*ic_ptr, &*ic_table_ptr) };
                     if ic.value.load(Ordering::Acquire) == 0 {
-                        ic_table.retain_owner(Arc::new(obj.clone()));
-                        ic.value.store(addr, Ordering::Release);
+                        if owner.class.is_unloadable() {
+                            if let Some(compiler) = vm_ctx.vm.compiler() {
+                                let owner_cls_ptr = Arc::as_ptr(&owner.class) as usize;
+                                let pinned = compiler.register_unloadable_ic_chv_pinned(
+                                    owner_cls_ptr,
+                                    chv.clone(),
+                                    live_obj,
+                                );
+                                ic.value.store(addr, Ordering::Release);
+                                drop(pinned);
+                                return addr as i64;
+                            }
+                        } else {
+                            ic_table.retain_owner(Arc::new(live_obj));
+                            ic.value.store(addr, Ordering::Release);
+                            return addr as i64;
+                        }
                     }
                 }
+                vm_ctx.gc.shade_flat_header(live_obj.header_ptr());
+                drop(live_obj);
                 return addr as i64;
             }
             let caller_class = owner.class.clone();
@@ -945,8 +991,24 @@ pub(super) extern "C" fn jit_fast_ldc_slow(
                         // SAFETY: `ic_ptr` and `ic_table_ptr` point to the caller's pinned `FastIcTable`.
                         let (ic, ic_table) = unsafe { (&*ic_ptr, &*ic_table_ptr) };
                         if ic.value.load(Ordering::Acquire) == 0 {
-                            ic_table.retain_owner(Arc::new(obj));
-                            ic.value.store(addr, Ordering::Release);
+                            if owner.class.is_unloadable() {
+                                if let Some(compiler) = vm_ctx.vm.compiler() {
+                                    // Always key under the unloadable `owner.class` (never a
+                                    // permanent root class when an unloadable weak hidden class is
+                                    // inlined into a permanent caller, since `ClassRegistry` only
+                                    // traces `unloadable_ic_refs` for unloadable classes).
+                                    let owner_cls_ptr = Arc::as_ptr(&owner.class) as usize;
+                                    if compiler.register_unloadable_ic_ref(
+                                        owner_cls_ptr,
+                                        Value::Object(Some(obj)),
+                                    ) {
+                                        ic.value.store(addr, Ordering::Release);
+                                    }
+                                }
+                            } else {
+                                ic_table.retain_owner(Arc::new(obj));
+                                ic.value.store(addr, Ordering::Release);
+                            }
                         }
                     }
                     addr as i64
@@ -1037,6 +1099,132 @@ mod tests {
             TypeCheckIc::SUBTYPE_CACHE
         );
 
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "constructs FastJitContext and synthetic MH thunk to verify cleared unrooted constant rejection"
+    )]
+    #[tokio::test]
+    async fn jit_fast_ldc_slow_mh_thunk_rejects_cleared_unrooted_constant() -> crate::Result<()> {
+        use ahash::AHashMap;
+        use ristretto_classfile::{ClassAccessFlags, ClassFile, ConstantPool, JAVA_21};
+        use ristretto_classloader::{Class, ClassHeapValue, Reference};
+
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+
+        let mut pool = ConstantPool::default();
+        let this_cls = pool.add_class("test/ClearedThunkHost")?;
+        let weak_hidden = Class::from_hidden_with_options(
+            None,
+            ClassFile {
+                version: JAVA_21,
+                access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                constant_pool: pool,
+                this_class: this_cls,
+                ..Default::default()
+            },
+            7,
+            false,
+        )?;
+        weak_hidden.finalize_field_layout()?;
+
+        let obj_val = Value::new_object(gc, Reference::from(vec![1i8, 2, 3, 4]));
+        let Value::Object(Some(obj)) = &obj_val else {
+            panic!("expected managed object");
+        };
+        let chv = ClassHeapValue::unrooted(obj_val.clone());
+        if let ClassHeapValue::Unrooted { weak, .. } = &chv {
+            weak.clear();
+        }
+        let mut const_objects = AHashMap::default();
+        const_objects.insert(1u16, (chv, obj.type_id()));
+
+        let owner = Arc::new(crate::fast_jit::CompiledClassOwner {
+            class: weak_hidden.clone(),
+            class_file: weak_hidden.current_class_file(),
+            mh_thunk: Some(Arc::new(crate::fast_jit::mh_compile::MhThunkContext {
+                const_objects,
+                classes_by_cp: AHashMap::default(),
+                methods_by_cp: AHashMap::default(),
+                fields_by_cp: AHashMap::default(),
+                referenced_classes: vec![weak_hidden],
+                has_unloadable_refs: true,
+            })),
+        });
+        let ic_table = FastIcTable::with_extended(0, 0, 0, 0, 0, 1, 0, 0, Vec::new());
+
+        let gc_ctx = thread.gc_context().expect("gc context");
+        let mut vm_ctx = crate::fast_jit::FastVmContext {
+            gc,
+            gc_ctx,
+            vm: &vm,
+            thread: &thread,
+            entry_shadow_frame_top: std::ptr::null(),
+            pending_exception_root: None,
+            pending_host_error: None,
+            #[cfg(not(target_family = "wasm"))]
+            fast_jni_pin: None,
+            #[cfg(target_family = "wasm")]
+            coop_frames: Vec::new(),
+            #[cfg(target_family = "wasm")]
+            pending_coop_future: None,
+        };
+        let mut jit_ctx = FastJitContext {
+            tlab_cursor: std::ptr::null_mut(),
+            tlab_limit: std::ptr::null_mut(),
+            tlab_span_start: std::ptr::null_mut(),
+            alloc_mark_word: 0,
+            local_alloc_objects: 0,
+            safepoint_flag: std::ptr::null(),
+            satb_active: std::ptr::null(),
+            card_table_bias: std::ptr::null_mut(),
+            arena_base: 0,
+            arena_len: 0,
+            shadow_frame_top: std::ptr::null(),
+            pending_exception: 0,
+            vm_ctx: (&raw mut vm_ctx).cast::<u8>(),
+            object_array_type_id: 0,
+            call_depth: 0,
+            vector_tids: std::ptr::from_ref(vm.vector_type_ids()),
+            thin_lock_obj: 0,
+            thin_lock_depth: 0,
+            thin_lock_prev_len: 0,
+            thin_lock_prev_objs: [0; FastJitContext::THIN_LOCK_PREV_SLOTS],
+            thin_lock_prev_depths: [0; FastJitContext::THIN_LOCK_PREV_SLOTS],
+            thin_lock_pad: 0,
+            jit_stack_ptr: std::ptr::null_mut(),
+            coop_budget: 0,
+            coop_yield_pending: 0,
+            bias_mark_pattern: 0,
+            class_mirrors: std::ptr::null(),
+            native_mem_occupancy: std::ptr::null(),
+            cached_jni_env: std::ptr::null_mut(),
+            gc_slot_state: std::ptr::null_mut(),
+            gc_slot_shadow_frame_top: std::ptr::null_mut(),
+            gc_slot_tlab_epoch: std::ptr::null(),
+            instance_meta: std::ptr::null(),
+            primary_displays: std::ptr::null(),
+            native_mem_regions: std::ptr::null(),
+            copy_memory_fast: std::ptr::null(),
+            native_mem_last_slot: 0,
+        };
+
+        let ldc0 = ic_table.ldcs.first().expect("ldc slot 0");
+        let ret = jit_fast_ldc_slow(
+            &raw mut jit_ctx,
+            0,
+            Arc::as_ptr(&owner).cast::<u8>(),
+            1,
+            std::ptr::from_ref(ldc0),
+            &raw const ic_table,
+        );
+        assert_eq!(ret, 0);
+        assert_ne!(jit_ctx.pending_exception, 0);
+        assert!(vm_ctx.pending_exception_root.is_some() || vm_ctx.pending_host_error.is_some());
+        assert_eq!(ldc0.value.load(Ordering::Acquire), 0);
         Ok(())
     }
 }

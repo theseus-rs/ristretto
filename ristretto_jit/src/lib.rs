@@ -195,6 +195,10 @@ pub const HUGE_METHOD_BYTECODE_LIMIT: usize = 8000;
 /// Returns `Some(CompilationRejection)` explaining why `method` cannot be compiled by the JIT on
 /// this target, or `None` if it is eligible for compilation.
 #[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "checks target ABI, method flags, descriptor, bytecode size limit, and jsr/ret expandability"
+)]
 pub fn rejection_in(class_file: &ClassFile<'_>, method: &Method) -> Option<CompilationRejection> {
     if cfg!(not(any(
         target_family = "wasm",
@@ -226,9 +230,14 @@ pub fn rejection_in(class_file: &ClassFile<'_>, method: &Method) -> Option<Compi
             bytecode: None,
         });
     }
-    let Some(instructions) = method.attributes.iter().find_map(|attr| {
-        if let Attribute::Code { code, .. } = attr {
-            Some(code)
+    let Some((instructions, exception_table)) = method.attributes.iter().find_map(|attr| {
+        if let Attribute::Code {
+            code,
+            exception_table,
+            ..
+        } = attr
+        {
+            Some((code, exception_table))
         } else {
             None
         }
@@ -238,6 +247,18 @@ pub fn rejection_in(class_file: &ClassFile<'_>, method: &Method) -> Option<Compi
             bytecode: None,
         });
     };
+    #[cfg(not(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    )))]
+    let _ = exception_table;
     if instructions.is_empty() {
         return Some(CompilationRejection {
             reason: "empty_code",
@@ -280,6 +301,20 @@ pub fn rejection_in(class_file: &ClassFile<'_>, method: &Method) -> Option<Compi
                 | Instruction::Ret(_)
                 | Instruction::Ret_w(_)
         ) {
+            #[cfg(all(
+                not(target_family = "wasm"),
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_os = "dragonfly",
+                    target_os = "solaris"
+                ))
+            ))]
+            if fast::expand_jsr_subroutines(instructions, exception_table).is_some() {
+                break;
+            }
             return Some(CompilationRejection {
                 reason: "unsupported_instruction",
                 bytecode: Some((bci, ins.code())),

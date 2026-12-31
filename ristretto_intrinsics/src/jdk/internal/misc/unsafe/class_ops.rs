@@ -10,7 +10,7 @@ use crate::java::lang::reflect::field::reflected_field;
 use ahash::AHashMap;
 use ristretto_classfile::VersionSpecification::{Equal, GreaterThanOrEqual};
 use ristretto_classfile::{ClassFile, Constant, FieldAccessFlags, JAVA_11, JavaString};
-use ristretto_classloader::{BorrowedReturn, BorrowedValue, Class, Object, Value};
+use ristretto_classloader::{BorrowedReturn, BorrowedValue, Class, GcObject, Object, Value};
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Error::InternalError;
 use ristretto_types::JavaError::{ClassFormatError, NullPointerException};
@@ -19,9 +19,34 @@ use std::sync::Arc;
 use tracing::{debug, error};
 use zerocopy::transmute_ref;
 
+/// Zero-refcount synchronous fast path for `Unsafe.allocateInstance(Class)` when the target
+/// class is already initialized, concrete, linked, and fits in the current thread's TLAB.
+///
+/// # Errors
+/// Returns an error if the VM or class registry cannot be accessed.
+pub fn allocate_instance_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [_, BorrowedValue::Object(Some(mirror))] = args else {
+        return Ok(None);
+    };
+    let vm = thread.vm()?;
+    let reg = ristretto_types::ClassRegistry::for_vm(&*vm)?;
+    let Some(cls) = reg.class_by_identity(mirror.identity()) else {
+        return Ok(None);
+    };
+    if !matches!(cls.is_initialized(), Ok(true)) {
+        return Ok(None);
+    }
+    let collector = vm.garbage_collector();
+    Ok(GcObject::try_new_instance_tlab_for_class(collector, &cls).map(BorrowedReturn::Object))
+}
+
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.allocateInstance(Ljava/lang/Class;)Ljava/lang/Object;",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = allocate_instance_fast
 )]
 pub async fn allocate_instance<T: Thread + 'static>(
     thread: Arc<T>,

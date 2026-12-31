@@ -412,14 +412,7 @@ mod tests {
             .await
             .map_err(|e| IoException(format!("open: {e}")))?;
         vm.file_handles()
-            .insert(
-                fd,
-                FileHandle {
-                    file: rw_file,
-                    append: false,
-                    mode: FileModeFlags::empty(),
-                },
-            )
+            .insert(fd, FileHandle::new(rw_file, false, FileModeFlags::empty()))
             .await?;
         Ok(temp)
     }

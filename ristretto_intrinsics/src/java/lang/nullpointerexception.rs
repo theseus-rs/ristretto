@@ -5,7 +5,7 @@ use ristretto_classfile::JAVA_17;
 use ristretto_classfile::VersionSpecification::GreaterThanOrEqual;
 use ristretto_classfile::attributes::Instruction;
 use ristretto_classfile::{JavaStr, JavaString};
-use ristretto_classloader::Value;
+use ristretto_classloader::{FlatReference, Value};
 use ristretto_macros::intrinsic_method;
 use ristretto_types::JavaObject;
 use ristretto_types::Thread;
@@ -43,6 +43,10 @@ fn method_signature(class: &str, method: &str, descriptor: &str) -> String {
     format!("{}.{method}({parameters})", display_class(class))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "decodes compact or legacy backtrace top frame and computes extended NPE message"
+)]
 #[intrinsic_method(
     "java/lang/NullPointerException.getExtendedNPEMessage()Ljava/lang/String;",
     GreaterThanOrEqual(JAVA_17)
@@ -79,52 +83,91 @@ pub async fn get_extended_npe_message<T: Thread + 'static>(
         return Ok(Some(Value::Object(None)));
     }
 
-    let Some(top_frame_value) = frames.first() else {
-        return Ok(Some(Value::Object(None)));
-    };
-    let top_frame_info: Vec<Value> = if let Ok(v) = top_frame_value.clone().try_into() {
-        v
+    // Compact backtrace format: `[Object[] classes, int[] methodIndexAndPc]`.
+    let compact_top = if let [classes_val, meta_val] = frames.as_slice()
+        && !classes_val.is_null()
+        && !meta_val.is_null()
+        && let Ok(meta_guard) = meta_val.as_reference()
+        && let FlatReference::IntArray(meta_arr) = &*meta_guard
+    {
+        let Ok(classes_guard) = classes_val.as_reference() else {
+            return Ok(Some(Value::Object(None)));
+        };
+        let FlatReference::Array(classes_arr) = &*classes_guard else {
+            return Ok(Some(Value::Object(None)));
+        };
+        let Some(class_value) = classes_arr.get(0) else {
+            return Ok(Some(Value::Object(None)));
+        };
+        let Some(&method_idx_i32) = meta_arr.first() else {
+            return Ok(Some(Value::Object(None)));
+        };
+        let Ok(method_idx) = usize::try_from(method_idx_i32) else {
+            return Ok(Some(Value::Object(None)));
+        };
+        let bci = usize::try_from(meta_arr.get(1).copied().unwrap_or(0)).unwrap_or(0);
+        Some((class_value, method_idx, bci))
     } else {
-        return Ok(Some(Value::Object(None)));
+        None
     };
 
-    // [Class, MethodName, Descriptor, BCI]
-    if top_frame_info.len() < 4 {
-        return Ok(Some(Value::Object(None)));
-    }
+    let (class, method, bci) = if let Some((class_value, method_idx, bci)) = compact_top {
+        let Ok(class) = get_class_no_init(&*thread, &class_value).await else {
+            return Ok(Some(Value::Object(None)));
+        };
+        let Some(method) = class.method_at(method_idx) else {
+            return Ok(Some(Value::Object(None)));
+        };
+        (class, method, bci)
+    } else {
+        let Some(top_frame_value) = frames.first() else {
+            return Ok(Some(Value::Object(None)));
+        };
+        let top_frame_info: Vec<Value> = if let Ok(v) = top_frame_value.clone().try_into() {
+            v
+        } else {
+            return Ok(Some(Value::Object(None)));
+        };
 
-    // 1. Class
-    // The first element is a Class object (java.lang.Class).
-    let Some(class_value) = top_frame_info.first() else {
-        return Ok(Some(Value::Object(None)));
-    };
-    // 2. Method Name (String)
-    let Some(method_name_value) = top_frame_info.get(1) else {
-        return Ok(Some(Value::Object(None)));
-    };
-    let method_name = method_name_value.as_string()?;
+        // [Class, MethodName, Descriptor, BCI]
+        if top_frame_info.len() < 4 {
+            return Ok(Some(Value::Object(None)));
+        }
 
-    // 3. Descriptor (String)
-    let Some(descriptor_value) = top_frame_info.get(2) else {
-        return Ok(Some(Value::Object(None)));
-    };
-    let descriptor = descriptor_value.as_string()?;
+        // 1. Class
+        // The first element is a Class object (java.lang.Class).
+        let Some(class_value) = top_frame_info.first() else {
+            return Ok(Some(Value::Object(None)));
+        };
+        // 2. Method Name (String)
+        let Some(method_name_value) = top_frame_info.get(1) else {
+            return Ok(Some(Value::Object(None)));
+        };
+        let method_name = method_name_value.as_string()?;
 
-    // 4. BCI (Integer)
-    let Some(bci_value) = top_frame_info.get(3) else {
-        return Ok(Some(Value::Object(None)));
-    };
-    // This is an Integer object.
-    let bci = usize::try_from(bci_value.as_i32()?).unwrap_or(0);
+        // 3. Descriptor (String)
+        let Some(descriptor_value) = top_frame_info.get(2) else {
+            return Ok(Some(Value::Object(None)));
+        };
+        let descriptor = descriptor_value.as_string()?;
 
-    // Recover the saved definition without initializing it or resolving its name
-    // through a different loader after the throwing frame has returned.
-    let Ok(class) = get_class_no_init(&*thread, class_value).await else {
-        return Ok(Some(Value::Object(None)));
-    };
+        // 4. BCI (Integer)
+        let Some(bci_value) = top_frame_info.get(3) else {
+            return Ok(Some(Value::Object(None)));
+        };
+        // This is an Integer object.
+        let bci = usize::try_from(bci_value.as_i32()?).unwrap_or(0);
 
-    let Some(method) = class.method(&method_name, &descriptor) else {
-        return Ok(Some(Value::Object(None)));
+        // Recover the saved definition without initializing it or resolving its name
+        // through a different loader after the throwing frame has returned.
+        let Ok(class) = get_class_no_init(&*thread, class_value).await else {
+            return Ok(Some(Value::Object(None)));
+        };
+
+        let Some(method) = class.method(&method_name, &descriptor) else {
+            return Ok(Some(Value::Object(None)));
+        };
+        (class, method, bci)
     };
 
     // Analyze

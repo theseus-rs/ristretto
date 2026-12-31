@@ -64,6 +64,28 @@ impl FileHandleManager {
         Some(FileEntry(self.handles.get(fd).await?.clone()))
     }
 
+    /// Non-blocking synchronous exclusive access for fast-sync regular-file intrinsics.
+    ///
+    /// Releases the table lock immediately after cloning the per-descriptor `Arc`, then acquires
+    /// `entry.try_write()`. Returns `None` on any lock contention so the caller falls back to the
+    /// async path, `Some(None)` if `fd` is not registered or already closed, or `Some(Some(r))`
+    /// after running `f` exclusively on the handle.
+    pub fn try_with_sync<R>(
+        &self,
+        fd: &i64,
+        f: impl FnOnce(&FileHandle) -> R,
+    ) -> Option<Option<R>> {
+        let entry_opt = self.handles.try_with_sync(fd, Arc::clone)?;
+        let Some(entry) = entry_opt else {
+            return Some(None);
+        };
+        let guard = entry.try_write().ok()?;
+        let Some(handle) = guard.as_ref() else {
+            return Some(None);
+        };
+        Some(Some(f(handle)))
+    }
+
     /// Borrows a file for a shared operation.
     pub async fn get(
         &self,

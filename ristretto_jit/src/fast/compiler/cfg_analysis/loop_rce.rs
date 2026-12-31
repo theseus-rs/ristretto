@@ -22,6 +22,13 @@ pub(in crate::fast::compiler) enum LoopBound {
     ArrayLength(usize),
     /// Bound is a non-volatile `int` instance field of a loop-invariant local (`aload obj; getfield f`).
     InstanceField { obj_local: usize, byte_offset: i32 },
+    /// Bound is a 2-hop non-volatile `int` instance field (`aload obj; getfield outer; getfield inner`),
+    /// common in non-static Java inner classes reading an enclosing class field (`this$0.dimension`).
+    NestedInstanceField {
+        obj_local: usize,
+        outer_offset: i32,
+        inner_offset: i32,
+    },
 }
 
 /// Source of a loop-invariant array reference.
@@ -120,6 +127,7 @@ pub(in crate::fast::compiler) fn detect_versioned_counted_loops(
     inliner: &dyn InlineProvider,
     declaring_class_ptr: usize,
     method_kind_flags: i32,
+    in_init_method: bool,
     scope_id: usize,
     inline_plan: &AHashMap<(usize, usize), InlinePlanEntry>,
     scope_analyses: &AHashMap<usize, BytecodeAnalysis>,
@@ -291,6 +299,7 @@ pub(in crate::fast::compiler) fn detect_versioned_counted_loops(
             &pc_of_ins[h_start..h_end],
             inliner,
             declaring_class_ptr,
+            in_init_method,
             scope_id,
             ea_plan,
         ) else {
@@ -322,6 +331,17 @@ pub(in crate::fast::compiler) fn detect_versioned_counted_loops(
             } if has_volatile_access
                 || modified_locals.contains(&obj_local)
                 || written_field_offsets.contains(&byte_offset) =>
+            {
+                continue;
+            }
+            LoopBound::NestedInstanceField {
+                obj_local,
+                outer_offset,
+                inner_offset,
+            } if has_volatile_access
+                || modified_locals.contains(&obj_local)
+                || written_field_offsets.contains(&outer_offset)
+                || written_field_offsets.contains(&inner_offset) =>
             {
                 continue;
             }
@@ -686,6 +706,7 @@ fn parse_header_condition(
     header_pcs: &[usize],
     inliner: &dyn InlineProvider,
     declaring_class_ptr: usize,
+    in_init_method: bool,
     scope_id: usize,
     ea_plan: &EaPlan,
 ) -> Option<(usize, LoopBound, bool, usize)> {
@@ -715,9 +736,10 @@ fn parse_header_condition(
     }
     // Case 3: `[iload iv, aload obj, getfield f, if_icmpge/gt]`
     if let [first, second, Instruction::Getfield(cp_idx), _] = header_ins
+        && let Some(&field_pc) = header_pcs.get(2)
         && !ea_plan
             .scalar_field_access
-            .contains_key(&(scope_id, header_pcs[2]))
+            .contains_key(&(scope_id, field_pc))
         && let Some(iv) = iload_index(first)
         && let Some(obj_local) = aload_index(second)
         && let Some(resolved) = inliner.resolve_instance_field(declaring_class_ptr, *cp_idx)
@@ -729,6 +751,51 @@ fn parse_header_condition(
             LoopBound::InstanceField {
                 obj_local,
                 byte_offset: resolved.byte_offset as i32,
+            },
+            strict_lt,
+            exit_pc,
+        ));
+    }
+    // Case 4: `[iload iv, aload obj, getfield outer_f, getfield inner_f, if_icmpge/gt]`
+    // `outer_f` is hoisted into `fast_dom_facts.immutable_fields` (not stored in a ShadowFrame
+    // local across backedge GC safepoints), so require a strictly immutable trusted-final field
+    // outside `<init>` (e.g. `this$0`, record components, hidden-class fields) so the rooted
+    // `obj_local` keeps `outer` strongly reachable for the entire loop.
+    if !in_init_method
+        && let [
+            first,
+            second,
+            Instruction::Getfield(outer_cp_idx),
+            Instruction::Getfield(inner_cp_idx),
+            _,
+        ] = header_ins
+        && let Some(&outer_pc) = header_pcs.get(2)
+        && let Some(&inner_pc) = header_pcs.get(3)
+        && !ea_plan
+            .scalar_field_access
+            .contains_key(&(scope_id, outer_pc))
+        && !ea_plan
+            .scalar_field_access
+            .contains_key(&(scope_id, inner_pc))
+        && let Some(iv) = iload_index(first)
+        && let Some(obj_local) = aload_index(second)
+        && let Some(outer_resolved) =
+            inliner.resolve_instance_field(declaring_class_ptr, *outer_cp_idx)
+        && !outer_resolved.is_volatile
+        && outer_resolved.is_final
+        && outer_resolved.trust_final
+        && outer_resolved.field_kind == FastFieldKind::Reference
+        && let Some(inner_resolved) =
+            inliner.resolve_instance_field(declaring_class_ptr, *inner_cp_idx)
+        && !inner_resolved.is_volatile
+        && inner_resolved.field_kind == FastFieldKind::Int
+    {
+        return Some((
+            iv,
+            LoopBound::NestedInstanceField {
+                obj_local,
+                outer_offset: outer_resolved.byte_offset as i32,
+                inner_offset: inner_resolved.byte_offset as i32,
             },
             strict_lt,
             exit_pc,
@@ -1538,6 +1605,13 @@ fn find_rce_accesses(
     } = bound
     {
         already_loaded_fields.insert((obj_local, byte_offset));
+    } else if let LoopBound::NestedInstanceField {
+        obj_local,
+        outer_offset,
+        ..
+    } = bound
+    {
+        already_loaded_fields.insert((obj_local, outer_offset));
     }
     for g in &guarded {
         if let ArraySource::Field {

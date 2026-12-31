@@ -16,6 +16,7 @@ use ristretto_types::JavaError::{IoException, OutOfMemoryError};
 use ristretto_types::handles::FileHandleManager;
 use ristretto_types::{Result, VM};
 use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Maximum mapped region size accepted by `map_file` (matches `NativeMemory` limit).
 const MAX_MAPPED_REGION_BYTES: usize = 512 * 1024 * 1024;
@@ -85,6 +86,9 @@ pub struct MappedRegions {
     /// Reference-counted set of canonicalized file paths that currently have one or more
     /// active mappings. Used (on Windows) to refuse `DeleteFile0` for mapped files.
     mapped_paths: Mutex<AHashMap<String, usize>>,
+    /// Number of active heap-emulated writable mappings requiring software flush on channel reads
+    /// (always `0` on native Unix with real OS `mmap`).
+    emulated_writable_count: AtomicUsize,
 }
 
 impl Default for MappedRegions {
@@ -100,7 +104,15 @@ impl MappedRegions {
             regions: Mutex::default(),
             mapped_paths: Mutex::default(),
             backing_files: FileHandleManager::default(),
+            emulated_writable_count: AtomicUsize::new(0),
         }
+    }
+
+    /// Lock-free check for whether any heap-emulated writable mapping currently exists.
+    #[inline]
+    #[must_use]
+    pub fn has_emulated_writable_mappings(&self) -> bool {
+        self.emulated_writable_count.load(Ordering::Acquire) != 0
     }
 
     /// Creates and registers a memory mapping for `[position, position + length)` of `fd`.
@@ -239,6 +251,7 @@ impl MappedRegions {
                 vm.native_memory().free(address);
                 return Err(error);
             }
+            self.emulated_writable_count.fetch_add(1, Ordering::Release);
         }
         if let Some(path) = &region.path {
             self.track_path(path.clone());
@@ -253,7 +266,9 @@ impl MappedRegions {
             .map_or(address, |(base, _)| base);
         let removed = self.regions.lock().remove(&address);
         if let Some(region) = removed {
-            self.backing_files.remove(&address).await;
+            if self.backing_files.remove(&address).await.is_some() {
+                self.emulated_writable_count.fetch_sub(1, Ordering::Release);
+            }
             if let Some(path) = region.path {
                 self.release_path(&path);
             }
@@ -512,11 +527,7 @@ mod tests {
             vm.file_handles()
                 .insert(
                     ro_fd,
-                    FileHandle {
-                        file: ro_file,
-                        append: false,
-                        mode: FileModeFlags::empty(),
-                    },
+                    FileHandle::new(ro_file, false, FileModeFlags::empty()),
                 )
                 .await?;
             assert!(
@@ -572,14 +583,7 @@ mod tests {
             .await
             .map_err(|e| IoException(format!("open: {e}")))?;
         vm.file_handles()
-            .insert(
-                fd,
-                FileHandle {
-                    file: rw_file,
-                    append: false,
-                    mode: FileModeFlags::empty(),
-                },
-            )
+            .insert(fd, FileHandle::new(rw_file, false, FileModeFlags::empty()))
             .await?;
         Ok((temp, path_str))
     }

@@ -15,7 +15,8 @@
 
 use super::super::{EmitCtx, emit_seqcst_store, i64_to_ptr, ptr_to_i64};
 use crate::fast::abi::{
-    FAST_CLASS_MIRROR_SLOTS, MANAGED_OCCUPANCY_BITS, MANAGED_OCCUPANCY_BUCKET_BYTES,
+    FAST_CLASS_MIRROR_SLOTS, FAST_NATIVE_REGION_LEN_MASK, FAST_NATIVE_REGION_SLOTS_OFFSET,
+    FAST_NATIVE_REGION_WRITABLE_BIT, MANAGED_OCCUPANCY_BITS, MANAGED_OCCUPANCY_BUCKET_BYTES,
     MANAGED_OCCUPANCY_SHIFT,
 };
 use crate::instruction::CallTarget;
@@ -111,16 +112,25 @@ pub(super) enum UnsafePrimOp {
 pub(super) enum UnsafeInlineOp {
     Prim(UnsafePrimOp),
     Ref(UnsafeRefOp),
+    CopyMemory { has_base: bool },
 }
 
-impl UnsafeInlineOp {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct ClassifiedUnsafeOp {
+    pub(super) op: UnsafeInlineOp,
+    /// Leading `MemorySessionImpl` / `ScopedMemoryAccess$Scope` parameter count (`0` for `Unsafe`,
+    /// `1` for single-session `ScopedMemoryAccess` ops, `2` for `ScopedMemoryAccess.copyMemory`).
+    pub(super) session_args: u8,
+}
+
+impl ClassifiedUnsafeOp {
     #[inline]
     pub(super) const fn expected_raw_args(self) -> usize {
-        match self {
-            Self::Prim(UnsafePrimOp::Get {
+        let base_args = match self.op {
+            UnsafeInlineOp::Prim(UnsafePrimOp::Get {
                 has_base: false, ..
             }) => 2,
-            Self::Prim(
+            UnsafeInlineOp::Prim(
                 UnsafePrimOp::Get {
                     has_base: true,
                     unaligned_big_endian_arg: false,
@@ -130,8 +140,8 @@ impl UnsafeInlineOp {
                     has_base: false, ..
                 },
             )
-            | Self::Ref(UnsafeRefOp::Get { .. }) => 3,
-            Self::Prim(
+            | UnsafeInlineOp::Ref(UnsafeRefOp::Get { .. }) => 3,
+            UnsafeInlineOp::Prim(
                 UnsafePrimOp::Get {
                     has_base: true,
                     unaligned_big_endian_arg: true,
@@ -144,8 +154,9 @@ impl UnsafeInlineOp {
                 }
                 | UnsafePrimOp::Rmw { .. },
             )
-            | Self::Ref(UnsafeRefOp::Put { .. } | UnsafeRefOp::Xchg) => 4,
-            Self::Prim(
+            | UnsafeInlineOp::Ref(UnsafeRefOp::Put { .. } | UnsafeRefOp::Xchg)
+            | UnsafeInlineOp::CopyMemory { has_base: false } => 4,
+            UnsafeInlineOp::Prim(
                 UnsafePrimOp::Put {
                     has_base: true,
                     unaligned_big_endian_arg: true,
@@ -153,13 +164,15 @@ impl UnsafeInlineOp {
                 }
                 | UnsafePrimOp::Cas { .. },
             )
-            | Self::Ref(UnsafeRefOp::Cas { .. }) => 5,
-        }
+            | UnsafeInlineOp::Ref(UnsafeRefOp::Cas { .. }) => 5,
+            UnsafeInlineOp::CopyMemory { has_base: true } => 6,
+        };
+        base_args + (self.session_args as usize)
     }
 }
 
-/// Returns `true` if `target` is eligible for direct Cranelift `Unsafe` lowering (and therefore
-/// must not be planned for bytecode inlining in `precount`).
+/// Returns `true` if `target` is eligible for direct Cranelift `Unsafe` / `ScopedMemoryAccess`
+/// lowering (and therefore must not be planned for bytecode inlining in `precount`).
 pub(in crate::fast::compiler) fn is_unsafe_inline_op(
     pool: &ConstantPool<'_>,
     target: CallTarget,
@@ -167,14 +180,22 @@ pub(in crate::fast::compiler) fn is_unsafe_inline_op(
     classify_unsafe_op(pool, target).is_some()
 }
 
-/// Classifies an `invokevirtual` targeting `jdk/internal/misc/Unsafe` or `sun/misc/Unsafe`
-/// eligible for direct Cranelift hardware load/store/CAS lowering.
+fn strip_scoped_session_prefix(desc: &[u8]) -> Option<&[u8]> {
+    desc.strip_prefix(b"Ljdk/internal/foreign/MemorySessionImpl;")
+        .or_else(|| desc.strip_prefix(b"Ljdk/internal/misc/ScopedMemoryAccess$Scope;"))
+}
+
+/// Classifies an `invokevirtual` (or `invokespecial` for private `ScopedMemoryAccess.*Internal`)
+/// targeting `jdk/internal/misc/Unsafe`, `sun/misc/Unsafe`, or
+/// `jdk/internal/misc/ScopedMemoryAccess` eligible for direct Cranelift lowering.
 pub(super) fn classify_unsafe_op(
     pool: &ConstantPool<'_>,
     target: CallTarget,
-) -> Option<UnsafeInlineOp> {
-    let CallTarget::Virtual(index) = target else {
-        return None;
+) -> Option<ClassifiedUnsafeOp> {
+    let (index, is_virtual) = match target {
+        CallTarget::Virtual(index) => (index, true),
+        CallTarget::Special(index) => (index, false),
+        _ => return None,
     };
     let Some(Constant::MethodRef {
         class_index,
@@ -184,17 +205,70 @@ pub(super) fn classify_unsafe_op(
         return None;
     };
     let class_name = pool.try_get_class(*class_index).ok()?.as_bytes();
-    if class_name != b"jdk/internal/misc/Unsafe" && class_name != b"sun/misc/Unsafe" {
-        return None;
-    }
     let (name_idx, desc_idx) = pool.try_get_name_and_type(*name_and_type_index).ok()?;
     let method_name = pool.try_get_utf8(*name_idx).ok()?.as_bytes();
     let descriptor = pool.try_get_utf8(*desc_idx).ok()?.as_bytes();
 
-    if let Some(ref_op) = classify_unsafe_ref_op(method_name, descriptor) {
-        return Some(UnsafeInlineOp::Ref(ref_op));
+    if class_name == b"jdk/internal/misc/Unsafe" || class_name == b"sun/misc/Unsafe" {
+        if !is_virtual {
+            return None;
+        }
+        match (method_name, descriptor) {
+            (b"copyMemory", b"(Ljava/lang/Object;JLjava/lang/Object;JJ)V") => {
+                return Some(ClassifiedUnsafeOp {
+                    op: UnsafeInlineOp::CopyMemory { has_base: true },
+                    session_args: 0,
+                });
+            }
+            (b"copyMemory", b"(JJJ)V") => {
+                return Some(ClassifiedUnsafeOp {
+                    op: UnsafeInlineOp::CopyMemory { has_base: false },
+                    session_args: 0,
+                });
+            }
+            _ => {}
+        }
+        if let Some(ref_op) = classify_unsafe_ref_op(method_name, descriptor) {
+            return Some(ClassifiedUnsafeOp {
+                op: UnsafeInlineOp::Ref(ref_op),
+                session_args: 0,
+            });
+        }
+        return classify_unsafe_prim_op(method_name, descriptor).map(|prim| ClassifiedUnsafeOp {
+            op: UnsafeInlineOp::Prim(prim),
+            session_args: 0,
+        });
     }
-    classify_unsafe_prim_op(method_name, descriptor).map(UnsafeInlineOp::Prim)
+
+    if class_name == b"jdk/internal/misc/ScopedMemoryAccess" {
+        let base_name = method_name.strip_suffix(b"Internal").unwrap_or(method_name);
+        let rest = descriptor.strip_prefix(b"(")?;
+        let after1 = strip_scoped_session_prefix(rest)?;
+        if base_name == b"copyMemory"
+            && let Some(after2) = strip_scoped_session_prefix(after1)
+            && after2 == b"Ljava/lang/Object;JLjava/lang/Object;JJ)V"
+        {
+            return Some(ClassifiedUnsafeOp {
+                op: UnsafeInlineOp::CopyMemory { has_base: true },
+                session_args: 2,
+            });
+        }
+        if after1.len() < 63 {
+            let mut stripped = [0u8; 64];
+            stripped[0] = b'(';
+            if let Some(dst) = stripped.get_mut(1..=after1.len()) {
+                dst.copy_from_slice(after1);
+            }
+            if let Some(prim) = classify_unsafe_prim_op(base_name, &stripped[..=after1.len()]) {
+                return Some(ClassifiedUnsafeOp {
+                    op: UnsafeInlineOp::Prim(prim),
+                    session_args: 1,
+                });
+            }
+        }
+    }
+
+    None
 }
 
 fn classify_unsafe_ref_op(method_name: &[u8], descriptor: &[u8]) -> Option<UnsafeRefOp> {
@@ -1116,36 +1190,72 @@ fn emit_unsafe_ref_fast_path(
     }
 }
 
-/// Emits the inline hardware fast path for `op`, jumping to `done_block(result_i64)` on hit and
-/// `call_ic_fallback` on any guard miss.
+/// Verifies that a `ScopedMemoryAccess` session argument is either `null` (all `DirectByteBuffer`
+/// and `MappedByteBuffer` accesses) or an unowned open `MemorySessionImpl` (`owner == null &&
+/// atomic_load(state) >= 0`, covering `GlobalSession`, `ImplicitSession`, and open `SharedSession`).
+/// Any confined or closed session jumps cleanly to `call_ic_fallback`.
+#[expect(
+    clippy::cast_possible_wrap,
+    reason = "field offsets within MemorySessionImpl are small positive values"
+)]
+fn emit_scoped_session_guard(
+    emit: &EmitCtx<'_>,
+    builder: &mut FunctionBuilder<'_>,
+    session_raw: Value,
+    call_ic_fallback: Block,
+) {
+    let session_ptr = i64_to_ptr(builder, emit.ptr_type, session_raw);
+    let session_ok = builder.create_block();
+    if let Some((owner_off, state_off)) = emit.inliner.resolve_memory_session_layout() {
+        let non_null_blk = builder.create_block();
+        builder
+            .ins()
+            .brif(session_ptr, non_null_blk, &[], session_ok, &[]);
+        builder.switch_to_block(non_null_blk);
+        let ro = MemFlagsData::trusted().with_readonly(true);
+        let owner = builder
+            .ins()
+            .load(emit.ptr_type, ro, session_ptr, owner_off as i32);
+        let unowned_blk = builder.create_block();
+        builder
+            .ins()
+            .brif(owner, call_ic_fallback, &[], unowned_blk, &[]);
+        builder.switch_to_block(unowned_blk);
+        let state_addr = builder.ins().iadd_imm_s(session_ptr, i64::from(state_off));
+        let state = builder
+            .ins()
+            .atomic_load(types::I32, MemFlagsData::trusted(), state_addr);
+        let is_open = builder
+            .ins()
+            .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, state, 0);
+        builder
+            .ins()
+            .brif(is_open, session_ok, &[], call_ic_fallback, &[]);
+    } else {
+        builder
+            .ins()
+            .brif(session_ptr, call_ic_fallback, &[], session_ok, &[]);
+    }
+    builder.switch_to_block(session_ok);
+}
+
+/// Emits the inline hardware fast path for `classified`, jumping to `done_block(result_i64)` on hit
+/// and `call_ic_fallback` on any guard miss.
 #[expect(
     clippy::too_many_lines,
     clippy::cast_possible_wrap,
     clippy::missing_asserts_for_indexing,
-    reason = "single unified lowering covering off-heap occupancy guard, primitive-array bounds guard, and hardware load/store/CAS; arity is validated by classify_unsafe_inline"
+    reason = "single unified lowering covering scoped session guards, managed fast-region table, off-heap occupancy guard, primitive-array bounds guard, copyMemory, and hardware load/store/CAS; arity is validated by classify_unsafe_op"
 )]
 pub(super) fn emit_unsafe_inline_fast_path(
     emit: &EmitCtx<'_>,
     builder: &mut FunctionBuilder<'_>,
-    op: UnsafeInlineOp,
+    classified: ClassifiedUnsafeOp,
     raw_args: &[Value],
     call_ic_fallback: Block,
     done_block: Block,
 ) {
-    let op = match op {
-        UnsafeInlineOp::Ref(ref_op) => {
-            emit_unsafe_ref_fast_path(
-                emit,
-                builder,
-                ref_op,
-                raw_args,
-                call_ic_fallback,
-                done_block,
-            );
-            return;
-        }
-        UnsafeInlineOp::Prim(prim_op) => prim_op,
-    };
+    let session_args = usize::from(classified.session_args);
     let ro = MemFlagsData::trusted().with_readonly(true);
     let recv = i64_to_ptr(builder, emit.ptr_type, raw_args[0]);
     if !emit.barrier_elision.is_known_non_null(recv) {
@@ -1155,6 +1265,73 @@ pub(super) fn emit_unsafe_inline_fast_path(
             .brif(recv, recv_ok, &[], call_ic_fallback, &[]);
         builder.switch_to_block(recv_ok);
     }
+    for s in 0..session_args {
+        emit_scoped_session_guard(emit, builder, raw_args[1 + s], call_ic_fallback);
+    }
+
+    // Build shifted argument view `[recv, args_after_sessions...]` without heap allocation.
+    let mut shifted_buf = [raw_args[0]; 6];
+    let mut shifted_len = 1usize;
+    for &arg in &raw_args[1 + session_args..] {
+        if let Some(slot) = shifted_buf.get_mut(shifted_len) {
+            *slot = arg;
+            shifted_len += 1;
+        }
+    }
+    let op_args = &shifted_buf[..shifted_len];
+
+    let op = match classified.op {
+        UnsafeInlineOp::Ref(ref_op) => {
+            emit_unsafe_ref_fast_path(emit, builder, ref_op, op_args, call_ic_fallback, done_block);
+            return;
+        }
+        UnsafeInlineOp::CopyMemory { has_base } => {
+            if emit.abi.is_wasm32 {
+                builder.ins().jump(call_ic_fallback, &[]);
+                return;
+            }
+            let fn_ptr = builder.ins().load(
+                emit.ptr_type,
+                ro,
+                emit.ctx_ptr,
+                emit.abi.ctx_copy_memory_fast,
+            );
+            let has_fn = builder.create_block();
+            builder
+                .ins()
+                .brif(fn_ptr, has_fn, &[], call_ic_fallback, &[]);
+            builder.switch_to_block(has_fn);
+
+            let zero64 = builder.ins().iconst(types::I64, 0);
+            let (src_base, src_off, dst_base, dst_off, bytes) = if has_base {
+                (op_args[1], op_args[2], op_args[3], op_args[4], op_args[5])
+            } else {
+                (zero64, op_args[1], zero64, op_args[2], op_args[3])
+            };
+            let mut sig = Signature::new(emit.isa.default_call_conv());
+            sig.params.push(AbiParam::new(emit.ptr_type));
+            for _ in 0..5 {
+                sig.params.push(AbiParam::new(types::I64));
+            }
+            sig.returns.push(AbiParam::new(types::I32));
+            let sig_ref = builder.import_signature(sig);
+            let call = builder.ins().call_indirect(
+                sig_ref,
+                fn_ptr,
+                &[emit.ctx_ptr, src_base, src_off, dst_base, dst_off, bytes],
+            );
+            let handled = builder.inst_results(call)[0];
+            builder.ins().brif(
+                handled,
+                done_block,
+                &[BlockArg::Value(zero64)],
+                call_ic_fallback,
+                &[],
+            );
+            return;
+        }
+        UnsafeInlineOp::Prim(prim_op) => prim_op,
+    };
 
     let (has_base, width, needs_natural_alignment, mutates_memory) = match op {
         UnsafePrimOp::Get {
@@ -1184,7 +1361,7 @@ pub(super) fn emit_unsafe_inline_fast_path(
         }
     };
 
-    let offset = if has_base { raw_args[2] } else { raw_args[1] };
+    let offset = if has_base { op_args[2] } else { op_args[1] };
 
     // On wasm32 there is no direct raw host pointer access; off-heap-only overloads always take
     // the fallback immediately.
@@ -1197,6 +1374,194 @@ pub(super) fn emit_unsafe_inline_fast_path(
     builder.append_block_param(perform_blk, emit.ptr_type);
 
     let emit_offheap_path = |builder: &mut FunctionBuilder<'_>| {
+        let foreign_occ_blk = builder.create_block();
+        let managed_hit_blk = builder.create_block();
+
+        // 1. Lock-free `FastNativeRegionTable` lookup (covers `Unsafe.allocateMemory` and OS
+        // `mmap` / `MappedByteBuffer` / `MemorySegment` backings with zero locks and zero FFI).
+        let regions_ptr = builder.ins().load(
+            emit.ptr_type,
+            ro,
+            emit.ctx_ptr,
+            emit.abi.ctx_native_mem_regions,
+        );
+        let has_regions_blk = builder.create_block();
+        builder
+            .ins()
+            .brif(regions_ptr, has_regions_blk, &[], foreign_occ_blk, &[]);
+
+        builder.switch_to_block(has_regions_blk);
+        let active = builder
+            .ins()
+            .atomic_load(types::I64, MemFlagsData::trusted(), regions_ptr);
+        let has_active_blk = builder.create_block();
+        builder
+            .ins()
+            .brif(active, has_active_blk, &[], foreign_occ_blk, &[]);
+
+        builder.switch_to_block(has_active_blk);
+        let slots_base = builder
+            .ins()
+            .iadd_imm_s(regions_ptr, i64::from(FAST_NATIVE_REGION_SLOTS_OFFSET));
+        let min_laf = if mutates_memory {
+            (FAST_NATIVE_REGION_WRITABLE_BIT | (width as u64)) as i64
+        } else {
+            width as i64
+        };
+        let len_mask_v = builder
+            .ins()
+            .iconst(types::I64, FAST_NATIVE_REGION_LEN_MASK as i64);
+        let neg_min_laf = builder.ins().iconst(types::I64, min_laf.wrapping_neg());
+        let neg_width = -(width as i64);
+
+        // Fast MRU slot probe (`ctx.native_mem_last_slot`).
+        let scan_init_blk = builder.create_block();
+        let mru_probe_blk = builder.create_block();
+        let last_slot = builder.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            emit.ctx_ptr,
+            emit.abi.ctx_native_mem_last_slot,
+        );
+        let last_in_bounds = builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, last_slot, active);
+        builder
+            .ins()
+            .brif(last_in_bounds, mru_probe_blk, &[], scan_init_blk, &[]);
+
+        builder.switch_to_block(mru_probe_blk);
+        let mru_off = builder.ins().ishl_imm_s(last_slot, 4);
+        let mru_slot_ptr = builder.ins().iadd(slots_base, mru_off);
+        let mru_laf_ptr = builder.ins().iadd_imm_s(mru_slot_ptr, 8);
+        let mru_laf = builder
+            .ins()
+            .atomic_load(types::I64, MemFlagsData::trusted(), mru_laf_ptr);
+        let (mru_len_ok, mru_max_rel) = if mutates_memory {
+            let min_v = builder.ins().iconst(types::I64, min_laf);
+            let ok = builder
+                .ins()
+                .icmp(IntCC::UnsignedGreaterThanOrEqual, mru_laf, min_v);
+            let max_rel = builder.ins().iadd(mru_laf, neg_min_laf);
+            (ok, max_rel)
+        } else {
+            let reg_len = builder.ins().band(mru_laf, len_mask_v);
+            let ok =
+                builder
+                    .ins()
+                    .icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, reg_len, width as i64);
+            let max_rel = builder.ins().iadd_imm_s(reg_len, neg_width);
+            (ok, max_rel)
+        };
+        let mru_range_blk = builder.create_block();
+        builder
+            .ins()
+            .brif(mru_len_ok, mru_range_blk, &[], scan_init_blk, &[]);
+
+        builder.switch_to_block(mru_range_blk);
+        let mru_base = builder
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), mru_slot_ptr, 0);
+        let mru_rel = builder.ins().isub(offset, mru_base);
+        let mru_in_range = builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThanOrEqual, mru_rel, mru_max_rel);
+        builder
+            .ins()
+            .brif(mru_in_range, managed_hit_blk, &[], scan_init_blk, &[]);
+
+        // Bounded scan over `0..active`.
+        builder.switch_to_block(scan_init_blk);
+        let scan_loop_blk = builder.create_block();
+        builder.append_block_param(scan_loop_blk, types::I64);
+        let zero64 = builder.ins().iconst(types::I64, 0);
+        builder
+            .ins()
+            .jump(scan_loop_blk, &[BlockArg::Value(zero64)]);
+
+        builder.switch_to_block(scan_loop_blk);
+        let idx = builder.block_params(scan_loop_blk)[0];
+        let idx_lt = builder.ins().icmp(IntCC::UnsignedLessThan, idx, active);
+        let scan_body_blk = builder.create_block();
+        builder
+            .ins()
+            .brif(idx_lt, scan_body_blk, &[], foreign_occ_blk, &[]);
+
+        builder.switch_to_block(scan_body_blk);
+        let next_idx = builder.ins().iadd_imm_s(idx, 1);
+        let slot_off = builder.ins().ishl_imm_s(idx, 4);
+        let slot_ptr = builder.ins().iadd(slots_base, slot_off);
+        let laf_ptr = builder.ins().iadd_imm_s(slot_ptr, 8);
+        let laf = builder
+            .ins()
+            .atomic_load(types::I64, MemFlagsData::trusted(), laf_ptr);
+        let (len_ok, max_rel) = if mutates_memory {
+            let min_v = builder.ins().iconst(types::I64, min_laf);
+            let ok = builder
+                .ins()
+                .icmp(IntCC::UnsignedGreaterThanOrEqual, laf, min_v);
+            let max_rel = builder.ins().iadd(laf, neg_min_laf);
+            (ok, max_rel)
+        } else {
+            let reg_len = builder.ins().band(laf, len_mask_v);
+            let ok =
+                builder
+                    .ins()
+                    .icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, reg_len, width as i64);
+            let max_rel = builder.ins().iadd_imm_s(reg_len, neg_width);
+            (ok, max_rel)
+        };
+        let scan_range_blk = builder.create_block();
+        builder.ins().brif(
+            len_ok,
+            scan_range_blk,
+            &[],
+            scan_loop_blk,
+            &[BlockArg::Value(next_idx)],
+        );
+
+        builder.switch_to_block(scan_range_blk);
+        let region_base = builder
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), slot_ptr, 0);
+        let rel = builder.ins().isub(offset, region_base);
+        let in_range = builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThanOrEqual, rel, max_rel);
+        let scan_hit_blk = builder.create_block();
+        builder.ins().brif(
+            in_range,
+            scan_hit_blk,
+            &[],
+            scan_loop_blk,
+            &[BlockArg::Value(next_idx)],
+        );
+
+        builder.switch_to_block(scan_hit_blk);
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            idx,
+            emit.ctx_ptr,
+            emit.abi.ctx_native_mem_last_slot,
+        );
+        builder.ins().jump(managed_hit_blk, &[]);
+
+        builder.switch_to_block(managed_hit_blk);
+        if width > 1 && needs_natural_alignment {
+            let misalign = builder.ins().band_imm_u(offset, (width - 1) as i64);
+            builder.ins().brif(
+                misalign,
+                call_ic_fallback,
+                &[],
+                perform_blk,
+                &[BlockArg::Value(offset)],
+            );
+        } else {
+            builder.ins().jump(perform_blk, &[BlockArg::Value(offset)]);
+        }
+
+        // 2. Foreign host pointer fallback (only active when foreign host memory is enabled).
+        builder.switch_to_block(foreign_occ_blk);
         let occ_ptr = builder.ins().load(
             emit.ptr_type,
             ro,
@@ -1271,7 +1636,7 @@ pub(super) fn emit_unsafe_inline_fast_path(
     };
 
     if has_base {
-        let base_ptr = i64_to_ptr(builder, emit.ptr_type, raw_args[1]);
+        let base_ptr = i64_to_ptr(builder, emit.ptr_type, op_args[1]);
         let heap_blk = builder.create_block();
         if emit.abi.is_wasm32 {
             builder
@@ -1502,7 +1867,7 @@ pub(super) fn emit_unsafe_inline_fast_path(
                 }
             };
             let val = if unaligned_big_endian_arg {
-                let be_i32 = builder.ins().ireduce(types::I32, raw_args[3]);
+                let be_i32 = builder.ins().ireduce(types::I32, op_args[3]);
                 let need_swap = if cfg!(target_endian = "little") {
                     builder.ins().icmp_imm_s(IntCC::NotEqual, be_i32, 0)
                 } else {
@@ -1532,7 +1897,7 @@ pub(super) fn emit_unsafe_inline_fast_path(
             has_base,
             unaligned_big_endian_arg,
         } => {
-            let val_raw = if has_base { raw_args[3] } else { raw_args[2] };
+            let val_raw = if has_base { op_args[3] } else { op_args[2] };
             let ty = elem.mem_type();
             let narrowed = if elem == UnsafeElem::Boolean {
                 let i32_v = builder.ins().ireduce(types::I32, val_raw);
@@ -1543,7 +1908,7 @@ pub(super) fn emit_unsafe_inline_fast_path(
                 builder.ins().ireduce(ty, val_raw)
             };
             let val = if unaligned_big_endian_arg {
-                let be_i32 = builder.ins().ireduce(types::I32, raw_args[4]);
+                let be_i32 = builder.ins().ireduce(types::I32, op_args[4]);
                 let need_swap = if cfg!(target_endian = "little") {
                     builder.ins().icmp_imm_s(IntCC::NotEqual, be_i32, 0)
                 } else {
@@ -1579,11 +1944,11 @@ pub(super) fn emit_unsafe_inline_fast_path(
             return_bool,
         } => {
             let (exp, new_v) = if is_long {
-                (raw_args[3], raw_args[4])
+                (op_args[3], op_args[4])
             } else {
                 (
-                    builder.ins().ireduce(types::I32, raw_args[3]),
-                    builder.ins().ireduce(types::I32, raw_args[4]),
+                    builder.ins().ireduce(types::I32, op_args[3]),
+                    builder.ins().ireduce(types::I32, op_args[4]),
                 )
             };
             let prev = builder
@@ -1601,9 +1966,9 @@ pub(super) fn emit_unsafe_inline_fast_path(
         }
         UnsafePrimOp::Rmw { is_long, is_add } => {
             let (ty, operand) = if is_long {
-                (types::I64, raw_args[3])
+                (types::I64, op_args[3])
             } else {
-                (types::I32, builder.ins().ireduce(types::I32, raw_args[3]))
+                (types::I32, builder.ins().ireduce(types::I32, op_args[3]))
             };
             let rmw_op = if is_add {
                 AtomicRmwOp::Add
@@ -1849,5 +2214,92 @@ mod tests {
             .add_method_ref(sun_unsafe, "getInt", "(Ljava/lang/Object;J)I")
             .expect("sun method ref");
         assert!(is_unsafe_inline_op(&pool, CallTarget::Virtual(sun_idx)));
+
+        // Verify `Unsafe.copyMemory` overloads.
+        let cp_obj = pool
+            .add_method_ref(
+                jdk_unsafe,
+                "copyMemory",
+                "(Ljava/lang/Object;JLjava/lang/Object;JJ)V",
+            )
+            .expect("copyMemory obj");
+        assert_eq!(
+            classify_unsafe_op(&pool, CallTarget::Virtual(cp_obj))
+                .expect("copyMemory obj")
+                .expected_raw_args(),
+            6
+        );
+        let cp_raw = pool
+            .add_method_ref(jdk_unsafe, "copyMemory", "(JJJ)V")
+            .expect("copyMemory raw");
+        assert_eq!(
+            classify_unsafe_op(&pool, CallTarget::Virtual(cp_raw))
+                .expect("copyMemory raw")
+                .expected_raw_args(),
+            4
+        );
+
+        // Verify `ScopedMemoryAccess` public + `*Internal` overloads (JDK 21/25 & JDK 17).
+        let sma = pool
+            .add_class("jdk/internal/misc/ScopedMemoryAccess")
+            .expect("sma");
+        let sma_cases: &[(&str, &str, usize, u8)] = &[
+            (
+                "getByte",
+                "(Ljdk/internal/foreign/MemorySessionImpl;Ljava/lang/Object;J)B",
+                4,
+                1,
+            ),
+            (
+                "getByteInternal",
+                "(Ljdk/internal/foreign/MemorySessionImpl;Ljava/lang/Object;J)B",
+                4,
+                1,
+            ),
+            (
+                "getShortUnaligned",
+                "(Ljdk/internal/foreign/MemorySessionImpl;Ljava/lang/Object;JZ)S",
+                5,
+                1,
+            ),
+            (
+                "getShortUnalignedInternal",
+                "(Ljdk/internal/foreign/MemorySessionImpl;Ljava/lang/Object;JZ)S",
+                5,
+                1,
+            ),
+            (
+                "putLongUnaligned",
+                "(Ljdk/internal/foreign/MemorySessionImpl;Ljava/lang/Object;JJZ)V",
+                6,
+                1,
+            ),
+            (
+                "getInt",
+                "(Ljdk/internal/misc/ScopedMemoryAccess$Scope;Ljava/lang/Object;J)I",
+                4,
+                1,
+            ),
+            (
+                "copyMemory",
+                "(Ljdk/internal/foreign/MemorySessionImpl;Ljdk/internal/foreign/MemorySessionImpl;Ljava/lang/Object;JLjava/lang/Object;JJ)V",
+                8,
+                2,
+            ),
+            (
+                "copyMemoryInternal",
+                "(Ljdk/internal/foreign/MemorySessionImpl;Ljdk/internal/foreign/MemorySessionImpl;Ljava/lang/Object;JLjava/lang/Object;JJ)V",
+                8,
+                2,
+            ),
+        ];
+        for &(name, desc, expected_args, expected_sessions) in sma_cases {
+            let idx = pool.add_method_ref(sma, name, desc).expect("sma ref");
+            let classified = classify_unsafe_op(&pool, CallTarget::Virtual(idx))
+                .unwrap_or_else(|| panic!("expected Some for ScopedMemoryAccess.{name}{desc}"));
+            assert_eq!(classified.expected_raw_args(), expected_args);
+            assert_eq!(classified.session_args, expected_sessions);
+            assert!(is_unsafe_inline_op(&pool, CallTarget::Special(idx)));
+        }
     }
 }

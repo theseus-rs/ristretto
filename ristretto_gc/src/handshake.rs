@@ -335,6 +335,13 @@ impl MutatorSlot {
         }
     }
 
+    /// Returns the address of the [`HandshakeCoordinator`] this slot is registered with (`0` if standalone).
+    #[inline]
+    #[must_use]
+    pub(crate) fn coordinator_addr(&self) -> usize {
+        self.coordinator_ptr.load(Ordering::Acquire)
+    }
+
     /// Increments attach depth (yielding briefly if the collector currently holds `MUTATOR_SCANNING`),
     /// suspends any distinct outer attached slot on this OS thread so at most one slot is ever
     /// `MUTATOR_ATTACHED` per thread, binds this slot into thread-local storage, and returns an
@@ -840,7 +847,7 @@ impl HandshakeCoordinator {
         slot.acked_fence_epoch
             .store(self.fence_epoch.load(Ordering::Acquire), Ordering::Relaxed);
         slot.coordinator_ptr
-            .store(std::ptr::from_ref(self) as usize, Ordering::Relaxed);
+            .store(std::ptr::from_ref(self) as usize, Ordering::Release);
         list.push(slot.clone());
         slot
     }
@@ -902,7 +909,7 @@ impl HandshakeCoordinator {
                 if let Ok(mut guard) = slot.tlab.try_lock()
                     && let Some(tlab) = guard.as_mut()
                 {
-                    tlab.retire_block(collector, slot);
+                    tlab.retire_block_and_cache(collector, slot);
                 }
                 slot.state.store(MUTATOR_DETACHED, Ordering::Release);
             }
@@ -912,7 +919,7 @@ impl HandshakeCoordinator {
             && let Some(tlab) = guard.as_mut()
         {
             crate::tlab::flush_pending_jit_tlab_into(tlab, current);
-            tlab.retire_block(collector, current);
+            tlab.retire_block_and_cache(collector, current);
         }
     }
 

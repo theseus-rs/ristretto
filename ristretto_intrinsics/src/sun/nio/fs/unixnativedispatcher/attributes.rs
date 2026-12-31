@@ -1384,11 +1384,7 @@ mod tests {
             handles
                 .insert(
                     i64::from(fd),
-                    FileHandle {
-                        file,
-                        append: false,
-                        mode: FileModeFlags::READ_WRITE,
-                    },
+                    FileHandle::new(file, false, FileModeFlags::READ_WRITE),
                 )
                 .await?;
             assert_eq!(managed_files::write(&*vm, i64::from(fd), b"x").await?, 1);
