@@ -66,5 +66,6 @@ native = [
     "dep:winit",
 ]
 x11-soft = [
+    "dep:libc",
     "dep:x11rb",
 ]

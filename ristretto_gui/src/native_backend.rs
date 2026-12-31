@@ -263,7 +263,7 @@ impl NativeDisplayBackend {
     /// [`run_with_native_gui`].
     #[must_use]
     pub fn new() -> (Arc<Self>, NativeGuiHandle) {
-        let headful = crate::detect_headful_environment();
+        let headful = crate::detect_native_desktop_environment();
         let inner = Arc::new(VirtualDisplayBackend::default());
         let hub = Arc::new(CommandHub::new());
         let hub_for_flush = hub.clone();

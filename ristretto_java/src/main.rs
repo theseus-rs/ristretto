@@ -64,7 +64,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    #[cfg(all(target_os = "macos", feature = "gui"))]
+    #[cfg(all(target_os = "macos", feature = "gui-core"))]
     {
         if cli.x_options.start_on_first_thread {
             // Run `main()` directly on OS thread 0 so native frameworks such as GLFW/AppKit can
@@ -74,7 +74,7 @@ fn main() -> Result<()> {
         // macOS AppKit requires `winit::EventLoop` on the main thread if a headful window opens.
         ristretto_vm::run_with_gui(move |backend| launch(cli, Some(backend)))
     }
-    #[cfg(not(all(target_os = "macos", feature = "gui")))]
+    #[cfg(not(all(target_os = "macos", feature = "gui-core")))]
     {
         #[cfg(all(target_os = "linux", target_env = "musl"))]
         {

@@ -53,23 +53,26 @@ ristretto_classloader = { path = "../ristretto_classloader" }
 tempfile = { workspace = true }
 
 [features]
-default = ["audio", "gui-native", "mimalloc", "tls-rustls-aws-lc-rs"]
+default = ["audio", "gui", "mimalloc", "tls-rustls-aws-lc-rs"]
 audio = [
     "ristretto_vm/audio",
 ]
 gui = [
-    "ristretto_vm/gui",
+    "gui-native",
+]
+gui-core = [
+    "ristretto_vm/gui-core",
 ]
 gui-fbdev = [
-    "gui",
+    "gui-core",
     "ristretto_vm/gui-fbdev",
 ]
 gui-native = [
-    "gui",
+    "gui-core",
     "ristretto_vm/gui-native",
 ]
 gui-x11-soft = [
-    "gui",
+    "gui-core",
     "ristretto_vm/gui-x11-soft",
 ]
 mimalloc = ["dep:mimalloc"]

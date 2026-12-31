@@ -46,12 +46,10 @@ pub use virtual_backend::{
 #[cfg(all(unix, not(target_os = "macos"), feature = "x11-soft"))]
 pub use x11_soft_backend::X11SoftDisplayBackend;
 
-/// Auto-detects whether the host OS currently provides a headful graphical display.
-///
-/// Matches `HotSpot`'s `GraphicsEnvironment.isHeadless()` heuristic, including directly accessible
-/// Linux `/dev/fb0` console framebuffers when the `fbdev` feature is enabled.
+/// Detects whether a native desktop windowing session (`AppKit`, Win32, X11, or Wayland) is
+/// available for `winit` + `wgpu`, excluding direct Linux `/dev/fb0` consoles.
 #[must_use]
-pub fn detect_headful_environment() -> bool {
+pub(crate) fn detect_native_desktop_environment() -> bool {
     #[cfg(target_family = "wasm")]
     {
         false
@@ -72,16 +70,25 @@ pub fn detect_headful_environment() -> bool {
         not(target_os = "windows")
     ))]
     {
-        let has_desktop = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
-            || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
-        #[cfg(all(target_os = "linux", feature = "fbdev"))]
-        {
-            has_desktop || FbdevDisplayBackend::is_available()
-        }
-        #[cfg(not(all(target_os = "linux", feature = "fbdev")))]
-        {
-            has_desktop
-        }
+        std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+    }
+}
+
+/// Auto-detects whether the host OS currently provides a headful graphical display.
+///
+/// Matches `HotSpot`'s `GraphicsEnvironment.isHeadless()` heuristic, including directly accessible
+/// Linux `/dev/fb0` console framebuffers when the `fbdev` feature is enabled.
+#[must_use]
+pub fn detect_headful_environment() -> bool {
+    let has_desktop = detect_native_desktop_environment();
+    #[cfg(all(target_os = "linux", feature = "fbdev"))]
+    {
+        has_desktop || FbdevDisplayBackend::is_available()
+    }
+    #[cfg(not(all(target_os = "linux", feature = "fbdev")))]
+    {
+        has_desktop
     }
 }
 
@@ -95,10 +102,7 @@ pub fn has_default_headful_backend() -> bool {
         not(target_os = "macos")
     ))]
     {
-        if std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
-            || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
-            || cfg!(target_os = "windows")
-        {
+        if detect_native_desktop_environment() {
             return true;
         }
     }
@@ -126,9 +130,7 @@ pub fn has_default_headful_backend() -> bool {
 /// 4. [`HeadlessDisplayBackend`] fallback
 #[must_use]
 pub fn default_display_backend() -> Arc<dyn DisplayBackend> {
-    let has_desktop = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
-        || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
-        || cfg!(target_os = "windows");
+    let has_desktop = detect_native_desktop_environment();
 
     #[cfg(all(
         feature = "native",
@@ -213,6 +215,14 @@ mod tests {
         assert!(!has_default);
 
         let backend = default_display_backend();
-        assert_eq!(backend.is_headful(), has_default);
+        if !has_default {
+            assert!(!backend.is_headful());
+        } else if cfg!(all(
+            feature = "native",
+            not(target_family = "wasm"),
+            not(target_os = "macos")
+        )) {
+            assert!(backend.is_headful());
+        }
     }
 }

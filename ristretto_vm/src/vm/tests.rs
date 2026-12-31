@@ -686,7 +686,7 @@ fn test_display_backend_predicates_respect_cached_none_and_lazy_probe() {
     assert!(VM::has_display_backend_state(&headless, false));
     assert!(!VM::has_headful_display_state(&headless, false));
 
-    #[cfg(feature = "gui")]
+    #[cfg(feature = "gui-core")]
     {
         let headful: OnceLock<Option<Arc<dyn DisplayBackend>>> = OnceLock::new();
         let backend: Arc<dyn DisplayBackend> =
