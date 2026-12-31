@@ -1053,6 +1053,10 @@ impl Arena {
     fn max_cached_singles(&self) -> usize {
         if self.max_heap_bytes == usize::MAX {
             512
+        } else if self.max_heap_bytes <= 192 * 1024 * 1024 {
+            // Keep idle cached single-block slabs tight on memory-constrained targets (e.g.
+            // 256 MiB PS3 Linux with `-Xmx64m`..`-Xmx128m`) so RSS tracks `-Xmx` closely.
+            (self.max_heap_bytes / BLOCK_SIZE / 8).clamp(16, 256)
         } else {
             (self.max_heap_bytes / BLOCK_SIZE / 4).clamp(64, 4096)
         }
@@ -1063,6 +1067,10 @@ impl Arena {
     fn should_decommit_excess(&self, initialized_blocks: usize) -> bool {
         let keep_bytes = if self.max_heap_bytes == usize::MAX {
             64 * 1024 * 1024
+        } else if self.max_heap_bytes <= 192 * 1024 * 1024 {
+            self.max_heap_bytes
+                .saturating_add(self.max_heap_bytes / 4)
+                .min(192 * 1024 * 1024)
         } else {
             self.max_heap_bytes.saturating_mul(2).min(192 * 1024 * 1024)
         };

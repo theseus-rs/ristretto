@@ -390,7 +390,7 @@ pub(crate) fn host_os_name() -> &'static str {
 
 /// Returns the host architecture in Java `os.arch` format.
 pub(crate) fn host_os_arch() -> &'static str {
-    java_os_arch(ARCH, OS)
+    java_os_arch(ARCH, OS, cfg!(target_endian = "big"))
 }
 
 /// Returns the host user home directory string (avoiding `shell32.dll` on Windows).
@@ -455,12 +455,14 @@ pub(crate) fn host_temp_dir() -> String {
     }
 }
 
-/// `OpenJDK` uses platform-specific spellings for the x86 architectures in `os.arch`.
-fn java_os_arch<'a>(arch: &'a str, os: &str) -> &'a str {
-    match (arch, os) {
-        ("x86", "linux") => "i386",
-        ("x86_64", "macos") => "x86_64",
-        ("x86_64", _) => "amd64",
+/// `OpenJDK` uses platform-specific spellings for some architectures in `os.arch`.
+fn java_os_arch<'a>(arch: &'a str, os: &str, big_endian: bool) -> &'a str {
+    match (arch, os, big_endian) {
+        ("x86", "linux", _) => "i386",
+        ("x86_64", "macos", _) => "x86_64",
+        ("x86_64", _, _) => "amd64",
+        ("powerpc64", _, true) => "ppc64",
+        ("powerpc64", _, false) => "ppc64le",
         _ => arch,
     }
 }
@@ -820,15 +822,17 @@ mod tests {
 
     #[test]
     fn java_os_arch_uses_openjdk_platform_names() {
-        for (arch, os, expected) in [
-            ("x86", "linux", "i386"),
-            ("x86", "windows", "x86"),
-            ("x86_64", "linux", "amd64"),
-            ("x86_64", "windows", "amd64"),
-            ("x86_64", "macos", "x86_64"),
-            ("aarch64", "macos", "aarch64"),
+        for (arch, os, big_endian, expected) in [
+            ("x86", "linux", false, "i386"),
+            ("x86", "windows", false, "x86"),
+            ("x86_64", "linux", false, "amd64"),
+            ("x86_64", "windows", false, "amd64"),
+            ("x86_64", "macos", false, "x86_64"),
+            ("aarch64", "macos", false, "aarch64"),
+            ("powerpc64", "linux", true, "ppc64"),
+            ("powerpc64", "linux", false, "ppc64le"),
         ] {
-            assert_eq!(java_os_arch(arch, os), expected);
+            assert_eq!(java_os_arch(arch, os, big_endian), expected);
         }
     }
 

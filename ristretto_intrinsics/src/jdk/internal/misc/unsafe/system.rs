@@ -83,13 +83,27 @@ pub fn load_fence<T: Thread + 'static>(
     Ok(None)
 }
 
+/// Returns the host operating system's memory page size in bytes (e.g. `4096` on x86_64 Linux,
+/// `16384` on Apple Silicon, or `65536` on 64 KiB-page `PowerPC64` / PS3 Linux kernels).
+#[must_use]
+pub(crate) fn os_page_size() -> i32 {
+    #[cfg(unix)]
+    {
+        let gran = crate::java::nio::os_mapping::allocation_granularity();
+        i32::try_from(gran).unwrap_or(4096)
+    }
+    #[cfg(not(unix))]
+    {
+        i32::try_from(ristretto_types::NativeMemory::PAGE_ALIGNMENT).unwrap_or(4096)
+    }
+}
+
 #[intrinsic_method("jdk/internal/misc/Unsafe.pageSize()I", Equal(JAVA_11))]
 pub fn page_size<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let page_size = i32::try_from(ristretto_types::NativeMemory::PAGE_ALIGNMENT)?;
-    Ok(Some(Value::Int(page_size)))
+    Ok(Some(Value::Int(os_page_size())))
 }
 
 struct ParkGuard<'a> {
@@ -163,7 +177,7 @@ pub async fn register_natives<T: Thread + 'static>(
         class.set_static_value("BIG_ENDIAN", Value::from(big_endian))?;
         let unaligned = cfg!(any(target_arch = "x86", target_arch = "x86_64"));
         class.set_static_value("UNALIGNED_ACCESS", Value::from(unaligned))?;
-        let page_size = i32::try_from(ristretto_types::NativeMemory::PAGE_ALIGNMENT)?;
+        let page_size = os_page_size();
         class.set_static_value("PAGE_SIZE", Value::Int(page_size))?;
     }
     Ok(None)
