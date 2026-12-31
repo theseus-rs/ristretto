@@ -5020,6 +5020,8 @@ dependencies = [
  "ahash",
  "arboard",
  "criterion",
+ "libc",
+ "memmap2",
  "open",
  "parking_lot 0.13.0",
  "pollster",
@@ -5030,6 +5032,7 @@ dependencies = [
  "tracing",
  "wgpu",
  "winit",
+ "x11rb",
 ]
 
 [[package]]
