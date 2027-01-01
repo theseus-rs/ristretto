@@ -7,7 +7,7 @@ mod jdk_intrinsics;
 mod speculative;
 pub(super) mod unsafe_intrinsics;
 
-#[cfg(all(test, not(any(target_family = "wasm", target_arch = "powerpc64"))))]
+#[cfg(all(test, not(target_family = "wasm")))]
 pub(super) use ic_dispatch::build_tid_hash_table;
 
 use ic_dispatch::{emit_call_ic_dispatch, emit_slow_invoke};

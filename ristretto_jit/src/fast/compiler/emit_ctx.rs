@@ -1098,7 +1098,7 @@ impl EmitCtx<'_> {
             .brif(satb_flag, satb_cold, &[], after_satb, &[]);
 
         builder.switch_to_block(satb_cold);
-        self.emit_satb_filter_and_call(builder, satb_flag, old_val, after_satb);
+        self.emit_satb_filter_and_call(builder, satb_active_ptr, old_val, after_satb);
         builder.switch_to_block(after_satb);
     }
 
@@ -1136,7 +1136,7 @@ impl EmitCtx<'_> {
         let old_val = builder
             .ins()
             .load(ptr_type, MemFlagsData::trusted(), slot_addr, 0);
-        self.emit_satb_filter_and_call(builder, satb_flag, old_val, after_satb);
+        self.emit_satb_filter_and_call(builder, satb_active_ptr, old_val, after_satb);
         builder.switch_to_block(after_satb);
     }
 
@@ -1187,7 +1187,7 @@ impl EmitCtx<'_> {
             slot_addr,
             new_val,
         );
-        self.emit_satb_filter_and_call(builder, satb_flag, old_val, after_store);
+        self.emit_satb_filter_and_call(builder, satb_active_ptr, old_val, after_store);
         builder.switch_to_block(after_store);
     }
 
@@ -1195,7 +1195,7 @@ impl EmitCtx<'_> {
     fn emit_satb_filter_and_call(
         &self,
         builder: &mut FunctionBuilder<'_>,
-        satb_flag: Value,
+        satb_active_ptr: Value,
         old_val: Value,
         after_satb: Block,
     ) {
@@ -1206,6 +1206,21 @@ impl EmitCtx<'_> {
             .brif(old_val, satb_check_old, &[], after_satb, &[]);
 
         builder.switch_to_block(satb_check_old);
+        // Acquire-reload `satb_active` on the cold path so weak-memory-model targets (AArch64,
+        // PowerPC64) synchronize with `finish_preparing_locked`'s `satb_active.store(..., SeqCst)`
+        // before inspecting `mark_lo` or `BlockHeader::mark_bitmap` (zeroed with `Relaxed`).
+        let satb_flag = builder.ins().atomic_load(
+            types::I8,
+            MemFlagsData::trusted().with_volatile(true),
+            satb_active_ptr,
+        );
+        let satb_active_now = builder.create_block();
+        builder.set_cold_block(satb_active_now);
+        builder
+            .ins()
+            .brif(satb_flag, satb_active_now, &[], after_satb, &[]);
+
+        builder.switch_to_block(satb_active_now);
         // `satb_active` encodes `1` (Full GC) and `2` (Young GC). During Young GC, old-gen
         // objects (`OLD_BIT == 1 << 2`) are implicitly live and never need SATB recording;
         // filter them inline (`((satb_flag & 2) << 1) & mark_lo != 0`) without crossing FFI.
@@ -1323,11 +1338,13 @@ impl EmitCtx<'_> {
 
                 builder.switch_to_block(card_check);
                 // `EXTERNAL_LOS_BIT` (`1 << 15`) lies in the low 32 bits of `ObjectHeader::mark_word`.
+                let mark_lo_offset = self.heap.mark_word_offset as i32
+                    + if self.isa.is_big_endian() { 4 } else { 0 };
                 let mark_lo = builder.ins().load(
                     types::I32,
                     MemFlagsData::trusted(),
                     owner_obj,
-                    self.heap.mark_word_offset as i32,
+                    mark_lo_offset,
                 );
                 let is_ext_los = builder
                     .ins()
