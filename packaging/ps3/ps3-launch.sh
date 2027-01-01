@@ -26,22 +26,33 @@ AUDIO_RATE="${RISTRETTO_PS3_AUDIO_RATE:-22050}"
 DISK_DIR="${RISTRETTO_PS3_DISK_DIR:-$SCRIPT_DIR/disks}"
 EXTRA_ARGS=()
 
+require_opt_arg() {
+    if [ "$1" -lt 2 ] || [ -z "${3:-}" ]; then
+        echo "[error] $2 requires an argument" >&2
+        exit 2
+    fi
+}
+
 while [ $# -gt 0 ]; do
     case "$1" in
         --abi)
-            ABI="${2:-auto}"
+            require_opt_arg $# "$1" "${2:-}"
+            ABI="$2"
             shift 2
             ;;
         --xmx)
-            XMX="${2:-96}"
+            require_opt_arg $# "$1" "${2:-}"
+            XMX="$2"
             shift 2
             ;;
         --audio-rate)
-            AUDIO_RATE="${2:-22050}"
+            require_opt_arg $# "$1" "${2:-}"
+            AUDIO_RATE="$2"
             shift 2
             ;;
         --disk-dir)
-            DISK_DIR="${2:-$DISK_DIR}"
+            require_opt_arg $# "$1" "${2:-}"
+            DISK_DIR="$2"
             shift 2
             ;;
         -h|--help)
@@ -60,7 +71,7 @@ Controls (PS3 USB/Bluetooth Keyboard or DualShock 3 / Sixaxis):
   Gamepad:  D-Pad / Left Stick = Move/Turn, Cross/R2 = Fire, Circle/Triangle = Use,
             L1/R1 = Strafe, Start = Menu, Select = Map
 
-Any unrecognized arguments (e.g. --headless-test, --freedos, --no-audio) are passed through.
+Any unrecognized arguments (e.g. --headless-test, --freedos, --no-sound) are passed through.
 EOF
             exit 0
             ;;
@@ -108,9 +119,10 @@ BIN="$(pick_binary)"
 # 2. Locate prebuilt jpc-doom.jar
 JAR="${RISTRETTO_JPC_JAR:-}"
 if [ -z "$JAR" ]; then
+    CACHE_DIR="${RISTRETTO_JPC_CACHE_DIR:-$HOME/.ristretto/jpc}"
     for candidate in \
         "$SCRIPT_DIR/jpc-doom.jar" \
-        "$HOME/.ristretto/jpc"/jpc-doom-*.jar; do
+        "$CACHE_DIR"/jpc-doom-*.jar; do
         if [ -f "$candidate" ]; then
             JAR="$candidate"
             break
@@ -123,7 +135,7 @@ if [ -z "$JAR" ] || [ ! -f "$JAR" ]; then
 fi
 
 # 3. Locate & verify Big-Endian Java 25 JAVA_HOME
-JDK="${JAVA_HOME:-}"
+JDK="${JAVA_HOME:-${RISTRETTO_JDK_HOME:-}}"
 if [ -z "$JDK" ]; then
     for candidate in \
         "$SCRIPT_DIR/jdk25-be" \
@@ -187,4 +199,4 @@ exec "$BIN" \
     --file-backed-disks \
     --disk-dir "$DISK_DIR" \
     --audio-rate "$AUDIO_RATE" \
-    "${EXTRA_ARGS[@]}"
+    ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}

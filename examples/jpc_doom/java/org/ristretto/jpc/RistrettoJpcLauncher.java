@@ -106,13 +106,30 @@ public final class RistrettoJpcLauncher {
         if (in == null) {
             return memSpec;
         }
-        try (InputStream src = in; FileOutputStream out = new FileOutputStream(target)) {
-            byte[] buf = new byte[65536];
-            int n;
-            while ((n = src.read(buf)) >= 0) {
-                if (n > 0) {
-                    out.write(buf, 0, n);
+        File tmp = File.createTempFile("." + fileName + ".", ".tmp", diskDir);
+        boolean moved = false;
+        try {
+            try (InputStream src = in; FileOutputStream out = new FileOutputStream(tmp)) {
+                byte[] buf = new byte[65536];
+                int n;
+                while ((n = src.read(buf)) >= 0) {
+                    if (n > 0) {
+                        out.write(buf, 0, n);
+                    }
                 }
+                out.getFD().sync();
+            }
+            if (tmp.renameTo(target)) {
+                moved = true;
+            } else if (target.isFile() && target.length() > 0L) {
+                moved = true;
+                tmp.delete();
+            } else {
+                throw new IOException("Failed to rename extracted disk image to " + target);
+            }
+        } finally {
+            if (!moved) {
+                tmp.delete();
             }
         }
         return target.getAbsolutePath();
@@ -844,7 +861,7 @@ public final class RistrettoJpcLauncher {
                 diskDir = new File(args[++i]);
             } else if ("--sound".equals(arg) || "-sound".equals(arg)) {
                 soundOverride = Boolean.TRUE;
-            } else if ("--no-sound".equals(arg)) {
+            } else if ("--no-sound".equals(arg) || "--no-audio".equals(arg)) {
                 soundOverride = Boolean.FALSE;
             } else if ("--ips".equals(arg) && i + 1 < args.length) {
                 ipsOverride = Integer.valueOf(args[++i]);

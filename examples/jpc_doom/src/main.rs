@@ -53,25 +53,18 @@ fn main() -> ristretto_vm::Result<()> {
 
 #[cfg(not(target_family = "wasm"))]
 #[cfg_attr(
-    not(feature = "gui"),
+    not(feature = "gui-core"),
     expect(
         clippy::needless_pass_by_value,
-        reason = "args is moved into the 'static run_with_gui closure when gui is enabled"
+        reason = "args is moved into the 'static run_with_gui closure when gui-core is enabled"
     )
 )]
 fn run_launcher(args: Vec<String>) -> ristretto_vm::Result<()> {
-    if args.iter().any(|a| a == "--headless-test") {
-        launch_headless(&args)
-    } else {
-        #[cfg(feature = "gui")]
-        {
-            ristretto_vm::run_with_gui(move |backend| launch_gui(backend, &args))
-        }
-        #[cfg(not(feature = "gui"))]
-        {
-            launch_headless(&args)
-        }
+    #[cfg(feature = "gui-core")]
+    if !args.iter().any(|a| a == "--headless-test") {
+        return ristretto_vm::run_with_gui(move |backend| launch_gui(backend, &args));
     }
+    launch_headless(&args)
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -90,7 +83,7 @@ fn build_tokio_runtime() -> ristretto_vm::Result<tokio::runtime::Runtime> {
     Ok(builder.thread_stack_size(stack_size).enable_all().build()?)
 }
 
-#[cfg(all(not(target_family = "wasm"), feature = "gui"))]
+#[cfg(all(not(target_family = "wasm"), feature = "gui-core"))]
 fn launch_gui(
     display_backend: std::sync::Arc<dyn ristretto_types::DisplayBackend>,
     args: &[String],
@@ -121,9 +114,12 @@ struct HostCliOptions {
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn parse_host_cli(args: &[String]) -> HostCliOptions {
+fn parse_host_cli(args: &[String]) -> ristretto_vm::Result<HostCliOptions> {
+    use ristretto_vm::Error;
+
     let mut java_home = std::env::var_os("JAVA_HOME")
         .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("RISTRETTO_JDK_HOME").filter(|v| !v.is_empty()))
         .map(std::path::PathBuf::from);
     let mut jar_path = std::env::var_os("RISTRETTO_JPC_JAR")
         .filter(|v| !v.is_empty())
@@ -134,46 +130,59 @@ fn parse_host_cli(args: &[String]) -> HostCliOptions {
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--java-home" => {
-                if let Some(val) = iter.next() {
-                    java_home = Some(std::path::PathBuf::from(val));
-                } else {
-                    java_args.push(arg.clone());
-                }
+                let Some(val) = iter.next().filter(|v| !v.is_empty()) else {
+                    return Err(Error::InternalError(
+                        "--java-home requires a path argument".to_owned(),
+                    ));
+                };
+                java_home = Some(std::path::PathBuf::from(val));
             }
-            "--jar" => {
-                if let Some(val) = iter.next() {
-                    jar_path = Some(std::path::PathBuf::from(val));
-                } else {
-                    java_args.push(arg.clone());
-                }
+            "--jar" | "--jpc-jar" => {
+                let Some(val) = iter.next().filter(|v| !v.is_empty()) else {
+                    return Err(Error::InternalError(format!(
+                        "{arg} requires a path argument"
+                    )));
+                };
+                jar_path = Some(std::path::PathBuf::from(val));
             }
             "--xmx" => {
-                if let Some(val) = iter.next() {
-                    if let Ok(mib) = val.parse::<usize>()
-                        && mib >= 16
-                    {
-                        xmx_mib = Some(mib);
-                    }
-                } else {
-                    java_args.push(arg.clone());
+                let Some(val) = iter.next() else {
+                    return Err(Error::InternalError(
+                        "--xmx requires an integer MiB argument (>= 16)".to_owned(),
+                    ));
+                };
+                let Ok(mib) = val.parse::<usize>() else {
+                    return Err(Error::InternalError(format!(
+                        "invalid --xmx value '{val}': expected integer MiB >= 16"
+                    )));
+                };
+                if mib < 16 {
+                    return Err(Error::InternalError(format!(
+                        "invalid --xmx value '{val}': minimum heap size is 16 MiB"
+                    )));
                 }
+                xmx_mib = Some(mib);
             }
             other => {
                 java_args.push(other.to_owned());
             }
         }
     }
-    HostCliOptions {
+    Ok(HostCliOptions {
         java_home,
         jar_path,
         xmx_mib,
         java_args,
-    }
+    })
 }
 
 #[cfg(all(not(target_family = "wasm"), not(feature = "download")))]
 fn find_cached_jpc_jar() -> Option<std::path::PathBuf> {
-    let cache_dir = dirs::home_dir()?.join(".ristretto").join("jpc");
+    let cache_dir = std::env::var("RISTRETTO_JPC_CACHE_DIR")
+        .ok()
+        .filter(|dir| !dir.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|home| home.join(".ristretto").join("jpc")))?;
     let entries = std::fs::read_dir(cache_dir).ok()?;
     let mut jars: Vec<std::path::PathBuf> = entries
         .flatten()
@@ -190,42 +199,93 @@ fn find_cached_jpc_jar() -> Option<std::path::PathBuf> {
     jars.pop()
 }
 
+#[cfg(not(target_family = "wasm"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PreextractMode {
+    Doom,
+    FreeDos,
+    Linux,
+}
+
 /// Streams bundled DOS/DOOM disk images out of `jar_path` directly to `disk_dir` using an 8 KiB
-/// copy buffer before booting the JVM when `--file-backed-disks` is active.
+/// copy buffer before booting the JVM when file-backed disks are active.
 ///
 /// Avoids decompressing 16 MiB disk images into temporary Rust `Vec<u8>` + Java `byte[]` buffers
 /// through `ClassLoader.getResourceAsStream` on 256 MiB targets such as `PlayStation` 3 Linux.
 #[cfg(not(target_family = "wasm"))]
 fn preextract_file_backed_disks(jar_path: &std::path::Path, java_args: &[String]) {
-    if !java_args.iter().any(|a| a == "--file-backed-disks") {
-        return;
-    }
+    preextract_file_backed_disks_with_default(jar_path, java_args, cfg!(target_arch = "powerpc64"));
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn preextract_file_backed_disks_with_default(
+    jar_path: &std::path::Path,
+    java_args: &[String],
+    default_file_backed: bool,
+) {
+    let mut file_backed = default_file_backed;
     let mut disk_dir = std::env::temp_dir().join("ristretto-jpc-disks");
-    let mut is_freedos = false;
-    let mut is_linux = false;
+    let mut mode = PreextractMode::Doom;
+    let mut custom_floppy = false;
+    let mut custom_hard_disk = false;
     let mut iter = java_args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
+            "--file-backed-disks" => file_backed = true,
+            "--mem-disks" => file_backed = false,
             "--disk-dir" => {
                 if let Some(dir) = iter.next() {
                     disk_dir = std::path::PathBuf::from(dir);
                 }
             }
-            "--freedos" => is_freedos = true,
-            "--linux" => is_linux = true,
+            "--doom" => mode = PreextractMode::Doom,
+            "--freedos" => mode = PreextractMode::FreeDos,
+            "--linux" => mode = PreextractMode::Linux,
+            "--fda" => {
+                let _ = iter.next();
+                custom_floppy = true;
+            }
+            "--hda" => {
+                let _ = iter.next();
+                custom_hard_disk = true;
+            }
+            "--boot" | "--ips" | "--audio-rate" | "--screenshot" => {
+                let _ = iter.next();
+            }
             _ => {}
         }
     }
-    let entries: &[&str] = if is_linux {
-        &["resources/images/linux.img"]
-    } else if is_freedos {
-        &[
-            "resources/images/freedos14.img",
-            "resources/images/freedos-hda.img",
-        ]
-    } else {
-        &["resources/images/floppy.img", "resources/images/doom.img"]
-    };
+    if !file_backed {
+        return;
+    }
+
+    let mut entries: Vec<&str> = Vec::with_capacity(2);
+    match mode {
+        PreextractMode::Linux => {
+            if !custom_hard_disk {
+                entries.push("resources/images/linux.img");
+            }
+        }
+        PreextractMode::FreeDos => {
+            if !custom_floppy {
+                entries.push("resources/images/freedos14.img");
+            }
+            if !custom_hard_disk {
+                entries.push("resources/images/freedos-hda.img");
+            }
+        }
+        PreextractMode::Doom => {
+            if !custom_floppy {
+                entries.push("resources/images/floppy.img");
+            }
+            if !custom_hard_disk {
+                entries.push("resources/images/doom.img");
+            }
+        }
+    }
+    if entries.is_empty() {
+        return;
+    }
 
     if std::fs::create_dir_all(&disk_dir).is_err() {
         return;
@@ -236,7 +296,8 @@ fn preextract_file_backed_disks(jar_path: &std::path::Path, java_args: &[String]
     let Ok(mut archive) = zip::ZipArchive::new(file) else {
         return;
     };
-    for &entry_path in entries {
+    let pid = std::process::id();
+    for (idx, entry_path) in entries.into_iter().enumerate() {
         let Some(file_name) = std::path::Path::new(entry_path).file_name() else {
             continue;
         };
@@ -247,13 +308,36 @@ fn preextract_file_backed_disks(jar_path: &std::path::Path, java_args: &[String]
         let Ok(mut src) = archive.by_name(entry_path) else {
             continue;
         };
-        let Ok(mut dst) = std::fs::File::create(&target) else {
-            continue;
-        };
-        if std::io::copy(&mut src, &mut dst).is_err() {
-            let _ = std::fs::remove_file(&target);
+        let tmp_name = format!(".{}.tmp-{pid}-{idx}", file_name.to_string_lossy());
+        let tmp_path = disk_dir.join(tmp_name);
+        let write_ok = (|| -> std::io::Result<()> {
+            use std::io::Write as _;
+            let mut dst = std::fs::File::create(&tmp_path)?;
+            std::io::copy(&mut src, &mut dst)?;
+            dst.flush()?;
+            Ok(())
+        })();
+        if write_ok.is_err() || std::fs::rename(&tmp_path, &target).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
         }
     }
+}
+
+#[cfg(all(
+    not(target_family = "wasm"),
+    feature = "download",
+    feature = "tls-rustls-ring"
+))]
+fn ensure_rustls_ring_provider() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        #[expect(
+            deprecated,
+            reason = "tls-rustls-ring explicitly selects the ring CryptoProvider"
+        )]
+        let provider = rustls::crypto::ring::default_provider();
+        let _ = provider.install_default();
+    });
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -263,7 +347,10 @@ async fn start_jpc(
 ) -> ristretto_vm::Result<std::sync::Arc<ristretto_vm::VM>> {
     use ristretto_vm::{ConfigurationBuilder, Error, VM};
 
-    let cli = parse_host_cli(args);
+    let cli = parse_host_cli(args)?;
+
+    #[cfg(all(feature = "download", feature = "tls-rustls-ring"))]
+    ensure_rustls_ring_provider();
 
     #[cfg(feature = "download")]
     let java_home = if let Some(explicit) = cli.java_home {
@@ -278,7 +365,8 @@ async fn start_jpc(
     #[cfg(not(feature = "download"))]
     let Some(java_home) = cli.java_home else {
         return Err(Error::InternalError(
-            "offline jpc_doom build requires --java-home <path> or JAVA_HOME".to_owned(),
+            "offline jpc_doom build requires --java-home <path>, JAVA_HOME, or RISTRETTO_JDK_HOME"
+                .to_owned(),
         ));
     };
 
@@ -308,12 +396,7 @@ async fn start_jpc(
         .jar(jar_path);
     if let Some(xmx_mib) = cli.xmx_mib {
         let max_bytes = xmx_mib.saturating_mul(1024 * 1024);
-        let gc = ristretto_gc::GarbageCollector::with_config(
-            ristretto_gc::ConfigurationBuilder::new()
-                .max_heap_bytes(max_bytes)
-                .build(),
-        );
-        builder = builder.garbage_collector(gc);
+        builder = builder.max_heap_size(max_bytes);
     }
     if let Some(backend) = display_backend {
         builder = builder.display_backend(backend);
@@ -330,7 +413,118 @@ async fn start_jpc(
     }
 }
 
-#[cfg(all(test, not(target_family = "wasm"), feature = "gui"))]
+#[cfg(all(test, not(target_family = "wasm")))]
+mod host_cli_tests {
+    use super::*;
+    use std::io::Write as _;
+    use zip::write::SimpleFileOptions;
+
+    #[test]
+    fn parse_host_cli_accepts_jar_aliases_and_validates_xmx() {
+        let args = vec![
+            "--java-home".to_owned(),
+            "/opt/jdk25".to_owned(),
+            "--jpc-jar".to_owned(),
+            "/opt/jpc-doom.jar".to_owned(),
+            "--xmx".to_owned(),
+            "96".to_owned(),
+            "--headless-test".to_owned(),
+            "--doom".to_owned(),
+        ];
+        let parsed = parse_host_cli(&args).expect("valid args");
+        assert_eq!(
+            parsed.java_home,
+            Some(std::path::PathBuf::from("/opt/jdk25"))
+        );
+        assert_eq!(
+            parsed.jar_path,
+            Some(std::path::PathBuf::from("/opt/jpc-doom.jar"))
+        );
+        assert_eq!(parsed.xmx_mib, Some(96));
+        assert_eq!(parsed.java_args, vec!["--headless-test", "--doom"]);
+
+        assert!(parse_host_cli(&["--xmx".to_owned(), "8".to_owned()]).is_err());
+        assert!(parse_host_cli(&["--xmx".to_owned(), "96m".to_owned()]).is_err());
+        assert!(parse_host_cli(&["--xmx".to_owned()]).is_err());
+        assert!(parse_host_cli(&["--java-home".to_owned()]).is_err());
+        assert!(parse_host_cli(&["--jar".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn preextract_respects_defaults_overrides_and_atomic_rename() {
+        let root = std::env::temp_dir().join(format!("jpc-doom-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create temp test dir");
+        let jar_path = root.join("test.jar");
+        {
+            let file = std::fs::File::create(&jar_path).expect("create jar");
+            let mut writer = zip::ZipWriter::new(file);
+            let opts = SimpleFileOptions::default();
+            for (name, body) in [
+                ("resources/images/floppy.img", b"floppy-bytes".as_slice()),
+                ("resources/images/doom.img", b"doom-bytes".as_slice()),
+                ("resources/images/freedos14.img", b"fd14-bytes".as_slice()),
+                (
+                    "resources/images/freedos-hda.img",
+                    b"fdhda-bytes".as_slice(),
+                ),
+            ] {
+                writer.start_file(name, opts).expect("start zip entry");
+                writer.write_all(body).expect("write zip entry");
+            }
+            writer.finish().expect("finish jar");
+        }
+
+        // Default true (powerpc64) + --mem-disks suppresses extraction.
+        let dir_mem = root.join("mem");
+        let args_mem = vec![
+            "--disk-dir".to_owned(),
+            dir_mem.to_string_lossy().into_owned(),
+            "--mem-disks".to_owned(),
+        ];
+        preextract_file_backed_disks_with_default(&jar_path, &args_mem, true);
+        assert!(!dir_mem.exists());
+
+        // Default true without explicit --file-backed-disks + last-flag-wins (--freedos --doom).
+        let dir_doom = root.join("doom");
+        let args_doom = vec![
+            "--disk-dir".to_owned(),
+            dir_doom.to_string_lossy().into_owned(),
+            "--freedos".to_owned(),
+            "--doom".to_owned(),
+        ];
+        preextract_file_backed_disks_with_default(&jar_path, &args_doom, true);
+        assert_eq!(
+            std::fs::read(dir_doom.join("floppy.img")).expect("floppy"),
+            b"floppy-bytes"
+        );
+        assert_eq!(
+            std::fs::read(dir_doom.join("doom.img")).expect("doom"),
+            b"doom-bytes"
+        );
+        assert!(!dir_doom.join("freedos14.img").exists());
+        let leftover_tmps: Vec<_> = std::fs::read_dir(&dir_doom)
+            .expect("read dir")
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftover_tmps.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(all(feature = "download", feature = "tls-rustls-ring"))]
+    #[test]
+    fn reqwest_client_builds_under_tls_rustls_ring() {
+        ensure_rustls_ring_provider();
+        let client = reqwest::Client::builder()
+            .user_agent("ristretto-jpc-example-test")
+            .build();
+        assert!(client.is_ok(), "expected reqwest client to build with ring");
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm"), feature = "gui-core"))]
 mod tests {
     use super::*;
     use ristretto_types::DisplayBackend;

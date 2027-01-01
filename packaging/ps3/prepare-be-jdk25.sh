@@ -97,7 +97,12 @@ REPACK_BIN=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --repack-bin)
-            REPACK_BIN="${2:-}"
+            if [ $# -lt 2 ] || [ -z "$2" ]; then
+                echo "[error] --repack-bin requires a path argument" >&2
+                usage >&2
+                exit 2
+            fi
+            REPACK_BIN="$2"
             shift 2
             ;;
         *)
@@ -113,6 +118,14 @@ if [ ! -f "$SRC_HOME/lib/modules" ]; then
     exit 1
 fi
 
+mkdir -p "$DST_HOME"
+SRC_REAL="$(cd "$SRC_HOME" && pwd -P)"
+DST_REAL="$(cd "$DST_HOME" && pwd -P)"
+if [ "$SRC_REAL" = "$DST_REAL" ]; then
+    echo "[error] Source and destination JDK directories must differ: $SRC_REAL" >&2
+    exit 2
+fi
+
 mkdir -p "$DST_HOME/lib"
 for f in release version.txt; do
     if [ -f "$SRC_HOME/$f" ]; then
@@ -126,12 +139,14 @@ fi
 # Copy non-native-library Java runtime data files from lib/ (tzdb.dat, security, fontconfig, etc.)
 # while skipping host-architecture .so/.dylib/.dll files that cannot be loaded on PS3 PPC64BE.
 for item in "$SRC_HOME/lib"/*; do
+    [ -e "$item" ] || continue
     base="$(basename "$item")"
     case "$base" in
         modules|*.so|*.so.*|*.dylib|*.dll|server|client|jli)
             continue
             ;;
         *)
+            rm -rf "$DST_HOME/lib/$base"
             cp -a "$item" "$DST_HOME/lib/$base"
             ;;
     esac
@@ -140,6 +155,7 @@ done
 SRC_MAGIC="$(read_jimage_magic "$SRC_HOME/lib/modules")"
 if [ "$SRC_MAGIC" = "cafedada" ]; then
     echo "[info] Source lib/modules is already Big-Endian; copying directly."
+    rm -f "$DST_HOME/lib/modules"
     cp -a "$SRC_HOME/lib/modules" "$DST_HOME/lib/modules"
 elif [ "$SRC_MAGIC" = "dadafeca" ]; then
     echo "[info] Repacking $SRC_HOME/lib/modules (LE) -> $DST_HOME/lib/modules (BE)..."

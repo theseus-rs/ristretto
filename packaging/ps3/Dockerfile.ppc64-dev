@@ -35,9 +35,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Build a clean ELFv2 big-endian musl 1.2.5 sysroot for static powerpc64-unknown-linux-musl builds.
 ARG MUSL_VERSION=1.2.5
+ARG MUSL_SHA256=a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4
 RUN set -eux; \
     mkdir -p /tmp/musl-build /opt/ppc64-musl; \
-    curl -fsSL "https://musl.libc.org/releases/musl-${MUSL_VERSION}.tar.gz" -o /tmp/musl.tar.gz; \
+    curl --proto '=https' --tlsv1.2 -fsSL "https://musl.libc.org/releases/musl-${MUSL_VERSION}.tar.gz" -o /tmp/musl.tar.gz; \
+    echo "${MUSL_SHA256}  /tmp/musl.tar.gz" | sha256sum -c -; \
     tar -xzf /tmp/musl.tar.gz -C /tmp/musl-build; \
     cd "/tmp/musl-build/musl-${MUSL_VERSION}"; \
     CC="clang --target=powerpc64-unknown-linux-musl -mcpu=970 -mabi=elfv2 -fuse-ld=lld" \
@@ -61,23 +63,29 @@ RUN cat <<'EOF' > /usr/local/bin/ppc64-musl-cc
 #!/usr/bin/env bash
 set -euo pipefail
 RES_DIR="$(clang -print-resource-dir)"
+LINK_FLAGS=(-B/opt/ppc64-musl/lib -L/opt/ppc64-musl/lib -fuse-ld=lld -static -no-pie)
+for arg in "$@"; do
+    case "$arg" in
+        -c|-S|-E|-M|-MM)
+            LINK_FLAGS=()
+            break
+            ;;
+    esac
+done
 exec clang \
     --target=powerpc64-unknown-linux-musl \
     --gcc-toolchain=/nonexistent \
     -mcpu=970 \
     -mabi=elfv2 \
-    -fuse-ld=lld \
     --sysroot=/opt/ppc64-musl \
     -isystem /opt/ppc64-musl/include \
     -isystem "${RES_DIR}/include" \
-    -B/opt/ppc64-musl/lib \
-    -L/opt/ppc64-musl/lib \
-    -static \
-    -no-pie \
+    "${LINK_FLAGS[@]}" \
     -Wno-unused-command-line-argument \
     "$@"
 EOF
 RUN chmod +x /usr/local/bin/ppc64-musl-cc && \
+    ln -sf /usr/local/bin/ppc64-musl-cc /usr/local/bin/powerpc64-unknown-linux-musl-gcc && \
     ln -sf /usr/bin/llvm-ar /usr/local/bin/powerpc64-unknown-linux-musl-ar && \
     ln -sf /usr/bin/llvm-ranlib /usr/local/bin/powerpc64-unknown-linux-musl-ranlib && \
     clang --target=powerpc64-unknown-linux-musl -mcpu=970 -mabi=elfv2 -c -x c /dev/null -o /opt/ppc64-musl/lib/crtbeginT.o && \
@@ -88,47 +96,89 @@ RUN chmod +x /usr/local/bin/ppc64-musl-cc && \
     llvm-ar rcs /opt/ppc64-musl/lib/libgcc_eh.a /opt/ppc64-musl/lib/crtbeginT.o && \
     llvm-ar rcs /opt/ppc64-musl/lib/libgcc.a /opt/ppc64-musl/lib/crtbeginT.o && \
     printf '#include <stdio.h>\nint main(void){puts("ppc64-musl-elfv2-ok");return 0;}\n' > /tmp/t.c && \
-    ppc64-musl-cc /tmp/t.c -o /tmp/t && \
+    ppc64-musl-cc -c /tmp/t.c -o /tmp/t.o && \
+    ppc64-musl-cc /tmp/t.o -o /tmp/t && \
     file /tmp/t && \
     qemu-ppc64 -cpu 970 /tmp/t && \
     powerpc64-linux-gnu-gcc -mcpu=970 /tmp/t.c -o /tmp/t_gnu && \
     file /tmp/t_gnu && \
     qemu-ppc64 -cpu power8 -L /usr/powerpc64-linux-gnu /tmp/t_gnu && \
-    rm -f /tmp/t.c /tmp/t /tmp/t_gnu
+    rm -f /tmp/t.c /tmp/t.o /tmp/t /tmp/t_gnu
 
 # Fetch Debian Ports ppc64 (strict PowerPC 970 / ISA 2.01 baseline) runtime libc6 + libasound2
 # so ELFv1 glibc binaries can ALSO execute under strict `qemu-ppc64 -cpu 970` and cross-link ALSA.
 RUN <<'SCRIPT'
 set -eux
 mkdir -p /opt/ppc64-debian-sysroot /tmp/deb-ppc64
-curl -fsSL https://deb.debian.org/debian-ports/dists/unstable/main/binary-ppc64/Packages.xz \
-    | xz -dc > /tmp/deb-ppc64/Packages
+curl --proto '=https' --tlsv1.2 -fsSL \
+    https://deb.debian.org/debian-ports/dists/unstable/InRelease \
+    -o /tmp/deb-ppc64/InRelease
+curl --proto '=https' --tlsv1.2 -fsSL \
+    https://deb.debian.org/debian-ports/dists/unstable/main/binary-ppc64/Packages.xz \
+    -o /tmp/deb-ppc64/Packages.xz
 python3 - <<'PY'
-import pathlib, urllib.request, subprocess
+import hashlib, pathlib, subprocess, urllib.request
 
 base = "https://deb.debian.org/debian-ports/"
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+expected_pkg_xz = None
+in_sha256 = False
+for line in pathlib.Path("/tmp/deb-ppc64/InRelease").read_text(errors="replace").splitlines():
+    if line.startswith("SHA256:"):
+        in_sha256 = True
+        continue
+    if in_sha256:
+        if not line.startswith(" "):
+            in_sha256 = False
+            continue
+        parts = line.split()
+        if len(parts) == 3 and parts[2] == "main/binary-ppc64/Packages.xz":
+            expected_pkg_xz = parts[0]
+            break
+if not expected_pkg_xz:
+    raise SystemExit("Missing main/binary-ppc64/Packages.xz SHA256 in InRelease")
+actual_pkg_xz = sha256_file("/tmp/deb-ppc64/Packages.xz")
+if actual_pkg_xz != expected_pkg_xz:
+    raise SystemExit(f"Packages.xz SHA256 mismatch: expected {expected_pkg_xz}, got {actual_pkg_xz}")
+
+with open("/tmp/deb-ppc64/Packages", "wb") as out_f:
+    subprocess.run(["xz", "-dc", "/tmp/deb-ppc64/Packages.xz"], stdout=out_f, check=True)
+
 pkgs = {}
 cur = {}
 for line in pathlib.Path("/tmp/deb-ppc64/Packages").read_text(errors="replace").splitlines():
     if not line:
-        if "Package" in cur and "Filename" in cur:
-            pkgs[cur["Package"]] = cur["Filename"]
+        if "Package" in cur and "Filename" in cur and "SHA256" in cur:
+            pkgs[cur["Package"]] = (cur["Filename"], cur["SHA256"])
         cur = {}
     elif ":" in line and not line[0].isspace():
         k, v = line.split(":", 1)
         cur[k.strip()] = v.strip()
-if "Package" in cur and "Filename" in cur:
-    pkgs[cur["Package"]] = cur["Filename"]
+if "Package" in cur and "Filename" in cur and "SHA256" in cur:
+    pkgs[cur["Package"]] = (cur["Filename"], cur["SHA256"])
 
 wanted = ["libc6", "libgcc-s1", "libasound2t64", "libasound2-dev"]
 for name in wanted:
-    fn = pkgs.get(name)
-    if not fn:
+    entry = pkgs.get(name)
+    if not entry:
         raise SystemExit(f"Missing Debian Ports ppc64 package: {name}")
+    fn, expected_sha = entry
+    if fn.startswith("/") or ".." in pathlib.PurePosixPath(fn).parts:
+        raise SystemExit(f"Unsafe Debian Ports path for {name}: {fn}")
     url = base + fn
     out = f"/tmp/deb-ppc64/{name}.deb"
     print(f"Downloading {url}")
     urllib.request.urlretrieve(url, out)
+    actual_sha = sha256_file(out)
+    if actual_sha != expected_sha:
+        raise SystemExit(f"SHA256 mismatch for {name}: expected {expected_sha}, got {actual_sha}")
     subprocess.run(["dpkg-deb", "-x", out, "/opt/ppc64-debian-sysroot"], check=True)
 PY
 # Ensure /lib64/ld64.so.1 exists inside the Debian sysroot (merged-usr layout).
@@ -168,6 +218,11 @@ ENV QEMU_CPU=970 \
     QEMU_LD_PREFIX=/opt/ppc64-debian-sysroot \
     PKG_CONFIG_ALLOW_CROSS=1 \
     PKG_CONFIG_PATH_powerpc64_unknown_linux_gnu=/opt/ppc64-alsa/lib/pkgconfig \
+    CC_powerpc64_unknown_linux_gnu=powerpc64-linux-gnu-gcc \
+    CFLAGS_powerpc64_unknown_linux_gnu="-mcpu=970" \
+    CXXFLAGS_powerpc64_unknown_linux_gnu="-mcpu=970" \
+    CC_powerpc64_unknown_linux_musl=ppc64-musl-cc \
+    AR_powerpc64_unknown_linux_musl=llvm-ar \
     CARGO_TARGET_POWERPC64_UNKNOWN_LINUX_GNU_LINKER=powerpc64-linux-gnu-gcc \
     CARGO_TARGET_POWERPC64_UNKNOWN_LINUX_GNU_RUNNER="qemu-ppc64 -cpu 970 -L /opt/ppc64-debian-sysroot" \
     CARGO_TARGET_POWERPC64_UNKNOWN_LINUX_MUSL_LINKER=ppc64-musl-cc \

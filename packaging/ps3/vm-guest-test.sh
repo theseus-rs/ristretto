@@ -13,8 +13,25 @@ JDK="$WS/target/ps3-jdk25-be"
 PROFILE="${PS3_VM_PROFILE:-release}"
 MUSL_DIR="$WS/target-ppc64-musl/powerpc64-unknown-linux-musl/$PROFILE"
 GNU_DIR="$WS/target-ppc64-gnu/powerpc64-unknown-linux-gnu/$PROFILE"
-JAR="${PS3_VM_JAR:-$WS/target/ps3-smoke/jpc-doom.jar}"
+SMOKE_DIR="$WS/target/ps3-smoke"
+JAR="${PS3_VM_JAR:-$SMOKE_DIR/jpc-doom.jar}"
 MODE="${PS3_VM_MODE:-full}"
+
+DISK_DIR=""
+UINPUT_PID=""
+
+cleanup() {
+    if [ -n "${UINPUT_PID:-}" ]; then
+        kill "$UINPUT_PID" 2>/dev/null || true
+        wait "$UINPUT_PID" 2>/dev/null || true
+        UINPUT_PID=""
+    fi
+    if [ -n "${DISK_DIR:-}" ]; then
+        rm -rf "$DISK_DIR"
+        DISK_DIR=""
+    fi
+}
+trap cleanup EXIT
 
 echo "============================================================"
 echo " PS3 256 MiB / 64 KiB-Page PPC64BE VM Verification (mode=$MODE)"
@@ -24,10 +41,48 @@ echo "GNU_DIR=$GNU_DIR"
 echo "JDK=$JDK"
 echo "JAR=$JAR"
 
-if [ ! -x "$MUSL_DIR/java" ] || [ ! -x "$GNU_DIR/java" ]; then
-    echo "[error] Missing cross-built java binaries in $MUSL_DIR or $GNU_DIR"
+if [ ! -f "$JDK/lib/modules" ]; then
+    echo "[error] Missing Big-Endian JDK 25 runtime at $JDK/lib/modules"
     exit 1
 fi
+
+case "$MODE" in
+    smaps)
+        if [ ! -x "$MUSL_DIR/jpc_doom" ]; then
+            echo "[error] Missing cross-built jpc_doom binary at $MUSL_DIR/jpc_doom"
+            exit 1
+        fi
+        if [ ! -f "$JAR" ]; then
+            echo "[error] Missing jpc-doom.jar at $JAR"
+            exit 1
+        fi
+        ;;
+    hw-only|full)
+        if [ ! -x "$MUSL_DIR/java" ] || [ ! -x "$GNU_DIR/java" ]; then
+            echo "[error] Missing cross-built java binaries in $MUSL_DIR or $GNU_DIR"
+            exit 1
+        fi
+        if [ ! -f "$SMOKE_DIR/Ps3Probe.class" ] || [ ! -f "$SMOKE_DIR/Ps3HwProbe.class" ]; then
+            echo "[error] Missing compiled Ps3Probe.class / Ps3HwProbe.class in $SMOKE_DIR"
+            echo "        Compile packaging/ps3/Ps3Probe.java and packaging/ps3/Ps3HwProbe.java first."
+            exit 1
+        fi
+        if [ "$MODE" = "full" ]; then
+            if [ ! -x "$MUSL_DIR/jpc_doom" ]; then
+                echo "[error] Missing cross-built jpc_doom binary at $MUSL_DIR/jpc_doom"
+                exit 1
+            fi
+            if [ ! -f "$JAR" ]; then
+                echo "[error] Missing jpc-doom.jar at $JAR"
+                exit 1
+            fi
+        fi
+        ;;
+    *)
+        echo "[error] Unknown PS3_VM_MODE '$MODE' (expected full, hw-only, or smaps)"
+        exit 2
+        ;;
+esac
 
 # Reclaim RAM-resident initramfs files no longer needed after boot (mirrors disk-booted PS3 Linux
 # where /lib/modules and docs do not occupy tmpfs RAM).
@@ -49,7 +104,7 @@ if [ "$MODE" = "smaps" ]; then
     "$MUSL_DIR/jpc_doom" --java-home "$JDK" --jar "$JAR" --xmx "${PS3_VM_XMX:-48}" \
         --headless-test --freedos --file-backed-disks --disk-dir "$DISK_DIR" --audio-rate 22050 &
     P=$!
-    for s in 15 35 55; do
+    for s in 15 30 45; do
         sleep 15
         if ! kill -0 "$P" 2>/dev/null; then
             echo "[smaps] process exited early at t=${s}s"
@@ -60,7 +115,9 @@ if [ "$MODE" = "smaps" ]; then
         awk '/^[0-9a-f]+-/{hdr=$0; size=0; rss=0; anon=0} /^Size:/{size=$2} /^Rss:/{rss=$2} /^Anonymous:/{anon=$2; if (rss >= 512) printf "%8d KiB rss (%8d anon, %8d size)  %s\n", rss, anon, size, hdr}' "/proc/$P/smaps" | sort -rn | head -n 15
     done
     kill -9 "$P" 2>/dev/null || true
+    wait "$P" 2>/dev/null || true
     rm -rf "$DISK_DIR"
+    DISK_DIR=""
     exit 0
 fi
 
@@ -79,16 +136,16 @@ run_with_hwm() {
         fi
         sleep 1
     done
-    wait "$RPID"
-    RRC=$?
+    RRC=0
+    wait "$RPID" || RRC=$?
     echo "[mem] $LABEL: exit=$RRC peak_VmHWM=${PEAK_KB} KiB ($((PEAK_KB / 1024)) MiB)"
     return "$RRC"
 }
 
-run_with_hwm "ELFv2 Ps3Probe" env RISTRETTO_JDK_HOME="$JDK" "$MUSL_DIR/java" -Xmx96m -cp "$WS/target/ps3-smoke" Ps3Probe
+run_with_hwm "ELFv2 Ps3Probe" env RISTRETTO_JDK_HOME="$JDK" "$MUSL_DIR/java" -Xmx96m -cp "$SMOKE_DIR" Ps3Probe
 echo "[ok] ELFv2 static musl Ps3Probe passed"
 
-run_with_hwm "ELFv1 Ps3Probe" env RISTRETTO_JDK_HOME="$JDK" "$GNU_DIR/java" -Xmx96m -cp "$WS/target/ps3-smoke" Ps3Probe
+run_with_hwm "ELFv1 Ps3Probe" env RISTRETTO_JDK_HOME="$JDK" "$GNU_DIR/java" -Xmx96m -cp "$SMOKE_DIR" Ps3Probe
 echo "[ok] ELFv1 glibc Ps3Probe passed"
 
 echo "--- [2/4] Verify /dev/fb0 + /dev/uinput (evdev) + /dev/snd/pcmC0D0p (ALSA ioctl S16_BE) ---"
@@ -99,19 +156,20 @@ ls -la /dev/input/event* 2>/dev/null || true
 
 # Run headful Java AWT + javax.sound.sampled probe directly on /dev/fb0 + evdev + ALSA ioctl!
 run_with_hwm "ELFv2 Ps3HwProbe" env RISTRETTO_FBDEV_SCALE=auto RISTRETTO_JDK_HOME="$JDK" \
-    "$MUSL_DIR/java" -Xmx96m -cp "$WS/target/ps3-smoke" Ps3HwProbe
+    "$MUSL_DIR/java" -Xmx96m -cp "$SMOKE_DIR" Ps3HwProbe
 /usr/bin/ps3_fb_check
 echo "[ok] ELFv2 /dev/fb0 pixels + evdev + pure-Rust ALSA ioctl S16_BE verified!"
 
 # Also verify ELFv1 glibc /dev/fb0 + ALSA S16_BE!
 run_with_hwm "ELFv1 Ps3HwProbe" env RISTRETTO_FBDEV_SCALE=auto RISTRETTO_JDK_HOME="$JDK" \
-    "$GNU_DIR/java" -Xmx96m -cp "$WS/target/ps3-smoke" Ps3HwProbe
+    "$GNU_DIR/java" -Xmx96m -cp "$SMOKE_DIR" Ps3HwProbe
 /usr/bin/ps3_fb_check
 echo "[ok] ELFv1 /dev/fb0 + evdev + ALSA S16_BE verified!"
 free -m
 
 kill "$UINPUT_PID" 2>/dev/null || true
 wait "$UINPUT_PID" 2>/dev/null || true
+UINPUT_PID=""
 
 if [ "$MODE" = "hw-only" ]; then
     echo "=== HW-ONLY VM VERIFICATION PASSED ==="
@@ -157,9 +215,10 @@ while kill -0 "$DOOM_PID" 2>/dev/null; do
     fi
     sleep 1
 done
-wait "$DOOM_PID"
-DOOM_RC=$?
+DOOM_RC=0
+wait "$DOOM_PID" || DOOM_RC=$?
 rm -rf "$DISK_DIR"
+DISK_DIR=""
 PEAK_MIB=$((PEAK_KB / 1024))
 PEAK_ANON_MIB=$((PEAK_ANON_KB / 1024))
 echo "=== JPC DOOM in 256 MiB VM: exit=$DOOM_RC peak_VmHWM=${PEAK_KB} KiB (${PEAK_MIB} MiB) peak_RssAnon=${PEAK_ANON_KB} KiB (${PEAK_ANON_MIB} MiB) ==="

@@ -10,44 +10,89 @@ RUN <<'SCRIPT'
 set -eux
 mkdir -p /opt/ps3-vm/initrd /opt/ps3-vm/debs /opt/ps3-vm/extra
 
-curl -fsSL https://deb.debian.org/debian-ports/dists/unstable/main/binary-ppc64/Packages.xz \
-    | xz -dc > /opt/ps3-vm/debs/Packages
+curl --proto '=https' --tlsv1.2 -fsSL \
+    https://deb.debian.org/debian-ports/dists/unstable/InRelease \
+    -o /opt/ps3-vm/debs/InRelease
+curl --proto '=https' --tlsv1.2 -fsSL \
+    https://deb.debian.org/debian-ports/dists/unstable/main/binary-ppc64/Packages.xz \
+    -o /opt/ps3-vm/debs/Packages.xz
 
 python3 - <<'PY'
-import pathlib, subprocess, urllib.request
+import hashlib, pathlib, re, subprocess, urllib.request
 
 base = "https://deb.debian.org/debian-ports/"
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+expected_pkg_xz = None
+in_sha256 = False
+for line in pathlib.Path("/opt/ps3-vm/debs/InRelease").read_text(errors="replace").splitlines():
+    if line.startswith("SHA256:"):
+        in_sha256 = True
+        continue
+    if in_sha256:
+        if not line.startswith(" "):
+            in_sha256 = False
+            continue
+        parts = line.split()
+        if len(parts) == 3 and parts[2] == "main/binary-ppc64/Packages.xz":
+            expected_pkg_xz = parts[0]
+            break
+if not expected_pkg_xz:
+    raise SystemExit("Missing main/binary-ppc64/Packages.xz SHA256 in InRelease")
+actual_pkg_xz = sha256_file("/opt/ps3-vm/debs/Packages.xz")
+if actual_pkg_xz != expected_pkg_xz:
+    raise SystemExit(f"Packages.xz SHA256 mismatch: expected {expected_pkg_xz}, got {actual_pkg_xz}")
+
+with open("/opt/ps3-vm/debs/Packages", "wb") as out_f:
+    subprocess.run(["xz", "-dc", "/opt/ps3-vm/debs/Packages.xz"], stdout=out_f, check=True)
+
 pkgs = {}
 cur = {}
 for line in pathlib.Path("/opt/ps3-vm/debs/Packages").read_text(errors="replace").splitlines():
     if not line:
-        if "Package" in cur and "Filename" in cur:
-            pkgs[cur["Package"]] = cur["Filename"]
+        if "Package" in cur and "Filename" in cur and "SHA256" in cur:
+            pkgs[cur["Package"]] = (cur["Filename"], cur["SHA256"])
         cur = {}
     elif ":" in line and not line[0].isspace():
         k, v = line.split(":", 1)
         cur[k.strip()] = v.strip()
-if "Package" in cur and "Filename" in cur:
-    pkgs[cur["Package"]] = cur["Filename"]
+if "Package" in cur and "Filename" in cur and "SHA256" in cur:
+    pkgs[cur["Package"]] = (cur["Filename"], cur["SHA256"])
 
-def find_pkg(prefix):
-    cands = sorted(k for k in pkgs if k.startswith(prefix))
-    if not cands:
-        raise SystemExit(f"Missing package matching prefix {prefix}")
-    return cands[-1]
+def version_key(pkg_name):
+    tokens = re.split(r"(\d+)", pkg_name)
+    return [(0, int(t)) if t.isdigit() else (1, t) for t in tokens if t]
 
-kbin = find_pkg("linux-binary-")
 # Prefer 64k-page kernel matching PlayStation 3 Linux (`CONFIG_PPC_64K_PAGES=y`).
-k64_bin = sorted(k for k in pkgs if k.startswith("linux-binary-") and k.endswith("-powerpc64-64k"))[-1]
+k64_cands = sorted(
+    (k for k in pkgs if k.startswith("linux-binary-") and k.endswith("-powerpc64-64k")),
+    key=version_key,
+)
+if not k64_cands:
+    raise SystemExit("Missing Debian Ports ppc64 64k kernel package (linux-binary-*-powerpc64-64k)")
+k64_bin = k64_cands[-1]
 kver = k64_bin[len("linux-binary-"):]
 k64_mods = f"linux-modules-{kver}"
+if k64_mods not in pkgs:
+    raise SystemExit(f"Missing matching kernel modules package: {k64_mods}")
 print(f"Selected 64 KiB page PPC64 kernel: {kver}")
 
 def fetch_extract(pkg_name, dest):
-    fn = pkgs[pkg_name]
+    fn, expected_sha = pkgs[pkg_name]
+    if fn.startswith("/") or ".." in pathlib.PurePosixPath(fn).parts:
+        raise SystemExit(f"Unsafe Debian Ports path for {pkg_name}: {fn}")
     out = f"/opt/ps3-vm/debs/{pkg_name}.deb"
     print(f"Fetching {pkg_name} -> {out}")
     urllib.request.urlretrieve(base + fn, out)
+    actual_sha = sha256_file(out)
+    if actual_sha != expected_sha:
+        raise SystemExit(f"SHA256 mismatch for {pkg_name}: expected {expected_sha}, got {actual_sha}")
     subprocess.run(["dpkg-deb", "-x", out, dest], check=True)
 
 fetch_extract(k64_bin, "/opt/ps3-vm/kernel-pkg")
@@ -70,7 +115,7 @@ mkdir -p "$ROOT"/{bin,sbin,etc,proc,sys,dev,tmp,mnt/ws,mnt/extra,usr/bin,usr/sbi
 if [ -x "$ROOT/usr/bin/busybox" ]; then
     ln -sf /usr/bin/busybox "$ROOT/bin/busybox"
 fi
-for applet in sh ash mount umount mkdir ls cat echo grep awk sed head tail cut tr wc od dd sleep \
+for applet in sh ash env find mount umount mkdir ls cat echo grep awk sed head tail cut tr wc od dd sleep \
               chmod chown ln rm cp mv touch mknod mdev dmesg uname free ps kill poweroff reboot \
               insmod lsmod depmod seq printf basename dirname xargs sort uniq stat df du sync; do
     ln -sf /bin/busybox "$ROOT/bin/$applet"
@@ -180,9 +225,17 @@ cat <<'EOF' > /tmp/ps3_uinput_probe.c
 #include <fcntl.h>
 #include <linux/input.h>
 #include <linux/uinput.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+
+static volatile sig_atomic_t stop_requested = 0;
+
+static void handle_signal(int sig) {
+    (void)sig;
+    stop_requested = 1;
+}
 
 static void emit(int fd, uint16_t type, uint16_t code, int32_t val) {
     struct input_event ie;
@@ -194,6 +247,9 @@ static void emit(int fd, uint16_t type, uint16_t code, int32_t val) {
 }
 
 int main(void) {
+    signal(SIGTERM, handle_signal);
+    signal(SIGINT, handle_signal);
+
     int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
     if (fd < 0) { perror("open /dev/uinput"); return 1; }
     ioctl(fd, UI_SET_EVBIT, EV_KEY);
@@ -215,9 +271,12 @@ int main(void) {
     }
     puts("UINPUT_READY");
     fflush(stdout);
-    /* Wait briefly for evdev reader to discover device, then send periodic Enter/Start/Fire taps. */
-    for (int i = 0; i < 6; i++) {
+    /* Send periodic Enter/Start/Fire taps until terminated by the guest test script. */
+    for (int i = 0; i < 300 && !stop_requested; i++) {
         sleep(2);
+        if (stop_requested) {
+            break;
+        }
         emit(fd, EV_KEY, KEY_ENTER, 1); emit(fd, EV_SYN, SYN_REPORT, 0);
         usleep(50000);
         emit(fd, EV_KEY, KEY_ENTER, 0); emit(fd, EV_SYN, SYN_REPORT, 0);
@@ -284,7 +343,8 @@ if [ -x /mnt/ws/packaging/ps3/vm-guest-test.sh ]; then
     RC=$?
     echo "=== VM_TEST_EXIT_CODE=$RC ==="
 else
-    echo "[warn] /mnt/ws/packaging/ps3/vm-guest-test.sh not found"
+    echo "[error] /mnt/ws/packaging/ps3/vm-guest-test.sh not found or not executable"
+    echo "=== VM_TEST_EXIT_CODE=127 ==="
 fi
 sync
 poweroff -f
