@@ -18,11 +18,12 @@
 //! - `x86_64` (Linux, macOS, Windows, BSD) — native Cranelift machine code
 //! - `aarch64` (Linux, macOS, Windows, BSD) — native Cranelift machine code
 //! - `riscv64` (Linux) — native Cranelift machine code
+//! - `powerpc64` big-endian (Linux) — custom Power ISA 2.02 + VMX/`AltiVec` machine code
 //! - `wasm32` (`wasm32-unknown-unknown`, `wasm32-wasip3`) — Cranelift CLIF
 //!   mid-end with structured WebAssembly lowering and dynamic module instantiation
 //!
-//! Other platforms (such as non-Wasm 32-bit targets and big-endian architectures) execute cleanly
-//! on the Ristretto VM interpreter.
+//! Other platforms (such as non-Wasm 32-bit targets and unsupported big-endian architectures)
+//! execute cleanly on the Ristretto VM interpreter.
 //!
 //! ## Exclusions
 //!
@@ -37,6 +38,7 @@
         test,
         any(
             target_family = "wasm",
+            all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
             all(
                 target_endian = "little",
                 target_pointer_width = "64",
@@ -57,6 +59,7 @@
 
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -72,6 +75,7 @@ mod control_flow_graph;
 mod error;
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -86,6 +90,7 @@ mod error;
 pub mod fast;
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -100,6 +105,7 @@ pub mod fast;
 mod instruction;
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -114,6 +120,7 @@ mod instruction;
 mod local_type;
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -128,6 +135,7 @@ mod local_type;
 mod local_variables;
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -142,6 +150,7 @@ mod local_variables;
 mod operand_stack;
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -157,14 +166,19 @@ mod reference_liveness;
 #[cfg(all(
     test,
     not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    ))
+    any(
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    )
 ))]
 mod test;
 
@@ -202,6 +216,11 @@ pub const HUGE_METHOD_BYTECODE_LIMIT: usize = 8000;
 pub fn rejection_in(class_file: &ClassFile<'_>, method: &Method) -> Option<CompilationRejection> {
     if cfg!(not(any(
         target_family = "wasm",
+        all(
+            target_arch = "powerpc64",
+            target_endian = "big",
+            target_os = "linux"
+        ),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -249,14 +268,19 @@ pub fn rejection_in(class_file: &ClassFile<'_>, method: &Method) -> Option<Compi
     };
     #[cfg(not(all(
         not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+        any(
+            all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+            all(
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_os = "dragonfly",
+                    target_os = "solaris"
+                ))
+            )
+        )
     )))]
     let _ = exception_table;
     if instructions.is_empty() {
@@ -303,14 +327,19 @@ pub fn rejection_in(class_file: &ClassFile<'_>, method: &Method) -> Option<Compi
         ) {
             #[cfg(all(
                 not(target_family = "wasm"),
-                target_endian = "little",
-                target_pointer_width = "64",
-                not(any(
-                    target_arch = "mips",
-                    target_arch = "mips64",
-                    target_os = "dragonfly",
-                    target_os = "solaris"
-                ))
+                any(
+                    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+                    all(
+                        target_endian = "little",
+                        target_pointer_width = "64",
+                        not(any(
+                            target_arch = "mips",
+                            target_arch = "mips64",
+                            target_os = "dragonfly",
+                            target_os = "solaris"
+                        ))
+                    )
+                )
             ))]
             if fast::expand_jsr_subroutines(instructions, exception_table).is_some() {
                 break;

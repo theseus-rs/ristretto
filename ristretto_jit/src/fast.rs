@@ -7,6 +7,7 @@
 pub mod abi;
 mod arena;
 mod compiler;
+pub mod ppc64_backend;
 mod simd;
 pub(crate) mod wasm_backend;
 
@@ -29,5 +30,9 @@ pub use compiler::{
     IntegerLayout, ResolvedAllocInfo, ResolvedFieldLayout, ResolvedIndyTarget,
     ResolvedInstanceField, ResolvedStaticField, ResolvedTypeCheck, SpeculativeCalleeCallback,
     StringLayout,
+};
+pub use ppc64_backend::{
+    CompiledPpc64Code, Ppc64Abi, Ppc64BeTarget, Ppc64Reloc, Ppc64RelocKind, PpeFuncStats, PpeUnit,
+    analyze_ppe_machine_code, compile_clif_to_ppc64, is_strict_isa_202_or_vmx,
 };
 pub use wasm_backend::CompiledWasmModule;
