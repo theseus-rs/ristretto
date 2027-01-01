@@ -87,7 +87,7 @@ const fn ioc(dir: u32, ty: u8, nr: u8, size: usize) -> u32 {
         | ((nr as u32) << IOC_NRSHIFT)
 }
 
-const fn io(ty: u8, nr: u8) -> u32 {
+pub(super) const fn io(ty: u8, nr: u8) -> u32 {
     ioc(ioc_bits::NONE, ty, nr, 0)
 }
 
@@ -95,7 +95,7 @@ const fn iow<T>(ty: u8, nr: u8) -> u32 {
     ioc(ioc_bits::WRITE, ty, nr, size_of::<T>())
 }
 
-const fn iowr<T>(ty: u8, nr: u8) -> u32 {
+pub(super) const fn iowr<T>(ty: u8, nr: u8) -> u32 {
     ioc(ioc_bits::READ | ioc_bits::WRITE, ty, nr, size_of::<T>())
 }
 
@@ -118,7 +118,7 @@ const MAX_EINTR_RETRIES: u32 = 8;
 /// signed-`Ioctl` targets rather than failing signed range conversion.
 #[cfg(any(target_env = "musl", target_env = "ohos"))]
 #[inline]
-const fn ioctl_req(req: u32) -> libc::Ioctl {
+pub(super) const fn ioctl_req(req: u32) -> libc::Ioctl {
     req.cast_signed()
 }
 
@@ -127,7 +127,7 @@ const fn ioctl_req(req: u32) -> libc::Ioctl {
     target_pointer_width = "32"
 ))]
 #[inline]
-const fn ioctl_req(req: u32) -> libc::Ioctl {
+pub(super) const fn ioctl_req(req: u32) -> libc::Ioctl {
     req
 }
 
@@ -136,7 +136,7 @@ const fn ioctl_req(req: u32) -> libc::Ioctl {
     target_pointer_width = "64"
 ))]
 #[inline]
-fn ioctl_req(req: u32) -> libc::Ioctl {
+pub(super) fn ioctl_req(req: u32) -> libc::Ioctl {
     libc::c_ulong::from(req)
 }
 
@@ -171,7 +171,7 @@ fn clamp_to_interval(value: u32, interval: SndInterval, floor: u32) -> u32 {
     value.clamp(lo, hi)
 }
 
-fn clear_nonblock(fd: libc::c_int) -> io::Result<()> {
+pub(super) fn clear_nonblock(fd: libc::c_int) -> io::Result<()> {
     // SAFETY: `fd` is a live open file descriptor; `F_GETFL` takes no additional arguments.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 {
