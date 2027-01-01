@@ -85,7 +85,7 @@ fn main() -> Result<()> {
             // A spawned thread has known bounds for the VM's native stack checks.
             std::thread::Builder::new()
                 .name("main".to_owned())
-                .stack_size(8 * 1024 * 1024)
+                .stack_size(RUNTIME_STACK_SIZE)
                 .spawn(move || launch(cli, None))?
                 .join()
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
@@ -120,6 +120,15 @@ fn handle_info_flags(cli: &Arguments) -> Result<bool> {
     Ok(false)
 }
 
+/// Thread stack size used for the Tokio worker pool and musl main wrapper thread.
+const RUNTIME_STACK_SIZE: usize = if cfg!(target_arch = "mips") {
+    2 * 1024 * 1024
+} else if cfg!(target_arch = "powerpc64") {
+    4 * 1024 * 1024
+} else {
+    8 * 1024 * 1024
+};
+
 #[expect(
     clippy::exit,
     reason = "CLI launcher terminates with the JVM exit code"
@@ -148,14 +157,10 @@ fn launch(
         {
             builder.worker_threads(2);
         }
-        let stack_size = if cfg!(target_arch = "mips") {
-            2 * 1024 * 1024
-        } else if cfg!(target_arch = "powerpc64") {
-            4 * 1024 * 1024
-        } else {
-            8 * 1024 * 1024
-        };
-        builder.thread_stack_size(stack_size).enable_all().build()?
+        builder
+            .thread_stack_size(RUNTIME_STACK_SIZE)
+            .enable_all()
+            .build()?
     };
     #[cfg(any(
         target_family = "wasm",

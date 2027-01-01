@@ -58,8 +58,7 @@ fn mips_has_r5900_mmi() -> bool {
     );
     let has = opted_in
         && std::fs::read_to_string("/proc/cpuinfo")
-            .map(|s| s.contains("R5900") || s.contains("r5900"))
-            .unwrap_or(false);
+            .is_ok_and(|s| s.contains("R5900") || s.contains("r5900"));
     MIPS_R5900_MMI_STATE.store(if has { 2 } else { 1 }, Ordering::Relaxed);
     has
 }
@@ -80,11 +79,21 @@ struct MmiAligned16([u8; 16]);
     target_arch = "mips",
     target_endian = "little",
     target_os = "linux",
+    target_pointer_width = "32",
     not(miri)
 ))]
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
-struct MmiAligned32([u32; 8]);
+struct MmiAligned32([usize; 8]);
+
+#[cfg(all(
+    target_arch = "mips",
+    target_endian = "little",
+    target_os = "linux",
+    target_pointer_width = "32",
+    not(miri)
+))]
+const _: () = assert!(size_of::<MmiAligned32>() == 32);
 
 /// 16-byte aligned 64-byte buffer for 4 × 128-bit PS2 R5900 MMI operations.
 #[cfg(all(
@@ -1520,7 +1529,7 @@ unsafe fn scan_ref_slots_vmx(
     }
 }
 
-/// PlayStation 2 R5900 128-bit MMI Green Tea bitmap diff (`out = seen & !scanned`).
+/// `PlayStation` 2 R5900 128-bit MMI Green Tea bitmap diff (`out = seen & !scanned`).
 /// Emits raw TX79/R5900 instruction words (`lq`/`sq`/`pnor`/`pand`/`por`/`pxor`) so standard
 /// MIPS-III toolchains assemble them cleanly without requiring `-march=r5900` in LLVM.
 #[cfg(all(
@@ -1587,7 +1596,7 @@ unsafe fn page_bitmap_diff_r5900_mmi(
     (words[0] | words[1] | words[2] | words[3]) != 0
 }
 
-/// PlayStation 2 R5900 128-bit MMI sweep bitmap cleanup (`out = starts & (marks | preserve)`).
+/// `PlayStation` 2 R5900 128-bit MMI sweep bitmap cleanup (`out = starts & (marks | preserve)`).
 #[cfg(all(
     target_arch = "mips",
     target_endian = "little",
@@ -1611,7 +1620,7 @@ unsafe fn sweep_bitmaps_r5900_mmi(
 
     for chunk in 0..32usize {
         let idx = chunk * 2;
-        if let Some(ref p_arr) = p {
+        if let Some(p_arr) = &p {
             // SAFETY: 16-byte aligned pointers within 512-byte buffers; R5900 MMI verified.
             unsafe {
                 std::arch::asm!(
@@ -1649,7 +1658,7 @@ unsafe fn sweep_bitmaps_r5900_mmi(
     *out_live = o.0;
 }
 
-/// PlayStation 2 R5900 128-bit MMI bulk dirty-card scanner (16 cards per quadword `pxor`).
+/// `PlayStation` 2 R5900 128-bit MMI bulk dirty-card scanner (16 cards per quadword `pxor`).
 #[cfg(all(
     target_arch = "mips",
     target_endian = "little",
@@ -1719,7 +1728,7 @@ unsafe fn visit_dirty_cards_r5900_mmi(
     }
 }
 
-/// PlayStation 2 R5900 128-bit MMI non-null reference slot scanner (8 × 32-bit pointers / iter).
+/// `PlayStation` 2 R5900 128-bit MMI non-null reference slot scanner (8 × 32-bit pointers / iter).
 #[cfg(all(
     target_arch = "mips",
     target_endian = "little",
@@ -1738,7 +1747,7 @@ unsafe fn scan_ref_slots_r5900_mmi(
     while i + 8 <= len {
         // SAFETY: `i + 8 <= len`.
         let buf = MmiAligned32(std::array::from_fn(|k| unsafe {
-            (&*slots.add(i + k)).load(Ordering::Relaxed).addr() as u32
+            (&*slots.add(i + k)).load(Ordering::Relaxed).addr()
         }));
         // SAFETY: `buf` (32 B = 2 quadwords) and `or_buf` (16 B) are 16-byte aligned.
         unsafe {
@@ -1758,8 +1767,8 @@ unsafe fn scan_ref_slots_r5900_mmi(
             | u32::from_le_bytes([or_buf.0[8], or_buf.0[9], or_buf.0[10], or_buf.0[11]])
             | u32::from_le_bytes([or_buf.0[12], or_buf.0[13], or_buf.0[14], or_buf.0[15]]);
         if any_non_null != 0 {
-            for lane in 0..8 {
-                if buf.0[lane] != 0 {
+            for (lane, &slot_val) in buf.0.iter().enumerate() {
+                if slot_val != 0 {
                     // SAFETY: `i + lane < len`.
                     let child = unsafe { (&*slots.add(i + lane)).load(Ordering::Acquire) };
                     if !child.is_null() {

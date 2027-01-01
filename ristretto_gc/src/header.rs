@@ -755,6 +755,7 @@ impl TypePageDir {
 pub const FAST_CLASS_MIRROR_SLOTS: usize = 256;
 /// Number of lock-free flat `type_id` fast-table slots cached directly in [`TypeTable`]
 /// for inline JIT `Object.getClass()`, object-instance `Unsafe`, and Cohen display subtype checks.
+///
 /// Reduced on 32-bit `mips` (PS2) to save ~1.4 MiB of upfront table RAM while still covering
 /// all JPC + JDK classes inline.
 #[cfg(all(not(miri), target_arch = "mips"))]

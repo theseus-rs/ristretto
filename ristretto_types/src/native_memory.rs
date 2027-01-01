@@ -2895,7 +2895,7 @@ mod tests {
     #[cfg(not(target_family = "wasm"))]
     fn test_quarantine_eviction_clears_tombstone_before_releasing_pages() {
         let mem = NativeMemory::new();
-        let chunk_size = 2 * 1024 * 1024;
+        let chunk_size = MAX_FREED_QUARANTINE_BYTES / 8;
         let first = allocate(&mem, chunk_size);
         // Allocate all eviction chunks while `first` is live so their virtual addresses are
         // guaranteed disjoint from `first` even after `first` is evicted and unmapped.
