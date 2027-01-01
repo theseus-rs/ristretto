@@ -5,6 +5,16 @@
 //! presentation backends for Ristretto AWT/Swing, Applets, and JNLP applications.
 
 #![cfg_attr(
+    all(
+        target_arch = "mips",
+        target_endian = "little",
+        target_os = "linux",
+        feature = "fbdev",
+        not(miri)
+    ),
+    feature(asm_experimental_arch)
+)]
+#![cfg_attr(
     test,
     expect(
         clippy::panic_in_result_fn,
