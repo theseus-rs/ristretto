@@ -229,6 +229,18 @@ fn test_compiler_debug() {
     assert!(debug_str.contains("batch_compilation_enabled"));
 }
 
+#[test]
+fn test_bg_worker_config_matches_target_budget() {
+    let (workers, stack_bytes) = Compiler::bg_worker_config();
+    if cfg!(all(target_arch = "powerpc64", target_endian = "big")) {
+        assert_eq!(workers, 1);
+        assert_eq!(stack_bytes, 4 * 1024 * 1024);
+    } else {
+        assert!((2..=6).contains(&workers));
+        assert_eq!(stack_bytes, 8 * 1024 * 1024);
+    }
+}
+
 #[cfg(not(all(target_os = "windows", target_arch = "aarch64")))]
 #[expect(
     clippy::too_many_lines,
@@ -411,8 +423,9 @@ async fn test_policy_helpers_and_logging() -> crate::Result<()> {
 
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
-        any(target_endian = "little", target_arch = "powerpc64"),
+        target_endian = "little",
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",
@@ -516,8 +529,9 @@ fn test_poll_reopt_activity_and_merge_mega_profile() {
 
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
-        any(target_endian = "little", target_arch = "powerpc64"),
+        target_endian = "little",
         target_pointer_width = "64",
         not(any(
             target_arch = "mips",

@@ -198,8 +198,9 @@ impl ResolvedFieldRef {
 
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
-            any(target_endian = "little", target_arch = "powerpc64"),
+            target_endian = "little",
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -215,8 +216,9 @@ impl ResolvedFieldRef {
 
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
-            any(target_endian = "little", target_arch = "powerpc64"),
+            target_endian = "little",
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
@@ -240,8 +242,9 @@ impl ResolvedFieldRef {
 
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
-            any(target_endian = "little", target_arch = "powerpc64"),
+            target_endian = "little",
             target_pointer_width = "64",
             not(any(
                 target_arch = "mips",

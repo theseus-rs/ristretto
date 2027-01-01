@@ -383,8 +383,8 @@ impl Compiler {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    fn bg_worker_config() -> (usize, usize) {
-        if cfg!(target_arch = "powerpc64") {
+    pub(super) fn bg_worker_config() -> (usize, usize) {
+        if cfg!(all(target_arch = "powerpc64", target_endian = "big")) {
             // Keep one PPE SMT thread dedicated to the mutator and avoid parallel Cranelift peak RSS
             // on 256 MiB PlayStation 3 Linux.
             (1, 4 * 1024 * 1024)

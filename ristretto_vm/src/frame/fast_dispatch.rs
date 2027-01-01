@@ -36,7 +36,7 @@ use std::sync::{Arc, OnceLock};
 #[derive(Clone, Copy, Debug)]
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "four independent synchronous dispatch mode flags"
+    reason = "five independent synchronous dispatch mode flags"
 )]
 pub(crate) struct FastDispatchConfig {
     pub(crate) allow_inline_calls: bool,
@@ -1367,14 +1367,23 @@ pub(crate) fn run_fast_sync_loop(
                             && {
                                 #[cfg(all(
                                     not(target_family = "wasm"),
-                                    any(target_endian = "little", target_arch = "powerpc64"),
-                                    target_pointer_width = "64",
-                                    not(any(
-                                        target_arch = "mips",
-                                        target_arch = "mips64",
-                                        target_os = "dragonfly",
-                                        target_os = "solaris"
-                                    ))
+                                    any(
+                                        all(
+                                            target_arch = "powerpc64",
+                                            target_endian = "big",
+                                            target_os = "linux"
+                                        ),
+                                        all(
+                                            target_endian = "little",
+                                            target_pointer_width = "64",
+                                            not(any(
+                                                target_arch = "mips",
+                                                target_arch = "mips64",
+                                                target_os = "dragonfly",
+                                                target_os = "solaris"
+                                            ))
+                                        )
+                                    )
                                 ))]
                                 {
                                     vm.compiler().is_some_and(|compiler| {
@@ -1384,14 +1393,23 @@ pub(crate) fn run_fast_sync_loop(
                                 }
                                 #[cfg(not(all(
                                     not(target_family = "wasm"),
-                                    any(target_endian = "little", target_arch = "powerpc64"),
-                                    target_pointer_width = "64",
-                                    not(any(
-                                        target_arch = "mips",
-                                        target_arch = "mips64",
-                                        target_os = "dragonfly",
-                                        target_os = "solaris"
-                                    ))
+                                    any(
+                                        all(
+                                            target_arch = "powerpc64",
+                                            target_endian = "big",
+                                            target_os = "linux"
+                                        ),
+                                        all(
+                                            target_endian = "little",
+                                            target_pointer_width = "64",
+                                            not(any(
+                                                target_arch = "mips",
+                                                target_arch = "mips64",
+                                                target_os = "dragonfly",
+                                                target_os = "solaris"
+                                            ))
+                                        )
+                                    )
                                 )))]
                                 {
                                     false

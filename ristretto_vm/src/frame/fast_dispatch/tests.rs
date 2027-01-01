@@ -1633,3 +1633,69 @@ async fn exec_array_faults_cold_ops_and_invoke_error_paths() -> Result<()> {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn test_interpreted_hot_loop_promotes_to_reg_vm() -> Result<()> {
+    let vm = VM::new(ConfigurationBuilder::default().interpreted(true).build()?).await?;
+    let thread = vm.primordial_thread().await?;
+
+    // Build a simple hot loop `int sum = 0; for (int i = 0; i < 3000; i++) sum += i; return sum;`
+    // so post-bootstrap `-Xint` mode promotes from `fast_dispatch` into `reg_vm`.
+    let mut cp = ConstantPool::default();
+    let this_class = cp.add_class("HotInterpretedLoop")?;
+    let super_class = cp.add_class("java/lang/Object")?;
+    let name_index = cp.add_utf8("sum")?;
+    let descriptor_index = cp.add_utf8("(I)I")?;
+    let code_index = cp.add_utf8("Code")?;
+    let class = Class::from(
+        None,
+        ClassFile {
+            constant_pool: cp,
+            this_class,
+            super_class,
+            methods: vec![ristretto_classfile::Method {
+                access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                name_index,
+                descriptor_index,
+                attributes: vec![Attribute::Code {
+                    name_index: code_index,
+                    max_stack: 4,
+                    max_locals: 3,
+                    code: vec![
+                        // local 0 = n, local 1 = sum, local 2 = i
+                        Instruction::Iconst_0,
+                        Instruction::Istore_1,
+                        Instruction::Iconst_0,
+                        Instruction::Istore_2,
+                        // loop header (bci 4):
+                        Instruction::Iload_2,
+                        Instruction::Iload_0,
+                        Instruction::If_icmpge(13), // bci 6 -> bci 19
+                        Instruction::Iload_1,
+                        Instruction::Iload_2,
+                        Instruction::Iadd,
+                        Instruction::Istore_1,
+                        Instruction::Iinc(2, 1),
+                        Instruction::Goto(-12), // bci 16 -> bci 4
+                        // exit (bci 19):
+                        Instruction::Iload_1,
+                        Instruction::Ireturn,
+                    ],
+                    exception_table: Vec::new(),
+                    attributes: Vec::new(),
+                }],
+            }],
+            ..Default::default()
+        },
+    )?;
+    let method = class.try_get_method("sum", "(I)I")?;
+    let result = thread
+        .execute(&class, &method, &[Value::Int(3_000)])
+        .await?;
+    assert_eq!(result, Some(Value::Int(3_000 * 2_999 / 2)));
+    assert!(
+        vm.reg_vm_cache().contains_method(&method),
+        "hot interpreted loop should promote into reg_vm_cache"
+    );
+    Ok(())
+}

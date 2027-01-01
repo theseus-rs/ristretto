@@ -31,15 +31,17 @@ mod attach_api;
 #[cfg(not(target_family = "wasm"))]
 #[path = "integration/cds_archive.rs"]
 mod cds_archive;
-#[cfg(all(
-    any(
-        target_arch = "x86_64",
-        target_arch = "aarch64",
-        target_arch = "riscv64",
-        target_arch = "powerpc64"
+#[cfg(any(
+    all(
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        ),
+        target_endian = "little",
+        not(any(target_os = "dragonfly", target_os = "solaris"))
     ),
-    any(target_endian = "little", target_arch = "powerpc64"),
-    not(any(target_os = "dragonfly", target_os = "solaris"))
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
 ))]
 #[path = "integration/fast_jit.rs"]
 mod fast_jit;
@@ -61,15 +63,17 @@ mod jdwp_jvmti;
 #[cfg(not(target_family = "wasm"))]
 #[path = "integration/jfr.rs"]
 mod jfr;
-#[cfg(all(
-    any(
-        target_arch = "x86_64",
-        target_arch = "aarch64",
-        target_arch = "riscv64",
-        target_arch = "powerpc64"
+#[cfg(any(
+    all(
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        ),
+        target_endian = "little",
+        not(any(target_os = "dragonfly", target_os = "solaris"))
     ),
-    any(target_endian = "little", target_arch = "powerpc64"),
-    not(any(target_os = "dragonfly", target_os = "solaris"))
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
 ))]
 #[path = "integration/jit_gc_stress.rs"]
 mod jit_gc_stress;
@@ -81,31 +85,35 @@ mod reg_vm;
 #[cfg(not(target_family = "wasm"))]
 #[path = "integration/security_manager.rs"]
 mod security_manager;
-#[cfg(all(
-    any(
-        target_arch = "x86_64",
-        target_arch = "aarch64",
-        target_arch = "riscv64",
-        target_arch = "powerpc64"
+#[cfg(any(
+    all(
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        ),
+        target_endian = "little",
+        not(any(target_os = "dragonfly", target_os = "solaris"))
     ),
-    any(target_endian = "little", target_arch = "powerpc64"),
-    not(any(target_os = "dragonfly", target_os = "solaris"))
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
 ))]
 #[path = "integration/tier2_jit.rs"]
 mod tier2_jit;
-#[cfg(all(
-    any(
-        target_arch = "x86_64",
-        target_arch = "aarch64",
-        target_arch = "riscv64",
-        target_arch = "powerpc64"
+#[cfg(any(
+    all(
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        ),
+        target_endian = "little",
+        not(any(
+            target_os = "dragonfly",
+            target_os = "solaris",
+            all(target_os = "windows", target_arch = "aarch64")
+        ))
     ),
-    any(target_endian = "little", target_arch = "powerpc64"),
-    not(any(
-        target_os = "dragonfly",
-        target_os = "solaris",
-        all(target_os = "windows", target_arch = "aarch64")
-    ))
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
 ))]
 #[path = "integration/vector_api.rs"]
 mod vector_api;
