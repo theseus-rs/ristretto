@@ -670,3 +670,52 @@ fn ic_table_bundled_mh_mega_type_check_and_edge_cases() {
     root.reset_calls();
     assert_eq!(sub_c0.state_value(), CallIc::UNRESOLVED);
 }
+
+#[test]
+fn test_abi_layout_native32_decoupled_from_wasm32() {
+    const {
+        assert!(!AbiLayout::NATIVE64.is_32bit());
+        assert!(!AbiLayout::NATIVE64.is_wasm32);
+        assert!(AbiLayout::NATIVE64.ptr_bytes == 8);
+        assert!(AbiLayout::NATIVE64.ref_shift == 3);
+
+        assert!(AbiLayout::WASM32.is_32bit());
+        assert!(AbiLayout::WASM32.is_wasm32);
+        assert!(AbiLayout::WASM32.ptr_bytes == 4);
+        assert!(AbiLayout::WASM32.ref_shift == 2);
+
+        assert!(AbiLayout::NATIVE32.is_32bit());
+        assert!(!AbiLayout::NATIVE32.is_wasm32);
+        assert!(AbiLayout::NATIVE32.ptr_bytes == 4);
+        assert!(AbiLayout::NATIVE32.ref_shift == 2);
+
+        assert!(AbiLayout::NATIVE32.ctx_thin_lock_obj == AbiLayout::WASM32.ctx_thin_lock_obj);
+        assert!(AbiLayout::NATIVE32.ctx_cached_jni_env == AbiLayout::WASM32.ctx_cached_jni_env);
+        assert!(
+            AbiLayout::NATIVE32.ctx_gc_slot_tlab_epoch == AbiLayout::WASM32.ctx_gc_slot_tlab_epoch
+        );
+        assert!(
+            AbiLayout::NATIVE32.call_ic_pic_fn_offset(3)
+                == AbiLayout::WASM32.call_ic_pic_fn_offset(3)
+        );
+        assert!(
+            AbiLayout::NATIVE32.call_ic_pic_fn_offset(3)
+                == AbiLayout::NATIVE32.call_ic_pic_fns + 12
+        );
+        assert!(
+            AbiLayout::NATIVE64.call_ic_pic_fn_offset(3)
+                == AbiLayout::NATIVE64.call_ic_pic_fns + 24
+        );
+    }
+    let layouts = [AbiLayout::NATIVE64, AbiLayout::WASM32, AbiLayout::NATIVE32];
+    assert_eq!(
+        layouts.map(AbiLayout::is_32bit),
+        [false, true, true],
+        "only 32-bit layouts should report is_32bit() == true"
+    );
+    assert_eq!(
+        layouts.map(|layout| layout.is_32bit() && !layout.is_wasm32),
+        [false, false, true],
+        "only NATIVE32 should be 32-bit native (non-wasm32)"
+    );
+}

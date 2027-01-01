@@ -7,7 +7,14 @@ mod jdk_intrinsics;
 mod speculative;
 pub(super) mod unsafe_intrinsics;
 
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(all(
+    test,
+    not(any(
+        target_family = "wasm",
+        target_arch = "powerpc64",
+        all(target_arch = "mips", target_endian = "little")
+    ))
+))]
 pub(super) use ic_dispatch::build_tid_hash_table;
 
 use ic_dispatch::{emit_call_ic_dispatch, emit_slow_invoke};
@@ -587,9 +594,18 @@ pub(super) fn emit_invoke(
         } else {
             obj_raw
         };
-        let mark_word = builder
-            .ins()
-            .load(types::I64, MemFlagsData::trusted(), obj_ptr, 0);
+        let mark_word = if emit.abi.is_32bit() && !emit.abi.is_wasm32 {
+            // On 32-bit native targets (e.g. MIPS32/R5900), `ObjectHeader::mark_word` is a
+            // `portable_atomic::AtomicU64`; a non-atomic `I64` load lowers to two 32-bit `lw`
+            // instructions and can tear between `HASH_BIT` and upper `ObjectId` bits.
+            builder
+                .ins()
+                .atomic_load(types::I64, MemFlagsData::trusted(), obj_ptr)
+        } else {
+            builder
+                .ins()
+                .load(types::I64, MemFlagsData::trusted(), obj_ptr, 0)
+        };
         let hash_bit = builder
             .ins()
             .band_imm_u(mark_word, crate::fast::abi::header_bits::HASH_BIT as i64);

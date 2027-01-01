@@ -7,9 +7,10 @@ use super::{
     MH_DISPATCH_ENTRIES, MhDispatchEntry, MhDispatchTable, PIC_ENTRIES, StaticIc, TypeCheckIc,
 };
 use ahash::{AHashMap, AHashSet};
+use portable_atomic::AtomicU64;
 use std::any::Any;
 use std::fmt::{Debug, Formatter};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 /// Deduplicated owner retention storage (`raw_data_ptr -> strong Arc`) for [`FastIcTable`].

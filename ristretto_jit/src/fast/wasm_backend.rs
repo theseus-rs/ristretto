@@ -142,6 +142,25 @@ impl<'a> CompileTarget<'a> {
     }
 
     #[inline]
+    pub(crate) fn abi_layout(self) -> crate::fast::abi::AbiLayout {
+        match self {
+            #[cfg(not(any(
+                target_family = "wasm",
+                all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+            )))]
+            Self::Native(isa) => {
+                if isa.pointer_type() == types::I32 {
+                    crate::fast::abi::AbiLayout::NATIVE32
+                } else {
+                    crate::fast::abi::AbiLayout::NATIVE64
+                }
+            }
+            Self::Ppc64Be(_) => crate::fast::abi::AbiLayout::NATIVE64,
+            Self::Wasm32(_) => crate::fast::abi::AbiLayout::WASM32,
+        }
+    }
+
+    #[inline]
     pub(crate) fn is_big_endian(self) -> bool {
         matches!(self, Self::Ppc64Be(_))
     }

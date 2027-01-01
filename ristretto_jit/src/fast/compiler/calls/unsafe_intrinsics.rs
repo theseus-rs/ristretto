@@ -1363,9 +1363,9 @@ pub(super) fn emit_unsafe_inline_fast_path(
 
     let offset = if has_base { op_args[2] } else { op_args[1] };
 
-    // On wasm32 there is no direct raw host pointer access; off-heap-only overloads always take
-    // the fallback immediately.
-    if !has_base && emit.abi.is_wasm32 {
+    // On 32-bit targets (`wasm32` and 32-bit native MIPS O32), off-heap-only overloads delegate
+    // directly to the Rust helper so 64-bit raw addresses never truncate to `I32`.
+    if !has_base && emit.abi.is_32bit() {
         builder.ins().jump(call_ic_fallback, &[]);
         return;
     }
@@ -1638,7 +1638,7 @@ pub(super) fn emit_unsafe_inline_fast_path(
     if has_base {
         let base_ptr = i64_to_ptr(builder, emit.ptr_type, op_args[1]);
         let heap_blk = builder.create_block();
-        if emit.abi.is_wasm32 {
+        if emit.abi.is_32bit() {
             builder
                 .ins()
                 .brif(base_ptr, heap_blk, &[], call_ic_fallback, &[]);
@@ -1858,12 +1858,13 @@ pub(super) fn emit_unsafe_inline_fast_path(
             ..
         } => {
             let ty = elem.mem_type();
+            let mem_flags = MemFlagsData::trusted().with_aligned(needs_natural_alignment);
             let raw = match order {
                 UnsafeMemOrder::Opaque | UnsafeMemOrder::Acquire | UnsafeMemOrder::Volatile => {
                     builder.ins().atomic_load(ty, MemFlagsData::trusted(), addr)
                 }
                 UnsafeMemOrder::Plain | UnsafeMemOrder::Release => {
-                    builder.ins().load(ty, MemFlagsData::trusted(), addr, 0)
+                    builder.ins().load(ty, mem_flags, addr, 0)
                 }
             };
             let val = if unaligned_big_endian_arg {
@@ -1919,21 +1920,35 @@ pub(super) fn emit_unsafe_inline_fast_path(
             } else {
                 narrowed
             };
+            let mem_flags = MemFlagsData::trusted().with_aligned(needs_natural_alignment);
             match order {
                 UnsafeMemOrder::Volatile => {
                     emit_seqcst_store(builder, emit.isa, val, addr);
                 }
                 UnsafeMemOrder::Release => {
                     if emit.isa.name() == "x64" {
-                        builder.ins().store(MemFlagsData::trusted(), val, addr, 0);
+                        builder.ins().store(mem_flags, val, addr, 0);
                     } else {
                         builder
                             .ins()
                             .atomic_store(MemFlagsData::trusted(), val, addr);
                     }
                 }
-                UnsafeMemOrder::Plain | UnsafeMemOrder::Opaque | UnsafeMemOrder::Acquire => {
-                    builder.ins().store(MemFlagsData::trusted(), val, addr, 0);
+                UnsafeMemOrder::Opaque => {
+                    if ty == types::I64 && emit.abi.is_32bit() && !emit.abi.is_wasm32 {
+                        // On 32-bit native targets (e.g. MIPS32/R5900), 64-bit atomics are backed
+                        // by `portable_atomic::AtomicU64`'s striped lock; a plain 64-bit store
+                        // would lower to two unlocked 32-bit `sw` instructions and tear or race
+                        // outside the lock with atomic readers/CAS/RMW.
+                        builder
+                            .ins()
+                            .atomic_store(MemFlagsData::trusted(), val, addr);
+                    } else {
+                        builder.ins().store(mem_flags, val, addr, 0);
+                    }
+                }
+                UnsafeMemOrder::Plain | UnsafeMemOrder::Acquire => {
+                    builder.ins().store(mem_flags, val, addr, 0);
                 }
             }
             let zero64 = builder.ins().iconst(types::I64, 0);

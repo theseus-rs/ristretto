@@ -14,6 +14,7 @@ use cranelift::prelude::*;
 /// continuation block.
 pub(super) fn emit_inline_thin_monitorenter(
     builder: &mut FunctionBuilder<'_>,
+    abi: AbiLayout,
     ctx_ptr: Value,
     heap: FlatHeapAbi,
     obj: Value,
@@ -23,7 +24,6 @@ pub(super) fn emit_inline_thin_monitorenter(
     emit_slow_after_call: impl FnOnce(&mut FunctionBuilder<'_>, Block),
 ) -> Result<()> {
     let ptr_type = builder.func.dfg.value_type(ctx_ptr);
-    let abi = AbiLayout::for_ptr_type(ptr_type);
     let obj64 = ptr_to_i64(builder, ptr_type, obj);
 
     if abi.is_wasm32 {
@@ -379,6 +379,7 @@ pub(super) fn emit_inline_thin_monitorenter(
 /// continuation block.
 pub(super) fn emit_inline_thin_monitorexit(
     builder: &mut FunctionBuilder<'_>,
+    abi: AbiLayout,
     ctx_ptr: Value,
     heap: FlatHeapAbi,
     obj: Value,
@@ -388,7 +389,6 @@ pub(super) fn emit_inline_thin_monitorexit(
     emit_slow_after_call: impl FnOnce(&mut FunctionBuilder<'_>, Block),
 ) -> Result<()> {
     let ptr_type = builder.func.dfg.value_type(ctx_ptr);
-    let abi = AbiLayout::for_ptr_type(ptr_type);
     let obj64 = ptr_to_i64(builder, ptr_type, obj);
 
     if abi.is_wasm32 {

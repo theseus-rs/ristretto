@@ -1,20 +1,41 @@
 //! Compilation pipeline, [`FastCompiler`] entry points, trampolines, and exception dispatch.
 
 mod analysis;
-#[cfg(all(test, not(any(target_family = "wasm", target_arch = "powerpc64"))))]
+#[cfg(all(
+    test,
+    not(any(
+        target_family = "wasm",
+        target_arch = "powerpc64",
+        all(target_arch = "mips", target_endian = "little")
+    ))
+))]
 mod calls_fields_tests;
 mod ir_builder;
 pub(crate) mod jsr_expand;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod loop_if_tests;
 mod precount;
-#[cfg(all(test, not(any(target_family = "wasm", target_arch = "powerpc64"))))]
+#[cfg(all(
+    test,
+    not(any(
+        target_family = "wasm",
+        target_arch = "powerpc64",
+        all(target_arch = "mips", target_endian = "little")
+    ))
+))]
 mod tests;
 mod wasm_bundle;
 
 pub(super) use analysis::{BytecodeAnalysis, has_branch_to_zero, written_local_slots};
 pub(crate) use ir_builder::build_fast_ir;
-#[cfg(all(test, not(any(target_family = "wasm", target_arch = "powerpc64"))))]
+#[cfg(all(
+    test,
+    not(any(
+        target_family = "wasm",
+        target_arch = "powerpc64",
+        all(target_arch = "mips", target_endian = "little")
+    ))
+))]
 pub(crate) use wasm_bundle::try_derive_fast_leaf_clif;
 
 use wasm_bundle::build_wasm_module_bytes;
@@ -1331,6 +1352,7 @@ impl FastCompiler {
             builder.switch_to_block(entry);
             builder.seal_block(entry);
 
+            let abi = target.abi_layout();
             let params: Vec<Value> = builder.block_params(entry).to_vec();
             let ctx_ptr = params[0];
 
@@ -1339,13 +1361,13 @@ impl FastCompiler {
                 types::I64,
                 MemFlagsData::trusted(),
                 ctx_ptr,
-                FastJitContext::THIN_LOCK_OBJ_OFFSET,
+                abi.ctx_thin_lock_obj,
             );
             let env_ptr = builder.ins().load(
                 ptr_type,
                 MemFlagsData::trusted(),
                 ctx_ptr,
-                FastJitContext::CACHED_JNI_ENV_OFFSET,
+                abi.ctx_cached_jni_env,
             );
             let no_thin = builder.ins().icmp_imm_s(IntCC::Equal, thin_lock_obj, 0);
             let has_env = builder.ins().icmp_imm_s(IntCC::NotEqual, env_ptr, 0);
@@ -1359,19 +1381,19 @@ impl FastCompiler {
                 ptr_type,
                 MemFlagsData::trusted(),
                 ctx_ptr,
-                FastJitContext::TLAB_CURSOR_OFFSET,
+                abi.ctx_tlab_cursor,
             );
             let tlab_span_start = builder.ins().load(
                 ptr_type,
                 MemFlagsData::trusted(),
                 ctx_ptr,
-                FastJitContext::TLAB_SPAN_START_OFFSET,
+                abi.ctx_tlab_span_start,
             );
             let alloc_objs = builder.ins().load(
                 ptr_type,
                 MemFlagsData::trusted(),
                 ctx_ptr,
-                FastJitContext::LOCAL_ALLOC_OBJECTS_OFFSET,
+                abi.ctx_local_alloc_objects,
             );
             let cursor_clean = builder
                 .ins()
@@ -1387,13 +1409,13 @@ impl FastCompiler {
                 ptr_type,
                 MemFlagsData::trusted(),
                 ctx_ptr,
-                FastJitContext::GC_SLOT_STATE_OFFSET,
+                abi.ctx_gc_slot_state,
             );
             let sp_flag_ptr = builder.ins().load(
                 ptr_type,
                 MemFlagsData::trusted(),
                 ctx_ptr,
-                FastJitContext::SAFEPOINT_FLAG_OFFSET,
+                abi.ctx_safepoint_flag,
             );
             let has_state = builder.ins().icmp_imm_s(IntCC::NotEqual, state_ptr, 0);
             let has_sp = builder.ins().icmp_imm_s(IntCC::NotEqual, sp_flag_ptr, 0);
@@ -1470,13 +1492,13 @@ impl FastCompiler {
                 ptr_type,
                 MemFlagsData::trusted(),
                 ctx_ptr,
-                FastJitContext::SHADOW_FRAME_TOP_OFFSET,
+                abi.ctx_shadow_frame_top,
             );
             let slot_sf_ptr = builder.ins().load(
                 ptr_type,
                 MemFlagsData::trusted(),
                 ctx_ptr,
-                FastJitContext::GC_SLOT_SHADOW_FRAME_TOP_OFFSET,
+                abi.ctx_gc_slot_shadow_frame_top,
             );
             builder
                 .ins()
@@ -1485,11 +1507,17 @@ impl FastCompiler {
                 ptr_type,
                 MemFlagsData::trusted(),
                 ctx_ptr,
-                FastJitContext::GC_SLOT_TLAB_EPOCH_OFFSET,
+                abi.ctx_gc_slot_tlab_epoch,
             );
-            let ep_before = builder
-                .ins()
-                .load(types::I64, MemFlagsData::trusted(), epoch_ptr, 0);
+            let ep_before = if abi.is_32bit() && !abi.is_wasm32 {
+                builder
+                    .ins()
+                    .atomic_load(types::I64, MemFlagsData::trusted(), epoch_ptr)
+            } else {
+                builder
+                    .ins()
+                    .load(types::I64, MemFlagsData::trusted(), epoch_ptr, 0)
+            };
             let zero32 = builder.ins().iconst(types::I32, 0);
             let prev_state =
                 builder
@@ -1552,9 +1580,15 @@ impl FastCompiler {
             // refs were created during the native call.
             builder.switch_to_block(fast_post_reatt);
             builder.seal_block(fast_post_reatt);
-            let ep_after = builder
-                .ins()
-                .load(types::I64, MemFlagsData::trusted(), epoch_ptr, 0);
+            let ep_after = if abi.is_32bit() && !abi.is_wasm32 {
+                builder
+                    .ins()
+                    .atomic_load(types::I64, MemFlagsData::trusted(), epoch_ptr)
+            } else {
+                builder
+                    .ins()
+                    .load(types::I64, MemFlagsData::trusted(), epoch_ptr, 0)
+            };
             let has_exc = builder.ins().load(
                 types::I8,
                 MemFlagsData::trusted(),
@@ -1942,9 +1976,19 @@ fn build_sync_intrinsic_trampoline_ir(
             } else {
                 obj_raw
             };
-            let mark_word = builder
-                .ins()
-                .load(types::I64, MemFlagsData::trusted(), obj_ptr, 0);
+            let abi = target.abi_layout();
+            let mark_word = if abi.is_32bit() && !abi.is_wasm32 {
+                // On 32-bit native targets (e.g., MIPS32/R5900), `ObjectHeader::mark_word` is a
+                // `portable_atomic::AtomicU64`; a non-atomic `I64` load lowers to two 32-bit `lw`
+                // instructions and can tear between `HASH_BIT` and upper `ObjectId` bits.
+                builder
+                    .ins()
+                    .atomic_load(types::I64, MemFlagsData::trusted(), obj_ptr)
+            } else {
+                builder
+                    .ins()
+                    .load(types::I64, MemFlagsData::trusted(), obj_ptr, 0)
+            };
             let hash_bit = builder
                 .ins()
                 .band_imm_u(mark_word, crate::fast::abi::header_bits::HASH_BIT as i64);

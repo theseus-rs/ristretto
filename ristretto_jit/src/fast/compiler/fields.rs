@@ -793,6 +793,7 @@ pub(super) fn emit_getstatic(
             } else {
                 MemFlagsData::trusted()
             };
+        let is_native_32bit = emit.abi.is_32bit() && !emit.abi.is_wasm32;
         let pushed = if resolved.is_volatile {
             let bits = builder
                 .ins()
@@ -811,12 +812,31 @@ pub(super) fn emit_getstatic(
                     v
                 }
                 FieldKind::Double => {
-                    let v = builder.ins().load(types::F64, static_flags, cell_ptr, 0);
+                    let v = if is_native_32bit {
+                        // On 32-bit native targets without hardware 64-bit atomics (e.g.
+                        // MIPS32/R5900), `StaticFieldStorage::raw` is backed by
+                        // `portable_atomic::AtomicU64`; a plain `F64` load lowers to two
+                        // unlocked 32-bit `lw`s and can tear against concurrent atomic updates.
+                        let bits = builder.ins().atomic_load(
+                            types::I64,
+                            MemFlagsData::trusted(),
+                            cell_ptr,
+                        );
+                        builder.ins().bitcast(types::F64, MemFlagsData::new(), bits)
+                    } else {
+                        builder.ins().load(types::F64, static_flags, cell_ptr, 0)
+                    };
                     stack.push_double(builder, v)?;
                     v
                 }
                 FieldKind::Long => {
-                    let v = builder.ins().load(types::I64, static_flags, cell_ptr, 0);
+                    let v = if is_native_32bit {
+                        builder
+                            .ins()
+                            .atomic_load(types::I64, MemFlagsData::trusted(), cell_ptr)
+                    } else {
+                        builder.ins().load(types::I64, static_flags, cell_ptr, 0)
+                    };
                     stack.push_long(builder, v)?;
                     v
                 }
@@ -827,7 +847,13 @@ pub(super) fn emit_getstatic(
                 }
             }
         } else {
-            let bits = builder.ins().load(types::I64, static_flags, cell_ptr, 0);
+            let bits = if is_native_32bit {
+                builder
+                    .ins()
+                    .atomic_load(types::I64, MemFlagsData::trusted(), cell_ptr)
+            } else {
+                builder.ins().load(types::I64, static_flags, cell_ptr, 0)
+            };
             push_field_bits(builder, stack, kind, bits)?
         };
         if matches!(kind, FieldKind::Object) && emit.barrier_elision.is_cha_epoch_verified() {
@@ -902,27 +928,37 @@ pub(super) fn emit_getstatic(
         ic_ptr,
         emit.abi.static_ic_cell_ptr,
     );
-    let is_vol = builder.ins().load(
-        types::I32,
-        MemFlagsData::trusted(),
-        ic_ptr,
-        StaticIc::VOLATILE_OFFSET,
-    );
-    let vol_load = builder.create_block();
-    let plain_load = builder.create_block();
-    builder.ins().brif(is_vol, vol_load, &[], plain_load, &[]);
-    builder.switch_to_block(plain_load);
-    let plain_bits = builder
-        .ins()
-        .load(types::I64, MemFlagsData::trusted(), cell_ptr, 0);
-    builder
-        .ins()
-        .jump(done_block, &[BlockArg::Value(plain_bits)]);
-    builder.switch_to_block(vol_load);
-    let vol_bits = builder
-        .ins()
-        .atomic_load(types::I64, MemFlagsData::trusted(), cell_ptr);
-    builder.ins().jump(done_block, &[BlockArg::Value(vol_bits)]);
+    if emit.abi.is_32bit() && !emit.abi.is_wasm32 {
+        // On 32-bit native targets without hardware 64-bit atomics (e.g. MIPS32/R5900),
+        // `StaticFieldStorage::raw` is a `portable_atomic::AtomicU64`; both plain and volatile
+        // 64-bit loads must use `atomic_load` to remain coherent with `SeqLock` updates.
+        let bits = builder
+            .ins()
+            .atomic_load(types::I64, MemFlagsData::trusted(), cell_ptr);
+        builder.ins().jump(done_block, &[BlockArg::Value(bits)]);
+    } else {
+        let is_vol = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            ic_ptr,
+            StaticIc::VOLATILE_OFFSET,
+        );
+        let vol_load = builder.create_block();
+        let plain_load = builder.create_block();
+        builder.ins().brif(is_vol, vol_load, &[], plain_load, &[]);
+        builder.switch_to_block(plain_load);
+        let plain_bits = builder
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), cell_ptr, 0);
+        builder
+            .ins()
+            .jump(done_block, &[BlockArg::Value(plain_bits)]);
+        builder.switch_to_block(vol_load);
+        let vol_bits = builder
+            .ins()
+            .atomic_load(types::I64, MemFlagsData::trusted(), cell_ptr);
+        builder.ins().jump(done_block, &[BlockArg::Value(vol_bits)]);
+    }
 
     builder.switch_to_block(slow_block);
     let leaf_prev = emit
@@ -986,6 +1022,14 @@ pub(super) fn emit_putstatic(
             .iconst(emit.ptr_type, resolved.cell_ptr as i64);
         if resolved.is_volatile {
             super::emit_seqcst_store(builder, emit.isa, normalized, cell_ptr);
+        } else if emit.abi.is_32bit() && !emit.abi.is_wasm32 {
+            // On 32-bit native targets without hardware 64-bit atomics (e.g. MIPS32/R5900),
+            // `StaticFieldStorage::raw` is a `portable_atomic::AtomicU64`; a plain `I64` store
+            // lowers to two unlocked 32-bit `sw` instructions outside its `SeqLock`, which can
+            // corrupt the upper 32 bits or race with concurrent `Unsafe`/`VarHandle` CAS/RMW.
+            builder
+                .ins()
+                .atomic_store(MemFlagsData::trusted(), normalized, cell_ptr);
         } else {
             builder
                 .ins()
@@ -1056,9 +1100,15 @@ pub(super) fn emit_putstatic(
     let plain_store = builder.create_block();
     builder.ins().brif(is_vol, vol_store, &[], plain_store, &[]);
     builder.switch_to_block(plain_store);
-    builder
-        .ins()
-        .store(MemFlagsData::trusted(), normalized, cell_ptr, 0);
+    if emit.abi.is_32bit() && !emit.abi.is_wasm32 {
+        builder
+            .ins()
+            .atomic_store(MemFlagsData::trusted(), normalized, cell_ptr);
+    } else {
+        builder
+            .ins()
+            .store(MemFlagsData::trusted(), normalized, cell_ptr, 0);
+    }
     builder.ins().jump(done_block, &[]);
 
     builder.switch_to_block(vol_store);

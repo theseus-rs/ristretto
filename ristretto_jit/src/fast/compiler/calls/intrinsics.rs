@@ -132,6 +132,7 @@ pub(super) fn emit_byte_arrays_equal_inner(
     builder.ins().brif(ge4, len4_blk, &[], len2_blk, &[]);
 
     builder.switch_to_block(len4_blk);
+    let unaligned = MemFlagsData::trusted().with_aligned(false);
     let a4_0 = builder
         .ins()
         .load(types::I32, MemFlagsData::trusted(), a, hdr);
@@ -141,12 +142,8 @@ pub(super) fn emit_byte_arrays_equal_inner(
     let tail4 = builder.ins().iadd_imm_s(len_ptr, -4);
     let a4_t_addr = builder.ins().iadd(a, tail4);
     let b4_t_addr = builder.ins().iadd(b, tail4);
-    let a4_1 = builder
-        .ins()
-        .load(types::I32, MemFlagsData::trusted(), a4_t_addr, hdr);
-    let b4_1 = builder
-        .ins()
-        .load(types::I32, MemFlagsData::trusted(), b4_t_addr, hdr);
+    let a4_1 = builder.ins().load(types::I32, unaligned, a4_t_addr, hdr);
+    let b4_1 = builder.ins().load(types::I32, unaligned, b4_t_addr, hdr);
     let x4_0 = builder.ins().bxor(a4_0, b4_0);
     let x4_1 = builder.ins().bxor(a4_1, b4_1);
     let diff4 = builder.ins().bor(x4_0, x4_1);
@@ -164,12 +161,8 @@ pub(super) fn emit_byte_arrays_equal_inner(
     let tail2 = builder.ins().iadd_imm_s(len_ptr, -2);
     let a2_t_addr = builder.ins().iadd(a, tail2);
     let b2_t_addr = builder.ins().iadd(b, tail2);
-    let a2_1 = builder
-        .ins()
-        .uload16(types::I32, MemFlagsData::trusted(), a2_t_addr, hdr);
-    let b2_1 = builder
-        .ins()
-        .uload16(types::I32, MemFlagsData::trusted(), b2_t_addr, hdr);
+    let a2_1 = builder.ins().uload16(types::I32, unaligned, a2_t_addr, hdr);
+    let b2_1 = builder.ins().uload16(types::I32, unaligned, b2_t_addr, hdr);
     let x2_0 = builder.ins().bxor(a2_0, b2_0);
     let x2_1 = builder.ins().bxor(a2_1, b2_1);
     let diff2 = builder.ins().bor(x2_0, x2_1);
@@ -214,12 +207,8 @@ pub(super) fn emit_byte_arrays_equal_inner(
     builder.switch_to_block(tail8_blk);
     let lhs_tail = builder.ins().iadd(a, limit8);
     let rhs_tail = builder.ins().iadd(b, limit8);
-    let wat = builder
-        .ins()
-        .load(types::I64, MemFlagsData::trusted(), lhs_tail, hdr);
-    let wbt = builder
-        .ins()
-        .load(types::I64, MemFlagsData::trusted(), rhs_tail, hdr);
+    let wat = builder.ins().load(types::I64, unaligned, lhs_tail, hdr);
+    let wbt = builder.ins().load(types::I64, unaligned, rhs_tail, hdr);
     let eq8 = builder.ins().icmp(IntCC::Equal, wat, wbt);
     let eq8_i32 = builder.ins().uextend(types::I32, eq8);
     builder.ins().jump(done, &[BlockArg::Value(eq8_i32)]);
@@ -589,20 +578,15 @@ pub(super) fn emit_system_arraycopy_fast_path(
     let check_ge4 = builder.create_block();
     builder.ins().brif(ge8, copy8_16, &[], check_ge4, &[]);
 
+    let unaligned = MemFlagsData::trusted().with_aligned(false);
     builder.switch_to_block(copy8_16);
     let tail8 = builder.ins().iadd_imm_s(byte_len, -8);
     let src_t8 = builder.ins().iadd(src_base, tail8);
     let dst_t8 = builder.ins().iadd(dst_base, tail8);
-    let v0 = builder
-        .ins()
-        .load(types::I64, MemFlagsData::trusted(), src_base, 0);
-    let v1 = builder
-        .ins()
-        .load(types::I64, MemFlagsData::trusted(), src_t8, 0);
-    builder
-        .ins()
-        .store(MemFlagsData::trusted(), v0, dst_base, 0);
-    builder.ins().store(MemFlagsData::trusted(), v1, dst_t8, 0);
+    let v0 = builder.ins().load(types::I64, unaligned, src_base, 0);
+    let v1 = builder.ins().load(types::I64, unaligned, src_t8, 0);
+    builder.ins().store(unaligned, v0, dst_base, 0);
+    builder.ins().store(unaligned, v1, dst_t8, 0);
     builder.ins().jump(done_block, &[BlockArg::Value(zero64)]);
 
     builder.switch_to_block(check_ge4);
@@ -617,37 +601,23 @@ pub(super) fn emit_system_arraycopy_fast_path(
     let tail4 = builder.ins().iadd_imm_s(byte_len, -4);
     let src_t4 = builder.ins().iadd(src_base, tail4);
     let dst_t4 = builder.ins().iadd(dst_base, tail4);
-    let v0 = builder
-        .ins()
-        .load(types::I32, MemFlagsData::trusted(), src_base, 0);
-    let v1 = builder
-        .ins()
-        .load(types::I32, MemFlagsData::trusted(), src_t4, 0);
-    builder
-        .ins()
-        .store(MemFlagsData::trusted(), v0, dst_base, 0);
-    builder.ins().store(MemFlagsData::trusted(), v1, dst_t4, 0);
+    let v0 = builder.ins().load(types::I32, unaligned, src_base, 0);
+    let v1 = builder.ins().load(types::I32, unaligned, src_t4, 0);
+    builder.ins().store(unaligned, v0, dst_base, 0);
+    builder.ins().store(unaligned, v1, dst_t4, 0);
     builder.ins().jump(done_block, &[BlockArg::Value(zero64)]);
 
     builder.switch_to_block(copy2_3);
     let tail2 = builder.ins().iadd_imm_s(byte_len, -2);
     let src_t2 = builder.ins().iadd(src_base, tail2);
     let dst_t2 = builder.ins().iadd(dst_base, tail2);
-    let v0 = builder
-        .ins()
-        .uload16(types::I32, MemFlagsData::trusted(), src_base, 0);
-    let v1 = builder
-        .ins()
-        .uload16(types::I32, MemFlagsData::trusted(), src_t2, 0);
-    builder
-        .ins()
-        .istore16(MemFlagsData::trusted(), v0, dst_base, 0);
-    builder
-        .ins()
-        .istore16(MemFlagsData::trusted(), v1, dst_t2, 0);
+    let v0 = builder.ins().uload16(types::I32, unaligned, src_base, 0);
+    let v1 = builder.ins().uload16(types::I32, unaligned, src_t2, 0);
+    builder.ins().istore16(unaligned, v0, dst_base, 0);
+    builder.ins().istore16(unaligned, v1, dst_t2, 0);
     builder.ins().jump(done_block, &[BlockArg::Value(zero64)]);
 
-    // `byte_len > 16`: 16-byte SIMD (or 8-byte scalar on wasm32) loop + overlapping final chunk.
+    // `byte_len > 16`: 16-byte SIMD (or 8-byte scalar on wasm32/mips) loop + overlapping final chunk.
     builder.switch_to_block(big_blk);
     let chunk_bytes: i64 = if use_simd { 16 } else { 8 };
     let chunk_ty = if use_simd { types::I64X2 } else { types::I64 };
@@ -667,24 +637,16 @@ pub(super) fn emit_system_arraycopy_fast_path(
     builder.switch_to_block(big_body);
     let body_src = builder.ins().iadd(src_base, off);
     let body_dst = builder.ins().iadd(dst_base, off);
-    let cv = builder
-        .ins()
-        .load(chunk_ty, MemFlagsData::trusted(), body_src, 0);
-    builder
-        .ins()
-        .store(MemFlagsData::trusted(), cv, body_dst, 0);
+    let cv = builder.ins().load(chunk_ty, unaligned, body_src, 0);
+    builder.ins().store(unaligned, cv, body_dst, 0);
     let next_o = builder.ins().iadd_imm_s(off, chunk_bytes);
     builder.ins().jump(big_loop, &[BlockArg::Value(next_o)]);
 
     builder.switch_to_block(big_tail);
     let tail_src = builder.ins().iadd(src_base, limit_b);
     let tail_dst = builder.ins().iadd(dst_base, limit_b);
-    let tv = builder
-        .ins()
-        .load(chunk_ty, MemFlagsData::trusted(), tail_src, 0);
-    builder
-        .ins()
-        .store(MemFlagsData::trusted(), tv, tail_dst, 0);
+    let tv = builder.ins().load(chunk_ty, unaligned, tail_src, 0);
+    builder.ins().store(unaligned, tv, tail_dst, 0);
     builder.ins().jump(done_block, &[BlockArg::Value(zero64)]);
 
     // 5. Distinct `Object[] -> Object[]` fast path when SATB is inactive and `dst` is either
