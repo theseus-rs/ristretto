@@ -1,16 +1,18 @@
 //! Pure-Rust Linux OSS (`/dev/dsp`) PCM playback fallback backend.
 //!
-//! Speaks standard `<linux/soundcard.h>` `SNDCTL_DSP_*` ioctls with architecture-aware `_IOC`
-//! direction bits (including MIPS, PowerPC, and SPARC BSD-style encodings), providing audio
-//! playback on PS2 Linux kernels exposing OSS `/dev/dsp` (`ps2snd` / ALSA OSS emulation) when
-//! `/dev/snd/pcm*` is unavailable.
+//! Speaks standard `<linux/soundcard.h>` `SNDCTL_DSP_*` ioctls with architecture-aware `_SIO` /
+//! `_SIOWR` encodings (including MIPS/PowerPC BSD-style `_IOC` direction bits and SPARC's
+//! `SIOC_VOID`/`SIOC_INOUT` fallback), providing audio playback on PS2 Linux kernels exposing OSS
+//! `/dev/dsp` (`ps2snd` / ALSA OSS emulation) when `/dev/snd/pcm*` is unavailable.
 
 #![expect(
     unsafe_code,
     reason = "invokes Linux OSS SNDCTL_DSP_* ioctls on owned /dev/dsp file descriptors"
 )]
 
-use super::alsa_ioctl::{clear_nonblock, io, ioctl_req, iowr};
+use super::alsa_ioctl::{clear_nonblock, ioctl_req};
+#[cfg(not(any(target_arch = "sparc", target_arch = "sparc64")))]
+use super::alsa_ioctl::{io, iowr};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
@@ -20,12 +22,53 @@ use std::path::Path;
 const AFMT_S16_LE: libc::c_int = 0x0000_0010;
 const AFMT_S16_BE: libc::c_int = 0x0000_0020;
 
-const SNDCTL_DSP_RESET: u32 = io(b'P', 0);
-const SNDCTL_DSP_SPEED: u32 = iowr::<libc::c_int>(b'P', 2);
-const SNDCTL_DSP_GETBLKSIZE: u32 = iowr::<libc::c_int>(b'P', 4);
-const SNDCTL_DSP_SETFMT: u32 = iowr::<libc::c_int>(b'P', 5);
-const SNDCTL_DSP_CHANNELS: u32 = iowr::<libc::c_int>(b'P', 6);
-const SNDCTL_DSP_SETFRAGMENT: u32 = iowr::<libc::c_int>(b'P', 10);
+// `<uapi/linux/soundcard.h>` delegates `_SIO`/`_SIOWR` to `<asm/ioctl.h>` `_IO`/`_IOWR`
+// everywhere on Linux except SPARC (`!defined(sparc) && !defined(__sparc__)`), where it uses
+// `SIOC_VOID = 0x0000_0000`, `SIOC_INOUT = 0x6000_0000`, and a 13-bit size mask (`0x1fff`).
+#[cfg(any(test, target_arch = "sparc", target_arch = "sparc64"))]
+const fn sparc_sio(ty: u8, nr: u8) -> u32 {
+    ((ty as u32) << 8) | (nr as u32)
+}
+
+#[cfg(any(test, target_arch = "sparc", target_arch = "sparc64"))]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "size is statically asserted <= SIOCPARM_MASK (0x1fff)"
+)]
+const fn sparc_siowr<T>(ty: u8, nr: u8) -> u32 {
+    const SIOCPARM_MASK: usize = 0x1fff;
+    const SIOC_INOUT: u32 = 0x6000_0000;
+    let size = size_of::<T>();
+    assert!(size <= SIOCPARM_MASK);
+    SIOC_INOUT | ((size as u32) << 16) | ((ty as u32) << 8) | (nr as u32)
+}
+
+#[cfg(any(target_arch = "sparc", target_arch = "sparc64"))]
+const fn sio(ty: u8, nr: u8) -> u32 {
+    sparc_sio(ty, nr)
+}
+
+#[cfg(any(target_arch = "sparc", target_arch = "sparc64"))]
+const fn siowr<T>(ty: u8, nr: u8) -> u32 {
+    sparc_siowr::<T>(ty, nr)
+}
+
+#[cfg(not(any(target_arch = "sparc", target_arch = "sparc64")))]
+const fn sio(ty: u8, nr: u8) -> u32 {
+    io(ty, nr)
+}
+
+#[cfg(not(any(target_arch = "sparc", target_arch = "sparc64")))]
+const fn siowr<T>(ty: u8, nr: u8) -> u32 {
+    iowr::<T>(ty, nr)
+}
+
+const SNDCTL_DSP_RESET: u32 = sio(b'P', 0);
+const SNDCTL_DSP_SPEED: u32 = siowr::<libc::c_int>(b'P', 2);
+const SNDCTL_DSP_GETBLKSIZE: u32 = siowr::<libc::c_int>(b'P', 4);
+const SNDCTL_DSP_SETFMT: u32 = siowr::<libc::c_int>(b'P', 5);
+const SNDCTL_DSP_CHANNELS: u32 = siowr::<libc::c_int>(b'P', 6);
+const SNDCTL_DSP_SETFRAGMENT: u32 = siowr::<libc::c_int>(b'P', 10);
 
 const DEFAULT_PERIOD_FRAMES: usize = 1024;
 const MAX_OSS_CHANNELS: u16 = 32;
@@ -307,11 +350,51 @@ mod tests {
 
     #[test]
     fn test_oss_ioctl_constants() {
-        assert_eq!(SNDCTL_DSP_SPEED, 0xc004_5002);
-        assert_eq!(SNDCTL_DSP_GETBLKSIZE, 0xc004_5004);
-        assert_eq!(SNDCTL_DSP_SETFMT, 0xc004_5005);
-        assert_eq!(SNDCTL_DSP_CHANNELS, 0xc004_5006);
-        assert_eq!(SNDCTL_DSP_SETFRAGMENT, 0xc004_500a);
+        // Verify SPARC `<uapi/linux/soundcard.h>` `_SIO`/`_SIOWR` fallback encodings on all hosts.
+        assert_eq!(sparc_sio(b'P', 0), 0x0000_5000);
+        assert_eq!(sparc_siowr::<libc::c_int>(b'P', 2), 0x6004_5002);
+        assert_eq!(sparc_siowr::<libc::c_int>(b'P', 4), 0x6004_5004);
+        assert_eq!(sparc_siowr::<libc::c_int>(b'P', 5), 0x6004_5005);
+        assert_eq!(sparc_siowr::<libc::c_int>(b'P', 6), 0x6004_5006);
+        assert_eq!(sparc_siowr::<libc::c_int>(b'P', 10), 0x6004_500a);
+
+        #[cfg(any(target_arch = "sparc", target_arch = "sparc64"))]
+        {
+            assert_eq!(SNDCTL_DSP_RESET, 0x0000_5000);
+            assert_eq!(SNDCTL_DSP_SPEED, 0x6004_5002);
+            assert_eq!(SNDCTL_DSP_GETBLKSIZE, 0x6004_5004);
+            assert_eq!(SNDCTL_DSP_SETFMT, 0x6004_5005);
+            assert_eq!(SNDCTL_DSP_CHANNELS, 0x6004_5006);
+            assert_eq!(SNDCTL_DSP_SETFRAGMENT, 0x6004_500a);
+        }
+
+        #[cfg(not(any(target_arch = "sparc", target_arch = "sparc64")))]
+        {
+            assert_eq!(SNDCTL_DSP_SPEED, 0xc004_5002);
+            assert_eq!(SNDCTL_DSP_GETBLKSIZE, 0xc004_5004);
+            assert_eq!(SNDCTL_DSP_SETFMT, 0xc004_5005);
+            assert_eq!(SNDCTL_DSP_CHANNELS, 0xc004_5006);
+            assert_eq!(SNDCTL_DSP_SETFRAGMENT, 0xc004_500a);
+
+            #[cfg(any(
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "mips32r6",
+                target_arch = "mips64r6",
+            ))]
+            assert_eq!(SNDCTL_DSP_RESET, 0x2000_5000);
+            #[cfg(not(any(
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "mips32r6",
+                target_arch = "mips64r6",
+            )))]
+            assert_eq!(SNDCTL_DSP_RESET, 0x0000_5000);
+        }
 
         for req in [
             SNDCTL_DSP_RESET,
@@ -335,29 +418,6 @@ mod tests {
             ))]
             assert_eq!(converted, libc::c_ulong::from(req));
         }
-
-        #[cfg(any(
-            target_arch = "powerpc",
-            target_arch = "powerpc64",
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_arch = "mips32r6",
-            target_arch = "mips64r6",
-            target_arch = "sparc",
-            target_arch = "sparc64",
-        ))]
-        assert_eq!(SNDCTL_DSP_RESET, 0x2000_5000);
-        #[cfg(not(any(
-            target_arch = "powerpc",
-            target_arch = "powerpc64",
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_arch = "mips32r6",
-            target_arch = "mips64r6",
-            target_arch = "sparc",
-            target_arch = "sparc64",
-        )))]
-        assert_eq!(SNDCTL_DSP_RESET, 0x0000_5000);
     }
 
     #[test]
