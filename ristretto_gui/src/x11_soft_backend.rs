@@ -159,6 +159,7 @@ impl X11PixelFormat {
         };
         let swap_endian_32 = server_is_be != cfg!(target_endian = "big");
         let native_xrgb32 = bits_per_pixel == 32
+            && alpha_fill_mask == 0
             && red_mask == 0x00FF_0000
             && green_mask == 0x0000_FF00
             && blue_mask == 0x0000_00FF;
@@ -1419,7 +1420,7 @@ mod tests {
     }
 
     #[test]
-    fn test_x11_ps2_16bpp_and_32bpp_formats_and_validation() -> Result<(), String> {
+    fn test_x11_ps2_16bpp_formats() -> Result<(), String> {
         let pixels = [0xFFFF_0000u32, 0xFF00_FF00, 0xFF00_00FF];
         let mut scratch = Vec::new();
 
@@ -1476,6 +1477,13 @@ mod tests {
             .ok_or_else(|| "encode_x11_tile RGB565 BE failed".to_owned())?;
         assert_eq!(len_16be, 6);
         assert_eq!(scratch, vec![0xF8, 0x00, 0x07, 0xE0, 0x00, 0x1F]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_x11_ps2_32bpp_formats_and_validation() -> Result<(), String> {
+        let pixels = [0xFFFF_0000u32, 0xFF00_FF00, 0xFF00_00FF];
+        let mut scratch = Vec::new();
 
         // PS2 GS 32-bpp ABGR8888 LE (depth 32 -> opaque 0xFF top byte).
         let fmt_abgr32 = X11PixelFormat::from_wire(
@@ -1513,6 +1521,22 @@ mod tests {
             .ok_or_else(|| "encode_x11_tile RGBX8888 failed".to_owned())?;
         assert_eq!(len_rgbx, 4);
         assert_eq!(scratch, vec![0x12, 0x34, 0x56, 0x00]);
+
+        // 32-depth / 32-bpp ARGB8888 LE forces opaque 0xFF alpha even when input top byte is 0.
+        let fmt_argb32 = X11PixelFormat::from_wire(
+            32,
+            32,
+            32,
+            false,
+            VisualClass::TRUE_COLOR,
+            0x00FF_0000,
+            0x0000_FF00,
+            0x0000_00FF,
+        )?;
+        let len_argb32 = encode_x11_tile(&[0x0012_3456], 1, 0, 0, 1, 1, fmt_argb32, &mut scratch)
+            .ok_or_else(|| "encode_x11_tile ARGB8888 failed".to_owned())?;
+        assert_eq!(len_argb32, 4);
+        assert_eq!(scratch, vec![0x56, 0x34, 0x12, 0xFF]);
 
         // Reject out-of-range masks, overlapping masks, and invalid depths.
         for (depth, bpp, r, g, b) in [

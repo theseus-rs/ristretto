@@ -305,7 +305,7 @@ impl FbPixelFormat {
     }
 
     fn from_var_screeninfo(var: &FbVarScreenInfo) -> Option<Self> {
-        if var.grayscale != 0 || var.nonstd != 0 {
+        if var.grayscale != 0 || var.nonstd != 0 || !matches!(var.bits_per_pixel, 16 | 24 | 32) {
             return None;
         }
         let max_bits = var.bits_per_pixel;
@@ -2509,6 +2509,18 @@ mod tests {
             ..FbVarScreenInfo::default()
         };
         assert_eq!(FbPixelFormat::from_var_screeninfo(&overlapping), None);
+
+        // Unsupported >32-bpp layouts with offsets >= 32 must return None without shift overflow.
+        let bpp64 = FbVarScreenInfo {
+            xres: 640,
+            yres: 480,
+            bits_per_pixel: 64,
+            red: bf(32, 8),
+            green: bf(16, 8),
+            blue: bf(0, 8),
+            ..FbVarScreenInfo::default()
+        };
+        assert_eq!(FbPixelFormat::from_var_screeninfo(&bpp64), None);
         Ok(())
     }
 
