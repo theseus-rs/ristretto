@@ -11,10 +11,28 @@ workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 dirs = { workspace = true }
-reqwest = { workspace = true, default-features = false, features = ["rustls"] }
+reqwest = { workspace = true, default-features = false, optional = true }
 ristretto_classloader = { path = "../../ristretto_classloader", default-features = false }
 ristretto_types = { path = "../../ristretto_types" }
-ristretto_vm = { path = "../../ristretto_vm" }
+ristretto_vm = { path = "../../ristretto_vm", default-features = false }
+rustls = { workspace = true, features = ["ring"], optional = true }
 sha2 = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 zip = { workspace = true, features = ["deflate"] }
+
+[target.'cfg(all(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "powerpc64"), any(all(target_os = "windows", target_env = "msvc"), target_os = "macos", all(target_os = "linux", any(target_env = "gnu", target_env = "musl")))))'.dependencies]
+mimalloc = { workspace = true, optional = true }
+
+[features]
+default = ["audio", "download", "gui-native", "mimalloc", "tls-rustls-aws-lc-rs"]
+audio = ["ristretto_vm/audio"]
+audio-alsa-ioctl = ["ristretto_vm/audio-alsa-ioctl"]
+download = ["dep:reqwest"]
+gui = ["gui-native"]
+gui-core = ["ristretto_vm/gui-core"]
+gui-fbdev = ["gui-core", "ristretto_vm/gui-fbdev"]
+gui-native = ["gui-core", "ristretto_vm/gui-native"]
+gui-x11-soft = ["gui-core", "ristretto_vm/gui-x11-soft"]
+mimalloc = ["dep:mimalloc"]
+tls-rustls-aws-lc-rs = ["ristretto_vm/tls-rustls-aws-lc-rs"]
+tls-rustls-ring = ["dep:rustls", "ristretto_vm/tls-rustls-ring"]

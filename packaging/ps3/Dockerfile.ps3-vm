@@ -1,0 +1,360 @@
+# PlayStation 3 Linux hardware-approximation VM image (`qemu-system-ppc64`, 256 MiB RAM,
+# 64 KiB pages, real `/dev/fb0`, `/dev/input/event*` + `uinput`, ALSA `snd-dummy`, and `virtio-9p`).
+#
+# Built on top of `ristretto-ps3-dev:latest` (no host sudo/apt).
+FROM ristretto-ps3-dev:latest
+
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+
+RUN <<'SCRIPT'
+set -eux
+mkdir -p /opt/ps3-vm/initrd /opt/ps3-vm/debs /opt/ps3-vm/extra
+
+curl --proto '=https' --tlsv1.2 -fsSL \
+    https://deb.debian.org/debian-ports/dists/unstable/InRelease \
+    -o /opt/ps3-vm/debs/InRelease
+curl --proto '=https' --tlsv1.2 -fsSL \
+    https://deb.debian.org/debian-ports/dists/unstable/main/binary-ppc64/Packages.xz \
+    -o /opt/ps3-vm/debs/Packages.xz
+
+python3 - <<'PY'
+import hashlib, pathlib, re, subprocess, urllib.request
+
+base = "https://deb.debian.org/debian-ports/"
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+expected_pkg_xz = None
+in_sha256 = False
+for line in pathlib.Path("/opt/ps3-vm/debs/InRelease").read_text(errors="replace").splitlines():
+    if line.startswith("SHA256:"):
+        in_sha256 = True
+        continue
+    if in_sha256:
+        if not line.startswith(" "):
+            in_sha256 = False
+            continue
+        parts = line.split()
+        if len(parts) == 3 and parts[2] == "main/binary-ppc64/Packages.xz":
+            expected_pkg_xz = parts[0]
+            break
+if not expected_pkg_xz:
+    raise SystemExit("Missing main/binary-ppc64/Packages.xz SHA256 in InRelease")
+actual_pkg_xz = sha256_file("/opt/ps3-vm/debs/Packages.xz")
+if actual_pkg_xz != expected_pkg_xz:
+    raise SystemExit(f"Packages.xz SHA256 mismatch: expected {expected_pkg_xz}, got {actual_pkg_xz}")
+
+with open("/opt/ps3-vm/debs/Packages", "wb") as out_f:
+    subprocess.run(["xz", "-dc", "/opt/ps3-vm/debs/Packages.xz"], stdout=out_f, check=True)
+
+pkgs = {}
+cur = {}
+for line in pathlib.Path("/opt/ps3-vm/debs/Packages").read_text(errors="replace").splitlines():
+    if not line:
+        if "Package" in cur and "Filename" in cur and "SHA256" in cur:
+            pkgs[cur["Package"]] = (cur["Filename"], cur["SHA256"])
+        cur = {}
+    elif ":" in line and not line[0].isspace():
+        k, v = line.split(":", 1)
+        cur[k.strip()] = v.strip()
+if "Package" in cur and "Filename" in cur and "SHA256" in cur:
+    pkgs[cur["Package"]] = (cur["Filename"], cur["SHA256"])
+
+def version_key(pkg_name):
+    tokens = re.split(r"(\d+)", pkg_name)
+    return [(0, int(t)) if t.isdigit() else (1, t) for t in tokens if t]
+
+# Prefer 64k-page kernel matching PlayStation 3 Linux (`CONFIG_PPC_64K_PAGES=y`).
+k64_cands = sorted(
+    (k for k in pkgs if k.startswith("linux-binary-") and k.endswith("-powerpc64-64k")),
+    key=version_key,
+)
+if not k64_cands:
+    raise SystemExit("Missing Debian Ports ppc64 64k kernel package (linux-binary-*-powerpc64-64k)")
+k64_bin = k64_cands[-1]
+kver = k64_bin[len("linux-binary-"):]
+k64_mods = f"linux-modules-{kver}"
+if k64_mods not in pkgs:
+    raise SystemExit(f"Missing matching kernel modules package: {k64_mods}")
+print(f"Selected 64 KiB page PPC64 kernel: {kver}")
+
+def fetch_extract(pkg_name, dest):
+    fn, expected_sha = pkgs[pkg_name]
+    if fn.startswith("/") or ".." in pathlib.PurePosixPath(fn).parts:
+        raise SystemExit(f"Unsafe Debian Ports path for {pkg_name}: {fn}")
+    out = f"/opt/ps3-vm/debs/{pkg_name}.deb"
+    print(f"Fetching {pkg_name} -> {out}")
+    urllib.request.urlretrieve(base + fn, out)
+    actual_sha = sha256_file(out)
+    if actual_sha != expected_sha:
+        raise SystemExit(f"SHA256 mismatch for {pkg_name}: expected {expected_sha}, got {actual_sha}")
+    subprocess.run(["dpkg-deb", "-x", out, dest], check=True)
+
+fetch_extract(k64_bin, "/opt/ps3-vm/kernel-pkg")
+fetch_extract(k64_mods, "/opt/ps3-vm/kernel-pkg")
+for p in ["busybox-static", "kmod", "libc6", "libgcc-s1", "libasound2t64", "libzstd1", "liblzma5", "zlib1g", "libcrypto3t64"]:
+    if p in pkgs:
+        fetch_extract(p, "/opt/ps3-vm/initrd")
+PY
+
+# Locate vmlinuz + kver
+VMLINUZ="$(find /opt/ps3-vm/kernel-pkg -name 'vmlinuz*' -o -name 'vmlinux*' | head -n 1)"
+cp "$VMLINUZ" /opt/ps3-vm/vmlinuz
+KVER="$(basename "$(dirname "$VMLINUZ")")"
+echo "$KVER" > /opt/ps3-vm/kver.txt
+echo "Kernel: $VMLINUZ ($KVER)"
+
+# Populate minimal initramfs directory structure (keeps initrd small so 256 MiB VM retains ~215 MiB free RAM!)
+ROOT=/opt/ps3-vm/initrd
+mkdir -p "$ROOT"/{bin,sbin,etc,proc,sys,dev,tmp,mnt/ws,mnt/extra,usr/bin,usr/sbin,lib/modules/"$KVER"}
+if [ -x "$ROOT/usr/bin/busybox" ]; then
+    ln -sf /usr/bin/busybox "$ROOT/bin/busybox"
+fi
+for applet in sh ash env find mount umount mkdir ls cat echo grep awk sed head tail cut tr wc od dd sleep \
+              chmod chown ln rm cp mv touch mknod mdev dmesg uname free ps kill poweroff reboot \
+              insmod lsmod depmod seq printf basename dirname xargs sort uniq stat df du sync; do
+    ln -sf /bin/busybox "$ROOT/bin/$applet"
+done
+# Ensure merged-usr symlinks exist so /lib64/ld64.so.1 resolves cleanly for ELFv1 glibc binaries.
+if [ ! -e "$ROOT/lib64" ] && [ -d "$ROOT/usr/lib64" ]; then
+    ln -s usr/lib64 "$ROOT/lib64"
+fi
+if [ -d "$ROOT/usr/lib/powerpc64-linux-gnu" ] && [ ! -e "$ROOT/lib/powerpc64-linux-gnu" ]; then
+    ln -s ../usr/lib/powerpc64-linux-gnu "$ROOT/lib/powerpc64-linux-gnu"
+fi
+
+# Copy only the needed kernel module subtrees (9p, virtio, drm/bochs/fb, input/evdev/uinput, sound)
+# plus module dependency metadata so `modprobe` resolves everything cleanly without bloating RAM.
+MODSRC="/opt/ps3-vm/kernel-pkg/usr/lib/modules/$KVER"
+[ -d "$MODSRC" ] || MODSRC="/opt/ps3-vm/kernel-pkg/lib/modules/$KVER"
+MODDST="$ROOT/lib/modules/$KVER"
+for meta in modules.order modules.builtin modules.builtin.modinfo modules.dep modules.dep.bin modules.alias modules.symbols; do
+    [ -f "$MODSRC/$meta" ] && cp -a "$MODSRC/$meta" "$MODDST/"
+done
+for subdir in \
+    kernel/net/9p \
+    kernel/fs/9p \
+    kernel/fs/netfs \
+    kernel/drivers/virtio \
+    kernel/drivers/char/virtio_console.ko* \
+    kernel/drivers/gpu/drm \
+    kernel/drivers/video/fbdev \
+    kernel/drivers/input/evdev.ko* \
+    kernel/drivers/input/misc/uinput.ko* \
+    kernel/sound/soundcore.ko* \
+    kernel/sound/core \
+    kernel/sound/drivers/snd-aloop.ko* \
+    kernel/lib; do
+    for match in $MODSRC/$subdir; do
+        if [ -e "$match" ]; then
+            rel="${match#$MODSRC/}"
+            mkdir -p "$MODDST/$(dirname "$rel")"
+            cp -a "$match" "$MODDST/$rel"
+        fi
+    done
+done
+# Prune huge GPU drivers we don't need (amdgpu/nouveau/radeon) to keep initrd tiny!
+rm -rf "$MODDST/kernel/drivers/gpu/drm"/{amd,nouveau,radeon,xe,i915,ast,mgag200,qxl,virtio} 2>/dev/null || true
+# Build modules.dep inside the initramfs using host depmod if available, or python zst/xz decompress.
+# Decompress any .ko.xz so busybox insmod / kmod modprobe loads them seamlessly.
+find "$MODDST" -name '*.ko.xz' -exec sh -c 'xz -d "$1"' _ {} \;
+if [ -f "$MODDST/modules.dep" ]; then
+    sed -i 's/\.ko\.xz/.ko/g' "$MODDST/modules.dep"
+fi
+rm -f "$MODDST/modules.dep.bin"
+# Remove extra non-essential subdirs inside drm/fbdev to keep initramfs tiny (more free RAM in 256 MiB!).
+rm -rf "$MODDST/kernel/drivers/gpu/drm"/{vkms,vgem,udl,gm12u320,guden,panel,bridge,display,scheduler} 2>/dev/null || true
+rm -rf "$MODDST/kernel/drivers/video/fbdev"/{aty,matrox,nvidia,riva,sis,savage,trident,neofb,radeon,via} 2>/dev/null || true
+
+# Compile two tiny static ELFv2 C test helpers for inside the 256 MiB VM:
+#   1. /usr/bin/ps3_uinput_probe: creates a virtual DualShock 3 + USB keyboard via /dev/uinput and
+#      injects key/gamepad events while Ristretto runs.
+#   2. /usr/bin/ps3_fb_check: reads /dev/fb0 via FBIOGET_VSCREENINFO and counts non-black pixels.
+cat <<'EOF' > /tmp/ps3_fb_check.c
+#include <fcntl.h>
+#include <linux/fb.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+int main(void) {
+    int fd = open("/dev/fb0", O_RDONLY);
+    if (fd < 0) { perror("open /dev/fb0"); return 1; }
+    struct fb_fix_screeninfo finfo;
+    struct fb_var_screeninfo vinfo;
+    if (ioctl(fd, FBIOGET_FSCREENINFO, &finfo) < 0 || ioctl(fd, FBIOGET_VSCREENINFO, &vinfo) < 0) {
+        perror("fb ioctl"); close(fd); return 2;
+    }
+    size_t map_len = finfo.smem_len ? finfo.smem_len : (size_t)finfo.line_length * vinfo.yres;
+    uint8_t *fb = mmap(NULL, map_len, PROT_READ, MAP_SHARED, fd, 0);
+    if (fb == MAP_FAILED) { perror("mmap /dev/fb0"); close(fd); return 3; }
+    size_t non_black = 0, colorful = 0;
+    size_t bpp = vinfo.bits_per_pixel / 8;
+    for (uint32_t y = 0; y < vinfo.yres; y++) {
+        const uint8_t *row = fb + (size_t)y * finfo.line_length;
+        for (uint32_t x = 0; x < vinfo.xres; x++) {
+            uint32_t px = 0;
+            if (bpp == 4) {
+                const uint8_t *p = row + x * 4;
+                px = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+                if ((px & 0x00FFFFFFu) != 0) non_black++;
+                if (((px >> 16) & 0xFF) > 30 || ((px >> 8) & 0xFF) > 30 || (px & 0xFF) > 30) colorful++;
+            } else if (bpp == 2) {
+                uint16_t v = ((uint16_t)row[x*2] << 8) | row[x*2+1];
+                if (v != 0) { non_black++; colorful++; }
+            }
+        }
+    }
+    printf("FB0: %ux%u bpp=%u line_length=%u non_black=%zu colorful=%zu\n",
+           vinfo.xres, vinfo.yres, vinfo.bits_per_pixel, finfo.line_length, non_black, colorful);
+    munmap(fb, map_len);
+    close(fd);
+    return non_black > 0 ? 0 : 4;
+}
+EOF
+ppc64-musl-cc -O2 -isystem /usr/powerpc64-linux-gnu/include /tmp/ps3_fb_check.c -o "$ROOT/usr/bin/ps3_fb_check"
+
+cat <<'EOF' > /tmp/ps3_uinput_probe.c
+#include <fcntl.h>
+#include <linux/input.h>
+#include <linux/uinput.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+static volatile sig_atomic_t stop_requested = 0;
+
+static void handle_signal(int sig) {
+    (void)sig;
+    stop_requested = 1;
+}
+
+static void emit(int fd, uint16_t type, uint16_t code, int32_t val) {
+    struct input_event ie;
+    memset(&ie, 0, sizeof(ie));
+    ie.type = type;
+    ie.code = code;
+    ie.value = val;
+    (void)write(fd, &ie, sizeof(ie));
+}
+
+int main(void) {
+    signal(SIGTERM, handle_signal);
+    signal(SIGINT, handle_signal);
+
+    int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
+    if (fd < 0) { perror("open /dev/uinput"); return 1; }
+    ioctl(fd, UI_SET_EVBIT, EV_KEY);
+    ioctl(fd, UI_SET_EVBIT, EV_SYN);
+    ioctl(fd, UI_SET_KEYBIT, KEY_ENTER);
+    ioctl(fd, UI_SET_KEYBIT, KEY_SPACE);
+    ioctl(fd, UI_SET_KEYBIT, KEY_UP);
+    ioctl(fd, UI_SET_KEYBIT, BTN_SOUTH);
+    ioctl(fd, UI_SET_KEYBIT, BTN_START);
+
+    struct uinput_user_dev uud;
+    memset(&uud, 0, sizeof(uud));
+    snprintf(uud.name, UINPUT_MAX_NAME_SIZE, "PS3 Virtual DualShock3+Kbd");
+    uud.id.bustype = BUS_USB;
+    uud.id.vendor = 0x054c;
+    uud.id.product = 0x0268;
+    if (write(fd, &uud, sizeof(uud)) < 0 || ioctl(fd, UI_DEV_CREATE) < 0) {
+        perror("uinput create"); close(fd); return 2;
+    }
+    puts("UINPUT_READY");
+    fflush(stdout);
+    /* Send periodic Enter/Start/Fire taps until terminated by the guest test script. */
+    for (int i = 0; i < 300 && !stop_requested; i++) {
+        sleep(2);
+        if (stop_requested) {
+            break;
+        }
+        emit(fd, EV_KEY, KEY_ENTER, 1); emit(fd, EV_SYN, SYN_REPORT, 0);
+        usleep(50000);
+        emit(fd, EV_KEY, KEY_ENTER, 0); emit(fd, EV_SYN, SYN_REPORT, 0);
+        emit(fd, EV_KEY, BTN_SOUTH, 1); emit(fd, EV_SYN, SYN_REPORT, 0);
+        usleep(50000);
+        emit(fd, EV_KEY, BTN_SOUTH, 0); emit(fd, EV_SYN, SYN_REPORT, 0);
+    }
+    ioctl(fd, UI_DEV_DESTROY);
+    close(fd);
+    return 0;
+}
+EOF
+ppc64-musl-cc -O2 -isystem /usr/powerpc64-linux-gnu/include /tmp/ps3_uinput_probe.c -o "$ROOT/usr/bin/ps3_uinput_probe"
+
+# Create /init script that mounts proc/sys/dev, loads 9p + bochs fbdev + evdev + uinput + snd-dummy,
+# mounts host /workspace at /mnt/ws, and executes /mnt/ws/packaging/ps3/vm-guest-test.sh!
+cat <<'EOF' > "$ROOT/init"
+#!/bin/sh
+export PATH=/usr/bin:/usr/sbin:/bin:/sbin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/pts /dev/shm /tmp
+mount -t tmpfs tmpfs /tmp
+mount -t tmpfs tmpfs /dev/shm
+
+echo "=== PS3 256MiB 64K-page PPC64BE Linux VM Booted ==="
+uname -a
+echo "PAGESIZE=$(getconf PAGESIZE 2>/dev/null || awk '/^KernelPageSize:/{print $2*1024; exit}' /proc/self/smaps 2>/dev/null || echo 65536)"
+free -m
+
+KVER="$(uname -r)"
+MODROOT="/lib/modules/$KVER"
+
+load_mod() {
+    if command -v modprobe >/dev/null 2>&1; then
+        modprobe "$1" 2>/dev/null && return 0
+    fi
+    for p in $(find "$MODROOT" -name "$1.ko" 2>/dev/null); do
+        insmod "$p" 2>/dev/null && return 0
+    done
+    return 1
+}
+
+# Load 9p + virtio-9p transport so host /workspace mounts with zero RAM cost!
+for m in netfs 9pnet 9pnet_virtio 9p; do
+    load_mod "$m" || true
+done
+mount -t 9p -o trans=virtio,version=9p2000.L,cache=loose ws /mnt/ws || echo "[warn] 9p mount failed"
+
+# Load DRM bochs framebuffer (/dev/fb0), input (evdev, uinput), and ALSA snd-aloop (/dev/snd/pcmC0D0p)
+for m in drm_panel_orientation_quirks drm drm_kms_helper drm_shmem_helper drm_client_lib bochs \
+         evdev uinput \
+         soundcore snd snd-timer snd-pcm snd-aloop; do
+    load_mod "$m" || true
+done
+sleep 1
+
+echo "=== Hardware Devices ==="
+ls -la /dev/fb* /dev/uinput /dev/input/* /dev/snd/* 2>/dev/null || true
+
+if [ -x /mnt/ws/packaging/ps3/vm-guest-test.sh ]; then
+    /mnt/ws/packaging/ps3/vm-guest-test.sh
+    RC=$?
+    echo "=== VM_TEST_EXIT_CODE=$RC ==="
+else
+    echo "[error] /mnt/ws/packaging/ps3/vm-guest-test.sh not found or not executable"
+    echo "=== VM_TEST_EXIT_CODE=127 ==="
+fi
+sync
+poweroff -f
+EOF
+chmod +x "$ROOT/init"
+
+# Pack compressed initramfs
+(cd "$ROOT" && find . | cpio -o -H newc --quiet | gzip -1 > /opt/ps3-vm/initrd.cpio.gz)
+ls -lh /opt/ps3-vm/vmlinuz /opt/ps3-vm/initrd.cpio.gz
+
+# Cleanup staging dirs to keep Docker image lean
+rm -rf /opt/ps3-vm/debs /opt/ps3-vm/kernel-pkg /opt/ps3-vm/initrd /tmp/ps3_fb_check.c /tmp/ps3_uinput_probe.c
+SCRIPT
