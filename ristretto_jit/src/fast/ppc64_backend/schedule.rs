@@ -76,12 +76,18 @@ fn vcode_latency(inst: &Ppc64Inst) -> u8 {
         | Ppc64Inst::LoadIndexed { .. }
         | Ppc64Inst::StackLoad { .. }
         | Ppc64Inst::VecBin { .. }
+        | Ppc64Inst::VecShift { .. }
         | Ppc64Inst::VecFma { .. }
         | Ppc64Inst::VecUn { .. }
         | Ppc64Inst::VecBitselect => 4,
         Ppc64Inst::FpBin { .. } | Ppc64Inst::FpFma { .. } | Ppc64Inst::FpUn { .. } => 6,
         Ppc64Inst::AluBin { op } => match op {
-            super::vcode::AluBinOp::Mul32 | super::vcode::AluBinOp::Mul64 => 7,
+            super::vcode::AluBinOp::Mul32
+            | super::vcode::AluBinOp::Mul64
+            | super::vcode::AluBinOp::Smulhi32
+            | super::vcode::AluBinOp::Smulhi64
+            | super::vcode::AluBinOp::Umulhi32
+            | super::vcode::AluBinOp::Umulhi64 => 7,
             super::vcode::AluBinOp::Sdiv32
             | super::vcode::AluBinOp::Sdiv64
             | super::vcode::AluBinOp::Udiv32
@@ -445,8 +451,8 @@ fn decode_ppe_word(word: u32) -> DecodedPpeOp {
                     out.gpr_write = bit(ra);
                 }
                 _ => match xo9 {
-                    // `mulld`=233, `mullw`=235
-                    233 | 235 => {
+                    // `mulhdu`=9, `mulhwu`=11, `mulhd`=73, `mulhw`=75, `mulld`=233, `mullw`=235
+                    9 | 11 | 73 | 75 | 233 | 235 => {
                         out.latency = 7;
                         out.gpr_read = bit(ra) | bit(rb);
                         out.gpr_write = bit(rt);

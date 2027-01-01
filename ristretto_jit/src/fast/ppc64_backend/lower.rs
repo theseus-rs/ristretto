@@ -18,7 +18,7 @@ use super::regs::{FLOAT_ARG_REGS, Fpr, Gpr, INT_ARG_REGS, VEC_ARG_REGS, Vr};
 use super::vcode::{
     AluBinOp, AluImmOp, AluUnOp, AtomicOrdering, AtomicRmwKind, BlockInfo, CallTargetKind,
     FloatCmpKind, FpBinOp, FpUnOp, IntCmpKind, LoadKind, Ppc64Inst, Ppc64VCode, StackSlotInfo,
-    StoreKind, VecBinOp, VecLane, VecUnOp,
+    StoreKind, VecBinOp, VecLane, VecShiftOp, VecUnOp,
 };
 use crate::Error::InternalError;
 use crate::Result;
@@ -26,8 +26,8 @@ use crate::fast::arena::SELF_CALL_NAMESPACE;
 use ahash::{AHashMap, AHashSet};
 use cranelift::codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift::codegen::ir::{
-    self, AtomicRmwOp, BlockArg, BlockCall, ExternalName, Function, InstructionData, Opcode, Type,
-    ValueDef, types,
+    self, AbiParam, ArgumentExtension, AtomicRmwOp, BlockArg, BlockCall, ExternalName, Function,
+    InstructionData, Opcode, Type, ValueDef, types,
 };
 use regalloc2::{Block as RaBlock, Operand, PReg, RegClass, VReg};
 
@@ -406,28 +406,19 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Maps a scalar integer binary `Opcode` to its immediate form if supported by `Ppc64Inst::AluImm`.
-    fn binary_imm_op(opcode: Opcode, is_64: bool) -> Option<AluImmOp> {
+    fn binary_imm_op(opcode: Opcode, ty: Type) -> Option<AluImmOp> {
         match opcode {
             Opcode::Iadd => Some(AluImmOp::Add),
             Opcode::Band => Some(AluImmOp::And),
             Opcode::Bor => Some(AluImmOp::Or),
             Opcode::Bxor => Some(AluImmOp::Xor),
             Opcode::Imul => Some(AluImmOp::Mul),
-            Opcode::Ishl => Some(if is_64 {
-                AluImmOp::Shl64
-            } else {
-                AluImmOp::Shl32
-            }),
-            Opcode::Ushr => Some(if is_64 {
-                AluImmOp::Ushr64
-            } else {
-                AluImmOp::Ushr32
-            }),
-            Opcode::Sshr => Some(if is_64 {
-                AluImmOp::Sshr64
-            } else {
-                AluImmOp::Sshr32
-            }),
+            Opcode::Ishl if ty == types::I64 => Some(AluImmOp::Shl64),
+            Opcode::Ishl if ty == types::I32 => Some(AluImmOp::Shl32),
+            Opcode::Ushr if ty == types::I64 => Some(AluImmOp::Ushr64),
+            Opcode::Ushr if ty == types::I32 => Some(AluImmOp::Ushr32),
+            Opcode::Sshr if ty == types::I64 => Some(AluImmOp::Sshr64),
+            Opcode::Sshr if ty == types::I32 => Some(AluImmOp::Sshr32),
             _ => None,
         }
     }
@@ -494,23 +485,31 @@ impl<'a> Lowerer<'a> {
                     }
                 }
                 InstructionData::Store {
-                    opcode: Opcode::Store | Opcode::Istore16,
+                    opcode: Opcode::Store,
                     args,
                     ..
                 } => {
                     let val = self.resolve(args[0]);
-                    if self.single_use(val)
+                    let val_ty = self.val_type(val);
+                    if matches!(val_ty, types::I16 | types::I32 | types::I64)
+                        && self.single_use(val)
                         && let ValueDef::Result(def_inst, 0) = self.func.dfg.value_def(val)
                         && in_block.contains(&def_inst)
-                        && matches!(
-                            self.func.dfg.insts[def_inst],
-                            InstructionData::Unary {
-                                opcode: Opcode::Bswap,
-                                ..
-                            }
-                        )
+                        && let InstructionData::Unary {
+                            opcode: Opcode::Bswap,
+                            arg: bswap_src,
+                        } = self.func.dfg.insts[def_inst]
                     {
-                        self.fused_insts.insert(def_inst);
+                        // Do not fuse `bswap` into `store` if `bswap` already fused its own input
+                        // `load` (`store(bswap(load(p)), q)`): skipping both would drop the load.
+                        let bswap_src = self.resolve(bswap_src);
+                        let bswap_fused_load = matches!(
+                            self.func.dfg.value_def(bswap_src),
+                            ValueDef::Result(load_inst, 0) if self.fused_insts.contains(&load_inst)
+                        );
+                        if !bswap_fused_load {
+                            self.fused_insts.insert(def_inst);
+                        }
                     }
                 }
                 _ => {}
@@ -628,7 +627,15 @@ impl<'a> Lowerer<'a> {
                     let raw_val = self.resolve(args[0]);
                     let is_bswap_store = matches!(
                         self.func.dfg.value_def(raw_val),
-                        ValueDef::Result(di, 0) if self.fused_insts.contains(&di)
+                        ValueDef::Result(di, 0)
+                            if self.fused_insts.contains(&di)
+                                && matches!(
+                                    self.func.dfg.insts[di],
+                                    InstructionData::Unary {
+                                        opcode: Opcode::Bswap,
+                                        ..
+                                    }
+                                )
                     );
                     if self.single_use(base) {
                         if !is_bswap_store
@@ -656,7 +663,7 @@ impl<'a> Lowerer<'a> {
                     let ty = self.val_type(args[0]);
                     if ty.is_int()
                         && !ty.is_vector()
-                        && Self::binary_imm_op(opcode, ty == types::I64).is_some()
+                        && Self::binary_imm_op(opcode, ty).is_some()
                         && self.single_use(args[1])
                         && let Some((c_inst, _)) = self.const_int_def(args[1])
                         && in_block.contains(&c_inst)
@@ -681,16 +688,19 @@ impl<'a> Lowerer<'a> {
 
     fn is_fusable_load_for_bswap(&self, inst: ir::Inst) -> bool {
         match self.func.dfg.insts[inst] {
-            InstructionData::Load { opcode, .. } => {
+            InstructionData::Load {
+                opcode: Opcode::Load,
+                flags,
+                ..
+            } => {
+                if self.func.dfg.mem_flags[flags].volatile() {
+                    return false;
+                }
                 let ty = self
                     .func
                     .dfg
                     .value_type(self.func.dfg.inst_results(inst)[0]);
-                matches!(
-                    (opcode, ty),
-                    (Opcode::Load, types::I16 | types::I32 | types::I64)
-                        | (Opcode::Uload16 | Opcode::Sload16, types::I32 | types::I64)
-                )
+                matches!(ty, types::I16 | types::I32 | types::I64)
             }
             _ => false,
         }
@@ -711,9 +721,21 @@ impl<'a> Lowerer<'a> {
                 | InstructionData::AtomicCas { .. }
                 | InstructionData::Call { .. }
                 | InstructionData::CallIndirect { .. }
+                | InstructionData::Trap { .. }
+                | InstructionData::CondTrap { .. }
                 | InstructionData::NullAry {
                     opcode: Opcode::Fence,
+                }
+                | InstructionData::LoadNoOffset {
+                    opcode: Opcode::AtomicLoad,
+                    ..
                 } => return false,
+                InstructionData::Load { flags, .. }
+                | InstructionData::LoadNoOffset { flags, .. }
+                    if self.func.dfg.mem_flags[flags].volatile() =>
+                {
+                    return false;
+                }
                 _ => {}
             }
         }
@@ -724,17 +746,19 @@ impl<'a> Lowerer<'a> {
     /// `PowerPC64` Linux ABI (`r3..r10` int, `f1..f13` float, `v2..v13` vector, overflow on stack).
     fn lower_entry_params(&mut self, entry: ir::Block) -> Result<()> {
         let params: Vec<ir::Value> = self.func.dfg.block_params(entry).to_vec();
-        let mut int_idx = 0usize;
+        // Unified parameter save area doubleword slot index: slots 0..7 map to r3..r10,
+        // and any argument spilled to memory resides at `caller_sp + base + (slot - 8) * 8`.
+        let mut param_slot = 0usize;
         let mut fp_idx = 0usize;
         let mut vec_idx = 0usize;
-        // Parameter save area on ELFv1 starts at caller_sp + 48; extra stack args start at
-        // caller_sp + 48 + 8*slot (slot >= 8 -> +112 on ELFv1; +96 on ELFv2, adjusted in emit).
-        let mut stack_slot = 0i32;
 
         for val in params {
             let ty = self.val_type(val);
             let vreg = self.vreg_of(val);
             if ty.is_vector() {
+                // PowerPC64 ELF AltiVec ABI reserves a 16-byte-aligned pair of doubleword slots
+                // in the parameter save area for each 128-bit vector parameter.
+                param_slot = ((param_slot + 1) & !1) + 2;
                 if let Some(&vr) = VEC_ARG_REGS.get(vec_idx) {
                     vec_idx += 1;
                     let preg = vr.preg();
@@ -748,18 +772,20 @@ impl<'a> Lowerer<'a> {
                     ));
                 }
             } else if ty.is_float() {
+                let slot = param_slot;
+                param_slot += 1;
                 if let Some(&fr) = FLOAT_ARG_REGS.get(fp_idx) {
                     fp_idx += 1;
-                    // On PPC64 ABI, each FP arg also consumes one parameter save area slot.
-                    int_idx += 1;
                     let preg = fr.preg();
                     self.vcode.push_inst(
                         Ppc64Inst::IncomingRegArg { preg },
                         &[Operand::reg_fixed_def(vreg, preg)],
                     );
                 } else {
-                    let caller_offset = stack_slot * 8;
-                    stack_slot += 1;
+                    let caller_offset =
+                        i32::try_from((slot.saturating_sub(8)) * 8).map_err(|_| {
+                            InternalError("ppc64 incoming stack arg overflow".to_owned())
+                        })?;
                     self.vcode.push_inst(
                         Ppc64Inst::IncomingStackArg {
                             caller_offset,
@@ -769,24 +795,29 @@ impl<'a> Lowerer<'a> {
                         &[Operand::reg_def(vreg)],
                     );
                 }
-            } else if let Some(&gr) = INT_ARG_REGS.get(int_idx) {
-                int_idx += 1;
-                let preg = gr.preg();
-                self.vcode.push_inst(
-                    Ppc64Inst::IncomingRegArg { preg },
-                    &[Operand::reg_fixed_def(vreg, preg)],
-                );
             } else {
-                let caller_offset = stack_slot * 8;
-                stack_slot += 1;
-                self.vcode.push_inst(
-                    Ppc64Inst::IncomingStackArg {
-                        caller_offset,
-                        is_float: false,
-                        is_f32: false,
-                    },
-                    &[Operand::reg_def(vreg)],
-                );
+                let slot = param_slot;
+                param_slot += 1;
+                if let Some(&gr) = INT_ARG_REGS.get(slot) {
+                    let preg = gr.preg();
+                    self.vcode.push_inst(
+                        Ppc64Inst::IncomingRegArg { preg },
+                        &[Operand::reg_fixed_def(vreg, preg)],
+                    );
+                } else {
+                    let caller_offset =
+                        i32::try_from((slot.saturating_sub(8)) * 8).map_err(|_| {
+                            InternalError("ppc64 incoming stack arg overflow".to_owned())
+                        })?;
+                    self.vcode.push_inst(
+                        Ppc64Inst::IncomingStackArg {
+                            caller_offset,
+                            is_float: false,
+                            is_f32: false,
+                        },
+                        &[Operand::reg_def(vreg)],
+                    );
+                }
             }
         }
         Ok(())
@@ -927,6 +958,17 @@ impl<'a> Lowerer<'a> {
                 let mut bytes = [0u8; 16];
                 let n = slice.len().min(16);
                 bytes[..n].copy_from_slice(&slice[..n]);
+                // Cranelift stores `Vconst` lanes in memory order `0..N` with each multi-byte
+                // lane encoded in little-endian byte order (`egraph` `splat` folding uses
+                // `to_le_bytes()`). Reverse each lane's bytes for PowerPC64 big-endian `lvx`.
+                let lane_bytes = res_ty
+                    .and_then(|t| usize::try_from(t.lane_type().bytes()).ok())
+                    .unwrap_or(1);
+                if lane_bytes > 1 {
+                    for chunk in bytes.chunks_exact_mut(lane_bytes) {
+                        chunk.reverse();
+                    }
+                }
                 self.vcode
                     .push_inst(Ppc64Inst::VecConst { bytes }, &[Operand::reg_def(dst)]);
             }
@@ -1190,7 +1232,8 @@ impl<'a> Lowerer<'a> {
                 let raw_val = self.resolve(args[0]);
                 let off = i32::from(offset);
                 // Check for fused `store(bswap(x), addr + off)` -> hardware `stwbrx`/`sthbrx`!
-                if let ValueDef::Result(def_inst, 0) = self.func.dfg.value_def(raw_val)
+                if opcode == Opcode::Store
+                    && let ValueDef::Result(def_inst, 0) = self.func.dfg.value_def(raw_val)
                     && self.fused_insts.contains(&def_inst)
                     && let InstructionData::Unary {
                         opcode: Opcode::Bswap,
@@ -1199,10 +1242,10 @@ impl<'a> Lowerer<'a> {
                 {
                     let orig_ty = self.val_type(orig_val);
                     let val_vr = self.vreg_of(orig_val);
-                    let kind = match (opcode, orig_ty) {
-                        (Opcode::Istore16, _) | (Opcode::Store, types::I16) => StoreKind::Le16,
-                        (Opcode::Store, types::I32) => StoreKind::Le32,
-                        (Opcode::Store, types::I64) => StoreKind::Le64,
+                    let kind = match orig_ty {
+                        types::I16 => StoreKind::Le16,
+                        types::I32 => StoreKind::Le32,
+                        types::I64 => StoreKind::Le64,
                         _ => Self::store_kind_for(opcode, orig_ty)?,
                     };
                     if off == 0
@@ -1300,6 +1343,11 @@ impl<'a> Lowerer<'a> {
                 };
                 let dst = self.vreg_of(rv);
                 let ty = res_ty.unwrap_or(types::I64);
+                if ty != types::I32 && ty != types::I64 {
+                    return Err(InternalError(format!(
+                        "ppc64 backend: unsupported AtomicCas type {ty}"
+                    )));
+                }
                 let addr = self.vreg_of(args[0]);
                 let expected = self.vreg_of(args[1]);
                 let new_val = self.vreg_of(args[2]);
@@ -1324,6 +1372,11 @@ impl<'a> Lowerer<'a> {
                 };
                 let dst = self.vreg_of(rv);
                 let ty = res_ty.unwrap_or(types::I64);
+                if ty != types::I32 && ty != types::I64 {
+                    return Err(InternalError(format!(
+                        "ppc64 backend: unsupported AtomicRmw type {ty}"
+                    )));
+                }
                 let addr = self.vreg_of(args[0]);
                 let operand = self.vreg_of(args[1]);
                 let kind = match op {
@@ -1360,6 +1413,8 @@ impl<'a> Lowerer<'a> {
 
             InstructionData::Call { func_ref, .. } => {
                 let ext = &self.func.dfg.ext_funcs[func_ref];
+                let sig_params: Vec<AbiParam> =
+                    self.func.dfg.signatures[ext.signature].params.clone();
                 let target = match &ext.name {
                     ExternalName::User(user_ref) => {
                         let uname = &self.func.params.user_named_funcs()[*user_ref];
@@ -1381,10 +1436,11 @@ impl<'a> Lowerer<'a> {
                     }
                 };
                 let args: Vec<ir::Value> = self.func.dfg.inst_args(inst).to_vec();
-                self.lower_call(target, None, &args, res_val, res_ty)?;
+                self.lower_call(target, None, &args, &sig_params, res_val, res_ty)?;
             }
 
-            InstructionData::CallIndirect { .. } => {
+            InstructionData::CallIndirect { sig_ref, .. } => {
+                let sig_params: Vec<AbiParam> = self.func.dfg.signatures[sig_ref].params.clone();
                 let all_args = self.func.dfg.inst_args(inst);
                 let (&callee, call_args) = all_args
                     .split_first()
@@ -1394,6 +1450,7 @@ impl<'a> Lowerer<'a> {
                     CallTargetKind::Indirect,
                     Some(callee),
                     &call_args,
+                    &sig_params,
                     res_val,
                     res_ty,
                 )?;
@@ -1431,7 +1488,10 @@ impl<'a> Lowerer<'a> {
                 let ret_args = self.func.dfg.inst_args(inst);
                 if let Some(&ret_val) = ret_args.first() {
                     let ty = self.val_type(ret_val);
-                    let vr = self.vreg_of(ret_val);
+                    let mut vr = self.vreg_of(ret_val);
+                    if let Some(ext) = self.func.signature.returns.first().map(|r| r.extension) {
+                        vr = self.apply_abi_extension(vr, ty, ext);
+                    }
                     let ret_preg = if ty.is_vector() {
                         Vr(2).preg()
                     } else if ty.is_float() {
@@ -1449,6 +1509,27 @@ impl<'a> Lowerer<'a> {
                     self.vcode
                         .push_inst(Ppc64Inst::Return { ret_reg: None }, &[]);
                 }
+            }
+
+            InstructionData::CondTrap { opcode, arg, .. } => {
+                let cond_ty = self.val_type(arg);
+                let cond_vr = self.extend_for_cmp(arg, cond_ty, true);
+                let trap_if_zero = match opcode {
+                    Opcode::Trapz => true,
+                    Opcode::Trapnz => false,
+                    _ => {
+                        return Err(InternalError(format!(
+                            "ppc64 backend: unsupported CondTrap opcode {opcode:?}"
+                        )));
+                    }
+                };
+                self.vcode.push_inst(
+                    Ppc64Inst::CondTrap {
+                        trap_if_zero,
+                        is_64: cond_ty == types::I64,
+                    },
+                    &[Operand::reg_use(cond_vr)],
+                );
             }
 
             InstructionData::Trap { .. } => {
@@ -1495,6 +1576,24 @@ impl<'a> Lowerer<'a> {
                 "ppc64 backend: unsupported store {opcode:?} ({ty})"
             ))),
         }
+    }
+
+    fn apply_abi_extension(&mut self, src: VReg, ty: Type, ext: ArgumentExtension) -> VReg {
+        let op = match (ty, ext) {
+            (types::I8, ArgumentExtension::Sext) => AluUnOp::Sext8,
+            (types::I8, ArgumentExtension::Uext) => AluUnOp::Zext8,
+            (types::I16, ArgumentExtension::Sext) => AluUnOp::Sext16,
+            (types::I16, ArgumentExtension::Uext) => AluUnOp::Zext16,
+            (types::I32, ArgumentExtension::Sext) => AluUnOp::Sext32,
+            (types::I32, ArgumentExtension::Uext) => AluUnOp::Zext32,
+            _ => return src,
+        };
+        let dst = self.vcode.alloc_vreg(RegClass::Int);
+        self.vcode.push_inst(
+            Ppc64Inst::AluUn { op },
+            &[Operand::reg_def(dst), Operand::reg_use(src)],
+        );
+        dst
     }
 
     fn extend_for_cmp(&mut self, val: ir::Value, ty: Type, unsigned: bool) -> VReg {
@@ -1554,17 +1653,21 @@ impl<'a> Lowerer<'a> {
             if let ValueDef::Result(def_inst, 0) = self.func.dfg.value_def(resolved)
                 && self.fused_insts.contains(&def_inst)
                 && let InstructionData::Load {
-                    opcode: load_op,
+                    opcode: Opcode::Load,
                     arg: addr_val,
                     offset,
                     ..
                 } = self.func.dfg.insts[def_inst]
             {
-                let kind = match (load_op, ty) {
-                    (Opcode::Sload16, _) => LoadKind::LeS16,
-                    (Opcode::Uload16, _) | (Opcode::Load, types::I16) => LoadKind::LeU16,
-                    (Opcode::Load, types::I64) => LoadKind::LeI64,
-                    _ => LoadKind::LeU32,
+                let kind = match ty {
+                    types::I16 => LoadKind::LeU16,
+                    types::I32 => LoadKind::LeU32,
+                    types::I64 => LoadKind::LeI64,
+                    _ => {
+                        return Err(InternalError(format!(
+                            "ppc64 backend: unsupported fused bswap load type {ty}"
+                        )));
+                    }
                 };
                 if i32::from(offset) == 0
                     && Self::supports_indexed_load(kind)
@@ -1609,11 +1712,12 @@ impl<'a> Lowerer<'a> {
                 }
                 Opcode::VallTrue | Opcode::VanyTrue => {
                     let lane = type_vec_lane(src_ty)?;
+                    let all_true = opcode == Opcode::VallTrue;
+                    if all_true && matches!(lane, VecLane::I64x2 | VecLane::F64x2) {
+                        self.vcode.needs_vec_scratch = true;
+                    }
                     self.vcode.push_inst(
-                        Ppc64Inst::VecReduceBool {
-                            lane,
-                            all_true: opcode == Opcode::VallTrue,
-                        },
+                        Ppc64Inst::VecReduceBool { lane, all_true },
                         &[Operand::reg_def_at_start(dst), Operand::reg_use(src)],
                     );
                 }
@@ -1638,7 +1742,32 @@ impl<'a> Lowerer<'a> {
                         Opcode::UwidenLow => VecUnOp::UwidenLow,
                         _ => VecUnOp::UwidenHigh,
                     };
-                    if matches!(lane, VecLane::I64x2 | VecLane::F64x2)
+                    if matches!(
+                        op,
+                        VecUnOp::SwidenLow
+                            | VecUnOp::SwidenHigh
+                            | VecUnOp::UwidenLow
+                            | VecUnOp::UwidenHigh
+                    ) && !matches!(lane, VecLane::I16x8 | VecLane::I32x4 | VecLane::I64x2)
+                    {
+                        return Err(InternalError(format!(
+                            "ppc64 backend: unsupported vector widen {opcode:?} -> {ty}"
+                        )));
+                    }
+                    if matches!(op, VecUnOp::Sqrt)
+                        && !matches!(lane, VecLane::F32x4 | VecLane::F64x2)
+                    {
+                        return Err(InternalError(format!(
+                            "ppc64 backend: unsupported vector sqrt lane {ty}"
+                        )));
+                    }
+                    if (matches!(lane, VecLane::I64x2)
+                        && matches!(
+                            op,
+                            VecUnOp::Neg | VecUnOp::Abs | VecUnOp::SwidenLow | VecUnOp::SwidenHigh
+                        ))
+                        || (matches!(lane, VecLane::F64x2)
+                            && matches!(op, VecUnOp::Neg | VecUnOp::Abs | VecUnOp::Sqrt))
                         || matches!(op, VecUnOp::Sqrt)
                     {
                         self.vcode.needs_vec_scratch = true;
@@ -1671,6 +1800,7 @@ impl<'a> Lowerer<'a> {
                 );
             }
             Opcode::Iabs => {
+                let in_vr = self.extend_for_cmp(arg, ty, false);
                 let op = if ty == types::I64 {
                     AluUnOp::Abs64
                 } else {
@@ -1678,7 +1808,24 @@ impl<'a> Lowerer<'a> {
                 };
                 self.vcode.push_inst(
                     Ppc64Inst::AluUn { op },
-                    &[Operand::reg_def_at_start(dst), Operand::reg_use(src)],
+                    &[Operand::reg_def_at_start(dst), Operand::reg_use(in_vr)],
+                );
+            }
+            Opcode::Bmask => {
+                let op = match src_ty {
+                    types::I8 => AluUnOp::Bmask8,
+                    types::I16 => AluUnOp::Bmask16,
+                    types::I32 => AluUnOp::Bmask32,
+                    types::I64 => AluUnOp::Bmask64,
+                    _ => {
+                        return Err(InternalError(format!(
+                            "ppc64 backend: unsupported bmask input type {src_ty}"
+                        )));
+                    }
+                };
+                self.vcode.push_inst(
+                    Ppc64Inst::AluUn { op },
+                    &[Operand::reg_def(dst), Operand::reg_use(src)],
                 );
             }
             Opcode::Bnot => {
@@ -1749,28 +1896,63 @@ impl<'a> Lowerer<'a> {
                 );
             }
             Opcode::Clz => {
-                let op = if ty == types::I64 {
-                    AluUnOp::Clz64
+                if ty == types::I8 || ty == types::I16 {
+                    let ext = self.extend_for_cmp(arg, ty, true);
+                    let raw = self.vcode.alloc_vreg(RegClass::Int);
+                    self.vcode.push_inst(
+                        Ppc64Inst::AluUn { op: AluUnOp::Clz32 },
+                        &[Operand::reg_def(raw), Operand::reg_use(ext)],
+                    );
+                    let bias = if ty == types::I8 { -24 } else { -16 };
+                    self.vcode.push_inst(
+                        Ppc64Inst::AluImm {
+                            op: AluImmOp::Add,
+                            imm: bias,
+                        },
+                        &[Operand::reg_def(dst), Operand::reg_use(raw)],
+                    );
                 } else {
-                    AluUnOp::Clz32
-                };
-                self.vcode.push_inst(
-                    Ppc64Inst::AluUn { op },
-                    &[Operand::reg_def(dst), Operand::reg_use(src)],
-                );
+                    let op = if ty == types::I64 {
+                        AluUnOp::Clz64
+                    } else {
+                        AluUnOp::Clz32
+                    };
+                    self.vcode.push_inst(
+                        Ppc64Inst::AluUn { op },
+                        &[Operand::reg_def(dst), Operand::reg_use(src)],
+                    );
+                }
             }
             Opcode::Ctz => {
-                let op = if ty == types::I64 {
-                    AluUnOp::Ctz64
+                if ty == types::I8 || ty == types::I16 {
+                    let ext = self.extend_for_cmp(arg, ty, true);
+                    let guarded = self.vcode.alloc_vreg(RegClass::Int);
+                    let sentinel = if ty == types::I8 { 0x100 } else { 0x1_0000 };
+                    self.vcode.push_inst(
+                        Ppc64Inst::AluImm {
+                            op: AluImmOp::Or,
+                            imm: sentinel,
+                        },
+                        &[Operand::reg_def(guarded), Operand::reg_use(ext)],
+                    );
+                    self.vcode.push_inst(
+                        Ppc64Inst::AluUn { op: AluUnOp::Ctz32 },
+                        &[Operand::reg_def_at_start(dst), Operand::reg_use(guarded)],
+                    );
                 } else {
-                    AluUnOp::Ctz32
-                };
-                self.vcode.push_inst(
-                    Ppc64Inst::AluUn { op },
-                    &[Operand::reg_def_at_start(dst), Operand::reg_use(src)],
-                );
+                    let op = if ty == types::I64 {
+                        AluUnOp::Ctz64
+                    } else {
+                        AluUnOp::Ctz32
+                    };
+                    self.vcode.push_inst(
+                        Ppc64Inst::AluUn { op },
+                        &[Operand::reg_def_at_start(dst), Operand::reg_use(src)],
+                    );
+                }
             }
             Opcode::Popcnt => {
+                let in_vr = self.extend_for_cmp(arg, ty, true);
                 let op = if ty == types::I64 {
                     AluUnOp::Popcnt64
                 } else {
@@ -1778,7 +1960,7 @@ impl<'a> Lowerer<'a> {
                 };
                 self.vcode.push_inst(
                     Ppc64Inst::AluUn { op },
-                    &[Operand::reg_def_at_start(dst), Operand::reg_use(src)],
+                    &[Operand::reg_def_at_start(dst), Operand::reg_use(in_vr)],
                 );
             }
             Opcode::Bswap => {
@@ -1838,13 +2020,17 @@ impl<'a> Lowerer<'a> {
             }
             Opcode::FcvtFromSint | Opcode::FcvtFromUint => {
                 self.vcode.needs_fp_int_scratch = true;
+                let src_signed = opcode == Opcode::FcvtFromSint;
+                // Cranelift's `egraph_pass` strips `sextend`/`uextend` feeding `fcvt_from_*`, so
+                // `src_ty` may be `I8` or `I16` whose upper bits are not extended to 32 bits.
+                let in_vr = self.extend_for_cmp(arg, src_ty, !src_signed);
                 self.vcode.push_inst(
                     Ppc64Inst::IntToFloat {
                         src_is_64: src_ty == types::I64,
-                        src_signed: opcode == Opcode::FcvtFromSint,
+                        src_signed,
                         dst_is_f32: ty == types::F32,
                     },
-                    &[Operand::reg_def(dst), Operand::reg_use(src)],
+                    &[Operand::reg_def(dst), Operand::reg_use(in_vr)],
                 );
             }
             Opcode::FcvtToSintSat
@@ -1945,11 +2131,38 @@ impl<'a> Lowerer<'a> {
             let lane = type_vec_lane(ty)?;
             if matches!(opcode, Opcode::Unarrow | Opcode::Snarrow) {
                 let src_lane = type_vec_lane(self.val_type(a))?;
+                if !matches!(src_lane, VecLane::I16x8 | VecLane::I32x4) {
+                    return Err(InternalError(format!(
+                        "ppc64 backend: unsupported vector narrow source lane {src_lane:?}"
+                    )));
+                }
                 self.vcode.push_inst(
                     Ppc64Inst::VecNarrow {
                         lane: src_lane,
                         unsigned: opcode == Opcode::Unarrow,
                     },
+                    &[
+                        Operand::reg_def_at_start(dst),
+                        Operand::reg_use(lhs),
+                        Operand::reg_use(rhs),
+                    ],
+                );
+                return Ok(());
+            }
+            if matches!(opcode, Opcode::Ishl | Opcode::Ushr | Opcode::Sshr) {
+                if matches!(lane, VecLane::F32x4 | VecLane::F64x2) {
+                    return Err(InternalError(format!(
+                        "ppc64 backend: unsupported vector shift {opcode:?} ({ty})"
+                    )));
+                }
+                let shift_op = match opcode {
+                    Opcode::Ishl => VecShiftOp::Shl,
+                    Opcode::Ushr => VecShiftOp::Ushr,
+                    _ => VecShiftOp::Sshr,
+                };
+                self.vcode.needs_vec_scratch = true;
+                self.vcode.push_inst(
+                    Ppc64Inst::VecShift { op: shift_op, lane },
                     &[
                         Operand::reg_def_at_start(dst),
                         Operand::reg_use(lhs),
@@ -1976,9 +2189,6 @@ impl<'a> Lowerer<'a> {
                 Opcode::Umax => VecBinOp::Umax,
                 Opcode::Fmin => VecBinOp::Fmin,
                 Opcode::Fmax => VecBinOp::Fmax,
-                Opcode::Ishl => VecBinOp::Shl,
-                Opcode::Ushr => VecBinOp::Ushr,
-                Opcode::Sshr => VecBinOp::Sshr,
                 _ => {
                     return Err(InternalError(format!(
                         "ppc64 backend: unsupported vector binary {opcode:?} ({ty})"
@@ -1987,7 +2197,6 @@ impl<'a> Lowerer<'a> {
             };
             if matches!(lane, VecLane::I64x2 | VecLane::F64x2)
                 || matches!(op, VecBinOp::Mul | VecBinOp::Div)
-                || matches!(op, VecBinOp::Shl | VecBinOp::Ushr | VecBinOp::Sshr)
             {
                 self.vcode.needs_vec_scratch = true;
             }
@@ -2072,7 +2281,7 @@ impl<'a> Lowerer<'a> {
         }
 
         let is_64 = ty == types::I64;
-        if let Some(imm_op) = Self::binary_imm_op(opcode, is_64)
+        if let Some(imm_op) = Self::binary_imm_op(opcode, ty)
             && let Some((_, imm)) = self.const_int_def(b)
         {
             self.vcode.push_inst(
@@ -2081,6 +2290,163 @@ impl<'a> Lowerer<'a> {
             );
             return Ok(());
         }
+
+        // Width-sensitive scalar `I8` / `I16` operations: extend operands and wrap shift/rotate
+        // counts modulo 8 or 16 instead of executing as 32-bit operations.
+        if ty == types::I8 || ty == types::I16 {
+            let bits = i64::from(ty.bits());
+            let mask = bits - 1;
+            match opcode {
+                Opcode::Smulhi | Opcode::Umulhi => {
+                    let unsigned = opcode == Opcode::Umulhi;
+                    let lx = self.extend_for_cmp(a, ty, unsigned);
+                    let rx = self.extend_for_cmp(b, ty, unsigned);
+                    let prod = self.vcode.alloc_vreg(RegClass::Int);
+                    self.vcode.push_inst(
+                        Ppc64Inst::AluBin {
+                            op: AluBinOp::Mul64,
+                        },
+                        &[
+                            Operand::reg_def(prod),
+                            Operand::reg_use(lx),
+                            Operand::reg_use(rx),
+                        ],
+                    );
+                    let sh_op = if unsigned {
+                        AluImmOp::Ushr64
+                    } else {
+                        AluImmOp::Sshr64
+                    };
+                    self.vcode.push_inst(
+                        Ppc64Inst::AluImm {
+                            op: sh_op,
+                            imm: bits,
+                        },
+                        &[Operand::reg_def(dst), Operand::reg_use(prod)],
+                    );
+                    return Ok(());
+                }
+                Opcode::Ishl | Opcode::Ushr | Opcode::Sshr => {
+                    let rhs_raw = self.vreg_of(b);
+                    let cnt = self.vcode.alloc_vreg(RegClass::Int);
+                    self.vcode.push_inst(
+                        Ppc64Inst::AluImm {
+                            op: AluImmOp::And,
+                            imm: mask,
+                        },
+                        &[Operand::reg_def(cnt), Operand::reg_use(rhs_raw)],
+                    );
+                    let (in_lhs, sh_op) = match opcode {
+                        Opcode::Ishl => (lhs, AluBinOp::Shl32),
+                        Opcode::Ushr => (self.extend_for_cmp(a, ty, true), AluBinOp::Ushr32),
+                        _ => (self.extend_for_cmp(a, ty, false), AluBinOp::Sshr32),
+                    };
+                    self.vcode.push_inst(
+                        Ppc64Inst::AluBin { op: sh_op },
+                        &[
+                            Operand::reg_def(dst),
+                            Operand::reg_use(in_lhs),
+                            Operand::reg_use(cnt),
+                        ],
+                    );
+                    return Ok(());
+                }
+                Opcode::Rotl | Opcode::Rotr => {
+                    let x = self.extend_for_cmp(a, ty, true);
+                    let rhs_raw = self.vreg_of(b);
+                    let sh = self.vcode.alloc_vreg(RegClass::Int);
+                    self.vcode.push_inst(
+                        Ppc64Inst::AluImm {
+                            op: AluImmOp::And,
+                            imm: mask,
+                        },
+                        &[Operand::reg_def(sh), Operand::reg_use(rhs_raw)],
+                    );
+                    let neg_sh = self.vcode.alloc_vreg(RegClass::Int);
+                    self.vcode.push_inst(
+                        Ppc64Inst::AluUn { op: AluUnOp::Neg32 },
+                        &[Operand::reg_def(neg_sh), Operand::reg_use(sh)],
+                    );
+                    let inv_sh = self.vcode.alloc_vreg(RegClass::Int);
+                    self.vcode.push_inst(
+                        Ppc64Inst::AluImm {
+                            op: AluImmOp::And,
+                            imm: mask,
+                        },
+                        &[Operand::reg_def(inv_sh), Operand::reg_use(neg_sh)],
+                    );
+                    let (op1, op2) = if opcode == Opcode::Rotl {
+                        (AluBinOp::Shl32, AluBinOp::Ushr32)
+                    } else {
+                        (AluBinOp::Ushr32, AluBinOp::Shl32)
+                    };
+                    let p1 = self.vcode.alloc_vreg(RegClass::Int);
+                    self.vcode.push_inst(
+                        Ppc64Inst::AluBin { op: op1 },
+                        &[
+                            Operand::reg_def(p1),
+                            Operand::reg_use(x),
+                            Operand::reg_use(sh),
+                        ],
+                    );
+                    let p2 = self.vcode.alloc_vreg(RegClass::Int);
+                    self.vcode.push_inst(
+                        Ppc64Inst::AluBin { op: op2 },
+                        &[
+                            Operand::reg_def(p2),
+                            Operand::reg_use(x),
+                            Operand::reg_use(inv_sh),
+                        ],
+                    );
+                    self.vcode.push_inst(
+                        Ppc64Inst::AluBin { op: AluBinOp::Or },
+                        &[
+                            Operand::reg_def(dst),
+                            Operand::reg_use(p1),
+                            Operand::reg_use(p2),
+                        ],
+                    );
+                    return Ok(());
+                }
+                Opcode::Sdiv
+                | Opcode::Srem
+                | Opcode::Udiv
+                | Opcode::Urem
+                | Opcode::Smin
+                | Opcode::Smax
+                | Opcode::Umin
+                | Opcode::Umax => {
+                    let unsigned = matches!(
+                        opcode,
+                        Opcode::Udiv | Opcode::Urem | Opcode::Umin | Opcode::Umax
+                    );
+                    let lx = self.extend_for_cmp(a, ty, unsigned);
+                    let rx = self.extend_for_cmp(b, ty, unsigned);
+                    let op = match opcode {
+                        Opcode::Sdiv => AluBinOp::Sdiv32,
+                        Opcode::Srem => AluBinOp::Srem32,
+                        Opcode::Udiv => AluBinOp::Udiv32,
+                        Opcode::Urem => AluBinOp::Urem32,
+                        Opcode::Smin => AluBinOp::Smin32,
+                        Opcode::Smax => AluBinOp::Smax32,
+                        Opcode::Umin => AluBinOp::Umin32,
+                        _ => AluBinOp::Umax32,
+                    };
+                    let def_op = if matches!(opcode, Opcode::Sdiv | Opcode::Udiv) {
+                        Operand::reg_def(dst)
+                    } else {
+                        Operand::reg_def_at_start(dst)
+                    };
+                    self.vcode.push_inst(
+                        Ppc64Inst::AluBin { op },
+                        &[def_op, Operand::reg_use(lx), Operand::reg_use(rx)],
+                    );
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+
         let rhs = self.vreg_of(b);
         let op = match opcode {
             Opcode::Iadd => AluBinOp::Add,
@@ -2090,6 +2456,20 @@ impl<'a> Lowerer<'a> {
                     AluBinOp::Mul64
                 } else {
                     AluBinOp::Mul32
+                }
+            }
+            Opcode::Smulhi => {
+                if is_64 {
+                    AluBinOp::Smulhi64
+                } else {
+                    AluBinOp::Smulhi32
+                }
+            }
+            Opcode::Umulhi => {
+                if is_64 {
+                    AluBinOp::Umulhi64
+                } else {
+                    AluBinOp::Umulhi32
                 }
             }
             Opcode::Sdiv => {
@@ -2242,6 +2622,7 @@ impl<'a> Lowerer<'a> {
                 self.vcode.push_inst(
                     Ppc64Inst::Select {
                         class: type_reg_class(ty),
+                        cond_is_64: cond_ty == types::I64,
                     },
                     &[
                         Operand::reg_def_at_start(dst),
@@ -2287,15 +2668,49 @@ impl<'a> Lowerer<'a> {
                 let mask = self.vreg_of(args[0]);
                 let if_one = self.vreg_of(args[1]);
                 let if_zero = self.vreg_of(args[2]);
-                self.vcode.push_inst(
-                    Ppc64Inst::VecBitselect,
-                    &[
-                        Operand::reg_def_at_start(dst),
-                        Operand::reg_use(mask),
-                        Operand::reg_use(if_one),
-                        Operand::reg_use(if_zero),
-                    ],
-                );
+                if ty.is_vector() {
+                    self.vcode.push_inst(
+                        Ppc64Inst::VecBitselect,
+                        &[
+                            Operand::reg_def_at_start(dst),
+                            Operand::reg_use(mask),
+                            Operand::reg_use(if_one),
+                            Operand::reg_use(if_zero),
+                        ],
+                    );
+                } else if ty.is_int() {
+                    // Scalar bitwise select: `if_zero ^ ((if_one ^ if_zero) & mask)`.
+                    let diff = self.vcode.alloc_vreg(RegClass::Int);
+                    let masked = self.vcode.alloc_vreg(RegClass::Int);
+                    self.vcode.push_inst(
+                        Ppc64Inst::AluBin { op: AluBinOp::Xor },
+                        &[
+                            Operand::reg_def(diff),
+                            Operand::reg_use(if_one),
+                            Operand::reg_use(if_zero),
+                        ],
+                    );
+                    self.vcode.push_inst(
+                        Ppc64Inst::AluBin { op: AluBinOp::And },
+                        &[
+                            Operand::reg_def(masked),
+                            Operand::reg_use(diff),
+                            Operand::reg_use(mask),
+                        ],
+                    );
+                    self.vcode.push_inst(
+                        Ppc64Inst::AluBin { op: AluBinOp::Xor },
+                        &[
+                            Operand::reg_def(dst),
+                            Operand::reg_use(if_zero),
+                            Operand::reg_use(masked),
+                        ],
+                    );
+                } else {
+                    return Err(InternalError(format!(
+                        "ppc64 backend: unsupported bitselect type {ty}"
+                    )));
+                }
             }
             _ => {
                 return Err(InternalError(format!(
@@ -2503,6 +2918,7 @@ impl<'a> Lowerer<'a> {
         target: CallTargetKind,
         callee: Option<ir::Value>,
         args: &[ir::Value],
+        sig_params: &[AbiParam],
         res_val: Option<ir::Value>,
         res_ty: Option<Type>,
     ) -> Result<()> {
@@ -2533,15 +2949,22 @@ impl<'a> Lowerer<'a> {
             None
         };
 
-        let mut int_idx = 0usize;
+        // Unified parameter save area doubleword slot index: slots 0..7 map to r3..r10,
+        // and any argument spilled to memory resides at `sp + base + (slot - 8) * 8`.
+        let mut param_slot = 0usize;
         let mut fp_idx = 0usize;
         let mut vec_idx = 0usize;
-        let mut stack_slot = 0u16;
 
-        for &arg in args {
+        for (arg_idx, &arg) in args.iter().enumerate() {
             let ty = self.val_type(arg);
-            let vr = self.vreg_of(arg);
+            let mut vr = self.vreg_of(arg);
+            if let Some(ext) = sig_params.get(arg_idx).map(|p| p.extension) {
+                vr = self.apply_abi_extension(vr, ty, ext);
+            }
             if ty.is_vector() {
+                // PowerPC64 ELF AltiVec ABI reserves a 16-byte-aligned pair of doubleword slots
+                // in the parameter save area for each 128-bit vector parameter.
+                param_slot = ((param_slot + 1) & !1) + 2;
                 if let Some(&vreg_abi) = VEC_ARG_REGS.get(vec_idx) {
                     vec_idx += 1;
                     ops.push(Operand::reg_fixed_use(vr, vreg_abi.preg()));
@@ -2551,39 +2974,48 @@ impl<'a> Lowerer<'a> {
                     ));
                 }
             } else if ty.is_float() {
+                let slot = param_slot;
+                param_slot += 1;
                 if let Some(&freg_abi) = FLOAT_ARG_REGS.get(fp_idx) {
                     fp_idx += 1;
-                    int_idx += 1;
                     ops.push(Operand::reg_fixed_use(vr, freg_abi.preg()));
                 } else {
+                    let slot_index = u16::try_from(slot.saturating_sub(8)).map_err(|_| {
+                        InternalError("ppc64 outgoing stack arg overflow".to_owned())
+                    })?;
                     self.vcode.push_inst(
                         Ppc64Inst::StoreOutgoingStackArg {
-                            slot_index: stack_slot,
+                            slot_index,
                             is_float: true,
                             is_f32: ty == types::F32,
                         },
                         &[Operand::reg_use(vr)],
                     );
-                    stack_slot += 1;
                 }
-            } else if let Some(&greg_abi) = INT_ARG_REGS.get(int_idx) {
-                int_idx += 1;
-                ops.push(Operand::reg_fixed_use(vr, greg_abi.preg()));
             } else {
-                self.vcode.push_inst(
-                    Ppc64Inst::StoreOutgoingStackArg {
-                        slot_index: stack_slot,
-                        is_float: false,
-                        is_f32: false,
-                    },
-                    &[Operand::reg_use(vr)],
-                );
-                stack_slot += 1;
+                let slot = param_slot;
+                param_slot += 1;
+                if let Some(&greg_abi) = INT_ARG_REGS.get(slot) {
+                    ops.push(Operand::reg_fixed_use(vr, greg_abi.preg()));
+                } else {
+                    let slot_index = u16::try_from(slot.saturating_sub(8)).map_err(|_| {
+                        InternalError("ppc64 outgoing stack arg overflow".to_owned())
+                    })?;
+                    self.vcode.push_inst(
+                        Ppc64Inst::StoreOutgoingStackArg {
+                            slot_index,
+                            is_float: false,
+                            is_f32: false,
+                        },
+                        &[Operand::reg_use(vr)],
+                    );
+                }
             }
         }
 
-        if usize::from(stack_slot) > self.vcode.max_outgoing_stack_args {
-            self.vcode.max_outgoing_stack_args = usize::from(stack_slot);
+        let extra_slots = param_slot.saturating_sub(8);
+        if extra_slots > self.vcode.max_outgoing_stack_args {
+            self.vcode.max_outgoing_stack_args = extra_slots;
         }
 
         self.vcode.push_inst(
@@ -2706,6 +3138,7 @@ impl<'a> Lowerer<'a> {
             let cond_vr = self.extend_for_cmp(arg, cond_ty, true);
             self.vcode.push_inst(
                 Ppc64Inst::BranchIf {
+                    is_64: cond_ty == types::I64,
                     then_target: then_ra,
                     else_target: else_ra,
                     likely_taken,

@@ -48,7 +48,10 @@ use crate::fast::arena::SharedJitArena;
 use crate::fast::wasm_backend::CompileTarget;
 use crate::instruction::CallTarget;
 use cranelift::codegen::ir::{AtomicRmwOp, FuncRef, MemFlagsData};
-#[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
+#[cfg(not(any(
+    target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+)))]
 use cranelift::codegen::isa::OwnedTargetIsa;
 use cranelift::prelude::*;
 use ristretto_classfile::{ClassFile, Constant, ConstantPool, FieldAccessFlags, Method};
@@ -58,12 +61,18 @@ use std::sync::{Arc, Mutex, Weak};
 
 #[cfg(all(
     debug_assertions,
-    not(any(target_family = "wasm", target_arch = "powerpc64"))
+    not(any(
+        target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+    ))
 ))]
 const ENABLE_VERIFIER: &str = "true";
 #[cfg(all(
     not(debug_assertions),
-    not(any(target_family = "wasm", target_arch = "powerpc64"))
+    not(any(
+        target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+    ))
 ))]
 const ENABLE_VERIFIER: &str = "false";
 
@@ -777,13 +786,19 @@ impl InlineProvider for NoInline {
 /// Production flat-heap Cranelift compiler producing direct-pointer [`FastFunction`](crate::fast::abi::FastFunction)s.
 #[derive(Clone)]
 pub struct FastCompiler {
-    #[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
+    #[cfg(not(any(
+        target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+    )))]
     target_isa: OwnedTargetIsa,
-    #[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
+    #[cfg(not(any(
+        target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+    )))]
     tier1_isa: OwnedTargetIsa,
-    #[cfg(target_arch = "powerpc64")]
+    #[cfg(all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"))]
     tier1_target: crate::fast::ppc64_backend::Ppc64BeTarget,
-    #[cfg(target_arch = "powerpc64")]
+    #[cfg(all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"))]
     tier2_target: crate::fast::ppc64_backend::Ppc64BeTarget,
     #[cfg(not(target_family = "wasm"))]
     arena_slot: Arc<Mutex<Option<Arc<SharedJitArena>>>>,
@@ -805,9 +820,12 @@ pub struct FastCompiler {
 impl std::fmt::Debug for FastCompiler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut s = f.debug_struct("FastCompiler");
-        #[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
+        #[cfg(not(any(
+            target_family = "wasm",
+            all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+        )))]
         s.field("target_isa", &self.target_isa.to_string());
-        #[cfg(target_arch = "powerpc64")]
+        #[cfg(all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"))]
         s.field("target_isa", &self.tier2_target);
         #[cfg(target_family = "wasm")]
         s.field("target_isa", &"wasm32");

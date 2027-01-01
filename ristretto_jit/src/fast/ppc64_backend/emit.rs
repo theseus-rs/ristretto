@@ -16,7 +16,7 @@ use super::schedule::{analyze_ppe_machine_code, schedule_straight_line_run};
 use super::vcode::{
     AluBinOp, AluImmOp, AluUnOp, AtomicOrdering, AtomicRmwKind, CallTargetKind, FloatCmpKind,
     FpBinOp, FpUnOp, IntCmpKind, LoadKind, Ppc64Inst, Ppc64VCode, StoreKind, VecBinOp, VecLane,
-    VecUnOp, alloc_fpr, alloc_gpr, alloc_vr,
+    VecShiftOp, VecUnOp, alloc_fpr, alloc_gpr, alloc_vr,
 };
 use super::{CompiledPpc64Code, Ppc64Abi, Ppc64Reloc, Ppc64RelocKind};
 use crate::Error::InternalError;
@@ -288,6 +288,7 @@ struct PoolFixup {
 }
 
 enum PoolTarget {
+    Const4(usize),
     Const8(usize),
     Const16(usize),
     JumpTable(usize),
@@ -306,6 +307,7 @@ struct Emitter<'a> {
     block_offsets: Vec<usize>,
     branch_fixups: Vec<BranchFixup>,
     pool_fixups: Vec<PoolFixup>,
+    const4_pool: Vec<u32>,
     const8_pool: Vec<u64>,
     const16_pool: Vec<[u8; 16]>,
     jump_tables: Vec<JumpTableRecord>,
@@ -332,6 +334,7 @@ impl<'a> Emitter<'a> {
             block_offsets: vec![0; vcode.blocks.len()],
             branch_fixups: Vec::new(),
             pool_fixups: Vec::new(),
+            const4_pool: Vec::new(),
             const8_pool: Vec::new(),
             const16_pool: Vec::new(),
             jump_tables: Vec::new(),
@@ -345,14 +348,22 @@ impl<'a> Emitter<'a> {
             self.sink.mr(dst, base);
         } else if let Ok(imm16) = i16::try_from(offset) {
             self.sink.addi(dst, base, imm16);
-        } else {
-            // Split into high + low signed 16-bit (`hi = (offset + 0x8000) >> 16`).
+        } else if let Some(hi32) = offset.checked_sub(i32::from(offset as i16)) {
             let lo = offset as i16;
-            let hi = ((offset.wrapping_sub(i32::from(lo))) >> 16) as i16;
+            let hi = (hi32 >> 16) as i16;
             self.sink.addis(dst, base, hi);
             if lo != 0 {
                 self.sink.addi(dst, dst, lo);
             }
+        } else if dst != base {
+            // `offset` is in `0x7FFF_8000..=0x7FFF_FFFF`: `offset - (offset as i16)` overflows
+            // `i32` (`+0x8000_0000`), where `addis -32768` would sign-extend and subtract 2^31.
+            self.sink.load_imm64(dst, i64::from(offset).cast_unsigned());
+            self.sink.add(dst, base, dst);
+        } else {
+            self.sink
+                .load_imm64(Gpr::R0, i64::from(offset).cast_unsigned());
+            self.sink.add(dst, base, Gpr::R0);
         }
     }
 
@@ -424,6 +435,15 @@ impl<'a> Emitter<'a> {
             patch_at,
             target,
         });
+    }
+
+    fn intern_const4(&mut self, bits: u32) -> usize {
+        if let Some(pos) = self.const4_pool.iter().position(|&b| b == bits) {
+            return pos;
+        }
+        let idx = self.const4_pool.len();
+        self.const4_pool.push(bits);
+        idx
     }
 
     fn intern_const8(&mut self, bits: u64) -> usize {
@@ -663,7 +683,18 @@ impl<'a> Emitter<'a> {
             }
         }
 
-        // Emit 8-byte aligned scalar float constant pool.
+        // Emit 4-byte aligned scalar `f32` constant pool (raw bits for `lfs`, preserving sNaN).
+        let mut c4_offsets = Vec::with_capacity(self.const4_pool.len());
+        let c4_pool = std::mem::take(&mut self.const4_pool);
+        if !c4_pool.is_empty() {
+            self.sink.align_with_nops(4);
+            for bits in c4_pool {
+                c4_offsets.push(self.sink.len());
+                self.sink.emit_raw_bytes(&bits.to_be_bytes());
+            }
+        }
+
+        // Emit 8-byte aligned scalar `f64` constant pool.
         let mut c8_offsets = Vec::with_capacity(self.const8_pool.len());
         let c8_pool = std::mem::take(&mut self.const8_pool);
         if !c8_pool.is_empty() {
@@ -692,6 +723,11 @@ impl<'a> Emitter<'a> {
                 .map_err(|_| InternalError("ppc64 branch displacement overflow".to_owned()))?;
             match fix.cond {
                 None => {
+                    if !(-33_554_432..=33_554_428).contains(&rel) || (rel & 3) != 0 {
+                        return Err(InternalError(format!(
+                            "ppc64 unconditional branch displacement {rel} out of 26-bit range"
+                        )));
+                    }
                     self.sink
                         .patch_u32(fix.offset, CodeSink::encode_b(rel, false));
                 }
@@ -709,6 +745,7 @@ impl<'a> Emitter<'a> {
         // Patch all PC-relative constant-pool & jump-table `addis r11, r11, hi; addi r11, r11, lo`.
         for fix in &self.pool_fixups {
             let target_off = match fix.target {
+                PoolTarget::Const4(i) => c4_offsets[i],
                 PoolTarget::Const8(i) => c8_offsets[i],
                 PoolTarget::Const16(i) => c16_offsets[i],
                 PoolTarget::JumpTable(i) => jt_offsets[i],
@@ -716,7 +753,10 @@ impl<'a> Emitter<'a> {
             let delta = i32::try_from(target_off as isize - fix.pc_base as isize)
                 .map_err(|_| InternalError("ppc64 pool delta overflow".to_owned()))?;
             let lo = delta as i16;
-            let hi = (delta.wrapping_sub(i32::from(lo)) >> 16) as i16;
+            let hi32 = delta
+                .checked_sub(i32::from(lo))
+                .ok_or_else(|| InternalError("ppc64 pool delta hi/lo overflow".to_owned()))?;
+            let hi = (hi32 >> 16) as i16;
             let mut tmp = CodeSink::with_capacity(8);
             tmp.addis(Gpr::R11, Gpr::R11, hi);
             tmp.addi(Gpr::R11, Gpr::R11, lo);
@@ -812,16 +852,14 @@ impl<'a> Emitter<'a> {
 
             Ppc64Inst::FloatConst { bits, is_f32 } => {
                 let dst = Self::require_fpr(allocs, 0)?;
-                let pool_bits = if is_f32 {
-                    f64::from(f32::from_bits(bits as u32)).to_bits()
-                } else {
-                    bits
-                };
-                let idx = self.intern_const8(pool_bits);
-                self.emit_pool_addr_in_r11(PoolTarget::Const8(idx));
-                self.sink.lfd(dst, 0, Gpr::R11);
                 if is_f32 {
-                    self.sink.frsp(dst, dst);
+                    let idx = self.intern_const4(bits as u32);
+                    self.emit_pool_addr_in_r11(PoolTarget::Const4(idx));
+                    self.sink.lfs(dst, 0, Gpr::R11);
+                } else {
+                    let idx = self.intern_const8(bits);
+                    self.emit_pool_addr_in_r11(PoolTarget::Const8(idx));
+                    self.sink.lfd(dst, 0, Gpr::R11);
                 }
             }
 
@@ -955,7 +993,7 @@ impl<'a> Emitter<'a> {
                 self.emit_float_cmp(kind, dst, lhs, rhs);
             }
 
-            Ppc64Inst::Select { class } => {
+            Ppc64Inst::Select { class, cond_is_64 } => {
                 let cond = Self::require_gpr(allocs, 1)?;
                 match class {
                     RegClass::Int => {
@@ -963,9 +1001,13 @@ impl<'a> Emitter<'a> {
                         let a = Self::require_gpr(allocs, 2)?;
                         let b = Self::require_gpr(allocs, 3)?;
                         // Branchless ISA 2.02 select (zero mispredicts on Cell PPE):
-                        // `addic r11, cond, -1` -> CA=1 iff cond != 0
-                        // `subfe r11, r11, r11` -> r11=0 if cond != 0, -1 if cond == 0
-                        self.sink.addic(Gpr::R11, cond, -1);
+                        // Zero-extend `I32` condition so dirty upper 32 bits never affect `CA`.
+                        if cond_is_64 {
+                            self.sink.addic(Gpr::R11, cond, -1);
+                        } else {
+                            self.sink.rldicl(Gpr::R11, cond, 0, 32);
+                            self.sink.addic(Gpr::R11, Gpr::R11, -1);
+                        }
                         self.sink.subfe(Gpr::R11, Gpr::R11, Gpr::R11);
                         self.sink.xor(Gpr::R0, a, b);
                         self.sink.and(Gpr::R0, Gpr::R0, Gpr::R11);
@@ -976,7 +1018,11 @@ impl<'a> Emitter<'a> {
                         let a = Self::require_fpr(allocs, 2)?;
                         let b = Self::require_fpr(allocs, 3)?;
                         self.sink.fmr(dst, a);
-                        self.sink.cmpdi(cond, 0);
+                        if cond_is_64 {
+                            self.sink.cmpdi(cond, 0);
+                        } else {
+                            self.sink.cmpwi(cond, 0);
+                        }
                         self.sink.bc(BranchCond::NE, None, 8);
                         self.sink.fmr(dst, b);
                     }
@@ -985,7 +1031,11 @@ impl<'a> Emitter<'a> {
                         let a = Self::require_vr(allocs, 2)?;
                         let b = Self::require_vr(allocs, 3)?;
                         self.sink.vmr(dst, a);
-                        self.sink.cmpdi(cond, 0);
+                        if cond_is_64 {
+                            self.sink.cmpdi(cond, 0);
+                        } else {
+                            self.sink.cmpwi(cond, 0);
+                        }
                         self.sink.bc(BranchCond::NE, None, 8);
                         self.sink.vmr(dst, b);
                     }
@@ -1206,52 +1256,147 @@ impl<'a> Emitter<'a> {
                 let dst = Self::require_fpr(allocs, 0)?;
                 let src = Self::require_gpr(allocs, 1)?;
                 let sc = self.layout.fp_scratch_off;
-                if src_signed {
-                    let val_reg = if src_is_64 {
-                        src
-                    } else {
-                        self.sink.extsw(Gpr::R0, src);
-                        Gpr::R0
-                    };
-                    self.emit_std_off(val_reg, Gpr::SP, sc);
-                    self.emit_lfd_off(dst, Gpr::SP, sc);
-                    self.sink.fcfid(dst, dst);
-                } else if !src_is_64 {
-                    self.sink.rldicl(Gpr::R0, src, 0, 32);
-                    self.emit_std_off(Gpr::R0, Gpr::SP, sc);
-                    self.emit_lfd_off(dst, Gpr::SP, sc);
-                    self.sink.fcfid(dst, dst);
-                } else {
-                    // Exact IEEE u64 -> f64 using Power ISA 2.02 `fcfid`:
-                    // If bit 63 is 0 -> direct `fcfid`; else convert `(x >> 1) | (x & 1)` and double.
-                    self.sink.cmpdi(src, 0);
-                    let br_neg = self.sink.len();
-                    self.sink.bc(BranchCond::LT, Some(false), 0);
+                debug_assert!(sc > 0, "IntToFloat requires allocated fp_scratch_off");
+                if src_signed && src_is_64 && dst_is_f32 {
+                    // Single-rounding IEEE-754 `i64 -> f32` (JVMS `l2f`) on Power ISA 2.02:
+                    // For `-2^53 <= src < 2^53`, `fcfid` is exact so `frsp` performs the only
+                    // rounding. Otherwise fold the low 11 sticky bits into bit 0 of `src >> 11`
+                    // (fits exactly in 53-bit `f64`), scale by exact `2^11 = 2048.0`, then `frsp`.
+                    self.sink.sradi(Gpr::R11, src, 53);
+                    self.sink.addi(Gpr::R12, Gpr::R11, 1);
+                    self.sink.cmpldi(Gpr::R12, 1);
+                    let br_large = self.sink.len();
+                    self.sink.bc(BranchCond::GT, Some(false), 0);
                     self.emit_std_off(src, Gpr::SP, sc);
                     self.emit_lfd_off(dst, Gpr::SP, sc);
                     self.sink.fcfid(dst, dst);
+                    self.sink.frsp(dst, dst);
                     let br_done = self.sink.len();
                     self.sink.b(0);
-                    let neg_off = self.sink.len();
+                    let large_off = self.sink.len();
                     self.sink.patch_u32(
-                        br_neg,
-                        CodeSink::encode_bc(BranchCond::LT, Some(false), (neg_off - br_neg) as i16),
+                        br_large,
+                        CodeSink::encode_bc(
+                            BranchCond::GT,
+                            Some(false),
+                            (large_off - br_large) as i16,
+                        ),
                     );
-                    self.sink.srdi(Gpr::R0, src, 1);
-                    self.sink.andi_dot(Gpr::R11, src, 1);
+                    self.sink.sradi(Gpr::R0, src, 11);
+                    self.sink.andi_dot(Gpr::R11, src, 0x7FF);
+                    self.sink.addi(Gpr::R11, Gpr::R11, 0x7FF);
+                    self.sink.srwi(Gpr::R11, Gpr::R11, 11);
                     self.sink.or(Gpr::R0, Gpr::R0, Gpr::R11);
                     self.emit_std_off(Gpr::R0, Gpr::SP, sc);
                     self.emit_lfd_off(dst, Gpr::SP, sc);
                     self.sink.fcfid(dst, dst);
-                    self.sink.fadd(dst, dst, dst);
+                    // Scale exact `f64` by `2048.0` (`0x40A0_0000_0000_0000`, exponent +11 only).
+                    self.sink.lis(Gpr::R0, 0x40A0);
+                    self.sink.sldi(Gpr::R0, Gpr::R0, 32);
+                    self.emit_std_off(Gpr::R0, Gpr::SP, sc);
+                    self.emit_lfd_off(Fpr::F0, Gpr::SP, sc);
+                    self.sink.fmul(dst, dst, Fpr::F0);
+                    self.sink.frsp(dst, dst);
                     let done_off = self.sink.len();
                     self.sink.patch_u32(
                         br_done,
                         CodeSink::encode_b((done_off - br_done) as i32, false),
                     );
-                }
-                if dst_is_f32 {
+                } else if !src_signed && src_is_64 && dst_is_f32 {
+                    // Single-rounding IEEE-754 `u64 -> f32` on Power ISA 2.02:
+                    // If `src < 2^53`, `fcfid` is exact; else fold low 12 sticky bits into bit 0
+                    // of `src >> 12` (non-negative `< 2^52`), `fcfid`, scale by `4096.0`, `frsp`.
+                    self.sink.srdi(Gpr::R0, src, 53);
+                    self.sink.cmpdi(Gpr::R0, 0);
+                    let br_large = self.sink.len();
+                    self.sink.bc(BranchCond::NE, Some(false), 0);
+                    self.emit_std_off(src, Gpr::SP, sc);
+                    self.emit_lfd_off(dst, Gpr::SP, sc);
+                    self.sink.fcfid(dst, dst);
                     self.sink.frsp(dst, dst);
+                    let br_done = self.sink.len();
+                    self.sink.b(0);
+                    let large_off = self.sink.len();
+                    self.sink.patch_u32(
+                        br_large,
+                        CodeSink::encode_bc(
+                            BranchCond::NE,
+                            Some(false),
+                            (large_off - br_large) as i16,
+                        ),
+                    );
+                    self.sink.srdi(Gpr::R0, src, 12);
+                    self.sink.andi_dot(Gpr::R11, src, 0xFFF);
+                    self.sink.addi(Gpr::R11, Gpr::R11, 0xFFF);
+                    self.sink.srwi(Gpr::R11, Gpr::R11, 12);
+                    self.sink.or(Gpr::R0, Gpr::R0, Gpr::R11);
+                    self.emit_std_off(Gpr::R0, Gpr::SP, sc);
+                    self.emit_lfd_off(dst, Gpr::SP, sc);
+                    self.sink.fcfid(dst, dst);
+                    // Scale exact `f64` by `4096.0` (`0x40B0_0000_0000_0000`, exponent +12 only).
+                    self.sink.lis(Gpr::R0, 0x40B0);
+                    self.sink.sldi(Gpr::R0, Gpr::R0, 32);
+                    self.emit_std_off(Gpr::R0, Gpr::SP, sc);
+                    self.emit_lfd_off(Fpr::F0, Gpr::SP, sc);
+                    self.sink.fmul(dst, dst, Fpr::F0);
+                    self.sink.frsp(dst, dst);
+                    let done_off = self.sink.len();
+                    self.sink.patch_u32(
+                        br_done,
+                        CodeSink::encode_b((done_off - br_done) as i32, false),
+                    );
+                } else {
+                    if src_signed {
+                        let val_reg = if src_is_64 {
+                            src
+                        } else {
+                            self.sink.extsw(Gpr::R0, src);
+                            Gpr::R0
+                        };
+                        self.emit_std_off(val_reg, Gpr::SP, sc);
+                        self.emit_lfd_off(dst, Gpr::SP, sc);
+                        self.sink.fcfid(dst, dst);
+                    } else if !src_is_64 {
+                        self.sink.rldicl(Gpr::R0, src, 0, 32);
+                        self.emit_std_off(Gpr::R0, Gpr::SP, sc);
+                        self.emit_lfd_off(dst, Gpr::SP, sc);
+                        self.sink.fcfid(dst, dst);
+                    } else {
+                        // Exact IEEE u64 -> f64 using Power ISA 2.02 `fcfid`:
+                        // If bit 63 is 0 -> direct `fcfid`; else convert `(x >> 1) | (x & 1)` and double.
+                        self.sink.cmpdi(src, 0);
+                        let br_neg = self.sink.len();
+                        self.sink.bc(BranchCond::LT, Some(false), 0);
+                        self.emit_std_off(src, Gpr::SP, sc);
+                        self.emit_lfd_off(dst, Gpr::SP, sc);
+                        self.sink.fcfid(dst, dst);
+                        let br_done = self.sink.len();
+                        self.sink.b(0);
+                        let neg_off = self.sink.len();
+                        self.sink.patch_u32(
+                            br_neg,
+                            CodeSink::encode_bc(
+                                BranchCond::LT,
+                                Some(false),
+                                (neg_off - br_neg) as i16,
+                            ),
+                        );
+                        self.sink.srdi(Gpr::R0, src, 1);
+                        self.sink.andi_dot(Gpr::R11, src, 1);
+                        self.sink.or(Gpr::R0, Gpr::R0, Gpr::R11);
+                        self.emit_std_off(Gpr::R0, Gpr::SP, sc);
+                        self.emit_lfd_off(dst, Gpr::SP, sc);
+                        self.sink.fcfid(dst, dst);
+                        self.sink.fadd(dst, dst, dst);
+                        let done_off = self.sink.len();
+                        self.sink.patch_u32(
+                            br_done,
+                            CodeSink::encode_b((done_off - br_done) as i32, false),
+                        );
+                    }
+                    if dst_is_f32 {
+                        self.sink.frsp(dst, dst);
+                    }
                 }
             }
 
@@ -1262,6 +1407,7 @@ impl<'a> Emitter<'a> {
                 let dst = Self::require_gpr(allocs, 0)?;
                 let src = Self::require_fpr(allocs, 1)?;
                 let sc = self.layout.fp_scratch_off;
+                debug_assert!(sc > 0, "FloatToIntSat requires allocated fp_scratch_off");
                 // Java / CLIF saturating NaN -> 0 check (`fcmpu` sets CR0.SO iff unordered/NaN).
                 self.sink.li(dst, 0);
                 self.sink.fcmpu(src, src);
@@ -1279,17 +1425,63 @@ impl<'a> Emitter<'a> {
                         self.emit_add_offset(Gpr::R11, Gpr::SP, sc + 4);
                         self.sink.lwa(dst, 0, Gpr::R11);
                     }
-                } else {
-                    // Unsigned saturating conversion: negative -> 0; otherwise clamp/convert.
+                } else if !dst_is_64 {
+                    // Unsigned 32-bit saturating conversion via `fctidz`:
+                    // negative -> 0; >= 2^32 (including +Inf) -> u32::MAX (0xFFFF_FFFF).
                     self.sink.fctidz(Fpr::F0, src);
                     self.emit_stfd_off(Fpr::F0, Gpr::SP, sc);
                     self.emit_ld_off(dst, Gpr::SP, sc);
                     self.sink.cmpdi(dst, 0);
                     self.sink.bc(BranchCond::GE, None, 8);
                     self.sink.li(dst, 0);
-                    if !dst_is_64 {
-                        self.sink.rldicl(dst, dst, 0, 32);
-                    }
+                    self.sink.srdi(Gpr::R0, dst, 32);
+                    self.sink.cmpdi(Gpr::R0, 0);
+                    self.sink.bc(BranchCond::EQ, None, 12);
+                    self.sink.li(dst, -1);
+                    self.sink.rldicl(dst, dst, 0, 32);
+                } else {
+                    // Unsigned 64-bit saturating conversion on Power ISA 2.02 (no `fctiduz`):
+                    // Compare against 2^63 (`0x43E0_0000_0000_0000`). If `< 2^63`, use `fctidz`
+                    // and clamp negative to 0. If `>= 2^63`, subtract 2^63, run `fctidz` (which
+                    // saturates `>= 2^64` / `+Inf` to `i64::MAX`), and set bit 63.
+                    self.sink.lis(Gpr::R0, 0x43E0);
+                    self.sink.sldi(Gpr::R0, Gpr::R0, 32);
+                    self.emit_std_off(Gpr::R0, Gpr::SP, sc);
+                    self.emit_lfd_off(Fpr::F0, Gpr::SP, sc);
+                    self.sink.fcmpu(src, Fpr::F0);
+                    let br_ge_2p63 = self.sink.len();
+                    self.sink.bc(BranchCond::GE, Some(false), 0);
+                    // `src < 2^63`:
+                    self.sink.fctidz(Fpr::F0, src);
+                    self.emit_stfd_off(Fpr::F0, Gpr::SP, sc);
+                    self.emit_ld_off(dst, Gpr::SP, sc);
+                    self.sink.cmpdi(dst, 0);
+                    self.sink.bc(BranchCond::GE, None, 8);
+                    self.sink.li(dst, 0);
+                    let br_done = self.sink.len();
+                    self.sink.b(0);
+                    // `src >= 2^63`:
+                    let ge_off = self.sink.len();
+                    self.sink.patch_u32(
+                        br_ge_2p63,
+                        CodeSink::encode_bc(
+                            BranchCond::GE,
+                            Some(false),
+                            (ge_off - br_ge_2p63) as i16,
+                        ),
+                    );
+                    self.sink.fsub(Fpr::F0, src, Fpr::F0);
+                    self.sink.fctidz(Fpr::F0, Fpr::F0);
+                    self.emit_stfd_off(Fpr::F0, Gpr::SP, sc);
+                    self.emit_ld_off(dst, Gpr::SP, sc);
+                    self.sink.lis(Gpr::R0, -32768);
+                    self.sink.sldi(Gpr::R0, Gpr::R0, 32);
+                    self.sink.or(dst, dst, Gpr::R0);
+                    let after_u64 = self.sink.len();
+                    self.sink.patch_u32(
+                        br_done,
+                        CodeSink::encode_b((after_u64 - br_done) as i32, false),
+                    );
                 }
                 let done_off = self.sink.len();
                 self.sink.patch_u32(
@@ -1303,6 +1495,7 @@ impl<'a> Emitter<'a> {
                 is_64,
             } => {
                 let sc = self.layout.fp_scratch_off;
+                debug_assert!(sc > 0, "BitcastIntFloat requires allocated fp_scratch_off");
                 if int_to_float {
                     let dst = Self::require_fpr(allocs, 0)?;
                     let src = Self::require_gpr(allocs, 1)?;
@@ -1331,6 +1524,7 @@ impl<'a> Emitter<'a> {
             Ppc64Inst::VecSplat { lane } => {
                 let dst = Self::require_vr(allocs, 0)?;
                 let sc = self.layout.vec_scratch_off;
+                debug_assert!(sc > 0, "VecSplat requires allocated vec_scratch_off");
                 self.emit_add_offset(Gpr::R11, Gpr::SP, sc);
                 match lane {
                     VecLane::I8x16 => {
@@ -1375,6 +1569,7 @@ impl<'a> Emitter<'a> {
             Ppc64Inst::VecExtractLane { lane, idx } => {
                 let vec = Self::require_vr(allocs, 1)?;
                 let sc = self.layout.vec_scratch_off;
+                debug_assert!(sc > 0, "VecExtractLane requires allocated vec_scratch_off");
                 self.emit_add_offset(Gpr::R11, Gpr::SP, sc);
                 self.sink.stvx(vec, Gpr::R0, Gpr::R11);
                 match lane {
@@ -1424,6 +1619,7 @@ impl<'a> Emitter<'a> {
                 let dst = Self::require_vr(allocs, 0)?;
                 let vec = Self::require_vr(allocs, 1)?;
                 let sc = self.layout.vec_scratch_off;
+                debug_assert!(sc > 0, "VecInsertLane requires allocated vec_scratch_off");
                 self.emit_add_offset(Gpr::R11, Gpr::SP, sc);
                 self.sink.stvx(vec, Gpr::R0, Gpr::R11);
                 match lane {
@@ -1474,7 +1670,68 @@ impl<'a> Emitter<'a> {
                 let dst = Self::require_vr(allocs, 0)?;
                 let lhs = Self::require_vr(allocs, 1)?;
                 let rhs = Self::require_vr(allocs, 2)?;
-                self.emit_vec_bin(op, lane, dst, lhs, rhs);
+                self.emit_vec_bin(op, lane, dst, lhs, rhs)?;
+            }
+
+            Ppc64Inst::VecShift { op, lane } => {
+                let dst = Self::require_vr(allocs, 0)?;
+                let lhs = Self::require_vr(allocs, 1)?;
+                let shift = Self::require_gpr(allocs, 2)?;
+                let sc = self.layout.vec_scratch_off;
+                debug_assert!(sc > 0, "VecShift requires allocated vec_scratch_off");
+                self.emit_add_offset(Gpr::R11, Gpr::SP, sc);
+                match lane {
+                    VecLane::I8x16 => {
+                        self.sink.stb(shift, 0, Gpr::R11);
+                        self.sink.lvx(Vr::V1, Gpr::R0, Gpr::R11);
+                        self.sink.vspltb(Vr::V1, Vr::V1, 0);
+                        match op {
+                            VecShiftOp::Shl => self.sink.vslb(dst, lhs, Vr::V1),
+                            VecShiftOp::Ushr => self.sink.vsrb(dst, lhs, Vr::V1),
+                            VecShiftOp::Sshr => self.sink.vsrab(dst, lhs, Vr::V1),
+                        }
+                    }
+                    VecLane::I16x8 => {
+                        self.sink.sth(shift, 0, Gpr::R11);
+                        self.sink.lvx(Vr::V1, Gpr::R0, Gpr::R11);
+                        self.sink.vsplth(Vr::V1, Vr::V1, 0);
+                        match op {
+                            VecShiftOp::Shl => self.sink.vslh(dst, lhs, Vr::V1),
+                            VecShiftOp::Ushr => self.sink.vsrh(dst, lhs, Vr::V1),
+                            VecShiftOp::Sshr => self.sink.vsrah(dst, lhs, Vr::V1),
+                        }
+                    }
+                    VecLane::I32x4 => {
+                        self.sink.stw(shift, 0, Gpr::R11);
+                        self.sink.lvx(Vr::V1, Gpr::R0, Gpr::R11);
+                        self.sink.vspltw(Vr::V1, Vr::V1, 0);
+                        match op {
+                            VecShiftOp::Shl => self.sink.vslw(dst, lhs, Vr::V1),
+                            VecShiftOp::Ushr => self.sink.vsrw(dst, lhs, Vr::V1),
+                            VecShiftOp::Sshr => self.sink.vsraw(dst, lhs, Vr::V1),
+                        }
+                    }
+                    VecLane::I64x2 => {
+                        self.sink.stvx(lhs, Gpr::R0, Gpr::R11);
+                        self.sink.andi_dot(Gpr::R12, shift, 63);
+                        for lane_i in 0..2i16 {
+                            let off = lane_i * 8;
+                            self.sink.ld(Gpr::R0, off, Gpr::R11);
+                            match op {
+                                VecShiftOp::Shl => self.sink.sld(Gpr::R0, Gpr::R0, Gpr::R12),
+                                VecShiftOp::Ushr => self.sink.srd(Gpr::R0, Gpr::R0, Gpr::R12),
+                                VecShiftOp::Sshr => self.sink.srad(Gpr::R0, Gpr::R0, Gpr::R12),
+                            }
+                            self.sink.std(Gpr::R0, off, Gpr::R11);
+                        }
+                        self.sink.lvx(dst, Gpr::R0, Gpr::R11);
+                    }
+                    VecLane::F32x4 | VecLane::F64x2 => {
+                        return Err(InternalError(format!(
+                            "ppc64 emitter: unsupported VecShift {op:?} on float lane {lane:?}"
+                        )));
+                    }
+                }
             }
 
             Ppc64Inst::VecFma { lane } => {
@@ -1487,6 +1744,7 @@ impl<'a> Emitter<'a> {
                 } else {
                     // Scalarized `F64x2` fused multiply-add via `vec_scratch_off` + red-zone FPR save.
                     let sc = self.layout.vec_scratch_off;
+                    debug_assert!(sc > 0, "F64x2 VecFma requires allocated vec_scratch_off");
                     self.emit_add_offset(Gpr::R11, Gpr::SP, sc);
                     self.sink.stvx(a, Gpr::R0, Gpr::R11);
                     self.sink.addi(Gpr::R12, Gpr::R11, 16);
@@ -1512,7 +1770,7 @@ impl<'a> Emitter<'a> {
             Ppc64Inst::VecUn { op, lane } => {
                 let dst = Self::require_vr(allocs, 0)?;
                 let src = Self::require_vr(allocs, 1)?;
-                self.emit_vec_un(op, lane, dst, src);
+                self.emit_vec_un(op, lane, dst, src)?;
             }
 
             Ppc64Inst::VecBitselect => {
@@ -1528,40 +1786,62 @@ impl<'a> Emitter<'a> {
                 let dst = Self::require_vr(allocs, 0)?;
                 let lhs = Self::require_vr(allocs, 1)?;
                 let rhs = Self::require_vr(allocs, 2)?;
+                // Cranelift `unarrow` takes signed inputs and saturates to unsigned;
+                // `snarrow` takes signed inputs and saturates to signed.
                 match (lane, unsigned) {
-                    (VecLane::I16x8, true) => self.sink.vpkuhus(dst, lhs, rhs),
-                    (VecLane::I32x4, true) => self.sink.vpkuwus(dst, lhs, rhs),
-                    (VecLane::I16x8, false) => self.sink.vpkuhum(dst, lhs, rhs),
-                    _ => self.sink.vpkuwum(dst, lhs, rhs),
+                    (VecLane::I16x8, true) => self.sink.vpkshus(dst, lhs, rhs),
+                    (VecLane::I32x4, true) => self.sink.vpkswus(dst, lhs, rhs),
+                    (VecLane::I16x8, false) => self.sink.vpkshss(dst, lhs, rhs),
+                    (VecLane::I32x4, false) => self.sink.vpkswss(dst, lhs, rhs),
+                    _ => {
+                        return Err(InternalError(format!(
+                            "ppc64 emitter: unsupported VecNarrow lane {lane:?}"
+                        )));
+                    }
                 }
             }
 
             Ppc64Inst::VecReduceBool { lane, all_true } => {
                 let dst = Self::require_gpr(allocs, 0)?;
                 let vec = Self::require_vr(allocs, 1)?;
-                self.sink.vxor(Vr::V1, Vr::V1, Vr::V1);
-                match lane {
-                    VecLane::I8x16 => self.sink.vcmpequb(Vr::V0, vec, Vr::V1, true),
-                    VecLane::I16x8 => self.sink.vcmpequh(Vr::V0, vec, Vr::V1, true),
-                    VecLane::I32x4 | VecLane::F32x4 => {
-                        self.sink.vcmpequw(Vr::V0, vec, Vr::V1, true);
-                    }
-                    VecLane::I64x2 | VecLane::F64x2 => {
-                        // Any nonzero 64-bit lane has at least one nonzero 32-bit word.
-                        self.sink.vcmpequw(Vr::V0, vec, Vr::V1, true);
-                    }
-                }
-                // CR6 bit 0 (IBM bit 24, LSB bit 7 of CR) = all lanes equal zero.
-                // CR6 bit 2 (IBM bit 26, LSB bit 5 of CR) = NO lane equals zero (all nonzero!).
-                // Single-field `mfocrf r0, 0x02` (CR6) avoids Cell PPE's full-CR serializing `mfcr`!
-                self.sink.mfocrf(Gpr::R0, 0x02);
-                if all_true {
-                    // `vall_true`: all lanes != 0 -> CR6 bit 2 (LSB bit 5) == 1.
-                    self.sink.rlwinm(dst, Gpr::R0, 27, 31, 31);
+                if all_true && matches!(lane, VecLane::I64x2 | VecLane::F64x2) {
+                    // Each 64-bit lane is nonzero iff either of its 32-bit halves is nonzero.
+                    let sc = self.layout.vec_scratch_off;
+                    debug_assert!(
+                        sc > 0,
+                        "I64x2/F64x2 vall_true requires allocated vec_scratch_off"
+                    );
+                    self.emit_add_offset(Gpr::R11, Gpr::SP, sc);
+                    self.sink.stvx(vec, Gpr::R0, Gpr::R11);
+                    self.sink.ld(Gpr::R0, 0, Gpr::R11);
+                    self.sink.ld(Gpr::R12, 8, Gpr::R11);
+                    self.sink.li(dst, 0);
+                    self.sink.cmpdi(Gpr::R0, 0);
+                    self.sink.bc(BranchCond::EQ, None, 16);
+                    self.sink.cmpdi(Gpr::R12, 0);
+                    self.sink.bc(BranchCond::EQ, None, 8);
+                    self.sink.li(dst, 1);
                 } else {
-                    // `vany_true`: NOT all lanes == 0 -> CR6 bit 0 (LSB bit 7) == 0.
-                    self.sink.rlwinm(dst, Gpr::R0, 25, 31, 31);
-                    self.sink.xori(dst, dst, 1);
+                    self.sink.vxor(Vr::V1, Vr::V1, Vr::V1);
+                    match lane {
+                        VecLane::I8x16 => self.sink.vcmpequb(Vr::V0, vec, Vr::V1, true),
+                        VecLane::I16x8 => self.sink.vcmpequh(Vr::V0, vec, Vr::V1, true),
+                        VecLane::I32x4 | VecLane::F32x4 | VecLane::I64x2 | VecLane::F64x2 => {
+                            self.sink.vcmpequw(Vr::V0, vec, Vr::V1, true);
+                        }
+                    }
+                    // CR6 bit 0 (IBM bit 24, LSB bit 7 of CR) = all lanes equal zero.
+                    // CR6 bit 2 (IBM bit 26, LSB bit 5 of CR) = NO lane equals zero (all nonzero!).
+                    // Single-field `mfocrf r0, 0x02` (CR6) avoids Cell PPE's full-CR serializing `mfcr`!
+                    self.sink.mfocrf(Gpr::R0, 0x02);
+                    if all_true {
+                        // `vall_true`: all lanes != 0 -> CR6 bit 2 (LSB bit 5) == 1.
+                        self.sink.rlwinm(dst, Gpr::R0, 27, 31, 31);
+                    } else {
+                        // `vany_true`: NOT all lanes == 0 -> CR6 bit 0 (LSB bit 7) == 0.
+                        self.sink.rlwinm(dst, Gpr::R0, 25, 31, 31);
+                        self.sink.xori(dst, dst, 1);
+                    }
                 }
             }
 
@@ -1621,12 +1901,17 @@ impl<'a> Emitter<'a> {
             }
 
             Ppc64Inst::BranchIf {
+                is_64,
                 then_target,
                 else_target,
                 likely_taken,
             } => {
                 let cond = Self::require_gpr(allocs, 0)?;
-                self.sink.cmpdi(cond, 0);
+                if is_64 {
+                    self.sink.cmpdi(cond, 0);
+                } else {
+                    self.sink.cmpwi(cond, 0);
+                }
                 self.emit_cond_branch(
                     BranchCond::NE,
                     likely_taken,
@@ -1726,6 +2011,27 @@ impl<'a> Emitter<'a> {
                 self.emit_epilogue();
             }
 
+            Ppc64Inst::CondTrap {
+                trap_if_zero,
+                is_64,
+            } => {
+                let cond = Self::require_gpr(allocs, 0)?;
+                if is_64 {
+                    self.sink.cmpdi(cond, 0);
+                } else {
+                    self.sink.cmpwi(cond, 0);
+                }
+                // Skip the 4-byte `trap` (+8 bytes) when the trap condition does NOT hold;
+                // hint likely-taken so Cell PPE predicts the normal non-trapping path.
+                let skip_cond = if trap_if_zero {
+                    BranchCond::NE
+                } else {
+                    BranchCond::EQ
+                };
+                self.sink.bc(skip_cond, Some(true), 8);
+                self.sink.trap();
+            }
+
             Ppc64Inst::Trap => {
                 self.sink.trap();
             }
@@ -1816,6 +2122,10 @@ impl<'a> Emitter<'a> {
             AluBinOp::Sub => self.sink.subf(dst, rhs, lhs), // subf rt, ra, rb => rb - ra
             AluBinOp::Mul32 => self.sink.mullw(dst, lhs, rhs),
             AluBinOp::Mul64 => self.sink.mulld(dst, lhs, rhs),
+            AluBinOp::Smulhi32 => self.sink.mulhw(dst, lhs, rhs),
+            AluBinOp::Smulhi64 => self.sink.mulhd(dst, lhs, rhs),
+            AluBinOp::Umulhi32 => self.sink.mulhwu(dst, lhs, rhs),
+            AluBinOp::Umulhi64 => self.sink.mulhdu(dst, lhs, rhs),
             AluBinOp::Sdiv32 => self.sink.divw(dst, lhs, rhs),
             AluBinOp::Sdiv64 => self.sink.divd(dst, lhs, rhs),
             AluBinOp::Udiv32 => self.sink.divwu(dst, lhs, rhs),
@@ -2055,6 +2365,25 @@ impl<'a> Emitter<'a> {
                 self.sink.rlwimi(dst, Gpr::R11, 24, 16, 23);
                 self.sink.rldimi(dst, Gpr::R0, 32, 0);
             }
+            AluUnOp::Bmask8 => {
+                self.sink.rldicl(Gpr::R0, src, 0, 56);
+                self.sink.subfic(Gpr::R0, Gpr::R0, 0);
+                self.sink.subfe(dst, Gpr::R0, Gpr::R0);
+            }
+            AluUnOp::Bmask16 => {
+                self.sink.rldicl(Gpr::R0, src, 0, 48);
+                self.sink.subfic(Gpr::R0, Gpr::R0, 0);
+                self.sink.subfe(dst, Gpr::R0, Gpr::R0);
+            }
+            AluUnOp::Bmask32 => {
+                self.sink.rldicl(Gpr::R0, src, 0, 32);
+                self.sink.subfic(Gpr::R0, Gpr::R0, 0);
+                self.sink.subfe(dst, Gpr::R0, Gpr::R0);
+            }
+            AluUnOp::Bmask64 => {
+                self.sink.subfic(Gpr::R0, src, 0);
+                self.sink.subfe(dst, Gpr::R0, Gpr::R0);
+            }
         }
     }
 
@@ -2069,12 +2398,22 @@ impl<'a> Emitter<'a> {
             FpBinOp::Div32 => self.sink.fdivs(dst, lhs, rhs),
             FpBinOp::Div64 => self.sink.fdiv(dst, lhs, rhs),
             FpBinOp::Min32 | FpBinOp::Min64 | FpBinOp::Max32 | FpBinOp::Max64 => {
+                debug_assert!(
+                    dst != lhs && dst != rhs,
+                    "emit_fp_bin Min/Max requires early_def dst distinct from lhs and rhs"
+                );
                 let is_min = matches!(op, FpBinOp::Min32 | FpBinOp::Min64);
                 let is_f32 = matches!(op, FpBinOp::Min32 | FpBinOp::Max32);
-                // NaN-propagating IEEE min/max (`a + b` produces canonical NaN if either is NaN).
+                // NaN-propagating and signed-zero-exact IEEE-754 min/max:
+                // - Unordered (NaN): `lhs + rhs` propagates canonical NaN.
+                // - Equal (`±0.0` vs `±0.0` or finite equal): `fadd(lhs, rhs) == lhs` holds iff
+                //   `lhs` is `±0.0` or `±Inf`, in which case `fmax = fadd(lhs, rhs)` and
+                //   `fmin = -((-lhs) - rhs)` preserve IEEE-754 `-0.0` vs `+0.0` sign exactly!
                 self.sink.fcmpu(lhs, rhs);
                 let br_unord = self.sink.len();
                 self.sink.bc(BranchCond::SO, Some(false), 0);
+                let br_eq = self.sink.len();
+                self.sink.bc(BranchCond::EQ, Some(false), 0);
                 let want = if is_min {
                     BranchCond::LT
                 } else {
@@ -2083,8 +2422,54 @@ impl<'a> Emitter<'a> {
                 self.sink.fmr(dst, lhs);
                 self.sink.bc(want, None, 8);
                 self.sink.fmr(dst, rhs);
-                let br_done = self.sink.len();
+                let br_done_ord = self.sink.len();
                 self.sink.b(0);
+
+                let eq_off = self.sink.len();
+                self.sink.patch_u32(
+                    br_eq,
+                    CodeSink::encode_bc(BranchCond::EQ, Some(false), (eq_off - br_eq) as i16),
+                );
+                if is_f32 {
+                    self.sink.fadds(dst, lhs, rhs);
+                } else {
+                    self.sink.fadd(dst, lhs, rhs);
+                }
+                self.sink.fcmpu(dst, lhs);
+                let br_done_eq = if is_min {
+                    let br_nonzero = self.sink.len();
+                    self.sink.bc(BranchCond::NE, None, 0);
+                    self.sink.fneg(dst, lhs);
+                    if is_f32 {
+                        self.sink.fsubs(dst, dst, rhs);
+                    } else {
+                        self.sink.fsub(dst, dst, rhs);
+                    }
+                    self.sink.fneg(dst, dst);
+                    let br_done_zero = self.sink.len();
+                    self.sink.b(0);
+                    let nonzero_off = self.sink.len();
+                    self.sink.patch_u32(
+                        br_nonzero,
+                        CodeSink::encode_bc(
+                            BranchCond::NE,
+                            None,
+                            (nonzero_off - br_nonzero) as i16,
+                        ),
+                    );
+                    self.sink.fmr(dst, lhs);
+                    let br_done_finite = self.sink.len();
+                    self.sink.b(0);
+                    (Some(br_done_zero), br_done_finite)
+                } else {
+                    let br_done_zero = self.sink.len();
+                    self.sink.bc(BranchCond::EQ, None, 0);
+                    self.sink.fmr(dst, lhs);
+                    let br_done_finite = self.sink.len();
+                    self.sink.b(0);
+                    (Some(br_done_zero), br_done_finite)
+                };
+
                 let unord_off = self.sink.len();
                 self.sink.patch_u32(
                     br_unord,
@@ -2097,8 +2482,23 @@ impl<'a> Emitter<'a> {
                 }
                 let done_off = self.sink.len();
                 self.sink.patch_u32(
-                    br_done,
-                    CodeSink::encode_b((done_off - br_done) as i32, false),
+                    br_done_ord,
+                    CodeSink::encode_b((done_off - br_done_ord) as i32, false),
+                );
+                if let Some(br_z) = br_done_eq.0 {
+                    if is_min {
+                        self.sink
+                            .patch_u32(br_z, CodeSink::encode_b((done_off - br_z) as i32, false));
+                    } else {
+                        self.sink.patch_u32(
+                            br_z,
+                            CodeSink::encode_bc(BranchCond::EQ, None, (done_off - br_z) as i16),
+                        );
+                    }
+                }
+                self.sink.patch_u32(
+                    br_done_eq.1,
+                    CodeSink::encode_b((done_off - br_done_eq.1) as i32, false),
                 );
             }
         }
@@ -2286,6 +2686,7 @@ impl<'a> Emitter<'a> {
                     ),
                 );
                 let sc = self.layout.vec_scratch_off;
+                debug_assert!(sc > 0, "Store::V128 requires allocated vec_scratch_off");
                 self.emit_add_offset(Gpr::R12, Gpr::SP, sc);
                 self.sink.stvx(val, Gpr::R0, Gpr::R12);
                 self.sink.ld(Gpr::R0, 0, Gpr::R12);
@@ -2302,24 +2703,31 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
-    fn emit_vec_bin(&mut self, op: VecBinOp, lane: VecLane, dst: Vr, lhs: Vr, rhs: Vr) {
+    fn emit_vec_bin(
+        &mut self,
+        op: VecBinOp,
+        lane: VecLane,
+        dst: Vr,
+        lhs: Vr,
+        rhs: Vr,
+    ) -> Result<()> {
         // Bitwise 128-bit ops are lane-agnostic native 1-cycle VMX instructions!
         match op {
             VecBinOp::And => {
                 self.sink.vand(dst, lhs, rhs);
-                return;
+                return Ok(());
             }
             VecBinOp::AndNot => {
                 self.sink.vandc(dst, lhs, rhs);
-                return;
+                return Ok(());
             }
             VecBinOp::Or => {
                 self.sink.vor(dst, lhs, rhs);
-                return;
+                return Ok(());
             }
             VecBinOp::Xor => {
                 self.sink.vxor(dst, lhs, rhs);
-                return;
+                return Ok(());
             }
             _ => {}
         }
@@ -2335,8 +2743,11 @@ impl<'a> Emitter<'a> {
             (VecBinOp::Sub, VecLane::I32x4) => self.sink.vsubuwm(dst, lhs, rhs),
             (VecBinOp::Sub, VecLane::F32x4) => self.sink.vsubfp(dst, lhs, rhs),
             (VecBinOp::Mul, VecLane::F32x4) => {
-                // `vmaddfp(dst, lhs, rhs, -0.0)` = `lhs * rhs` in 1 VMX op (using +0.0 zero vec).
-                self.sink.vxor(Vr::V1, Vr::V1, Vr::V1);
+                // `vmaddfp(dst, lhs, rhs, -0.0)` = exact IEEE-754 `lhs * rhs` (preserving -0.0).
+                // Materialize `-0.0` (`0x8000_0000` in every word) in 2 VMX ops:
+                // `vspltisw v1, -1` -> `0xFFFF_FFFF`; `vslw v1, v1, v1` -> `0x8000_0000`.
+                self.sink.vspltisw(Vr::V1, -1);
+                self.sink.vslw(Vr::V1, Vr::V1, Vr::V1);
                 self.sink.vmaddfp(dst, lhs, rhs, Vr::V1);
             }
             (VecBinOp::SaddSat, VecLane::I8x16) => self.sink.vaddsbs(dst, lhs, rhs),
@@ -2365,15 +2776,6 @@ impl<'a> Emitter<'a> {
             (VecBinOp::Umax, VecLane::I32x4) => self.sink.vmaxuw(dst, lhs, rhs),
             (VecBinOp::Fmin, VecLane::F32x4) => self.sink.vminfp(dst, lhs, rhs),
             (VecBinOp::Fmax, VecLane::F32x4) => self.sink.vmaxfp(dst, lhs, rhs),
-            (VecBinOp::Shl, VecLane::I8x16) => self.sink.vslb(dst, lhs, rhs),
-            (VecBinOp::Shl, VecLane::I16x8) => self.sink.vslh(dst, lhs, rhs),
-            (VecBinOp::Shl, VecLane::I32x4) => self.sink.vslw(dst, lhs, rhs),
-            (VecBinOp::Ushr, VecLane::I8x16) => self.sink.vsrb(dst, lhs, rhs),
-            (VecBinOp::Ushr, VecLane::I16x8) => self.sink.vsrh(dst, lhs, rhs),
-            (VecBinOp::Ushr, VecLane::I32x4) => self.sink.vsrw(dst, lhs, rhs),
-            (VecBinOp::Sshr, VecLane::I8x16) => self.sink.vsrab(dst, lhs, rhs),
-            (VecBinOp::Sshr, VecLane::I16x8) => self.sink.vsrah(dst, lhs, rhs),
-            (VecBinOp::Sshr, VecLane::I32x4) => self.sink.vsraw(dst, lhs, rhs),
             (VecBinOp::CmpEq, VecLane::I8x16) => self.sink.vcmpequb(dst, lhs, rhs, false),
             (VecBinOp::CmpEq, VecLane::I16x8) => self.sink.vcmpequh(dst, lhs, rhs, false),
             (VecBinOp::CmpEq, VecLane::I32x4) => self.sink.vcmpequw(dst, lhs, rhs, false),
@@ -2395,13 +2797,25 @@ impl<'a> Emitter<'a> {
             // Scalarized lane-by-lane fallback for ISA 2.02 non-VMX ops (`I64x2`, `F64x2`,
             // integer `Mul`, `F32x4` IEEE `Div`) via 32-byte `vec_scratch_off`.
             _ => {
-                self.emit_vec_bin_scalarized(op, lane, dst, lhs, rhs);
+                self.emit_vec_bin_scalarized(op, lane, dst, lhs, rhs)?;
             }
         }
+        Ok(())
     }
 
-    fn emit_vec_bin_scalarized(&mut self, op: VecBinOp, lane: VecLane, dst: Vr, lhs: Vr, rhs: Vr) {
+    fn emit_vec_bin_scalarized(
+        &mut self,
+        op: VecBinOp,
+        lane: VecLane,
+        dst: Vr,
+        lhs: Vr,
+        rhs: Vr,
+    ) -> Result<()> {
         let sc = self.layout.vec_scratch_off;
+        debug_assert!(
+            sc > 0,
+            "emit_vec_bin_scalarized ({op:?}, {lane:?}) requires allocated vec_scratch_off"
+        );
         self.emit_add_offset(Gpr::R11, Gpr::SP, sc);
         self.sink.stvx(lhs, Gpr::R0, Gpr::R11);
         self.sink.addi(Gpr::R12, Gpr::R11, 16);
@@ -2417,6 +2831,26 @@ impl<'a> Emitter<'a> {
                         VecBinOp::Add => self.sink.add(Gpr::R0, Gpr::R0, Gpr::R12),
                         VecBinOp::Sub => self.sink.subf(Gpr::R0, Gpr::R12, Gpr::R0),
                         VecBinOp::Mul => self.sink.mulld(Gpr::R0, Gpr::R0, Gpr::R12),
+                        VecBinOp::Smin => {
+                            self.sink.cmpd(Gpr::R0, Gpr::R12);
+                            self.sink.bc(BranchCond::LT, None, 8);
+                            self.sink.mr(Gpr::R0, Gpr::R12);
+                        }
+                        VecBinOp::Smax => {
+                            self.sink.cmpd(Gpr::R0, Gpr::R12);
+                            self.sink.bc(BranchCond::GT, None, 8);
+                            self.sink.mr(Gpr::R0, Gpr::R12);
+                        }
+                        VecBinOp::Umin => {
+                            self.sink.cmpld(Gpr::R0, Gpr::R12);
+                            self.sink.bc(BranchCond::LT, None, 8);
+                            self.sink.mr(Gpr::R0, Gpr::R12);
+                        }
+                        VecBinOp::Umax => {
+                            self.sink.cmpld(Gpr::R0, Gpr::R12);
+                            self.sink.bc(BranchCond::GT, None, 8);
+                            self.sink.mr(Gpr::R0, Gpr::R12);
+                        }
                         VecBinOp::CmpEq => {
                             self.sink.cmpd(Gpr::R0, Gpr::R12);
                             self.sink.li(Gpr::R0, -1);
@@ -2435,79 +2869,142 @@ impl<'a> Emitter<'a> {
                             self.sink.bc(BranchCond::LT, None, 8);
                             self.sink.li(Gpr::R0, 0);
                         }
-                        _ => {}
+                        VecBinOp::CmpGtU => {
+                            self.sink.cmpld(Gpr::R0, Gpr::R12);
+                            self.sink.li(Gpr::R0, -1);
+                            self.sink.bc(BranchCond::GT, None, 8);
+                            self.sink.li(Gpr::R0, 0);
+                        }
+                        VecBinOp::CmpLtU => {
+                            self.sink.cmpld(Gpr::R0, Gpr::R12);
+                            self.sink.li(Gpr::R0, -1);
+                            self.sink.bc(BranchCond::LT, None, 8);
+                            self.sink.li(Gpr::R0, 0);
+                        }
+                        _ => {
+                            return Err(InternalError(format!(
+                                "ppc64 emitter: unsupported I64x2 vector binary op {op:?}"
+                            )));
+                        }
                     }
                     self.sink.std(Gpr::R0, off, Gpr::R11);
                 }
             }
-            VecLane::I32x4 => {
+            VecLane::I32x4 if matches!(op, VecBinOp::Mul) => {
                 for lane_i in 0..4i16 {
                     let off = lane_i * 4;
                     self.sink.lwz(Gpr::R0, off, Gpr::R11);
                     self.sink.lwz(Gpr::R12, off + 16, Gpr::R11);
-                    if matches!(op, VecBinOp::Mul) {
-                        self.sink.mullw(Gpr::R0, Gpr::R0, Gpr::R12);
-                    }
+                    self.sink.mullw(Gpr::R0, Gpr::R0, Gpr::R12);
                     self.sink.stw(Gpr::R0, off, Gpr::R11);
                 }
             }
-            VecLane::I16x8 => {
+            VecLane::I16x8 if matches!(op, VecBinOp::Mul) => {
                 for lane_i in 0..8i16 {
                     let off = lane_i * 2;
                     self.sink.lhz(Gpr::R0, off, Gpr::R11);
                     self.sink.lhz(Gpr::R12, off + 16, Gpr::R11);
-                    if matches!(op, VecBinOp::Mul) {
-                        self.sink.mullw(Gpr::R0, Gpr::R0, Gpr::R12);
-                    }
+                    self.sink.mullw(Gpr::R0, Gpr::R0, Gpr::R12);
                     self.sink.sth(Gpr::R0, off, Gpr::R11);
                 }
             }
-            VecLane::F32x4 | VecLane::F64x2 => {
-                // Uses F0 as temp, saving F1 temporarily if needed isn't required if we load/store
-                // only `F0`? For binary FP we need 2 FPRs — save/restore F13 around scalarized lane op!
-                let is_f32 = matches!(lane, VecLane::F32x4);
-                let count = if is_f32 { 4i16 } else { 2i16 };
-                let stride = if is_f32 { 4i16 } else { 8i16 };
-                // Spill F1 temporarily at `fp_scratch_off` (or use `r12` stack? Wait: F0 alone
-                // cannot hold 2 operands; push 16B red-zone or save F1 at `r1 - 16`!).
+            VecLane::I8x16 if matches!(op, VecBinOp::Mul) => {
+                for lane_i in 0..16i16 {
+                    self.sink.lbz(Gpr::R0, lane_i, Gpr::R11);
+                    self.sink.lbz(Gpr::R12, lane_i + 16, Gpr::R11);
+                    self.sink.mullw(Gpr::R0, Gpr::R0, Gpr::R12);
+                    self.sink.stb(Gpr::R0, lane_i, Gpr::R11);
+                }
+            }
+            VecLane::F32x4 if matches!(op, VecBinOp::Div) => {
                 self.sink.stfd(Fpr::F1, -16, Gpr::SP);
-                for lane_i in 0..count {
-                    let off = lane_i * stride;
-                    if is_f32 {
-                        self.sink.lfs(Fpr::F0, off, Gpr::R11);
-                        self.sink.lfs(Fpr::F1, off + 16, Gpr::R11);
-                    } else {
-                        self.sink.lfd(Fpr::F0, off, Gpr::R11);
-                        self.sink.lfd(Fpr::F1, off + 16, Gpr::R11);
-                    }
-                    match (op, is_f32) {
-                        (VecBinOp::Add, false) => self.sink.fadd(Fpr::F0, Fpr::F0, Fpr::F1),
-                        (VecBinOp::Sub, false) => self.sink.fsub(Fpr::F0, Fpr::F0, Fpr::F1),
-                        (VecBinOp::Mul, false) => self.sink.fmul(Fpr::F0, Fpr::F0, Fpr::F1),
-                        (VecBinOp::Div, true) => self.sink.fdivs(Fpr::F0, Fpr::F0, Fpr::F1),
-                        (VecBinOp::Div, false) => self.sink.fdiv(Fpr::F0, Fpr::F0, Fpr::F1),
-                        (VecBinOp::Fmin, false) => {
-                            self.emit_fp_bin(FpBinOp::Min64, Fpr::F0, Fpr::F0, Fpr::F1);
-                        }
-                        (VecBinOp::Fmax, false) => {
-                            self.emit_fp_bin(FpBinOp::Max64, Fpr::F0, Fpr::F0, Fpr::F1);
-                        }
-                        _ => {}
-                    }
-                    if is_f32 {
-                        self.sink.stfs(Fpr::F0, off, Gpr::R11);
-                    } else {
-                        self.sink.stfd(Fpr::F0, off, Gpr::R11);
-                    }
+                for lane_i in 0..4i16 {
+                    let off = lane_i * 4;
+                    self.sink.lfs(Fpr::F0, off, Gpr::R11);
+                    self.sink.lfs(Fpr::F1, off + 16, Gpr::R11);
+                    self.sink.fdivs(Fpr::F0, Fpr::F0, Fpr::F1);
+                    self.sink.stfs(Fpr::F0, off, Gpr::R11);
                 }
                 self.sink.lfd(Fpr::F1, -16, Gpr::SP);
             }
-            VecLane::I8x16 => {}
+            VecLane::F64x2 => {
+                // Save F1 & F2 in PowerPC64 Linux red zone so `emit_fp_bin(Min64/Max64)` has
+                // strictly distinct `(dst=F0, lhs=F1, rhs=F2)`.
+                self.sink.stfd(Fpr::F1, -16, Gpr::SP);
+                self.sink.stfd(Fpr(2), -24, Gpr::SP);
+                for lane_i in 0..2i16 {
+                    let off = lane_i * 8;
+                    self.sink.lfd(Fpr::F1, off, Gpr::R11);
+                    self.sink.lfd(Fpr(2), off + 16, Gpr::R11);
+                    match op {
+                        VecBinOp::Add => {
+                            self.sink.fadd(Fpr::F0, Fpr::F1, Fpr(2));
+                            self.sink.stfd(Fpr::F0, off, Gpr::R11);
+                        }
+                        VecBinOp::Sub => {
+                            self.sink.fsub(Fpr::F0, Fpr::F1, Fpr(2));
+                            self.sink.stfd(Fpr::F0, off, Gpr::R11);
+                        }
+                        VecBinOp::Mul => {
+                            self.sink.fmul(Fpr::F0, Fpr::F1, Fpr(2));
+                            self.sink.stfd(Fpr::F0, off, Gpr::R11);
+                        }
+                        VecBinOp::Div => {
+                            self.sink.fdiv(Fpr::F0, Fpr::F1, Fpr(2));
+                            self.sink.stfd(Fpr::F0, off, Gpr::R11);
+                        }
+                        VecBinOp::Fmin => {
+                            self.emit_fp_bin(FpBinOp::Min64, Fpr::F0, Fpr::F1, Fpr(2));
+                            self.sink.stfd(Fpr::F0, off, Gpr::R11);
+                        }
+                        VecBinOp::Fmax => {
+                            self.emit_fp_bin(FpBinOp::Max64, Fpr::F0, Fpr::F1, Fpr(2));
+                            self.sink.stfd(Fpr::F0, off, Gpr::R11);
+                        }
+                        VecBinOp::CmpEq => {
+                            self.sink.fcmpu(Fpr::F1, Fpr(2));
+                            self.sink.li(Gpr::R0, -1);
+                            self.sink.bc(BranchCond::EQ, None, 8);
+                            self.sink.li(Gpr::R0, 0);
+                            self.sink.std(Gpr::R0, off, Gpr::R11);
+                        }
+                        VecBinOp::CmpGtF => {
+                            self.sink.fcmpu(Fpr::F1, Fpr(2));
+                            self.sink.li(Gpr::R0, -1);
+                            self.sink.bc(BranchCond::GT, None, 8);
+                            self.sink.li(Gpr::R0, 0);
+                            self.sink.std(Gpr::R0, off, Gpr::R11);
+                        }
+                        VecBinOp::CmpGeF => {
+                            // Unordered (NaN) sets SO (neither GT nor EQ) -> must return 0.
+                            self.sink.fcmpu(Fpr::F1, Fpr(2));
+                            self.sink.li(Gpr::R0, -1);
+                            self.sink.bc(BranchCond::GT, None, 12);
+                            self.sink.bc(BranchCond::EQ, None, 8);
+                            self.sink.li(Gpr::R0, 0);
+                            self.sink.std(Gpr::R0, off, Gpr::R11);
+                        }
+                        _ => {
+                            return Err(InternalError(format!(
+                                "ppc64 emitter: unsupported F64x2 vector binary op {op:?}"
+                            )));
+                        }
+                    }
+                }
+                self.sink.lfd(Fpr(2), -24, Gpr::SP);
+                self.sink.lfd(Fpr::F1, -16, Gpr::SP);
+            }
+            _ => {
+                return Err(InternalError(format!(
+                    "ppc64 emitter: unsupported vector binary op ({op:?}, {lane:?})"
+                )));
+            }
         }
         self.sink.lvx(dst, Gpr::R0, Gpr::R11);
+        Ok(())
     }
 
-    fn emit_vec_un(&mut self, op: VecUnOp, lane: VecLane, dst: Vr, src: Vr) {
+    fn emit_vec_un(&mut self, op: VecUnOp, lane: VecLane, dst: Vr, src: Vr) -> Result<()> {
         match (op, lane) {
             (VecUnOp::Not, _) => self.sink.vnor(dst, src, src),
             (VecUnOp::Neg, VecLane::I8x16) => {
@@ -2521,6 +3018,12 @@ impl<'a> Emitter<'a> {
             (VecUnOp::Neg, VecLane::I32x4) => {
                 self.sink.vxor(Vr::V1, Vr::V1, Vr::V1);
                 self.sink.vsubuwm(dst, Vr::V1, src);
+            }
+            (VecUnOp::Neg, VecLane::F32x4) => {
+                // Native VMX sign-bit flip (`0x8000_0000` in every 32-bit lane).
+                self.sink.vspltisw(Vr::V1, -1);
+                self.sink.vslw(Vr::V1, Vr::V1, Vr::V1);
+                self.sink.vxor(dst, src, Vr::V1);
             }
             (VecUnOp::Abs, VecLane::I8x16) => {
                 self.sink.vxor(Vr::V1, Vr::V1, Vr::V1);
@@ -2537,46 +3040,74 @@ impl<'a> Emitter<'a> {
                 self.sink.vsubuwm(Vr::V0, Vr::V1, src);
                 self.sink.vmaxsw(dst, src, Vr::V0);
             }
+            (VecUnOp::Abs, VecLane::F32x4) => {
+                // Native VMX sign-bit clear (`src & !0x8000_0000`).
+                self.sink.vspltisw(Vr::V1, -1);
+                self.sink.vslw(Vr::V1, Vr::V1, Vr::V1);
+                self.sink.vandc(dst, src, Vr::V1);
+            }
             (VecUnOp::SwidenLow, VecLane::I16x8) => self.sink.vupkhsb(dst, src),
             (VecUnOp::SwidenHigh, VecLane::I16x8) => self.sink.vupklsb(dst, src),
             (VecUnOp::SwidenLow, VecLane::I32x4) => self.sink.vupkhsh(dst, src),
             (VecUnOp::SwidenHigh, VecLane::I32x4) => self.sink.vupklsh(dst, src),
+            (VecUnOp::UwidenLow, VecLane::I16x8) => {
+                self.sink.vxor(Vr::V1, Vr::V1, Vr::V1);
+                self.sink.vmrghb(dst, Vr::V1, src);
+            }
+            (VecUnOp::UwidenHigh, VecLane::I16x8) => {
+                self.sink.vxor(Vr::V1, Vr::V1, Vr::V1);
+                self.sink.vmrglb(dst, Vr::V1, src);
+            }
+            (VecUnOp::UwidenLow, VecLane::I32x4) => {
+                self.sink.vxor(Vr::V1, Vr::V1, Vr::V1);
+                self.sink.vmrghh(dst, Vr::V1, src);
+            }
+            (VecUnOp::UwidenHigh, VecLane::I32x4) => {
+                self.sink.vxor(Vr::V1, Vr::V1, Vr::V1);
+                self.sink.vmrglh(dst, Vr::V1, src);
+            }
+            (VecUnOp::UwidenLow, VecLane::I64x2) => {
+                self.sink.vxor(Vr::V1, Vr::V1, Vr::V1);
+                self.sink.vmrghw(dst, Vr::V1, src);
+            }
+            (VecUnOp::UwidenHigh, VecLane::I64x2) => {
+                self.sink.vxor(Vr::V1, Vr::V1, Vr::V1);
+                self.sink.vmrglw(dst, Vr::V1, src);
+            }
             _ => {
-                // Scalarized fallback (`F32x4`/`F64x2` sqrt/neg/abs, `I64x2` neg/abs).
+                // Scalarized fallback (`F32x4` sqrt, `F64x2` neg/abs/sqrt, `I64x2` neg/abs/swiden).
                 let sc = self.layout.vec_scratch_off;
+                debug_assert!(
+                    sc > 0,
+                    "emit_vec_un ({op:?}, {lane:?}) requires allocated vec_scratch_off"
+                );
                 self.emit_add_offset(Gpr::R11, Gpr::SP, sc);
                 self.sink.stvx(src, Gpr::R0, Gpr::R11);
-                match lane {
-                    VecLane::F32x4 => {
+                match (op, lane) {
+                    (VecUnOp::Sqrt, VecLane::F32x4) => {
                         for i in 0..4i16 {
                             self.sink.lfs(Fpr::F0, i * 4, Gpr::R11);
-                            match op {
-                                VecUnOp::Neg => self.sink.fneg(Fpr::F0, Fpr::F0),
-                                VecUnOp::Abs => self.sink.fabs(Fpr::F0, Fpr::F0),
-                                VecUnOp::Sqrt => self.sink.fsqrts(Fpr::F0, Fpr::F0),
-                                _ => {}
-                            }
+                            self.sink.fsqrts(Fpr::F0, Fpr::F0);
                             self.sink.stfs(Fpr::F0, i * 4, Gpr::R11);
                         }
                     }
-                    VecLane::F64x2 => {
+                    (VecUnOp::Neg | VecUnOp::Abs | VecUnOp::Sqrt, VecLane::F64x2) => {
                         for i in 0..2i16 {
                             self.sink.lfd(Fpr::F0, i * 8, Gpr::R11);
                             match op {
                                 VecUnOp::Neg => self.sink.fneg(Fpr::F0, Fpr::F0),
                                 VecUnOp::Abs => self.sink.fabs(Fpr::F0, Fpr::F0),
-                                VecUnOp::Sqrt => self.sink.fsqrt(Fpr::F0, Fpr::F0),
-                                _ => {}
+                                _ => self.sink.fsqrt(Fpr::F0, Fpr::F0),
                             }
                             self.sink.stfd(Fpr::F0, i * 8, Gpr::R11);
                         }
                     }
-                    VecLane::I64x2 => {
+                    (VecUnOp::Neg | VecUnOp::Abs, VecLane::I64x2) => {
                         for i in 0..2i16 {
                             self.sink.ld(Gpr::R0, i * 8, Gpr::R11);
                             if matches!(op, VecUnOp::Neg) {
                                 self.sink.neg(Gpr::R0, Gpr::R0);
-                            } else if matches!(op, VecUnOp::Abs) {
+                            } else {
                                 self.sink.sradi(Gpr::R12, Gpr::R0, 63);
                                 self.sink.xor(Gpr::R0, Gpr::R0, Gpr::R12);
                                 self.sink.subf(Gpr::R0, Gpr::R12, Gpr::R0);
@@ -2584,11 +3115,29 @@ impl<'a> Emitter<'a> {
                             self.sink.std(Gpr::R0, i * 8, Gpr::R11);
                         }
                     }
-                    _ => {}
+                    (VecUnOp::SwidenLow, VecLane::I64x2) => {
+                        // Read both 32-bit lanes before overwriting bytes 0..15 with 64-bit lanes.
+                        self.sink.lwa(Gpr::R0, 0, Gpr::R11);
+                        self.sink.lwa(Gpr::R12, 4, Gpr::R11);
+                        self.sink.std(Gpr::R0, 0, Gpr::R11);
+                        self.sink.std(Gpr::R12, 8, Gpr::R11);
+                    }
+                    (VecUnOp::SwidenHigh, VecLane::I64x2) => {
+                        self.sink.lwa(Gpr::R0, 8, Gpr::R11);
+                        self.sink.lwa(Gpr::R12, 12, Gpr::R11);
+                        self.sink.std(Gpr::R0, 0, Gpr::R11);
+                        self.sink.std(Gpr::R12, 8, Gpr::R11);
+                    }
+                    _ => {
+                        return Err(InternalError(format!(
+                            "ppc64 emitter: unsupported vector unary op ({op:?}, {lane:?})"
+                        )));
+                    }
                 }
                 self.sink.lvx(dst, Gpr::R0, Gpr::R11);
             }
         }
+        Ok(())
     }
 }
 

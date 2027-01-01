@@ -19,7 +19,10 @@ pub(crate) use wasm_bundle::try_derive_fast_leaf_clif;
 
 use wasm_bundle::build_wasm_module_bytes;
 
-#[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
+#[cfg(not(any(
+    target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+)))]
 use super::ENABLE_VERIFIER;
 use super::NoInline;
 use super::{
@@ -27,7 +30,10 @@ use super::{
 };
 #[cfg(target_family = "wasm")]
 use super::{jit_cos, jit_drem, jit_frem, jit_sin};
-#[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
+#[cfg(not(any(
+    target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+)))]
 use crate::Error::UnsupportedTargetISA;
 use crate::Error::{InternalError, InvalidBlockAddress};
 use crate::Result;
@@ -53,9 +59,15 @@ use ahash::AHashMap;
 #[cfg(not(target_family = "wasm"))]
 use cranelift::codegen::ir::{ArgumentExtension, ArgumentPurpose};
 use cranelift::codegen::ir::{BlockArg, MemFlagsData, StackSlotData, StackSlotKind, UserFuncName};
-#[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
+#[cfg(not(any(
+    target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+)))]
 use cranelift::codegen::isa::TargetIsa;
-#[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
+#[cfg(not(any(
+    target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+)))]
 use cranelift::codegen::settings::Flags;
 use cranelift::prelude::*;
 use ristretto_classfile::attributes::{Attribute, ExceptionTableEntry};
@@ -65,7 +77,10 @@ use std::any::Any;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
-#[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
+#[cfg(not(any(
+    target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+)))]
 fn build_isa_flags(is_x86_64: bool, fast_tier1: bool) -> Result<Flags> {
     let mut flag_builder = settings::builder();
     let settings = [
@@ -122,7 +137,10 @@ pub(crate) struct BuiltFastIr {
     pub(crate) is_synchronized: bool,
 }
 
-#[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
+#[cfg(not(any(
+    target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+)))]
 struct CompiledFastIr {
     signature: Signature,
     module_ctx: codegen::Context,
@@ -160,7 +178,10 @@ impl FastCompiler {
     ///
     /// # Errors
     /// Returns an error if the host ISA is unsupported or Cranelift flag setup fails.
-    #[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
+    #[cfg(not(any(
+        target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+    )))]
     pub fn new() -> Result<Self> {
         static HOST_TARGET_ISA: std::sync::OnceLock<Arc<dyn TargetIsa>> =
             std::sync::OnceLock::new();
@@ -195,14 +216,14 @@ impl FastCompiler {
         })
     }
 
-    /// Creates a new PowerPC64 big-endian (Power ISA 2.02 + VMX/AltiVec) [`FastCompiler`].
+    /// Creates a new `PowerPC64` big-endian (Power ISA 2.02 + VMX/`AltiVec`) [`FastCompiler`].
     ///
-    /// Automatically selects ELFv1 (OPD) on `powerpc64-unknown-linux-gnu` and ELFv2 (direct entry)
-    /// on `powerpc64-unknown-linux-musl`, and detects VMX/AltiVec hardware support via `AT_HWCAP`.
+    /// Automatically selects `ELFv1` (OPD) on `powerpc64-unknown-linux-gnu` and `ELFv2` (direct entry)
+    /// on `powerpc64-unknown-linux-musl`, and detects VMX/`AltiVec` hardware support via `AT_HWCAP`.
     ///
     /// # Errors
     /// Returns an error if Cranelift flag setup fails.
-    #[cfg(target_arch = "powerpc64")]
+    #[cfg(all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"))]
     pub fn new() -> Result<Self> {
         let abi = Ppc64Abi::host();
         let enable_vmx = Ppc64BeTarget::host_supports_vmx();
@@ -262,7 +283,10 @@ impl FastCompiler {
         slots
     }
 
-    #[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
+    #[cfg(not(any(
+        target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+    )))]
     fn get_or_init_arena(
         &self,
         helper_symbols: &[(&str, *const u8)],
@@ -292,7 +316,7 @@ impl FastCompiler {
         Ok(arena)
     }
 
-    #[cfg(target_arch = "powerpc64")]
+    #[cfg(all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"))]
     fn get_or_init_arena(
         &self,
         helper_symbols: &[(&str, *const u8)],
@@ -382,7 +406,10 @@ impl FastCompiler {
     ///
     /// # Errors
     /// Returns an error if the bytecode is unsupported or Cranelift compilation fails.
-    #[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
+    #[cfg(not(any(
+        target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+    )))]
     pub fn compile_with_inliner(
         &self,
         class_file: &ClassFile<'_>,
@@ -457,12 +484,12 @@ impl FastCompiler {
         .with_tier(tier))
     }
 
-    /// Compiles `method` into a live PowerPC64 big-endian [`FastFunction`] (strict Power ISA
-    /// 2.02 + VMX/AltiVec, ELFv1 OPD or ELFv2 direct entry).
+    /// Compiles `method` into a live `PowerPC64` big-endian [`FastFunction`] (strict Power ISA
+    /// 2.02 + VMX/`AltiVec`, `ELFv1` OPD or `ELFv2` direct entry).
     ///
     /// # Errors
     /// Returns an error if the bytecode is unsupported, PPC64 lowering fails, or arena publishing fails.
-    #[cfg(target_arch = "powerpc64")]
+    #[cfg(all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"))]
     pub fn compile_with_inliner(
         &self,
         class_file: &ClassFile<'_>,
@@ -809,7 +836,10 @@ impl FastCompiler {
     /// # Errors
     /// Returns an error if `osr_bci` is not a valid empty-stack block header, `method` is
     /// synchronized/unsupported, or Cranelift compilation fails.
-    #[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
+    #[cfg(not(any(
+        target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+    )))]
     pub fn compile_osr(
         &self,
         class_file: &ClassFile<'_>,
@@ -858,11 +888,11 @@ impl FastCompiler {
     }
 
     /// Compiles an On-Stack Replacement (OSR) loop-header entry point for `method` starting at
-    /// bytecode offset `osr_bci` into a live PowerPC64 big-endian [`FastFunction`].
+    /// bytecode offset `osr_bci` into a live `PowerPC64` big-endian [`FastFunction`].
     ///
     /// # Errors
     /// Returns an error if `osr_bci` is invalid, PPC64 lowering fails, or arena publishing fails.
-    #[cfg(target_arch = "powerpc64")]
+    #[cfg(all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"))]
     pub fn compile_osr(
         &self,
         class_file: &ClassFile<'_>,
@@ -1036,7 +1066,7 @@ impl FastCompiler {
         identity_hash_fast_path: bool,
     ) -> Result<FastFunction> {
         let arena = self.get_or_init_arena(helper_symbols)?;
-        #[cfg(not(target_arch = "powerpc64"))]
+        #[cfg(not(all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")))]
         let (code, code_bytes) = {
             let target_isa = self.target_isa.as_ref();
             let (signature, mut module_ctx) = build_sync_intrinsic_trampoline_ir(
@@ -1074,7 +1104,7 @@ impl FastCompiler {
             )?;
             (code, code_bytes)
         };
-        #[cfg(target_arch = "powerpc64")]
+        #[cfg(all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"))]
         let (code, code_bytes) = {
             let (_signature, mut module_ctx) = build_sync_intrinsic_trampoline_ir(
                 CompileTarget::Ppc64Be(&self.tier2_target),
@@ -1147,9 +1177,9 @@ impl FastCompiler {
         helper_symbols: &[(&str, *const u8)],
     ) -> Result<FastFunction> {
         let arena = self.get_or_init_arena(helper_symbols)?;
-        #[cfg(not(target_arch = "powerpc64"))]
+        #[cfg(not(all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")))]
         let target = CompileTarget::Native(self.target_isa.as_ref());
-        #[cfg(target_arch = "powerpc64")]
+        #[cfg(all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"))]
         let target = CompileTarget::Ppc64Be(&self.tier2_target);
         let ptr_type = target.pointer_type();
         let call_conv = target.default_call_conv();
@@ -1582,9 +1612,17 @@ impl FastCompiler {
             let mut inline_exit_sig = Signature::new(call_conv);
             inline_exit_sig.params.push(AbiParam::new(ptr_type));
             inline_exit_sig.params.push(AbiParam::new(ptr_type));
-            inline_exit_sig.params.push(AbiParam::new(types::I32));
+            inline_exit_sig.params.push(AbiParam {
+                value_type: types::I32,
+                purpose: ArgumentPurpose::Normal,
+                extension: ArgumentExtension::Uext,
+            });
             inline_exit_sig.params.push(AbiParam::new(types::I64));
-            inline_exit_sig.params.push(AbiParam::new(types::I32));
+            inline_exit_sig.params.push(AbiParam {
+                value_type: types::I32,
+                purpose: ArgumentPurpose::Normal,
+                extension: ArgumentExtension::Uext,
+            });
             let inline_exit_sig_ref = builder.import_signature(inline_exit_sig);
             let inline_exit_fn = builder
                 .ins()
@@ -1652,7 +1690,7 @@ impl FastCompiler {
             )));
         }
 
-        #[cfg(not(target_arch = "powerpc64"))]
+        #[cfg(not(all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")))]
         let (code, code_bytes) = {
             let target_isa = self.target_isa.as_ref();
             let mut ctrl_plane = codegen::control::ControlPlane::default();
@@ -1682,7 +1720,7 @@ impl FastCompiler {
             )?;
             (code, code_bytes)
         };
-        #[cfg(target_arch = "powerpc64")]
+        #[cfg(all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"))]
         let (code, code_bytes) = {
             let _ = &signature;
             let compiled = compile_clif_to_ppc64(&mut module_ctx, &self.tier2_target)?;
@@ -2137,7 +2175,10 @@ pub(super) fn emit_exception_dispatches(
     Ok(())
 }
 
-#[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
+#[cfg(not(any(
+    target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+)))]
 fn compile_to_ir_and_code(
     target_isa: &dyn TargetIsa,
     helper_decls: &HelperDecls,

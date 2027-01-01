@@ -142,6 +142,10 @@ pub(crate) enum AluBinOp {
     Sub,
     Mul32,
     Mul64,
+    Smulhi32,
+    Smulhi64,
+    Umulhi32,
+    Umulhi64,
     Sdiv32,
     Sdiv64,
     Udiv32,
@@ -212,6 +216,10 @@ pub(crate) enum AluUnOp {
     Bswap16,
     Bswap32,
     Bswap64,
+    Bmask8,
+    Bmask16,
+    Bmask32,
+    Bmask64,
 }
 
 /// Scalar floating-point binary operation.
@@ -274,9 +282,6 @@ pub(crate) enum VecBinOp {
     Umax,
     Fmin,
     Fmax,
-    Shl,
-    Ushr,
-    Sshr,
     CmpEq,
     CmpGtS,
     CmpGtU,
@@ -284,6 +289,14 @@ pub(crate) enum VecBinOp {
     CmpLtU,
     CmpGeF,
     CmpGtF,
+}
+
+/// VMX/AltiVec shift-by-scalar operation (`ishl`/`ushr`/`sshr` on `v128`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum VecShiftOp {
+    Shl,
+    Ushr,
+    Sshr,
 }
 
 /// VMX/AltiVec unary vector operation.
@@ -379,7 +392,7 @@ pub(crate) enum Ppc64Inst {
     FloatCmp { kind: FloatCmpKind },
     /// Conditional select (`cond != 0 ? a : b`).
     /// Operands: `[early_def(dst), use(cond), use(if_true), use(if_false)]`.
-    Select { class: RegClass },
+    Select { class: RegClass, cond_is_64: bool },
     /// Memory load `[base + offset]`.
     /// Operands: `[def/early_def(dst), use(base)]`.
     Load { kind: LoadKind, offset: i32 },
@@ -445,6 +458,9 @@ pub(crate) enum Ppc64Inst {
     /// VMX binary vector operation.
     /// Operands: `[early_def(dst), use(lhs), use(rhs)]`.
     VecBin { op: VecBinOp, lane: VecLane },
+    /// VMX vector shift by scalar integer shift count (`ishl`/`ushr`/`sshr`).
+    /// Operands: `[early_def(dst), use(vec_lhs), use(scalar_shift_gpr)]`.
+    VecShift { op: VecShiftOp, lane: VecLane },
     /// VMX fused multiply-add (`dst = a * b + c`).
     /// Operands: `[early_def(dst), use(a), use(b), use(c)]`.
     VecFma { lane: VecLane },
@@ -485,6 +501,7 @@ pub(crate) enum Ppc64Inst {
     /// Conditional branch on GPR != 0 (`brif`).
     /// Operands: `[use(cond)]`.
     BranchIf {
+        is_64: bool,
         then_target: Block,
         else_target: Block,
         likely_taken: Option<bool>,
@@ -517,6 +534,9 @@ pub(crate) enum Ppc64Inst {
     /// Function return.
     /// Operands: `[]` or `[fixed_use(ret_val, r3/f1/v2)]`.
     Return { ret_reg: Option<PReg> },
+    /// Conditional hardware trap (`trapz` / `trapnz` synthesized by Cranelift `egraph_pass`).
+    /// Operands: `[use(cond)]`.
+    CondTrap { trap_if_zero: bool, is_64: bool },
     /// Unconditional hardware trap (`tw 31, r0, r0`).
     /// Operands: `[]`.
     Trap,
@@ -564,6 +584,7 @@ impl Ppc64Inst {
                 | Self::BranchIntCmpImm { .. }
                 | Self::JumpTable { .. }
                 | Self::Return { .. }
+                | Self::CondTrap { .. }
                 | Self::Trap
         )
     }

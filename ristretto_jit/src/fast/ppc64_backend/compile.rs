@@ -130,7 +130,7 @@ impl Ppc64BeTarget {
     /// Detects runtime `AltiVec`/VMX availability on Linux `powerpc64` via `AT_HWCAP`.
     #[must_use]
     pub fn host_supports_vmx() -> bool {
-        #[cfg(all(target_arch = "powerpc64", target_os = "linux"))]
+        #[cfg(all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"))]
         {
             const AT_HWCAP: libc::c_ulong = 16;
             const PPC_FEATURE_HAS_ALTIVEC: libc::c_ulong = 0x1000_0000;
@@ -138,7 +138,7 @@ impl Ppc64BeTarget {
             let hwcap = unsafe { libc::getauxval(AT_HWCAP) };
             (hwcap & PPC_FEATURE_HAS_ALTIVEC) != 0
         }
-        #[cfg(not(all(target_arch = "powerpc64", target_os = "linux")))]
+        #[cfg(not(all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")))]
         {
             true
         }
@@ -207,7 +207,11 @@ pub fn optimize_clif(ctx: &mut codegen::Context, target: &Ppc64BeTarget) -> Resu
     ctx.func.dfg.resolve_all_aliases();
 
     let num_insts = ctx.func.dfg.num_insts();
-    let run_egraph = if cfg!(target_arch = "powerpc64") {
+    let run_egraph = if cfg!(all(
+        target_arch = "powerpc64",
+        target_endian = "big",
+        target_os = "linux"
+    )) {
         (target.is_tier2() && num_insts <= MAX_PPC64_EGRAPH_INSTS) || num_insts <= 2048
     } else {
         target.is_tier2() || num_insts <= 2048
@@ -248,7 +252,11 @@ pub fn compile_clif_to_ppc64(
     // PlayStation 3 Linux).
     *ctx = codegen::Context::new();
     let env = regs::machine_env();
-    let use_ion = if cfg!(target_arch = "powerpc64") {
+    let use_ion = if cfg!(all(
+        target_arch = "powerpc64",
+        target_endian = "big",
+        target_os = "linux"
+    )) {
         target.is_tier2() && regalloc2::Function::num_insts(&vcode) <= MAX_PPC64_ION_INSTS
     } else {
         target.is_tier2()

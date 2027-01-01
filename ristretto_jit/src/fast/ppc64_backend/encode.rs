@@ -649,6 +649,62 @@ impl CodeSink {
         ));
     }
 
+    /// `mulhw rt, ra, rb` (signed 32×32 -> upper 32 bits, Power ISA 2.02).
+    #[inline]
+    pub(crate) fn mulhw(&mut self, rt: Gpr, ra: Gpr, rb: Gpr) {
+        self.emit(Self::xo_form(
+            31,
+            rt.hw(),
+            ra.hw(),
+            rb.hw(),
+            false,
+            75,
+            false,
+        ));
+    }
+
+    /// `mulhwu rt, ra, rb` (unsigned 32×32 -> upper 32 bits, Power ISA 2.02).
+    #[inline]
+    pub(crate) fn mulhwu(&mut self, rt: Gpr, ra: Gpr, rb: Gpr) {
+        self.emit(Self::xo_form(
+            31,
+            rt.hw(),
+            ra.hw(),
+            rb.hw(),
+            false,
+            11,
+            false,
+        ));
+    }
+
+    /// `mulhd rt, ra, rb` (signed 64×64 -> upper 64 bits, Power ISA 2.02).
+    #[inline]
+    pub(crate) fn mulhd(&mut self, rt: Gpr, ra: Gpr, rb: Gpr) {
+        self.emit(Self::xo_form(
+            31,
+            rt.hw(),
+            ra.hw(),
+            rb.hw(),
+            false,
+            73,
+            false,
+        ));
+    }
+
+    /// `mulhdu rt, ra, rb` (unsigned 64×64 -> upper 64 bits, Power ISA 2.02).
+    #[inline]
+    pub(crate) fn mulhdu(&mut self, rt: Gpr, ra: Gpr, rb: Gpr) {
+        self.emit(Self::xo_form(
+            31,
+            rt.hw(),
+            ra.hw(),
+            rb.hw(),
+            false,
+            9,
+            false,
+        ));
+    }
+
     /// `divw rt, ra, rb` (signed 32-bit divide `ra / rb`).
     #[inline]
     pub(crate) fn divw(&mut self, rt: Gpr, ra: Gpr, rb: Gpr) {
@@ -1687,21 +1743,48 @@ impl CodeSink {
     pub(crate) fn vupklsh(&mut self, vt: Vr, vb: Vr) {
         self.emit(Self::vx_form(vt.hw(), 0, vb.hw(), 718));
     }
+    /// Vector merge high/low (`vmrgh*`/`vmrgl*`, big-endian interleave for zero-extension widening).
     #[inline]
-    pub(crate) fn vpkuhus(&mut self, vt: Vr, va: Vr, vb: Vr) {
-        self.emit(Self::vx_form(vt.hw(), va.hw(), vb.hw(), 142));
+    pub(crate) fn vmrghb(&mut self, vt: Vr, va: Vr, vb: Vr) {
+        self.emit(Self::vx_form(vt.hw(), va.hw(), vb.hw(), 12));
     }
     #[inline]
-    pub(crate) fn vpkuwus(&mut self, vt: Vr, va: Vr, vb: Vr) {
-        self.emit(Self::vx_form(vt.hw(), va.hw(), vb.hw(), 206));
+    pub(crate) fn vmrghh(&mut self, vt: Vr, va: Vr, vb: Vr) {
+        self.emit(Self::vx_form(vt.hw(), va.hw(), vb.hw(), 76));
     }
     #[inline]
-    pub(crate) fn vpkuhum(&mut self, vt: Vr, va: Vr, vb: Vr) {
-        self.emit(Self::vx_form(vt.hw(), va.hw(), vb.hw(), 14));
+    pub(crate) fn vmrghw(&mut self, vt: Vr, va: Vr, vb: Vr) {
+        self.emit(Self::vx_form(vt.hw(), va.hw(), vb.hw(), 140));
     }
     #[inline]
-    pub(crate) fn vpkuwum(&mut self, vt: Vr, va: Vr, vb: Vr) {
-        self.emit(Self::vx_form(vt.hw(), va.hw(), vb.hw(), 78));
+    pub(crate) fn vmrglb(&mut self, vt: Vr, va: Vr, vb: Vr) {
+        self.emit(Self::vx_form(vt.hw(), va.hw(), vb.hw(), 268));
+    }
+    #[inline]
+    pub(crate) fn vmrglh(&mut self, vt: Vr, va: Vr, vb: Vr) {
+        self.emit(Self::vx_form(vt.hw(), va.hw(), vb.hw(), 332));
+    }
+    #[inline]
+    pub(crate) fn vmrglw(&mut self, vt: Vr, va: Vr, vb: Vr) {
+        self.emit(Self::vx_form(vt.hw(), va.hw(), vb.hw(), 396));
+    }
+    /// Signed-input saturating packs matching CLIF `unarrow` (`vpkshus`/`vpkswus`) and `snarrow`
+    /// (`vpkshss`/`vpkswss`).
+    #[inline]
+    pub(crate) fn vpkshus(&mut self, vt: Vr, va: Vr, vb: Vr) {
+        self.emit(Self::vx_form(vt.hw(), va.hw(), vb.hw(), 270));
+    }
+    #[inline]
+    pub(crate) fn vpkswus(&mut self, vt: Vr, va: Vr, vb: Vr) {
+        self.emit(Self::vx_form(vt.hw(), va.hw(), vb.hw(), 334));
+    }
+    #[inline]
+    pub(crate) fn vpkshss(&mut self, vt: Vr, va: Vr, vb: Vr) {
+        self.emit(Self::vx_form(vt.hw(), va.hw(), vb.hw(), 398));
+    }
+    #[inline]
+    pub(crate) fn vpkswss(&mut self, vt: Vr, va: Vr, vb: Vr) {
+        self.emit(Self::vx_form(vt.hw(), va.hw(), vb.hw(), 462));
     }
 }
 
@@ -1734,13 +1817,12 @@ pub fn is_strict_isa_202_or_vmx(word: u32) -> bool {
         | 52
         | 54
         | 58
-        | 59
         | 62 => true,
         31 => {
             let xo10 = (word >> 1) & 0x3FF;
-            let xo9 = (word >> 1) & 0x1FF;
+            let xo5 = (word >> 1) & 0x1F;
             // Reject known Power5+/Power7+/Power8+ extended opcodes under primary 31:
-            //   15  = isel (Power7 / Book E)
+            //   xo5 == 15 -> isel (all BC=0..31 encodings, Power7 / Book E)
             //   122 = popcntb (Power5/Cell, absent on 970!)
             //   252 = bpermd (Power7)
             //   378 = popcntw (Power7)
@@ -1748,12 +1830,17 @@ pub fn is_strict_isa_202_or_vmx(word: u32) -> bool {
             //   508 = cmpb (Power6)
             //   532 = ldbrx (Power7)
             //   660 = stdbrx (Power7)
-            !matches!(xo10, 15 | 122 | 252 | 378 | 506 | 508 | 532 | 660) && !matches!(xo9, 15)
+            xo5 != 15 && !matches!(xo10, 122 | 252 | 378 | 506 | 508 | 532 | 660)
+        }
+        59 => {
+            let xo10 = (word >> 1) & 0x3FF;
+            // Reject Power7+ single-precision int-to-FP conversions (`fcfids`=846, `fcfidus`=974).
+            !matches!(xo10, 846 | 974)
         }
         63 => {
             let xo10 = (word >> 1) & 0x3FF;
-            // Reject Power7+ FP instructions (`fcfids`=846 under 59, `fcfidu`=974, `fctidu`=942,
-            // `fctiduz`=943, `fctiwuz`=143).
+            // Reject Power7+ FP instructions (`fcfidu`=974, `fctidu`=942, `fctiduz`=943,
+            // `fctiwu`=142, `fctiwuz`=143).
             !matches!(xo10, 142 | 143 | 942 | 943 | 974)
         }
         // Reject VSX (57, 60, 61) and unknown opcodes.

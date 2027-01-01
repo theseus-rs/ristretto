@@ -37,28 +37,42 @@ use crate::fast::abi::symbols;
 use crate::fast::compiler::FastHelpers;
 #[cfg(not(target_family = "wasm"))]
 use crate::fast::compiler::{jit_cos, jit_drem, jit_frem, jit_sin};
-#[cfg(target_arch = "powerpc64")]
+#[cfg(all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"))]
 use crate::fast::ppc64_backend::encode::CodeSink;
-#[cfg(target_arch = "powerpc64")]
+#[cfg(all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"))]
 use crate::fast::ppc64_backend::regs::Gpr;
-#[cfg(target_arch = "powerpc64")]
+#[cfg(all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"))]
 use crate::fast::ppc64_backend::{CompiledPpc64Code, Ppc64BeTarget, Ppc64RelocKind};
 use crate::fast::wasm_backend::CompileTarget;
-#[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
+#[cfg(not(any(
+    target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+)))]
 use cranelift::codegen::MachReloc;
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 use cranelift::codegen::binemit::Reloc;
-use cranelift::codegen::ir::{ExtFuncData, ExternalName, Function, UserExternalName};
-#[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
+use cranelift::codegen::ir::{
+    ArgumentExtension, ArgumentPurpose, ExtFuncData, ExternalName, Function, UserExternalName,
+};
+#[cfg(not(any(
+    target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+)))]
 use cranelift::codegen::isa::OwnedTargetIsa;
-#[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
+#[cfg(not(any(
+    target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+)))]
 use cranelift::jit::{
     ArenaMemoryProvider, BranchProtection, JITBuilder, JITMemoryKind, JITMemoryProvider, JITModule,
 };
-#[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
+#[cfg(not(any(
+    target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+)))]
 use cranelift::module::{
     Linkage, Module, ModuleReloc, ModuleRelocTarget, ModuleResult, default_libcall_names,
 };
@@ -103,7 +117,10 @@ pub(crate) struct ArenaStats {
 }
 
 /// Growable multi-chunk [`JITMemoryProvider`] built on Cranelift's [`ArenaMemoryProvider`].
-#[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
+#[cfg(not(any(
+    target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+)))]
 struct ChunkedArenaProvider {
     chunks: Vec<ArenaMemoryProvider>,
     /// Index of the first chunk that may hold newly allocated, unfinalized segments.
@@ -113,7 +130,10 @@ struct ChunkedArenaProvider {
     allocated_chunks: Arc<AtomicUsize>,
 }
 
-#[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
+#[cfg(not(any(
+    target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+)))]
 impl ChunkedArenaProvider {
     fn new(live_chunks: Arc<AtomicUsize>, allocated_chunks: Arc<AtomicUsize>) -> Self {
         Self {
@@ -136,7 +156,10 @@ impl ChunkedArenaProvider {
     }
 }
 
-#[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
+#[cfg(not(any(
+    target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+)))]
 impl JITMemoryProvider for ChunkedArenaProvider {
     fn allocate(&mut self, size: usize, align: u64, kind: JITMemoryKind) -> io::Result<*mut u8> {
         let clone_kind = |k: &JITMemoryKind| match k {
@@ -267,11 +290,23 @@ impl HelperDecls {
         let mut decl =
             |name: &'static str, params: &[Type], returns: &[Type]| -> Result<HelperDecl> {
                 let mut sig = Signature::new(call_conv);
+                // Every `types::I32` parameter/return in `HelperDecls` corresponds to a signed
+                // Rust `i32` (`extern "C"`), which PowerPC64 ELFv1/ELFv2 requires callers to
+                // sign-extend to 64 bits.
+                let abi_param = |ty: Type| AbiParam {
+                    value_type: ty,
+                    purpose: ArgumentPurpose::Normal,
+                    extension: if ty == types::I32 {
+                        ArgumentExtension::Sext
+                    } else {
+                        ArgumentExtension::None
+                    },
+                };
                 for &p in params {
-                    sig.params.push(AbiParam::new(p));
+                    sig.params.push(abi_param(p));
                 }
                 for &r in returns {
-                    sig.returns.push(AbiParam::new(r));
+                    sig.returns.push(abi_param(r));
                 }
                 let index = declare(name, sig.clone())?;
                 if usize::try_from(index).ok() == Some(symbol_names.len()) {
@@ -566,23 +601,23 @@ unsafe fn flush_aarch64_icache(ptr: *const u8, len: usize) {
     }
 }
 
-/// Flushes the data cache (`dcbst`) from `rw_ptr` and invalidates the instruction cache (`icbi`)
-/// for `rx_ptr` across `len` bytes using strict Power ISA 2.02 instructions (32-byte stride,
-/// compatible with both 32-byte and 128-byte cache lines on PowerPC 970 and Cell PPE).
-#[cfg(all(target_os = "linux", target_arch = "powerpc64"))]
-unsafe fn flush_ppc64_icache(rw_ptr: *const u8, rx_ptr: *const u8, len: usize) {
+/// Flushes the data cache (`dcbst`) from `write_ptr` and invalidates the instruction cache
+/// (`icbi`) for `exec_ptr` across `len` bytes using strict Power ISA 2.02 instructions (32-byte
+/// stride, compatible with both 32-byte and 128-byte cache lines on `PowerPC` 970 and Cell PPE).
+#[cfg(all(target_os = "linux", target_arch = "powerpc64", target_endian = "big"))]
+unsafe fn flush_ppc64_icache(write_ptr: *const u8, exec_ptr: *const u8, len: usize) {
     use std::arch::asm;
 
+    const STRIDE: usize = 32;
     if len == 0 {
         return;
     }
-    const STRIDE: usize = 32;
 
-    let rw_start = rw_ptr.addr() & !(STRIDE - 1);
-    let rw_end = rw_ptr.addr().saturating_add(len);
-    let mut addr = rw_start;
-    while addr < rw_end {
-        // SAFETY: caller guarantees `[rw_ptr, rw_ptr + len)` is a valid mapped memory region.
+    let write_start = write_ptr.addr() & !(STRIDE - 1);
+    let write_end = write_ptr.addr().saturating_add(len);
+    let mut addr = write_start;
+    while addr < write_end {
+        // SAFETY: caller guarantees `[write_ptr, write_ptr + len)` is a valid mapped memory region.
         unsafe {
             asm!("dcbst 0, {}", in(reg) addr, options(nostack, preserves_flags));
         }
@@ -593,24 +628,33 @@ unsafe fn flush_ppc64_icache(rw_ptr: *const u8, rx_ptr: *const u8, len: usize) {
         asm!("sync", options(nostack, preserves_flags));
     }
 
-    let rx_start = rx_ptr.addr() & !(STRIDE - 1);
-    let rx_end = rx_ptr.addr().saturating_add(len);
-    let mut iaddr = rx_start;
-    while iaddr < rx_end {
-        // SAFETY: caller guarantees `[rx_ptr, rx_ptr + len)` is a valid mapped executable region.
+    let exec_start = exec_ptr.addr() & !(STRIDE - 1);
+    let exec_end = exec_ptr.addr().saturating_add(len);
+    let mut iaddr = exec_start;
+    while iaddr < exec_end {
+        // SAFETY: caller guarantees `[exec_ptr, exec_ptr + len)` is a valid mapped executable region.
         unsafe {
             asm!("icbi 0, {}", in(reg) iaddr, options(nostack, preserves_flags));
         }
         iaddr = iaddr.saturating_add(STRIDE);
     }
-    // SAFETY: Power ISA 2.02 `isync` discards prefetched instructions before executing new code.
+    // SAFETY: Power ISA 2.02 Book II §1.8.2 requires `sync` after `icbi` before `isync` so
+    // broadcast I-cache invalidations complete across all SMP cores/SMT threads before any
+    // subsequent atomic store publishes the entry pointer, followed by `isync` to discard
+    // prefetched instructions on the local thread.
     unsafe {
+        asm!("sync", options(nostack, preserves_flags));
         asm!("isync", options(nostack, preserves_flags));
     }
 }
 
-/// Captures the current module's TOC pointer (`r2`) for ELFv1 24-byte OPD descriptors.
-#[cfg(all(target_arch = "powerpc64", target_abi = "elfv1"))]
+/// Captures the current module's TOC pointer (`r2`) for `ELFv1` 24-byte OPD descriptors.
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "powerpc64",
+    target_endian = "big",
+    not(target_abi = "elfv2")
+))]
 #[inline]
 fn current_toc_r2() -> u64 {
     let toc: u64;
@@ -627,7 +671,7 @@ fn current_toc_r2() -> u64 {
     any(
         target_arch = "x86_64",
         target_arch = "aarch64",
-        target_arch = "powerpc64"
+        all(target_arch = "powerpc64", target_endian = "big")
     )
 ))]
 fn linux_page_size() -> usize {
@@ -649,7 +693,7 @@ fn linux_page_size() -> usize {
     any(
         target_arch = "x86_64",
         target_arch = "aarch64",
-        target_arch = "powerpc64"
+        all(target_arch = "powerpc64", target_endian = "big")
     )
 ))]
 struct DualMapChunk {
@@ -664,7 +708,7 @@ struct DualMapChunk {
     any(
         target_arch = "x86_64",
         target_arch = "aarch64",
-        target_arch = "powerpc64"
+        all(target_arch = "powerpc64", target_endian = "big")
     )
 ))]
 // SAFETY: `DualMapChunk` owns exclusive `mmap` regions synchronized by `SharedJitArena::state`.
@@ -675,7 +719,7 @@ unsafe impl Send for DualMapChunk {}
     any(
         target_arch = "x86_64",
         target_arch = "aarch64",
-        target_arch = "powerpc64"
+        all(target_arch = "powerpc64", target_endian = "big")
     )
 ))]
 impl DualMapChunk {
@@ -821,7 +865,7 @@ impl DualMapChunk {
     any(
         target_arch = "x86_64",
         target_arch = "aarch64",
-        target_arch = "powerpc64"
+        all(target_arch = "powerpc64", target_endian = "big")
     )
 ))]
 impl Drop for DualMapChunk {
@@ -839,7 +883,7 @@ impl Drop for DualMapChunk {
     any(
         target_arch = "x86_64",
         target_arch = "aarch64",
-        target_arch = "powerpc64"
+        all(target_arch = "powerpc64", target_endian = "big")
     )
 ))]
 struct DualMapArena {
@@ -855,7 +899,7 @@ struct DualMapArena {
     any(
         target_arch = "x86_64",
         target_arch = "aarch64",
-        target_arch = "powerpc64"
+        all(target_arch = "powerpc64", target_endian = "big")
     )
 ))]
 impl DualMapArena {
@@ -921,7 +965,10 @@ struct ArenaPublishState {
 }
 
 #[cfg(all(
-    not(any(target_family = "wasm", target_arch = "powerpc64")),
+    not(any(
+        target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+    )),
     not(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -932,7 +979,10 @@ struct ArenaPublishState {
 }
 
 /// [`FastFunction`](super::abi::FastFunction)s published into it.
-#[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
+#[cfg(not(any(
+    target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+)))]
 pub(crate) struct SharedJitArena {
     helper_symbols: Vec<(String, usize)>,
     #[cfg(all(
@@ -950,7 +1000,10 @@ pub(crate) struct SharedJitArena {
     stats: Arc<ArenaStats>,
 }
 
-#[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
+#[cfg(not(any(
+    target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+)))]
 impl Debug for SharedJitArena {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SharedJitArena")
@@ -959,7 +1012,10 @@ impl Debug for SharedJitArena {
     }
 }
 
-#[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
+#[cfg(not(any(
+    target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+)))]
 impl SharedJitArena {
     pub(crate) fn new(
         target_isa: &OwnedTargetIsa,
@@ -1281,7 +1337,10 @@ impl SharedJitArena {
     }
 }
 
-#[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
+#[cfg(not(any(
+    target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+)))]
 impl Drop for SharedJitArena {
     fn drop(&mut self) {
         let state = match self.state.get_mut() {
@@ -1304,17 +1363,17 @@ impl Drop for SharedJitArena {
 }
 
 /// Fallback W^X `mmap`/`mprotect` chunk on older Linux PPC64 kernels lacking `SYS_memfd_create`.
-#[cfg(target_arch = "powerpc64")]
+#[cfg(all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"))]
 struct MprotectChunk {
     ptr: *mut u8,
     len: usize,
 }
 
-#[cfg(target_arch = "powerpc64")]
+#[cfg(all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"))]
 // SAFETY: `MprotectChunk` owns an exclusive anonymous `mmap` synchronized by `SharedJitArena::state`.
 unsafe impl Send for MprotectChunk {}
 
-#[cfg(target_arch = "powerpc64")]
+#[cfg(all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"))]
 impl Drop for MprotectChunk {
     fn drop(&mut self) {
         // SAFETY: `SharedJitArena::drop` guarantees no executing code references this mapping.
@@ -1324,14 +1383,14 @@ impl Drop for MprotectChunk {
     }
 }
 
-#[cfg(target_arch = "powerpc64")]
+#[cfg(all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"))]
 struct Ppc64ArenaState {
     dual_map: DualMapArena,
     fallback_chunks: Vec<MprotectChunk>,
 }
 
-/// Executable W^X code arena for the PowerPC64 big-endian JIT backend (ELFv1 OPD + ELFv2 direct).
-#[cfg(target_arch = "powerpc64")]
+/// Executable W^X code arena for the `PowerPC64` big-endian JIT backend (`ELFv1` OPD + `ELFv2` direct).
+#[cfg(all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"))]
 pub(crate) struct SharedJitArena {
     helper_symbols: Vec<(String, usize)>,
     helper_addrs: Vec<usize>,
@@ -1340,7 +1399,7 @@ pub(crate) struct SharedJitArena {
     stats: Arc<ArenaStats>,
 }
 
-#[cfg(target_arch = "powerpc64")]
+#[cfg(all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"))]
 impl Debug for SharedJitArena {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SharedJitArena")
@@ -1350,7 +1409,7 @@ impl Debug for SharedJitArena {
     }
 }
 
-#[cfg(target_arch = "powerpc64")]
+#[cfg(all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"))]
 impl SharedJitArena {
     pub(crate) fn new_ppc64(
         target: &Ppc64BeTarget,
@@ -1370,7 +1429,7 @@ impl SharedJitArena {
         }
         let helper_decls = HelperDecls::for_target(CompileTarget::Ppc64Be(target))?;
         let mut helper_addrs = Vec::new();
-        for idx in 0..64u32 {
+        for idx in 0u32.. {
             let Some(sym_name) = helper_decls.symbol_name(idx) else {
                 break;
             };
@@ -1407,10 +1466,14 @@ impl SharedJitArena {
         &self.helper_decls
     }
 
-    /// Patches relocations, publishes `compiled` into W^X executable memory, flushes PowerPC
-    /// caches (`dcbst`/`sync`/`icbi`/`isync`), and returns the callable entry pointer (an ELFv1
+    /// Patches relocations, publishes `compiled` into W^X executable memory, flushes `PowerPC`
+    /// caches (`dcbst`/`sync`/`icbi`/`isync`), and returns the callable entry pointer (an `ELFv1`
     /// 24-byte OPD descriptor pointer on `target_abi = "elfv1"`, or the direct code entry pointer
     /// on `target_abi = "elfv2"`).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "relocation patching, dual-map publish, mprotect fallback, OPD setup, and icache flush"
+    )]
     pub(crate) fn publish_ppc64_function(&self, compiled: &CompiledPpc64Code) -> Result<*const u8> {
         let mut patched = compiled.code.clone();
         for reloc in &compiled.relocs {
@@ -1447,11 +1510,11 @@ impl SharedJitArena {
             }
         }
 
-        #[cfg(target_abi = "elfv1")]
+        #[cfg(not(target_abi = "elfv2"))]
         let opd_off = (patched.len() + 7) & !7;
-        #[cfg(target_abi = "elfv1")]
+        #[cfg(not(target_abi = "elfv2"))]
         let total_len = opd_off + 24;
-        #[cfg(not(target_abi = "elfv1"))]
+        #[cfg(target_abi = "elfv2")]
         let total_len = patched.len();
 
         let align = usize::try_from(compiled.alignment).unwrap_or(16).max(16);
@@ -1460,81 +1523,82 @@ impl SharedJitArena {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        let entry_ptr =
-            if let Some((_, write_ptr, exec_ptr)) = guard.dual_map.alloc(total_len, align, &[]) {
-                // SAFETY: `write_ptr` points to a fresh exclusively-owned writable region of
-                // `total_len` bytes inside our `memfd_create` RW alias.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(patched.as_ptr(), write_ptr, patched.len());
-                    #[cfg(target_abi = "elfv1")]
-                    let entry = {
-                        let opd_w = write_ptr.add(opd_off).cast::<u64>();
-                        opd_w.write(exec_ptr.addr() as u64);
-                        opd_w.add(1).write(current_toc_r2());
-                        opd_w.add(2).write(0);
-                        exec_ptr.add(opd_off)
-                    };
-                    #[cfg(not(target_abi = "elfv1"))]
-                    let entry = exec_ptr;
-                    std::sync::atomic::fence(Ordering::Release);
-                    flush_ppc64_icache(write_ptr, exec_ptr, compiled.code_len);
-                    entry
-                }
-            } else {
-                // Kernel lacks `SYS_memfd_create` (e.g. legacy PS3 Linux < 3.17): allocate an
-                // anonymous page-aligned RW mapping, populate code + OPD, flip RW -> RX, and flush.
-                let page_size = linux_page_size();
-                let page_mask = page_size - 1;
-                let map_len = (total_len.max(page_size) + page_mask) & !page_mask;
-                // SAFETY: anonymous private RW mapping for W^X JIT code publication.
-                let raw = unsafe {
-                    libc::mmap(
-                        std::ptr::null_mut(),
-                        map_len,
-                        libc::PROT_READ | libc::PROT_WRITE,
-                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                        -1,
-                        0,
-                    )
+        let entry_ptr = if let Some((_, write_ptr, exec_ptr)) =
+            guard.dual_map.alloc(total_len, align, &[])
+        {
+            // SAFETY: `write_ptr` points to a fresh exclusively-owned writable region of
+            // `total_len` bytes inside our `memfd_create` RW alias.
+            unsafe {
+                std::ptr::copy_nonoverlapping(patched.as_ptr(), write_ptr, patched.len());
+                #[cfg(not(target_abi = "elfv2"))]
+                let entry = {
+                    let mut opd_bytes = [0u8; 24];
+                    opd_bytes[0..8].copy_from_slice(&(exec_ptr.addr() as u64).to_ne_bytes());
+                    opd_bytes[8..16].copy_from_slice(&current_toc_r2().to_ne_bytes());
+                    std::ptr::copy_nonoverlapping(opd_bytes.as_ptr(), write_ptr.add(opd_off), 24);
+                    exec_ptr.add(opd_off)
                 };
-                if raw == libc::MAP_FAILED || raw.is_null() {
+                #[cfg(target_abi = "elfv2")]
+                let entry = exec_ptr;
+                std::sync::atomic::fence(Ordering::Release);
+                flush_ppc64_icache(write_ptr, exec_ptr, compiled.code_len);
+                entry
+            }
+        } else {
+            // Kernel lacks `SYS_memfd_create` (e.g. legacy PS3 Linux < 3.17): allocate an
+            // anonymous page-aligned RW mapping, populate code + OPD, flip RW -> RX, and flush.
+            let page_size = linux_page_size();
+            let page_mask = page_size - 1;
+            let map_len = (total_len.max(page_size) + page_mask) & !page_mask;
+            // SAFETY: anonymous private RW mapping for W^X JIT code publication.
+            let raw = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    map_len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if raw == libc::MAP_FAILED || raw.is_null() {
+                return Err(InternalError(format!(
+                    "PPC64 JIT mmap fallback failed: {}",
+                    io::Error::last_os_error()
+                )));
+            }
+            let ptr = raw.cast::<u8>();
+            // SAFETY: `ptr` owns `map_len >= total_len` writable bytes.
+            let entry = unsafe {
+                std::ptr::copy_nonoverlapping(patched.as_ptr(), ptr, patched.len());
+                #[cfg(not(target_abi = "elfv2"))]
+                let entry = {
+                    let mut opd_bytes = [0u8; 24];
+                    opd_bytes[0..8].copy_from_slice(&(ptr.addr() as u64).to_ne_bytes());
+                    opd_bytes[8..16].copy_from_slice(&current_toc_r2().to_ne_bytes());
+                    std::ptr::copy_nonoverlapping(opd_bytes.as_ptr(), ptr.add(opd_off), 24);
+                    ptr.add(opd_off).cast_const()
+                };
+                #[cfg(target_abi = "elfv2")]
+                let entry = ptr.cast_const();
+                if libc::mprotect(raw, map_len, libc::PROT_READ | libc::PROT_EXEC) != 0 {
+                    let err = io::Error::last_os_error();
+                    libc::munmap(raw, map_len);
                     return Err(InternalError(format!(
-                        "PPC64 JIT mmap fallback failed: {}",
-                        io::Error::last_os_error()
+                        "PPC64 JIT mprotect(RX) failed: {err}"
                     )));
                 }
-                let ptr = raw.cast::<u8>();
-                // SAFETY: `ptr` owns `map_len >= total_len` writable bytes.
-                let entry = unsafe {
-                    std::ptr::copy_nonoverlapping(patched.as_ptr(), ptr, patched.len());
-                    #[cfg(target_abi = "elfv1")]
-                    let entry = {
-                        let opd_w = ptr.add(opd_off).cast::<u64>();
-                        opd_w.write(ptr.addr() as u64);
-                        opd_w.add(1).write(current_toc_r2());
-                        opd_w.add(2).write(0);
-                        ptr.add(opd_off).cast_const()
-                    };
-                    #[cfg(not(target_abi = "elfv1"))]
-                    let entry = ptr.cast_const();
-                    if libc::mprotect(raw, map_len, libc::PROT_READ | libc::PROT_EXEC) != 0 {
-                        let err = io::Error::last_os_error();
-                        libc::munmap(raw, map_len);
-                        return Err(InternalError(format!(
-                            "PPC64 JIT mprotect(RX) failed: {err}"
-                        )));
-                    }
-                    std::sync::atomic::fence(Ordering::Release);
-                    flush_ppc64_icache(ptr, ptr, compiled.code_len);
-                    entry
-                };
-                guard
-                    .fallback_chunks
-                    .push(MprotectChunk { ptr, len: map_len });
-                self.stats.live_chunks.fetch_add(1, Ordering::Relaxed);
-                self.stats.allocated_chunks.fetch_add(1, Ordering::Relaxed);
+                std::sync::atomic::fence(Ordering::Release);
+                flush_ppc64_icache(ptr, ptr, compiled.code_len);
                 entry
             };
+            guard
+                .fallback_chunks
+                .push(MprotectChunk { ptr, len: map_len });
+            self.stats.live_chunks.fetch_add(1, Ordering::Relaxed);
+            self.stats.allocated_chunks.fetch_add(1, Ordering::Relaxed);
+            entry
+        };
 
         self.stats
             .compiled_functions
@@ -1543,7 +1607,7 @@ impl SharedJitArena {
     }
 }
 
-#[cfg(target_arch = "powerpc64")]
+#[cfg(all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"))]
 impl Drop for SharedJitArena {
     fn drop(&mut self) {
         let state = match self.state.get_mut() {
@@ -1995,7 +2059,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_arch = "powerpc64"))]
+    #[cfg(not(all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")))]
     #[expect(
         clippy::too_many_lines,
         reason = "exercises ChunkedArenaProvider and SharedJitArena fallback publish/free"
