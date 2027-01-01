@@ -240,7 +240,9 @@ const MAX_FREED_TOMBSTONES: usize = 16_384;
 /// FFM upcall marshalling buffers or libc `malloc`), preventing false-positive use-after-free
 /// errors. When a tombstone is evicted, its range is removed before the buffer is dropped.
 #[cfg(not(target_family = "wasm"))]
-const MAX_FREED_QUARANTINE_BYTES: usize = if cfg!(target_arch = "powerpc64") {
+const MAX_FREED_QUARANTINE_BYTES: usize = if cfg!(target_arch = "mips") {
+    1024 * 1024
+} else if cfg!(target_arch = "powerpc64") {
     4 * 1024 * 1024
 } else {
     16 * 1024 * 1024
@@ -2893,7 +2895,7 @@ mod tests {
     #[cfg(not(target_family = "wasm"))]
     fn test_quarantine_eviction_clears_tombstone_before_releasing_pages() {
         let mem = NativeMemory::new();
-        let chunk_size = 2 * 1024 * 1024;
+        let chunk_size = MAX_FREED_QUARANTINE_BYTES / 8;
         let first = allocate(&mem, chunk_size);
         // Allocate all eviction chunks while `first` is live so their virtual addresses are
         // guaranteed disjoint from `first` even after `first` is evicted and unmapped.

@@ -25,6 +25,87 @@ static X86_SIMD_TIER: AtomicU8 = AtomicU8::new(TIER_UNINIT);
 #[cfg(all(target_arch = "powerpc64", target_os = "linux", not(miri)))]
 static PPC64_VMX_STATE: AtomicU8 = AtomicU8::new(0);
 
+/// Cached runtime R5900 128-bit MMI SIMD capability on `mips` Linux (`0` = uninit, `1` = scalar, `2` = MMI).
+#[cfg(all(
+    target_arch = "mips",
+    target_endian = "little",
+    target_os = "linux",
+    not(miri)
+))]
+static MIPS_R5900_MMI_STATE: AtomicU8 = AtomicU8::new(0);
+
+#[cfg(all(
+    target_arch = "mips",
+    target_endian = "little",
+    target_os = "linux",
+    not(miri)
+))]
+#[inline]
+fn mips_has_r5900_mmi() -> bool {
+    let cached = MIPS_R5900_MMI_STATE.load(Ordering::Relaxed);
+    if cached != 0 {
+        return cached == 2;
+    }
+    // Standard 32-bit O32 `frno7/linux` (`CONFIG_32BIT=y`, `CONFIG_CPU_R5900=y`) kernels only
+    // save/restore the lower 32 bits of user GPRs `$8..$15` (`sw`/`lw`) on hardware interrupts;
+    // any IRQ arriving mid-MMI sequence would clobber bits `[127:32]` of live 128-bit registers
+    // and silently corrupt GC bitmaps. Default to `false` on O32 Linux and require BOTH explicit
+    // opt-in (`RISTRETTO_MIPS_MMI=1`) on kernels patched for full 128-bit GPR context saving AND
+    // `/proc/cpuinfo` confirming an R5900 CPU (preventing SIGILL on non-R5900 MIPS32 CPUs).
+    let opted_in = matches!(
+        std::env::var("RISTRETTO_MIPS_MMI").ok().as_deref(),
+        Some("1" | "true" | "on")
+    );
+    let has = opted_in
+        && std::fs::read_to_string("/proc/cpuinfo")
+            .is_ok_and(|s| s.contains("R5900") || s.contains("r5900"));
+    MIPS_R5900_MMI_STATE.store(if has { 2 } else { 1 }, Ordering::Relaxed);
+    has
+}
+
+/// 16-byte aligned 128-bit buffer for PS2 R5900 MMI `lq`/`sq` quadword operations.
+#[cfg(all(
+    target_arch = "mips",
+    target_endian = "little",
+    target_os = "linux",
+    not(miri)
+))]
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct MmiAligned16([u8; 16]);
+
+/// 16-byte aligned 32-byte buffer for 2 × 128-bit PS2 R5900 MMI operations (8 × 32-bit pointers).
+#[cfg(all(
+    target_arch = "mips",
+    target_endian = "little",
+    target_os = "linux",
+    target_pointer_width = "32",
+    not(miri)
+))]
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct MmiAligned32([usize; 8]);
+
+#[cfg(all(
+    target_arch = "mips",
+    target_endian = "little",
+    target_os = "linux",
+    target_pointer_width = "32",
+    not(miri)
+))]
+const _: () = assert!(size_of::<MmiAligned32>() == 32);
+
+/// 16-byte aligned 64-byte buffer for 4 × 128-bit PS2 R5900 MMI operations.
+#[cfg(all(
+    target_arch = "mips",
+    target_endian = "little",
+    target_os = "linux",
+    not(miri)
+))]
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct MmiAligned64([u64; 8]);
+
 #[cfg(all(target_arch = "powerpc64", target_os = "linux", not(miri)))]
 #[inline]
 fn ppc64_has_vmx() -> bool {
@@ -119,11 +200,31 @@ pub(crate) fn page_bitmap_diff(seen: &[u64; 8], scanned: &[u64; 8], out: &mut [u
             page_bitmap_diff_scalar(seen, scanned, out)
         }
     }
+    #[cfg(all(
+        target_arch = "mips",
+        target_endian = "little",
+        target_os = "linux",
+        not(miri)
+    ))]
+    {
+        if mips_has_r5900_mmi() {
+            // SAFETY: `mips_has_r5900_mmi()` verified PS2 R5900 CPU support.
+            unsafe { page_bitmap_diff_r5900_mmi(seen, scanned, out) }
+        } else {
+            page_bitmap_diff_scalar(seen, scanned, out)
+        }
+    }
     #[cfg(not(any(
         all(target_arch = "x86_64", not(miri)),
         all(target_arch = "aarch64", target_feature = "neon", not(miri)),
         all(target_arch = "wasm32", target_feature = "simd128", not(miri)),
-        all(target_arch = "powerpc64", target_os = "linux", not(miri))
+        all(target_arch = "powerpc64", target_os = "linux", not(miri)),
+        all(
+            target_arch = "mips",
+            target_endian = "little",
+            target_os = "linux",
+            not(miri)
+        )
     )))]
     page_bitmap_diff_scalar(seen, scanned, out)
 }
@@ -339,11 +440,33 @@ pub(crate) fn sweep_bitmaps_compute(
             sweep_bitmaps_scalar(starts, marks, preserve, out_live);
         }
     }
+    #[cfg(all(
+        target_arch = "mips",
+        target_endian = "little",
+        target_os = "linux",
+        not(miri)
+    ))]
+    {
+        if mips_has_r5900_mmi() {
+            // SAFETY: `mips_has_r5900_mmi()` verified PS2 R5900 CPU support.
+            unsafe {
+                sweep_bitmaps_r5900_mmi(starts, marks, preserve, out_live);
+            }
+        } else {
+            sweep_bitmaps_scalar(starts, marks, preserve, out_live);
+        }
+    }
     #[cfg(not(any(
         all(target_arch = "x86_64", not(miri)),
         all(target_arch = "aarch64", target_feature = "neon", not(miri)),
         all(target_arch = "wasm32", target_feature = "simd128", not(miri)),
-        all(target_arch = "powerpc64", target_os = "linux", not(miri))
+        all(target_arch = "powerpc64", target_os = "linux", not(miri)),
+        all(
+            target_arch = "mips",
+            target_endian = "little",
+            target_os = "linux",
+            not(miri)
+        )
     )))]
     sweep_bitmaps_scalar(starts, marks, preserve, out_live);
 }
@@ -536,11 +659,36 @@ pub(crate) unsafe fn visit_dirty_cards(
             }
         }
     }
+    #[cfg(all(
+        target_arch = "mips",
+        target_endian = "little",
+        target_os = "linux",
+        not(miri)
+    ))]
+    {
+        if mips_has_r5900_mmi() {
+            // SAFETY: caller guarantees `cards..cards+len` readable; R5900 MMI verified at runtime.
+            unsafe {
+                visit_dirty_cards_r5900_mmi(cards, len, clean_byte, &mut on_dirty);
+            }
+        } else {
+            // SAFETY: caller guarantees `cards..cards+len` readable.
+            unsafe {
+                visit_dirty_cards_scalar(cards, len, clean_byte, &mut on_dirty);
+            }
+        }
+    }
     #[cfg(not(any(
         all(target_arch = "x86_64", not(miri)),
         all(target_arch = "aarch64", target_feature = "neon", not(miri)),
         all(target_arch = "wasm32", target_feature = "simd128", not(miri)),
-        all(target_arch = "powerpc64", target_os = "linux", not(miri))
+        all(target_arch = "powerpc64", target_os = "linux", not(miri)),
+        all(
+            target_arch = "mips",
+            target_endian = "little",
+            target_os = "linux",
+            not(miri)
+        )
     )))]
     // SAFETY: caller guarantees `cards..cards+len` readable.
     unsafe {
@@ -598,6 +746,12 @@ pub(crate) unsafe fn visit_dirty_cards_scalar(
     all(target_arch = "aarch64", target_feature = "neon", not(miri)),
     all(target_arch = "wasm32", target_feature = "simd128", not(miri)),
     all(target_arch = "powerpc64", target_os = "linux", not(miri)),
+    all(
+        target_arch = "mips",
+        target_endian = "little",
+        target_os = "linux",
+        not(miri)
+    ),
 ))]
 #[inline]
 unsafe fn snapshot_atomic_cards<const N: usize>(cards: *const AtomicU8) -> [u8; N] {
@@ -860,6 +1014,26 @@ pub(crate) unsafe fn scan_ref_slots(
             }
         }
     }
+    #[cfg(all(
+        target_arch = "mips",
+        target_endian = "little",
+        target_os = "linux",
+        target_pointer_width = "32",
+        not(miri)
+    ))]
+    {
+        if mips_has_r5900_mmi() {
+            // SAFETY: caller guarantees `slots..slots+len` readable; R5900 MMI verified at runtime.
+            unsafe {
+                scan_ref_slots_r5900_mmi(slots, len, &mut on_non_null);
+            }
+        } else {
+            // SAFETY: caller guarantees `slots..slots+len` readable.
+            unsafe {
+                scan_ref_slots_scalar(slots, len, &mut on_non_null);
+            }
+        }
+    }
     #[cfg(not(any(
         all(target_arch = "x86_64", target_pointer_width = "64", not(miri)),
         all(
@@ -872,6 +1046,13 @@ pub(crate) unsafe fn scan_ref_slots(
             target_arch = "powerpc64",
             target_os = "linux",
             target_pointer_width = "64",
+            not(miri)
+        ),
+        all(
+            target_arch = "mips",
+            target_endian = "little",
+            target_os = "linux",
+            target_pointer_width = "32",
             not(miri)
         )
     )))]
@@ -1345,6 +1526,264 @@ unsafe fn scan_ref_slots_vmx(
             on_non_null(child);
         }
         i += 1;
+    }
+}
+
+/// `PlayStation` 2 R5900 128-bit MMI Green Tea bitmap diff (`out = seen & !scanned`).
+/// Emits raw TX79/R5900 instruction words (`lq`/`sq`/`pnor`/`pand`/`por`/`pxor`) so standard
+/// MIPS-III toolchains assemble them cleanly without requiring `-march=r5900` in LLVM.
+#[cfg(all(
+    target_arch = "mips",
+    target_endian = "little",
+    target_os = "linux",
+    not(miri)
+))]
+#[inline(never)]
+unsafe fn page_bitmap_diff_r5900_mmi(
+    seen: &[u64; 8],
+    scanned: &[u64; 8],
+    out: &mut [u64; 8],
+) -> bool {
+    let s = MmiAligned64(*seen);
+    let c = MmiAligned64(*scanned);
+    let mut o = MmiAligned64([0u64; 8]);
+    let mut acc_buf = MmiAligned16([0u8; 16]);
+    // SAFETY: `s`, `c`, `o`, `acc_buf` are 16-byte aligned; R5900 MMI verified at runtime.
+    // Registers: $4=s_ptr, $5=c_ptr, $6=o_ptr, $7=acc_ptr, $8-$12=128-bit scratch.
+    unsafe {
+        std::arch::asm!(
+            ".word 0x718c64c9", // pxor $12, $12, $12  (acc = 0)
+            ".word 0x78880000", // lq   $8,  0($4)
+            ".word 0x78a90000", // lq   $9,  0($5)
+            ".word 0x71204ce9", // pnor $9,  $9,  $0   (~c)
+            ".word 0x71095489", // pand $10, $8,  $9   (s & ~c)
+            ".word 0x7cca0000", // sq   $10, 0($6)
+            ".word 0x718a64a9", // por  $12, $12, $10
+            ".word 0x78880010", // lq   $8,  16($4)
+            ".word 0x78a90010", // lq   $9,  16($5)
+            ".word 0x71204ce9", // pnor $9,  $9,  $0
+            ".word 0x71095489", // pand $10, $8,  $9
+            ".word 0x7cca0010", // sq   $10, 16($6)
+            ".word 0x718a64a9", // por  $12, $12, $10
+            ".word 0x78880020", // lq   $8,  32($4)
+            ".word 0x78a90020", // lq   $9,  32($5)
+            ".word 0x71204ce9", // pnor $9,  $9,  $0
+            ".word 0x71095489", // pand $10, $8,  $9
+            ".word 0x7cca0020", // sq   $10, 32($6)
+            ".word 0x718a64a9", // por  $12, $12, $10
+            ".word 0x78880030", // lq   $8,  48($4)
+            ".word 0x78a90030", // lq   $9,  48($5)
+            ".word 0x71204ce9", // pnor $9,  $9,  $0
+            ".word 0x71095489", // pand $10, $8,  $9
+            ".word 0x7cca0030", // sq   $10, 48($6)
+            ".word 0x718a64a9", // por  $12, $12, $10
+            ".word 0x7cec0000", // sq   $12, 0($7)
+            in("$4") s.0.as_ptr(),
+            in("$5") c.0.as_ptr(),
+            in("$6") o.0.as_mut_ptr(),
+            in("$7") acc_buf.0.as_mut_ptr(),
+            out("$8") _, out("$9") _, out("$10") _, out("$12") _,
+            options(nostack),
+        );
+    }
+    *out = o.0;
+    let words: [u32; 4] = [
+        u32::from_le_bytes([acc_buf.0[0], acc_buf.0[1], acc_buf.0[2], acc_buf.0[3]]),
+        u32::from_le_bytes([acc_buf.0[4], acc_buf.0[5], acc_buf.0[6], acc_buf.0[7]]),
+        u32::from_le_bytes([acc_buf.0[8], acc_buf.0[9], acc_buf.0[10], acc_buf.0[11]]),
+        u32::from_le_bytes([acc_buf.0[12], acc_buf.0[13], acc_buf.0[14], acc_buf.0[15]]),
+    ];
+    (words[0] | words[1] | words[2] | words[3]) != 0
+}
+
+/// `PlayStation` 2 R5900 128-bit MMI sweep bitmap cleanup (`out = starts & (marks | preserve)`).
+#[cfg(all(
+    target_arch = "mips",
+    target_endian = "little",
+    target_os = "linux",
+    not(miri)
+))]
+#[inline(never)]
+unsafe fn sweep_bitmaps_r5900_mmi(
+    starts: &[u64; 64],
+    marks: &[u64; 64],
+    preserve: Option<&[u64; 64]>,
+    out_live: &mut [u64; 64],
+) {
+    #[repr(C, align(16))]
+    struct MmiAligned512([u64; 64]);
+
+    let s = MmiAligned512(*starts);
+    let m = MmiAligned512(*marks);
+    let p = preserve.map(|arr| MmiAligned512(*arr));
+    let mut o = MmiAligned512([0u64; 64]);
+
+    for chunk in 0..32usize {
+        let idx = chunk * 2;
+        if let Some(p_arr) = &p {
+            // SAFETY: 16-byte aligned pointers within 512-byte buffers; R5900 MMI verified.
+            unsafe {
+                std::arch::asm!(
+                    ".word 0x78880000", // lq   $8,  0($4)
+                    ".word 0x78a90000", // lq   $9,  0($5)
+                    ".word 0x78eb0000", // lq   $11, 0($7)
+                    ".word 0x712b4ca9", // por  $9,  $9,  $11
+                    ".word 0x71095489", // pand $10, $8,  $9
+                    ".word 0x7cca0000", // sq   $10, 0($6)
+                    in("$4") s.0.as_ptr().add(idx),
+                    in("$5") m.0.as_ptr().add(idx),
+                    in("$6") o.0.as_mut_ptr().add(idx),
+                    in("$7") p_arr.0.as_ptr().add(idx),
+                    out("$8") _, out("$9") _, out("$10") _, out("$11") _,
+                    options(nostack),
+                );
+            }
+        } else {
+            // SAFETY: 16-byte aligned pointers within 512-byte buffers; R5900 MMI verified.
+            unsafe {
+                std::arch::asm!(
+                    ".word 0x78880000", // lq   $8,  0($4)
+                    ".word 0x78a90000", // lq   $9,  0($5)
+                    ".word 0x71095489", // pand $10, $8,  $9
+                    ".word 0x7cca0000", // sq   $10, 0($6)
+                    in("$4") s.0.as_ptr().add(idx),
+                    in("$5") m.0.as_ptr().add(idx),
+                    in("$6") o.0.as_mut_ptr().add(idx),
+                    out("$8") _, out("$9") _, out("$10") _,
+                    options(nostack),
+                );
+            }
+        }
+    }
+    *out_live = o.0;
+}
+
+/// `PlayStation` 2 R5900 128-bit MMI bulk dirty-card scanner (16 cards per quadword `pxor`).
+#[cfg(all(
+    target_arch = "mips",
+    target_endian = "little",
+    target_os = "linux",
+    not(miri)
+))]
+#[inline(never)]
+unsafe fn visit_dirty_cards_r5900_mmi(
+    cards: *const AtomicU8,
+    len: usize,
+    clean_byte: u8,
+    on_dirty: &mut impl FnMut(usize),
+) {
+    let clean_vec = MmiAligned16([clean_byte; 16]);
+    let mut diff_buf = MmiAligned16([0u8; 16]);
+    let mut i = 0usize;
+    while i + 16 <= len {
+        // SAFETY: `i + 16 <= len`.
+        let buf = MmiAligned16(unsafe { snapshot_atomic_cards::<16>(cards.add(i)) });
+        // SAFETY: `buf`, `clean_vec`, `diff_buf` are 16-byte aligned; R5900 MMI verified.
+        unsafe {
+            std::arch::asm!(
+                ".word 0x78880000", // lq   $8,  0($4)
+                ".word 0x78a90000", // lq   $9,  0($5)
+                ".word 0x710954c9", // pxor $10, $8,  $9
+                ".word 0x7cca0000", // sq   $10, 0($6)
+                in("$4") buf.0.as_ptr(),
+                in("$5") clean_vec.0.as_ptr(),
+                in("$6") diff_buf.0.as_mut_ptr(),
+                out("$8") _, out("$9") _, out("$10") _,
+                options(nostack),
+            );
+        }
+        let any_dirty =
+            u32::from_le_bytes([diff_buf.0[0], diff_buf.0[1], diff_buf.0[2], diff_buf.0[3]])
+                | u32::from_le_bytes([diff_buf.0[4], diff_buf.0[5], diff_buf.0[6], diff_buf.0[7]])
+                | u32::from_le_bytes([
+                    diff_buf.0[8],
+                    diff_buf.0[9],
+                    diff_buf.0[10],
+                    diff_buf.0[11],
+                ])
+                | u32::from_le_bytes([
+                    diff_buf.0[12],
+                    diff_buf.0[13],
+                    diff_buf.0[14],
+                    diff_buf.0[15],
+                ]);
+        if any_dirty != 0 {
+            std::sync::atomic::fence(Ordering::Acquire);
+            for off in 0..16 {
+                // SAFETY: `i + off < len`.
+                if unsafe { (&*cards.add(i + off)).load(Ordering::Acquire) } != clean_byte {
+                    on_dirty(i + off);
+                }
+            }
+        }
+        i += 16;
+    }
+    if i < len {
+        // SAFETY: `i < len`.
+        unsafe {
+            visit_dirty_cards_scalar(cards.add(i), len - i, clean_byte, &mut |rel| {
+                on_dirty(i + rel);
+            });
+        }
+    }
+}
+
+/// `PlayStation` 2 R5900 128-bit MMI non-null reference slot scanner (8 × 32-bit pointers / iter).
+#[cfg(all(
+    target_arch = "mips",
+    target_endian = "little",
+    target_os = "linux",
+    target_pointer_width = "32",
+    not(miri)
+))]
+#[inline(never)]
+unsafe fn scan_ref_slots_r5900_mmi(
+    slots: *const AtomicPtr<ObjectHeader>,
+    len: usize,
+    on_non_null: &mut impl FnMut(*mut ObjectHeader),
+) {
+    let mut or_buf = MmiAligned16([0u8; 16]);
+    let mut i = 0usize;
+    while i + 8 <= len {
+        // SAFETY: `i + 8 <= len`.
+        let buf = MmiAligned32(std::array::from_fn(|k| unsafe {
+            (&*slots.add(i + k)).load(Ordering::Relaxed).addr()
+        }));
+        // SAFETY: `buf` (32 B = 2 quadwords) and `or_buf` (16 B) are 16-byte aligned.
+        unsafe {
+            std::arch::asm!(
+                ".word 0x78880000", // lq  $8,  0($4)
+                ".word 0x78890010", // lq  $9,  16($4)
+                ".word 0x710954a9", // por $10, $8,  $9
+                ".word 0x7cca0000", // sq  $10, 0($6)
+                in("$4") buf.0.as_ptr(),
+                in("$6") or_buf.0.as_mut_ptr(),
+                out("$8") _, out("$9") _, out("$10") _,
+                options(nostack),
+            );
+        }
+        let any_non_null = u32::from_le_bytes([or_buf.0[0], or_buf.0[1], or_buf.0[2], or_buf.0[3]])
+            | u32::from_le_bytes([or_buf.0[4], or_buf.0[5], or_buf.0[6], or_buf.0[7]])
+            | u32::from_le_bytes([or_buf.0[8], or_buf.0[9], or_buf.0[10], or_buf.0[11]])
+            | u32::from_le_bytes([or_buf.0[12], or_buf.0[13], or_buf.0[14], or_buf.0[15]]);
+        if any_non_null != 0 {
+            for (lane, &slot_val) in buf.0.iter().enumerate() {
+                if slot_val != 0 {
+                    // SAFETY: `i + lane < len`.
+                    let child = unsafe { (&*slots.add(i + lane)).load(Ordering::Acquire) };
+                    if !child.is_null() {
+                        on_non_null(child);
+                    }
+                }
+            }
+        }
+        i += 8;
+    }
+    if i < len {
+        // SAFETY: `i < len`.
+        unsafe {
+            scan_ref_slots_scalar(slots.add(i), len - i, on_non_null);
+        }
     }
 }
 

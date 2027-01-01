@@ -463,6 +463,7 @@ fn java_os_arch<'a>(arch: &'a str, os: &str, big_endian: bool) -> &'a str {
         ("x86_64", _, _) => "amd64",
         ("powerpc64", _, true) => "ppc64",
         ("powerpc64", _, false) => "ppc64le",
+        ("mips", _, false) | ("mipsel", _, _) => "mipsel",
         _ => arch,
     }
 }
@@ -831,6 +832,9 @@ mod tests {
             ("aarch64", "macos", false, "aarch64"),
             ("powerpc64", "linux", true, "ppc64"),
             ("powerpc64", "linux", false, "ppc64le"),
+            ("mips", "linux", true, "mips"),
+            ("mips", "linux", false, "mipsel"),
+            ("mipsel", "linux", false, "mipsel"),
         ] {
             assert_eq!(java_os_arch(arch, os, big_endian), expected);
         }
