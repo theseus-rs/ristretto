@@ -12,6 +12,7 @@
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 // Verified against Linux `<sound/asound.h>` on both x86_64 and powerpc64.
@@ -32,41 +33,158 @@ const HW_PARAM_RATE: usize = 11 - HW_PARAM_FIRST_INTERVAL; // 3
 const HW_PARAM_PERIOD_SIZE: usize = 13 - HW_PARAM_FIRST_INTERVAL; // 5
 const HW_PARAM_BUFFER_SIZE: usize = 17 - HW_PARAM_FIRST_INTERVAL; // 9
 
-// Exact Linux ALSA PCM ioctl request numbers (note: PowerPC uses BSD-style _IOC direction bits).
-#[cfg(any(target_arch = "powerpc", target_arch = "powerpc64"))]
-const SNDRV_PCM_IOCTL_PREPARE: u32 = 0x2000_4140;
-#[cfg(not(any(target_arch = "powerpc", target_arch = "powerpc64")))]
-const SNDRV_PCM_IOCTL_PREPARE: u32 = 0x0000_4140;
+// Linux `_IOC` bit layout. PowerPC, MIPS, and SPARC override `<asm-generic/ioctl.h>` with
+// BSD-style 13-bit size and 3-bit direction fields (`_IOC_DIRSHIFT = 29`).
+const IOC_NRSHIFT: u32 = 0;
+const IOC_TYPESHIFT: u32 = 8;
+const IOC_SIZESHIFT: u32 = 16;
 
-#[cfg(any(target_arch = "powerpc", target_arch = "powerpc64"))]
-const SNDRV_PCM_IOCTL_DROP: u32 = 0x2000_4143;
-#[cfg(not(any(target_arch = "powerpc", target_arch = "powerpc64")))]
-const SNDRV_PCM_IOCTL_DROP: u32 = 0x0000_4143;
+#[cfg(any(
+    target_arch = "powerpc",
+    target_arch = "powerpc64",
+    target_arch = "mips",
+    target_arch = "mips64",
+    target_arch = "mips32r6",
+    target_arch = "mips64r6",
+    target_arch = "sparc",
+    target_arch = "sparc64",
+))]
+mod ioc_bits {
+    pub(super) const DIRSHIFT: u32 = 29;
+    pub(super) const SIZE_MASK: u32 = (1 << 13) - 1;
+    pub(super) const NONE: u32 = 1;
+    pub(super) const READ: u32 = 2;
+    pub(super) const WRITE: u32 = 4;
+}
 
-#[cfg(any(target_arch = "powerpc", target_arch = "powerpc64"))]
-const SNDRV_PCM_IOCTL_WRITEI_FRAMES: u32 = 0x8018_4150;
-#[cfg(not(any(target_arch = "powerpc", target_arch = "powerpc64")))]
-const SNDRV_PCM_IOCTL_WRITEI_FRAMES: u32 = 0x4018_4150;
+#[cfg(not(any(
+    target_arch = "powerpc",
+    target_arch = "powerpc64",
+    target_arch = "mips",
+    target_arch = "mips64",
+    target_arch = "mips32r6",
+    target_arch = "mips64r6",
+    target_arch = "sparc",
+    target_arch = "sparc64",
+)))]
+mod ioc_bits {
+    pub(super) const DIRSHIFT: u32 = 30;
+    pub(super) const SIZE_MASK: u32 = (1 << 14) - 1;
+    pub(super) const NONE: u32 = 0;
+    pub(super) const WRITE: u32 = 1;
+    pub(super) const READ: u32 = 2;
+}
 
-const SNDRV_PCM_IOCTL_HW_REFINE: u32 = 0xc260_4110;
-const SNDRV_PCM_IOCTL_HW_PARAMS: u32 = 0xc260_4111;
-const SNDRV_PCM_IOCTL_SW_PARAMS: u32 = 0xc088_4113;
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "size is statically asserted <= SIZE_MASK"
+)]
+const fn ioc(dir: u32, ty: u8, nr: u8, size: usize) -> u32 {
+    assert!(size <= ioc_bits::SIZE_MASK as usize);
+    (dir << ioc_bits::DIRSHIFT)
+        | ((size as u32) << IOC_SIZESHIFT)
+        | ((ty as u32) << IOC_TYPESHIFT)
+        | ((nr as u32) << IOC_NRSHIFT)
+}
+
+const fn io(ty: u8, nr: u8) -> u32 {
+    ioc(ioc_bits::NONE, ty, nr, 0)
+}
+
+const fn iow<T>(ty: u8, nr: u8) -> u32 {
+    ioc(ioc_bits::WRITE, ty, nr, size_of::<T>())
+}
+
+const fn iowr<T>(ty: u8, nr: u8) -> u32 {
+    ioc(ioc_bits::READ | ioc_bits::WRITE, ty, nr, size_of::<T>())
+}
+
+const SNDRV_PCM_IOCTL_HW_REFINE: u32 = iowr::<SndPcmHwParams>(b'A', 0x10);
+const SNDRV_PCM_IOCTL_HW_PARAMS: u32 = iowr::<SndPcmHwParams>(b'A', 0x11);
+const SNDRV_PCM_IOCTL_SW_PARAMS: u32 = iowr::<SndPcmSwParams>(b'A', 0x13);
+const SNDRV_PCM_IOCTL_PREPARE: u32 = io(b'A', 0x40);
+const SNDRV_PCM_IOCTL_DROP: u32 = io(b'A', 0x43);
+const SNDRV_PCM_IOCTL_WRITEI_FRAMES: u32 = iow::<SndXferi>(b'A', 0x50);
+
+/// Maximum consecutive `EPIPE`/`ESTRPIPE` recovery attempts per `write_i16_interleaved` call.
+const MAX_RECOVERY_RETRIES: u32 = 3;
+/// Maximum consecutive `EINTR` retries per `write_i16_interleaved` call.
+const MAX_EINTR_RETRIES: u32 = 8;
 
 /// Converts a 32-bit Linux kernel `ioctl` request code into `libc::Ioctl` preserving all 32 bits.
 ///
-/// Linux `glibc` defines `libc::Ioctl` as `c_ulong`, whereas `musl` defines it as `c_int`.
-/// High-bit ioctls (`0x8000_0000`..=`0xffff_ffff`) must preserve their bit pattern on `musl`
-/// rather than failing signed range conversion.
-#[cfg(target_env = "musl")]
+/// Linux `glibc`/`uclibc` defines `libc::Ioctl` as `c_ulong`, whereas `musl` and `ohos` define it
+/// as `c_int`. High-bit ioctls (`0x8000_0000`..=`0xffff_ffff`) must preserve their bit pattern on
+/// signed-`Ioctl` targets rather than failing signed range conversion.
+#[cfg(any(target_env = "musl", target_env = "ohos"))]
 #[inline]
 const fn ioctl_req(req: u32) -> libc::Ioctl {
     req.cast_signed()
 }
 
-#[cfg(not(target_env = "musl"))]
+#[cfg(all(
+    not(any(target_env = "musl", target_env = "ohos")),
+    target_pointer_width = "32"
+))]
+#[inline]
+const fn ioctl_req(req: u32) -> libc::Ioctl {
+    req
+}
+
+#[cfg(all(
+    not(any(target_env = "musl", target_env = "ohos")),
+    target_pointer_width = "64"
+))]
 #[inline]
 fn ioctl_req(req: u32) -> libc::Ioctl {
     libc::c_ulong::from(req)
+}
+
+#[cfg(target_pointer_width = "32")]
+#[inline]
+const fn usize_to_ulong(value: usize) -> libc::c_ulong {
+    const {
+        assert!(size_of::<usize>() == size_of::<libc::c_ulong>());
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "target_pointer_width is 32 so usize and libc::c_ulong are both 32-bit"
+    )]
+    {
+        value as libc::c_ulong
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+#[inline]
+const fn usize_to_ulong(value: usize) -> libc::c_ulong {
+    const {
+        assert!(size_of::<usize>() == size_of::<libc::c_ulong>());
+    }
+    value as libc::c_ulong
+}
+
+#[inline]
+fn clamp_to_interval(value: u32, interval: SndInterval, floor: u32) -> u32 {
+    let lo = interval.min.max(floor);
+    let hi = interval.max.max(lo);
+    value.clamp(lo, hi)
+}
+
+fn clear_nonblock(fd: libc::c_int) -> io::Result<()> {
+    // SAFETY: `fd` is a live open file descriptor; `F_GETFL` takes no additional arguments.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if (flags & libc::O_NONBLOCK) != 0 {
+        // SAFETY: `fd` is a live open file descriptor and we preserve all flags except `O_NONBLOCK`.
+        let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 /// `struct snd_mask` (32 bytes).
@@ -103,6 +221,12 @@ struct SndInterval {
 }
 
 impl SndInterval {
+    // `<sound/asound.h>` declares `openmin:1, openmax:1, integer:1, empty:1` inside a 32-bit
+    // `unsigned int` C bitfield, which packs MSB-first on big-endian Linux (`powerpc64` PS3
+    // `snd_ps3`, `s390x`, `sparc64`, BE `mips`) and LSB-first on little-endian Linux.
+    #[cfg(target_endian = "big")]
+    const INTEGER_FLAG: u32 = 1 << 29;
+    #[cfg(target_endian = "little")]
     const INTEGER_FLAG: u32 = 1 << 2;
 
     const fn any() -> Self {
@@ -126,7 +250,7 @@ impl SndInterval {
     }
 }
 
-/// `struct snd_pcm_hw_params` (608 bytes on 64-bit Linux).
+/// `struct snd_pcm_hw_params` (608 bytes on 64-bit Linux, 604 bytes on 32-bit Linux).
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
 struct SndPcmHwParams {
@@ -141,7 +265,7 @@ struct SndPcmHwParams {
     msbits: u32,
     rate_num: u32,
     rate_den: u32,
-    fifo_size: usize,
+    fifo_size: libc::c_ulong,
     reserved: [u8; 64],
 }
 
@@ -169,33 +293,34 @@ impl SndPcmHwParams {
     }
 }
 
-/// `struct snd_pcm_sw_params` (136 bytes on 64-bit Linux).
+/// `struct snd_pcm_sw_params` (136 bytes on 64-bit Linux, 104 bytes on 32-bit Linux).
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
 struct SndPcmSwParams {
-    tstamp_mode: i32,
+    tstamp_mode: libc::c_int,
     period_step: u32,
     sleep_min: u32,
+    #[cfg(target_pointer_width = "64")]
     _pad0: u32,
-    avail_min: usize,
-    xfer_align: usize,
-    start_threshold: usize,
-    stop_threshold: usize,
-    silence_threshold: usize,
-    silence_size: usize,
-    boundary: usize,
+    avail_min: libc::c_ulong,
+    xfer_align: libc::c_ulong,
+    start_threshold: libc::c_ulong,
+    stop_threshold: libc::c_ulong,
+    silence_threshold: libc::c_ulong,
+    silence_size: libc::c_ulong,
+    boundary: libc::c_ulong,
     proto: u32,
     tstamp_type: u32,
     reserved: [u8; 56],
 }
 
-/// `struct snd_xferi` (24 bytes on 64-bit Linux).
+/// `struct snd_xferi` (24 bytes on 64-bit Linux, 12 bytes on 32-bit Linux).
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
 struct SndXferi {
-    result: isize,
+    result: libc::c_long,
     buf: *const u8,
-    frames: usize,
+    frames: libc::c_ulong,
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -209,6 +334,27 @@ const _: () = {
     assert!(std::mem::offset_of!(SndPcmHwParams, intervals) == 260);
     assert!(std::mem::offset_of!(SndPcmHwParams, rmask) == 512);
     assert!(std::mem::offset_of!(SndPcmHwParams, info) == 520);
+    assert!(std::mem::offset_of!(SndPcmHwParams, fifo_size) == 536);
+    assert!(std::mem::offset_of!(SndPcmSwParams, avail_min) == 16);
+    assert!(std::mem::offset_of!(SndPcmSwParams, proto) == 72);
+    assert!(std::mem::offset_of!(SndPcmSwParams, reserved) == 80);
+};
+
+#[cfg(target_pointer_width = "32")]
+const _: () = {
+    assert!(size_of::<SndMask>() == 32);
+    assert!(size_of::<SndInterval>() == 12);
+    assert!(size_of::<SndPcmHwParams>() == 604);
+    assert!(size_of::<SndPcmSwParams>() == 104);
+    assert!(size_of::<SndXferi>() == 12);
+    assert!(std::mem::offset_of!(SndPcmHwParams, masks) == 4);
+    assert!(std::mem::offset_of!(SndPcmHwParams, intervals) == 260);
+    assert!(std::mem::offset_of!(SndPcmHwParams, rmask) == 512);
+    assert!(std::mem::offset_of!(SndPcmHwParams, info) == 520);
+    assert!(std::mem::offset_of!(SndPcmHwParams, fifo_size) == 536);
+    assert!(std::mem::offset_of!(SndPcmSwParams, avail_min) == 12);
+    assert!(std::mem::offset_of!(SndPcmSwParams, proto) == 40);
+    assert!(std::mem::offset_of!(SndPcmSwParams, reserved) == 48);
 };
 
 /// Active Linux kernel ALSA PCM playback stream negotiated via `SNDRV_PCM_IOCTL_*`.
@@ -227,10 +373,11 @@ impl AlsaIoctlPcm {
     /// big-endian hosts such as PS3 `snd_ps3`, `S16_LE` preferred on little-endian hosts).
     pub(crate) fn open(preferred_rate: u32, preferred_channels: u16) -> io::Result<Self> {
         let mut candidates = Vec::new();
-        if let Ok(explicit) = std::env::var("RISTRETTO_ALSA_DEV")
-            && !explicit.trim().is_empty()
-        {
-            candidates.push(explicit);
+        if let Ok(explicit) = std::env::var("RISTRETTO_ALSA_DEV") {
+            let trimmed = explicit.trim();
+            if !trimmed.is_empty() {
+                candidates.push(trimmed.to_owned());
+            }
         }
         candidates.extend([
             "/dev/snd/pcmC0D0p".to_owned(),
@@ -249,8 +396,18 @@ impl AlsaIoctlPcm {
     }
 
     fn open_path(path: &Path, preferred_rate: u32, preferred_channels: u16) -> io::Result<Self> {
-        let file = OpenOptions::new().read(true).write(true).open(path)?;
+        // Open with `O_NONBLOCK` so busy PCM devices (PipeWire/PulseAudio or another active line
+        // on single-substream hardware such as PS3 `snd_ps3`) fail immediately with `EAGAIN`
+        // rather than blocking indefinitely inside kernel `snd_pcm_open`.
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)?;
         let fd = file.as_raw_fd();
+        // Switch back to blocking I/O once the substream is acquired (matching `alsa-lib`'s
+        // `snd_pcm_hw_open_fd`) so `SNDRV_PCM_IOCTL_WRITEI_FRAMES` paces at hardware playback rate.
+        clear_nonblock(fd)?;
 
         // Try native-endian S16 first (`S16_BE` on PS3 `snd_ps3`), then opposite-endian S16.
         let formats = if cfg!(target_endian = "big") {
@@ -296,6 +453,36 @@ impl AlsaIoctlPcm {
         }
     }
 
+    fn refine_interval_candidates(
+        fd: libc::c_int,
+        params: &mut SndPcmHwParams,
+        param_idx: usize,
+        candidates: &[u32],
+    ) {
+        let Some(&iv) = params.intervals.get(param_idx) else {
+            return;
+        };
+        for &candidate in candidates {
+            if candidate < iv.min || candidate > iv.max {
+                continue;
+            }
+            let mut trial = *params;
+            if let Some(slot) = trial.intervals.get_mut(param_idx) {
+                *slot = SndInterval::exact(candidate);
+            }
+            trial.rmask = u32::MAX;
+            if Self::ioctl_hw(fd, SNDRV_PCM_IOCTL_HW_REFINE, &mut trial).is_ok() {
+                *params = trial;
+                return;
+            }
+        }
+        if iv.min <= iv.max
+            && let Some(slot) = params.intervals.get_mut(param_idx)
+        {
+            *slot = SndInterval::range(iv.min, iv.max);
+        }
+    }
+
     fn configure_stream(
         fd: libc::c_int,
         pcm_format: u32,
@@ -309,63 +496,52 @@ impl AlsaIoctlPcm {
         params.masks[HW_PARAM_SUBFORMAT] = SndMask::single(SNDRV_PCM_SUBFORMAT_STD);
         Self::ioctl_hw(fd, SNDRV_PCM_IOCTL_HW_REFINE, &mut params)?;
 
-        // 2. Clamp channels and sample rate into hardware-supported intervals.
+        // 2. Clamp channels and sample rate into hardware-supported intervals using trial copies
+        // so drivers with discrete channel sets (e.g. `{2, 6, 8}`) or discrete rates still succeed.
         let ch_iv = params.intervals[HW_PARAM_CHANNELS];
-        let want_ch =
-            u32::from(preferred_channels.max(1)).clamp(ch_iv.min.max(1), ch_iv.max.max(1));
-        params.intervals[HW_PARAM_CHANNELS] = SndInterval::exact(want_ch);
-        params.rmask = u32::MAX;
-        Self::ioctl_hw(fd, SNDRV_PCM_IOCTL_HW_REFINE, &mut params)?;
+        let want_ch = clamp_to_interval(u32::from(preferred_channels.max(1)), ch_iv, 1);
+        Self::refine_interval_candidates(
+            fd,
+            &mut params,
+            HW_PARAM_CHANNELS,
+            &[want_ch, 2, 1, ch_iv.min.max(1)],
+        );
 
         let rate_iv = params.intervals[HW_PARAM_RATE];
-        let want_rate = preferred_rate
-            .max(8000)
-            .clamp(rate_iv.min.max(8000), rate_iv.max.max(8000));
+        let want_rate = clamp_to_interval(preferred_rate.max(8000), rate_iv, 8000);
         // Pick nearest supported rate (many PS3 / HDMI drivers accept 44100/48000 cleanly).
-        let rate_candidates = [want_rate, 44_100, 48_000, 22_050, rate_iv.min];
-        let mut rate_ok = false;
-        for candidate in rate_candidates {
-            if candidate < rate_iv.min || candidate > rate_iv.max {
-                continue;
-            }
-            let mut trial = params;
-            trial.intervals[HW_PARAM_RATE] = SndInterval::exact(candidate);
-            trial.rmask = u32::MAX;
-            if Self::ioctl_hw(fd, SNDRV_PCM_IOCTL_HW_REFINE, &mut trial).is_ok() {
-                params = trial;
-                rate_ok = true;
-                break;
-            }
-        }
-        if !rate_ok {
-            params.intervals[HW_PARAM_RATE] = SndInterval::range(rate_iv.min, rate_iv.max);
-        }
+        Self::refine_interval_candidates(
+            fd,
+            &mut params,
+            HW_PARAM_RATE,
+            &[want_rate, 44_100, 48_000, 22_050, rate_iv.min],
+        );
 
         // 3. Request ~23 ms periods and ~92 ms total ring buffer (clamped to hardware limits).
         let p_iv = params.intervals[HW_PARAM_PERIOD_SIZE];
-        let target_period = 1024u32.clamp(p_iv.min.max(64), p_iv.max.max(64));
-        let mut trial = params;
-        trial.intervals[HW_PARAM_PERIOD_SIZE] = SndInterval::range(
-            (target_period / 2).max(p_iv.min),
-            (target_period * 2).min(p_iv.max),
-        );
-        trial.rmask = u32::MAX;
-        if Self::ioctl_hw(fd, SNDRV_PCM_IOCTL_HW_REFINE, &mut trial).is_ok() {
-            params = trial;
+        let target_period = clamp_to_interval(1024, p_iv, 64);
+        let p_lo = (target_period / 2).max(p_iv.min);
+        let p_hi = target_period.saturating_mul(2).min(p_iv.max);
+        if p_lo <= p_hi {
+            let mut trial = params;
+            trial.intervals[HW_PARAM_PERIOD_SIZE] = SndInterval::range(p_lo, p_hi);
+            trial.rmask = u32::MAX;
+            if Self::ioctl_hw(fd, SNDRV_PCM_IOCTL_HW_REFINE, &mut trial).is_ok() {
+                params = trial;
+            }
         }
 
         let b_iv = params.intervals[HW_PARAM_BUFFER_SIZE];
-        let target_buf = target_period
-            .saturating_mul(4)
-            .clamp(b_iv.min.max(256), b_iv.max.max(256));
-        let mut trial_buf = params;
-        trial_buf.intervals[HW_PARAM_BUFFER_SIZE] = SndInterval::range(
-            (target_buf / 2).max(b_iv.min),
-            (target_buf * 2).min(b_iv.max),
-        );
-        trial_buf.rmask = u32::MAX;
-        if Self::ioctl_hw(fd, SNDRV_PCM_IOCTL_HW_REFINE, &mut trial_buf).is_ok() {
-            params = trial_buf;
+        let target_buf = clamp_to_interval(target_period.saturating_mul(4), b_iv, 256);
+        let b_lo = (target_buf / 2).max(b_iv.min);
+        let b_hi = target_buf.saturating_mul(2).min(b_iv.max);
+        if b_lo <= b_hi {
+            let mut trial_buf = params;
+            trial_buf.intervals[HW_PARAM_BUFFER_SIZE] = SndInterval::range(b_lo, b_hi);
+            trial_buf.rmask = u32::MAX;
+            if Self::ioctl_hw(fd, SNDRV_PCM_IOCTL_HW_REFINE, &mut trial_buf).is_ok() {
+                params = trial_buf;
+            }
         }
 
         // 4. Commit HW_PARAMS.
@@ -373,24 +549,30 @@ impl AlsaIoctlPcm {
         Self::ioctl_hw(fd, SNDRV_PCM_IOCTL_HW_PARAMS, &mut params)?;
 
         let actual_rate = params.intervals[HW_PARAM_RATE].min.max(8000);
-        let actual_channels = u16::try_from(params.intervals[HW_PARAM_CHANNELS].min).unwrap_or(2);
-        let period_frames = usize::try_from(params.intervals[HW_PARAM_PERIOD_SIZE].min)
+        let actual_channels = u16::try_from(params.intervals[HW_PARAM_CHANNELS].min)
+            .unwrap_or(2)
+            .max(1);
+        let hw_period_frames = usize::try_from(params.intervals[HW_PARAM_PERIOD_SIZE].min)
             .unwrap_or(1024)
-            .clamp(64, 8192);
-        let buffer_frames = usize::try_from(params.intervals[HW_PARAM_BUFFER_SIZE].min)
-            .unwrap_or(period_frames * 4)
-            .max(period_frames);
+            .max(1);
+        let hw_buffer_frames = usize::try_from(params.intervals[HW_PARAM_BUFFER_SIZE].min)
+            .unwrap_or_else(|_| hw_period_frames.saturating_mul(4))
+            .max(hw_period_frames);
 
-        // 5. Commit SW_PARAMS.
+        // 5. Commit SW_PARAMS using the driver's negotiated hardware period/buffer sizes so
+        // `start_threshold` never exceeds `runtime->buffer_size` on small-buffer drivers.
+        let hw_period_ulong = usize_to_ulong(hw_period_frames);
+        let hw_buffer_ulong = usize_to_ulong(hw_buffer_frames);
         let mut sw = SndPcmSwParams {
             tstamp_mode: 0,
             period_step: 1,
             sleep_min: 0,
+            #[cfg(target_pointer_width = "64")]
             _pad0: 0,
-            avail_min: period_frames,
+            avail_min: hw_period_ulong,
             xfer_align: 1,
-            start_threshold: period_frames,
-            stop_threshold: buffer_frames,
+            start_threshold: usize_to_ulong(hw_period_frames.min(hw_buffer_frames)),
+            stop_threshold: hw_buffer_ulong,
             silence_threshold: 0,
             silence_size: 0,
             boundary: 0,
@@ -411,11 +593,30 @@ impl AlsaIoctlPcm {
             return Err(io::Error::last_os_error());
         }
 
-        Ok((actual_rate, actual_channels, period_frames))
+        // Cap userspace write chunk size independently of hardware SW_PARAMS.
+        let write_period_frames = hw_period_frames.min(8192);
+        Ok((actual_rate, actual_channels, write_period_frames))
+    }
+
+    /// Stops playback immediately, dropping any kernel-buffered audio, and re-prepares the
+    /// PCM state machine for subsequent writes.
+    pub(crate) fn drop_and_prepare(&self) -> io::Result<()> {
+        let fd = self.file.as_raw_fd();
+        // SAFETY: `SNDRV_PCM_IOCTL_DROP` and `SNDRV_PCM_IOCTL_PREPARE` take no argument.
+        let rc_drop = unsafe { libc::ioctl(fd, ioctl_req(SNDRV_PCM_IOCTL_DROP)) };
+        if rc_drop < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `SNDRV_PCM_IOCTL_PREPARE` takes no argument.
+        let rc_prep = unsafe { libc::ioctl(fd, ioctl_req(SNDRV_PCM_IOCTL_PREPARE)) };
+        if rc_prep < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     /// Writes interleaved native-endian `i16` samples to the ALSA PCM device, encoding into the
-    /// negotiated `S16_BE` or `S16_LE` wire format and automatically recovering from XRUNs.
+    /// negotiated `S16_BE` or `S16_LE` wire format and recovering from bounded XRUNs.
     pub(crate) fn write_i16_interleaved(&mut self, samples: &[i16]) -> io::Result<usize> {
         let ch = usize::from(self.channels.max(1));
         let total_frames = samples.len() / ch;
@@ -441,15 +642,18 @@ impl AlsaIoctlPcm {
 
         let fd = self.file.as_raw_fd();
         let mut written_frames = 0usize;
+        let mut recovery_retries = 0u32;
+        let mut eintr_retries = 0u32;
         while written_frames < total_frames {
             let byte_off = written_frames * ch * 2;
             let Some(slice) = self.scratch_bytes.get(byte_off..) else {
                 break;
             };
+            let remaining = total_frames - written_frames;
             let mut xfer = SndXferi {
                 result: 0,
                 buf: slice.as_ptr(),
-                frames: total_frames - written_frames,
+                frames: usize_to_ulong(remaining),
             };
             // SAFETY: `xfer.buf` points to at least `xfer.frames * ch * 2` initialized bytes.
             let rc =
@@ -458,19 +662,38 @@ impl AlsaIoctlPcm {
                 let err = io::Error::last_os_error();
                 match err.raw_os_error() {
                     Some(libc::EPIPE | libc::ESTRPIPE) => {
-                        // Underrun / suspend recovery: re-prepare and retry.
+                        if recovery_retries >= MAX_RECOVERY_RETRIES {
+                            return Err(err);
+                        }
+                        recovery_retries += 1;
+                        // Underrun / suspend recovery: re-prepare and retry; propagate PREPARE
+                        // failure immediately so disconnected/suspended devices cannot spin.
                         // SAFETY: `SNDRV_PCM_IOCTL_PREPARE` takes no argument.
-                        let _ = unsafe { libc::ioctl(fd, ioctl_req(SNDRV_PCM_IOCTL_PREPARE)) };
+                        let rc_prep =
+                            unsafe { libc::ioctl(fd, ioctl_req(SNDRV_PCM_IOCTL_PREPARE)) };
+                        if rc_prep < 0 {
+                            return Err(io::Error::last_os_error());
+                        }
                         continue;
                     }
-                    Some(libc::EINTR) => continue,
+                    Some(libc::EINTR) => {
+                        if eintr_retries >= MAX_EINTR_RETRIES {
+                            return Err(err);
+                        }
+                        eintr_retries += 1;
+                        continue;
+                    }
                     _ => return Err(err),
                 }
             }
             if xfer.result <= 0 {
                 break;
             }
-            written_frames += usize::try_from(xfer.result).unwrap_or(0);
+            let step = usize::try_from(xfer.result).unwrap_or(0).min(remaining);
+            if step == 0 {
+                break;
+            }
+            written_frames += step;
         }
         Ok(written_frames)
     }
@@ -502,6 +725,11 @@ mod tests {
         assert_eq!(params.intervals[HW_PARAM_RATE].max, 44_100);
         assert_eq!(params.intervals[HW_PARAM_CHANNELS].min, 2);
 
+        #[cfg(target_endian = "big")]
+        assert_eq!(params.intervals[HW_PARAM_RATE].flags, 1 << 29);
+        #[cfg(target_endian = "little")]
+        assert_eq!(params.intervals[HW_PARAM_RATE].flags, 1 << 2);
+
         for req in [
             SNDRV_PCM_IOCTL_HW_REFINE,
             SNDRV_PCM_IOCTL_HW_PARAMS,
@@ -512,21 +740,107 @@ mod tests {
         ] {
             let converted = ioctl_req(req);
             assert_ne!(converted, 0);
-            #[cfg(target_env = "musl")]
+            #[cfg(any(target_env = "musl", target_env = "ohos"))]
             assert_eq!(converted.cast_unsigned(), req);
-            #[cfg(not(target_env = "musl"))]
+            #[cfg(all(
+                not(any(target_env = "musl", target_env = "ohos")),
+                target_pointer_width = "32"
+            ))]
+            assert_eq!(converted, req);
+            #[cfg(all(
+                not(any(target_env = "musl", target_env = "ohos")),
+                target_pointer_width = "64"
+            ))]
             assert_eq!(converted, libc::c_ulong::from(req));
         }
 
-        #[cfg(any(target_arch = "powerpc", target_arch = "powerpc64"))]
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(SNDRV_PCM_IOCTL_HW_REFINE, 0xc260_4110);
+            assert_eq!(SNDRV_PCM_IOCTL_HW_PARAMS, 0xc260_4111);
+            assert_eq!(SNDRV_PCM_IOCTL_SW_PARAMS, 0xc088_4113);
+        }
+        #[cfg(target_pointer_width = "32")]
+        {
+            assert_eq!(SNDRV_PCM_IOCTL_HW_REFINE, 0xc25c_4110);
+            assert_eq!(SNDRV_PCM_IOCTL_HW_PARAMS, 0xc25c_4111);
+            assert_eq!(SNDRV_PCM_IOCTL_SW_PARAMS, 0xc068_4113);
+        }
+
+        #[cfg(any(
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "mips32r6",
+            target_arch = "mips64r6",
+            target_arch = "sparc",
+            target_arch = "sparc64",
+        ))]
         {
             assert_eq!(SNDRV_PCM_IOCTL_PREPARE, 0x2000_4140);
+            assert_eq!(SNDRV_PCM_IOCTL_DROP, 0x2000_4143);
+            #[cfg(target_pointer_width = "64")]
             assert_eq!(SNDRV_PCM_IOCTL_WRITEI_FRAMES, 0x8018_4150);
+            #[cfg(target_pointer_width = "32")]
+            assert_eq!(SNDRV_PCM_IOCTL_WRITEI_FRAMES, 0x800c_4150);
         }
-        #[cfg(not(any(target_arch = "powerpc", target_arch = "powerpc64")))]
+        #[cfg(not(any(
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "mips32r6",
+            target_arch = "mips64r6",
+            target_arch = "sparc",
+            target_arch = "sparc64",
+        )))]
         {
             assert_eq!(SNDRV_PCM_IOCTL_PREPARE, 0x0000_4140);
+            assert_eq!(SNDRV_PCM_IOCTL_DROP, 0x0000_4143);
+            #[cfg(target_pointer_width = "64")]
             assert_eq!(SNDRV_PCM_IOCTL_WRITEI_FRAMES, 0x4018_4150);
+            #[cfg(target_pointer_width = "32")]
+            assert_eq!(SNDRV_PCM_IOCTL_WRITEI_FRAMES, 0x400c_4150);
         }
+    }
+
+    #[test]
+    fn test_clamp_to_interval_handles_inverted_and_floor_bounds() {
+        let normal = SndInterval::range(8_000, 48_000);
+        assert_eq!(clamp_to_interval(44_100, normal, 8_000), 44_100);
+        assert_eq!(clamp_to_interval(96_000, normal, 8_000), 48_000);
+
+        let inverted = SndInterval {
+            min: 48_000,
+            max: 16_000,
+            flags: 0,
+        };
+        assert_eq!(clamp_to_interval(44_100, inverted, 8_000), 48_000);
+
+        let below_floor = SndInterval::range(16, 32);
+        assert_eq!(clamp_to_interval(1024, below_floor, 64), 64);
+    }
+
+    #[test]
+    fn test_clear_nonblock_clears_o_nonblock_flag() {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open("/dev/null")
+            .expect("open /dev/null with O_NONBLOCK");
+        let fd = file.as_raw_fd();
+        // SAFETY: `fd` is a valid open descriptor to `/dev/null`.
+        let before = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        assert!(before >= 0);
+        assert_ne!(before & libc::O_NONBLOCK, 0);
+
+        clear_nonblock(fd).expect("clear_nonblock");
+
+        // SAFETY: `fd` is still open and valid.
+        let after = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        assert!(after >= 0);
+        assert_eq!(after & libc::O_NONBLOCK, 0);
     }
 }

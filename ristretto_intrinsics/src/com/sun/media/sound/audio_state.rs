@@ -1,4 +1,9 @@
-use parking_lot::RwLock;
+#[cfg(all(
+    not(target_family = "wasm"),
+    any(feature = "audio-cpal", target_os = "linux", test)
+))]
+use parking_lot::MutexGuard as FastMutexGuard;
+use parking_lot::{Mutex as FastMutex, RwLock};
 use portable_atomic::AtomicI64;
 use std::collections::HashMap;
 #[cfg(not(target_family = "wasm"))]
@@ -6,16 +11,201 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 #[cfg(not(target_family = "wasm"))]
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Lock-free single-producer/single-consumer byte ring buffer for zero-contention PCM streaming
-/// between Java audio writer threads (e.g. `"JPC Audio"`) and real-time audio output threads.
+struct RingBufferInner {
+    slots: Box<[u8]>,
+    head: usize,
+    len: usize,
+    flush_generation: u64,
+}
+
+impl RingBufferInner {
+    #[inline]
+    fn capacity(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[inline]
+    fn tail_index(&self) -> usize {
+        let cap = self.capacity();
+        let rem = cap - self.head;
+        if self.len < rem {
+            self.head + self.len
+        } else {
+            self.len - rem
+        }
+    }
+
+    #[inline]
+    fn advance_head(&mut self, count: usize) {
+        let cap = self.capacity();
+        let rem = cap - self.head;
+        self.head = if count < rem {
+            self.head + count
+        } else {
+            count - rem
+        };
+        self.len -= count;
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn write_slice_aligned(&mut self, src: &[u8], frame_align: usize) -> usize {
+        let align = frame_align.max(1);
+        let free = self.capacity().saturating_sub(self.len);
+        let to_write = (free.min(src.len()) / align) * align;
+        if to_write == 0 {
+            return 0;
+        }
+        let tail = self.tail_index();
+        let first = to_write.min(self.capacity() - tail);
+        if let (Some(dst), Some(src_part)) =
+            (self.slots.get_mut(tail..tail + first), src.get(..first))
+        {
+            dst.copy_from_slice(src_part);
+        }
+        let rest = to_write - first;
+        if rest > 0
+            && let (Some(dst), Some(src_part)) =
+                (self.slots.get_mut(..rest), src.get(first..to_write))
+        {
+            dst.copy_from_slice(src_part);
+        }
+        self.len += to_write;
+        to_write
+    }
+
+    #[cfg(all(
+        not(target_family = "wasm"),
+        any(feature = "audio-cpal", target_os = "linux", test)
+    ))]
+    #[inline]
+    fn pop_byte(&mut self) -> Option<u8> {
+        if self.len == 0 {
+            return None;
+        }
+        let byte = self.slots.get(self.head).copied().unwrap_or(0);
+        self.advance_head(1);
+        Some(byte)
+    }
+
+    #[cfg(all(
+        not(target_family = "wasm"),
+        any(feature = "audio-cpal", target_os = "linux", test)
+    ))]
+    #[inline]
+    fn pop_bytes<const N: usize>(&mut self) -> Option<[u8; N]> {
+        if self.len < N {
+            return None;
+        }
+        let cap = self.capacity();
+        let mut out = [0u8; N];
+        let mut idx = self.head;
+        for dst in &mut out {
+            *dst = self.slots.get(idx).copied().unwrap_or(0);
+            idx += 1;
+            if idx == cap {
+                idx = 0;
+            }
+        }
+        self.advance_head(N);
+        Some(out)
+    }
+
+    fn drain_up_to(&mut self, max_bytes: usize) -> Vec<u8> {
+        let count = self.len.min(max_bytes);
+        if count == 0 {
+            return Vec::new();
+        }
+        let mut out = vec![0u8; count];
+        let first = count.min(self.capacity() - self.head);
+        if let (Some(src), Some(dst)) = (
+            self.slots.get(self.head..self.head + first),
+            out.get_mut(..first),
+        ) {
+            dst.copy_from_slice(src);
+        }
+        let rest = count - first;
+        if rest > 0
+            && let (Some(src), Some(dst)) = (self.slots.get(..rest), out.get_mut(first..count))
+        {
+            dst.copy_from_slice(src);
+        }
+        self.advance_head(count);
+        out
+    }
+
+    #[cfg(test)]
+    fn snapshot(&self) -> Vec<u8> {
+        let count = self.len;
+        if count == 0 {
+            return Vec::new();
+        }
+        let mut out = vec![0u8; count];
+        let first = count.min(self.capacity() - self.head);
+        if let (Some(src), Some(dst)) = (
+            self.slots.get(self.head..self.head + first),
+            out.get_mut(..first),
+        ) {
+            dst.copy_from_slice(src);
+        }
+        let rest = count - first;
+        if rest > 0
+            && let (Some(src), Some(dst)) = (self.slots.get(..rest), out.get_mut(first..count))
+        {
+            dst.copy_from_slice(src);
+        }
+        out
+    }
+}
+
+/// Guard holding exclusive access to an [`AudioRingBuffer`] for atomic whole-frame reads.
+#[cfg(all(
+    not(target_family = "wasm"),
+    any(feature = "audio-cpal", target_os = "linux", test)
+))]
+pub(crate) struct AudioRingBufferGuard<'a> {
+    guard: FastMutexGuard<'a, RingBufferInner>,
+}
+
+#[cfg(all(
+    not(target_family = "wasm"),
+    any(feature = "audio-cpal", target_os = "linux", test)
+))]
+impl AudioRingBufferGuard<'_> {
+    /// Number of buffered bytes currently readable.
+    #[inline]
+    #[must_use]
+    pub(crate) fn len(&self) -> usize {
+        self.guard.len
+    }
+
+    /// Monotonic flush counter incremented on every [`AudioRingBuffer::clear`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn flush_generation(&self) -> u64 {
+        self.guard.flush_generation
+    }
+
+    /// Pops a single byte if available.
+    #[inline]
+    pub(crate) fn pop_byte(&mut self) -> Option<u8> {
+        self.guard.pop_byte()
+    }
+
+    /// Atomically pops `N` contiguous bytes (an entire multi-byte PCM sample) or returns `None`
+    /// without consuming partial bytes.
+    #[inline]
+    pub(crate) fn pop_bytes<const N: usize>(&mut self) -> Option<[u8; N]> {
+        self.guard.pop_bytes::<N>()
+    }
+}
+
+/// Fixed-capacity synchronized byte ring buffer for PCM streaming between Java audio threads
+/// (`nWrite`, `nFlush`, `nRead`) and native audio playback/capture threads.
 pub(crate) struct AudioRingBuffer {
-    slots: Box<[AtomicU8]>,
-    mask: usize,
-    logical_capacity: usize,
-    head: AtomicUsize,
-    tail: AtomicUsize,
+    inner: FastMutex<RingBufferInner>,
 }
 
 impl AudioRingBuffer {
@@ -24,16 +214,13 @@ impl AudioRingBuffer {
     #[must_use]
     pub(crate) fn new(logical_capacity: usize) -> Self {
         let cap = logical_capacity.max(1);
-        let pow2 = cap.next_power_of_two().max(64);
-        let slots: Vec<AtomicU8> = std::iter::repeat_with(|| AtomicU8::new(0))
-            .take(pow2)
-            .collect();
         Self {
-            slots: slots.into_boxed_slice(),
-            mask: pow2 - 1,
-            logical_capacity: cap,
-            head: AtomicUsize::new(0),
-            tail: AtomicUsize::new(0),
+            inner: FastMutex::new(RingBufferInner {
+                slots: vec![0u8; cap].into_boxed_slice(),
+                head: 0,
+                len: 0,
+                flush_generation: 0,
+            }),
         }
     }
 
@@ -41,119 +228,74 @@ impl AudioRingBuffer {
     #[inline]
     #[must_use]
     pub(crate) fn len(&self) -> usize {
-        let head = self.head.load(Ordering::Acquire);
-        let tail = self.tail.load(Ordering::Acquire);
-        tail.wrapping_sub(head).min(self.logical_capacity)
+        self.inner.lock().len
     }
 
     /// Returns `true` when no bytes are buffered.
     #[inline]
     #[must_use]
     pub(crate) fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.inner.lock().len == 0
     }
 
     /// Remaining writable byte capacity before backpressure engages.
     #[inline]
     #[must_use]
     pub(crate) fn available_write(&self) -> usize {
-        self.logical_capacity.saturating_sub(self.len())
+        let guard = self.inner.lock();
+        guard.capacity().saturating_sub(guard.len)
     }
 
-    /// Drops all buffered bytes.
+    /// Monotonic counter incremented on every [`Self::clear`] call.
+    #[cfg(target_os = "linux")]
+    #[inline]
+    #[must_use]
+    pub(crate) fn flush_generation(&self) -> u64 {
+        self.inner.lock().flush_generation
+    }
+
+    /// Drops all buffered bytes atomically with respect to concurrent readers and writers.
     #[inline]
     pub(crate) fn clear(&self) {
-        let tail = self.tail.load(Ordering::Acquire);
-        self.head.store(tail, Ordering::Release);
+        let mut guard = self.inner.lock();
+        guard.head = 0;
+        guard.len = 0;
+        guard.flush_generation = guard.flush_generation.wrapping_add(1);
     }
 
     /// Appends up to `src.len()` bytes without blocking and returns the number written.
+    #[cfg(all(not(target_family = "wasm"), any(feature = "audio-cpal", test)))]
     pub(crate) fn write_slice(&self, src: &[u8]) -> usize {
-        let head = self.head.load(Ordering::Acquire);
-        let tail = self.tail.load(Ordering::Relaxed);
-        let used = tail.wrapping_sub(head).min(self.logical_capacity);
-        let to_write = self.logical_capacity.saturating_sub(used).min(src.len());
-        for (i, &byte) in src.iter().take(to_write).enumerate() {
-            let slot_idx = tail.wrapping_add(i) & self.mask;
-            if let Some(slot) = self.slots.get(slot_idx) {
-                slot.store(byte, Ordering::Relaxed);
-            }
-        }
-        self.tail
-            .store(tail.wrapping_add(to_write), Ordering::Release);
-        to_write
+        self.write_slice_aligned(src, 1)
     }
 
-    /// Pops a single byte if available.
-    #[inline]
-    pub(crate) fn pop_byte(&self) -> Option<u8> {
-        let head = self.head.load(Ordering::Relaxed);
-        let tail = self.tail.load(Ordering::Acquire);
-        if tail.wrapping_sub(head) == 0 {
-            return None;
-        }
-        let byte = self
-            .slots
-            .get(head & self.mask)
-            .map_or(0, |slot| slot.load(Ordering::Relaxed));
-        self.head.store(head.wrapping_add(1), Ordering::Release);
-        Some(byte)
+    /// Appends the largest whole multiple of `frame_align` bytes from `src` that fits in the
+    /// remaining capacity, preventing partial-frame writes that could invert audio channels.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn write_slice_aligned(&self, src: &[u8], frame_align: usize) -> usize {
+        self.inner.lock().write_slice_aligned(src, frame_align)
     }
 
-    /// Atomically pops `N` contiguous bytes (an entire multi-byte PCM sample) or returns `None`
-    /// without consuming partial bytes.
+    /// Acquires exclusive access for atomic whole-frame audio consumption.
+    #[cfg(all(
+        not(target_family = "wasm"),
+        any(feature = "audio-cpal", target_os = "linux", test)
+    ))]
     #[inline]
-    pub(crate) fn pop_bytes<const N: usize>(&self) -> Option<[u8; N]> {
-        let head = self.head.load(Ordering::Relaxed);
-        let tail = self.tail.load(Ordering::Acquire);
-        if tail.wrapping_sub(head) < N {
-            return None;
+    pub(crate) fn lock(&self) -> AudioRingBufferGuard<'_> {
+        AudioRingBufferGuard {
+            guard: self.inner.lock(),
         }
-        let mut out = [0u8; N];
-        for (i, dst) in out.iter_mut().enumerate() {
-            *dst = self
-                .slots
-                .get(head.wrapping_add(i) & self.mask)
-                .map_or(0, |slot| slot.load(Ordering::Relaxed));
-        }
-        self.head.store(head.wrapping_add(N), Ordering::Release);
-        Some(out)
     }
 
     /// Reads up to `max_bytes` bytes out of the ring buffer into a fresh `Vec`.
     pub(crate) fn drain_up_to(&self, max_bytes: usize) -> Vec<u8> {
-        let head = self.head.load(Ordering::Relaxed);
-        let tail = self.tail.load(Ordering::Acquire);
-        let count = tail
-            .wrapping_sub(head)
-            .min(self.logical_capacity)
-            .min(max_bytes);
-        let mut out = Vec::with_capacity(count);
-        for i in 0..count {
-            let byte = self
-                .slots
-                .get(head.wrapping_add(i) & self.mask)
-                .map_or(0, |slot| slot.load(Ordering::Relaxed));
-            out.push(byte);
-        }
-        self.head.store(head.wrapping_add(count), Ordering::Release);
-        out
+        self.inner.lock().drain_up_to(max_bytes)
     }
 
     #[cfg(test)]
     pub(crate) fn snapshot(&self) -> Vec<u8> {
-        let head = self.head.load(Ordering::Acquire);
-        let tail = self.tail.load(Ordering::Acquire);
-        let count = tail.wrapping_sub(head).min(self.logical_capacity);
-        let mut out = Vec::with_capacity(count);
-        for i in 0..count {
-            let byte = self
-                .slots
-                .get(head.wrapping_add(i) & self.mask)
-                .map_or(0, |slot| slot.load(Ordering::Relaxed));
-            out.push(byte);
-        }
-        out
+        self.inner.lock().snapshot()
     }
 }
 
@@ -216,10 +358,25 @@ pub(crate) struct AudioStreamHandle {
     pub close_signal: Arc<AtomicBool>,
     #[cfg(not(target_family = "wasm"))]
     pub device_available: bool,
+    #[cfg(not(target_family = "wasm"))]
+    pub worker_thread: Option<std::thread::JoinHandle<()>>,
     #[cfg(all(target_family = "wasm", target_os = "unknown"))]
     pub audio_context: Option<WasmValue<web_sys::AudioContext>>,
     #[cfg(all(target_family = "wasm", target_os = "unknown"))]
     pub schedule_time: f64,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Drop for AudioStreamHandle {
+    fn drop(&mut self) {
+        self.close_signal.store(true, Ordering::Release);
+        if let Some(worker) = self.worker_thread.take() {
+            worker.thread().unpark();
+            if worker.thread().id() != std::thread::current().id() {
+                let _ = worker.join();
+            }
+        }
+    }
 }
 
 /// Internal handle for MIDI input streams, used to manage state across FFI boundaries.
