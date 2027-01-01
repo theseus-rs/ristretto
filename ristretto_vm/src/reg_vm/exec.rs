@@ -46,14 +46,19 @@ pub(crate) const REG_VM_BATCH_TICKS: usize = 4096;
 /// escape the interpreter during warmup instead of paying repeated interp->JIT boundary crossings.
 #[cfg(all(
     not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    ))
+    any(
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    )
 ))]
 const OSR_BACKEDGE_THRESHOLD: u32 = 448;
 #[cfg(target_family = "wasm")]
@@ -63,14 +68,19 @@ const OSR_BACKEDGE_THRESHOLD: u32 = 4096;
 /// mutator thread on a multi-millisecond synchronous OSR compile.
 #[cfg(all(
     not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    ))
+    any(
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    )
 ))]
 const OSR_JDK_BACKEDGE_THRESHOLD: u32 = 16_384;
 
@@ -97,6 +107,7 @@ pub(crate) enum RegBatchOutcome {
     /// Replacement (OSR) at bytecode offset `osr_bci` after materializing onto `JavaStack.entries`.
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -211,6 +222,7 @@ fn exit_yield_cold(
 
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -450,6 +462,7 @@ enum FrameStep {
     Fallback(u32),
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -481,6 +494,7 @@ fn execute_reg_batch_inner<const ACCOUNT: bool>(
         .is_none_or(crate::jit::Compiler::is_interpreted);
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -498,6 +512,7 @@ fn execute_reg_batch_inner<const ACCOUNT: bool>(
             .is_some_and(crate::jit::Compiler::is_bootstrapping);
     #[cfg(not(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -595,6 +610,11 @@ fn execute_reg_batch_inner<const ACCOUNT: bool>(
                         prog.profile.backedges.store(next_be, Ordering::Relaxed);
                         #[cfg(any(
                             target_family = "wasm",
+                            all(
+                                target_arch = "powerpc64",
+                                target_endian = "big",
+                                target_os = "linux"
+                            ),
                             all(
                                 target_endian = "little",
                                 target_pointer_width = "64",
@@ -2467,6 +2487,7 @@ fn execute_reg_batch_inner<const ACCOUNT: bool>(
             }
             #[cfg(any(
                 target_family = "wasm",
+                all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
                 all(
                     target_endian = "little",
                     target_pointer_width = "64",

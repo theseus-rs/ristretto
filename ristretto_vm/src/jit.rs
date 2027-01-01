@@ -1,5 +1,6 @@
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -14,6 +15,7 @@
 pub(crate) mod cha;
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -28,6 +30,7 @@ pub(crate) mod cha;
 mod compile;
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -42,6 +45,7 @@ mod compile;
 mod inliner;
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -56,6 +60,7 @@ mod inliner;
 pub(crate) mod policy;
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -70,6 +75,7 @@ pub(crate) mod policy;
 mod profiling;
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -84,6 +90,7 @@ mod profiling;
 mod tiered;
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -100,46 +107,62 @@ pub(crate) use policy::is_jdk_class_name;
 #[cfg(all(
     test,
     not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    ))
+    any(
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    )
 ))]
 mod folding_tests;
 #[cfg(all(
     test,
     not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    )),
-    not(all(target_os = "windows", target_arch = "aarch64"))
+    any(
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris",
+                all(target_os = "windows", target_arch = "aarch64")
+            ))
+        )
+    )
 ))]
 mod ic_tests;
 #[cfg(all(
     test,
     not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    ))
+    any(
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    )
 ))]
 mod tests;
 
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -155,20 +178,26 @@ type FastDashMap<K, V> = dashmap::DashMap<K, V, ahash::RandomState>;
 
 #[cfg(all(
     not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
     any(
-        target_arch = "x86_64",
-        target_arch = "aarch64",
-        target_arch = "riscv64"
-    ),
-    not(any(target_os = "dragonfly", target_os = "solaris"))
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            any(
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                target_arch = "riscv64"
+            ),
+            not(any(target_os = "dragonfly", target_os = "solaris"))
+        ),
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+    )
 ))]
 fn fast_dash_map<K: Eq + std::hash::Hash, V>() -> FastDashMap<K, V> {
     dashmap::DashMap::with_hasher_and_shard_amount(ahash::RandomState::new(), 16)
 }
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -184,18 +213,24 @@ use policy::is_daemon_blocking_method;
 #[cfg(all(
     test,
     not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    ))
+    any(
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    )
 ))]
 use policy::log_fast_jit_outcome;
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -211,14 +246,19 @@ use profiling::evict_cache_for_unloaded;
 #[cfg(all(
     test,
     not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    ))
+    any(
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    )
 ))]
 use profiling::{ReoptActivityState, poll_reopt_activity};
 use ristretto_classloader::{Class, Method};
@@ -227,6 +267,7 @@ use std::sync::Arc;
 /// Derives a cache key from the method pointer without allocating a string.
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -245,6 +286,7 @@ pub(crate) fn cache_key(method: &Arc<Method>) -> usize {
 /// Cached compilation result tagged with declaring and inlined class pointers for unloading.
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -265,6 +307,7 @@ struct FastCacheEntry {
 
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -291,6 +334,7 @@ impl FastCacheEntry {
 /// pointers so CHA invalidation and class unloading can reset still-executing retired frames.
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -313,6 +357,7 @@ type RetiredFastEntry = (
 /// concurrent threads never launch duplicate Cranelift compilations of the same method or OSR site.
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -328,6 +373,7 @@ pub(super) struct InFlightGuard<'a, K: Eq + std::hash::Hash>(&'a CompactSet<K>, 
 
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -349,6 +395,7 @@ impl<K: Eq + std::hash::Hash> Drop for InFlightGuard<'_, K> {
 /// compiles cannot clear a newer generation's entry or `Method::JIT_GATE_TIER1_IN_FLIGHT` hint.
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -369,6 +416,7 @@ pub(super) struct Tier1InFlightGuard<'a>(
 
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -393,6 +441,7 @@ impl Drop for Tier1InFlightGuard<'_> {
 /// RAII token tracking one in-flight compilation attempt in [`cha::ChaRegistry`].
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -412,6 +461,7 @@ struct ChaCompileGuard<'a> {
 
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -445,6 +495,7 @@ impl<'a> ChaCompileGuard<'a> {
 
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -471,6 +522,7 @@ impl Drop for ChaCompileGuard<'_> {
 /// to `<= 3` inherited methods still emit complete grouped guards without losing earlier receivers.
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -496,6 +548,7 @@ struct ObservedCallReceivers {
 /// preserving Wasm's higher phase-adaptive re-bundle budget).
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -511,14 +564,19 @@ pub(super) const MAX_TIER2_ATTEMPTS: u8 = if cfg!(target_family = "wasm") { 10 }
 
 #[cfg(all(
     not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    ))
+    any(
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    )
 ))]
 struct Tier2Job {
     compiler: std::sync::Weak<Compiler>,
@@ -539,14 +597,19 @@ struct Tier2Job {
 
 #[cfg(all(
     not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    ))
+    any(
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    )
 ))]
 struct BgCompileQueue {
     high: std::collections::VecDeque<Tier2Job>,
@@ -557,14 +620,19 @@ struct BgCompileQueue {
 
 #[cfg(all(
     not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    ))
+    any(
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    )
 ))]
 struct BgCompileChannel {
     queue: std::sync::Mutex<BgCompileQueue>,
@@ -573,19 +641,25 @@ struct BgCompileChannel {
 
 #[cfg(all(
     not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    ))
+    any(
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    )
 ))]
 type Tier2Worker = (Arc<BgCompileChannel>, Vec<std::thread::JoinHandle<()>>);
 
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -601,6 +675,7 @@ type OsrCacheKey = (usize, usize, Vec<ristretto_jit::fast::FastValueKind>);
 
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -629,6 +704,7 @@ struct FastInvocationEntry {
 
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -650,6 +726,7 @@ type ReoptCandidateEntry = (
 
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -670,6 +747,7 @@ type OuterLoopCaller = (
 
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -709,6 +787,7 @@ pub(crate) enum RecordedIndyTarget {
 /// Compact lock-based set avoiding `DashSet`'s per-CPU shard overhead during cold VM startup.
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -728,6 +807,7 @@ pub(super) struct CompactSet<T> {
 
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -750,6 +830,7 @@ impl<T> Default for CompactSet<T> {
 
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -818,6 +899,7 @@ impl<T: Eq + std::hash::Hash> CompactSet<T> {
 
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -835,6 +917,7 @@ pub(super) type CompactUsizeSet = CompactSet<usize>;
 /// clear a newer generation's in-flight entry or `Method::JIT_GATE_TIER1_IN_FLIGHT` hint bit.
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -854,6 +937,7 @@ pub(super) struct CompactGenMap {
 
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -926,6 +1010,7 @@ impl CompactGenMap {
 /// Single-lookup state of a method in [`Compiler::fast_cache`].
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -947,6 +1032,7 @@ pub(crate) enum FastCacheState {
 /// Mask keeping [`Compiler::fast_cache_epoch`] in 30 bits so `(epoch << 2) | state` fits in `u32`.
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -966,6 +1052,7 @@ pub struct Compiler {
     /// Production flat-heap fast-path Cranelift compiler (lazily initialized on first compile).
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -982,6 +1069,7 @@ pub struct Compiler {
     /// Per-VM cache of compiled flat-heap fast functions (`None` = rejected/uncompilable).
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -998,19 +1086,25 @@ pub struct Compiler {
     /// `UnregisterNatives`, and library unload invalidate stale compiled JNI stubs immediately.
     #[cfg(all(
         not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+        any(
+            all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+            all(
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_os = "dragonfly",
+                    target_os = "solaris"
+                ))
+            )
+        )
     ))]
     jni_trampoline_keys: FastDashMap<usize, Vec<usize>>,
     /// Per-VM cache of OSR-compiled loop-header entries keyed by `(method_ptr, osr_bci, local_kinds)`.
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -1027,6 +1121,7 @@ pub struct Compiler {
     /// Weak<FastIcTable>)` for O(callers) Tier-2 IC patching and JNI invalidation.
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -1045,6 +1140,7 @@ pub struct Compiler {
     /// callers instead of scanning all cached/retired functions.
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -1062,6 +1158,7 @@ pub struct Compiler {
     /// population and `retire_replaced_entry`.
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -1077,6 +1174,7 @@ pub struct Compiler {
         FastDashMap<usize, Option<(usize, std::sync::Weak<ristretto_jit::fast::FastFunction>)>>,
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -1092,6 +1190,7 @@ pub struct Compiler {
     /// Invocation counters for tiered compilation of hot methods, tagged with declaring class ptr.
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -1108,6 +1207,7 @@ pub struct Compiler {
     /// native frames remain valid while their `CallIc` tables have been reset.
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -1123,6 +1223,7 @@ pub struct Compiler {
     /// Compilations which span a class redefinition or CHA invalidation cannot publish stale targets.
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -1139,6 +1240,7 @@ pub struct Compiler {
     /// background Tier-1 completion so Register-VM call sites avoid per-call `DashMap` lookups.
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -1156,6 +1258,7 @@ pub struct Compiler {
     /// insertions cannot race with `invalidate_all()`.
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -1172,6 +1275,7 @@ pub struct Compiler {
     /// `java/lang/Object.<init>()V`; cleared and invalidated if a finalizable subclass is linked.
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -1188,6 +1292,7 @@ pub struct Compiler {
     /// and live single-implementation assumptions.
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -1204,6 +1309,7 @@ pub struct Compiler {
     /// slow-path calls (retains up to 24 unique IDs; marks `megamorphic` above 8 classes).
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -1221,6 +1327,7 @@ pub struct Compiler {
     /// guard-miss recompilations when zero new receivers were discovered since compilation.
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -1236,6 +1343,7 @@ pub struct Compiler {
     /// Number of Tier-2 compilations attempted per `method_ptr` in the current generation (max 2).
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -1251,6 +1359,7 @@ pub struct Compiler {
     /// Methods currently queued or compiling on the background Tier-1 worker thread.
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -1266,6 +1375,7 @@ pub struct Compiler {
     /// OSR loop entries currently compiling to avoid duplicate concurrent OSR compilations.
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -1281,6 +1391,7 @@ pub struct Compiler {
     /// Methods currently queued or compiling on the background Tier-2 worker thread.
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -1300,6 +1411,7 @@ pub struct Compiler {
     /// steady-state execution before locking into zero-overhead final Tier-4).
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -1317,6 +1429,7 @@ pub struct Compiler {
     /// union newly hot receivers with already-specialized ones instead of dropping back to slow T2.
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -1332,6 +1445,7 @@ pub struct Compiler {
     /// Looping Tier-2/3 callers eligible to re-bundle once a hot inner loop callee stabilizes at T4.
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -1348,6 +1462,7 @@ pub struct Compiler {
     /// compilation unit so each stabilized inner loop triggers at most one outer re-bundle.
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -1364,6 +1479,7 @@ pub struct Compiler {
     /// into `observed_mega_hits` for direct unified outer+inner `.wasm` bundling.
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -1381,6 +1497,7 @@ pub struct Compiler {
     /// `shadow_frame_top` at a safepoint.
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -1396,6 +1513,7 @@ pub struct Compiler {
     /// Safepoint tick counter throttling `poll_reopt_candidates` watchlist scans.
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -1412,6 +1530,7 @@ pub struct Compiler {
     /// time so concurrent safepoints never contend on `DashMap` shard locks.
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -1427,19 +1546,25 @@ pub struct Compiler {
     /// Lazily spawned background Tier-2 compilation channel (zero startup overhead when unused).
     #[cfg(all(
         not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+        any(
+            all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+            all(
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_os = "dragonfly",
+                    target_os = "solaris"
+                ))
+            )
+        )
     ))]
     tier2_tx: std::sync::Mutex<Option<Tier2Worker>>,
     /// Set during `VM::drop` so background Tier-2 workers stop accepting or publishing jobs.
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -1456,6 +1581,7 @@ pub struct Compiler {
     /// infinite-deopt-loop protection and complete cleanup on class unload.
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -1472,6 +1598,7 @@ pub struct Compiler {
     /// methods disables `ColdThrow` cutting so hot exception-driven control flow stays in JIT.
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -1488,6 +1615,7 @@ pub struct Compiler {
     /// for Tier-2 direct lowering, call-site lambda specialization, and Escape Analysis.
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -1506,6 +1634,7 @@ pub struct Compiler {
     /// the owning class is reachable, so compiled ICs never self-pin custom `ClassLoader`s.
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -1520,6 +1649,7 @@ pub struct Compiler {
     unloadable_ic_refs: FastDashMap<usize, Vec<ristretto_classloader::ClassHeapValue>>,
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -1535,6 +1665,7 @@ pub struct Compiler {
     /// Cached immutable flat-heap layout of initialized bootstrap `java/lang/String`.
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -1550,6 +1681,7 @@ pub struct Compiler {
     /// Cached immutable flat-heap layout of bootstrap `java/lang/Integer` & `IntegerCache`.
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -1564,6 +1696,7 @@ pub struct Compiler {
     integer_layout: std::sync::OnceLock<ristretto_jit::fast::IntegerLayout>,
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -1578,6 +1711,7 @@ pub struct Compiler {
     reference_referent_offset: std::sync::OnceLock<u32>,
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -1600,6 +1734,7 @@ pub struct Compiler {
     /// Shared VM metrics for recording JIT compilation counts and durations.
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -1621,6 +1756,7 @@ impl std::fmt::Debug for Compiler {
         let mut s = f.debug_struct("Compiler");
         #[cfg(any(
             target_family = "wasm",
+            all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
             all(
                 target_endian = "little",
                 target_pointer_width = "64",
@@ -1656,18 +1792,23 @@ impl Compiler {
     #[cfg_attr(
         all(
             not(target_family = "wasm"),
-            target_endian = "little",
-            target_pointer_width = "64",
             any(
-                target_arch = "x86_64",
-                target_arch = "aarch64",
-                target_arch = "riscv64"
-            ),
-            not(any(target_os = "dragonfly", target_os = "solaris"))
+                all(
+                    target_endian = "little",
+                    target_pointer_width = "64",
+                    any(
+                        target_arch = "x86_64",
+                        target_arch = "aarch64",
+                        target_arch = "riscv64"
+                    ),
+                    not(any(target_os = "dragonfly", target_os = "solaris"))
+                ),
+                all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+            )
         ),
         expect(
             clippy::unnecessary_wraps,
-            reason = "returns None on targets without native Cranelift JIT support"
+            reason = "returns None on targets without native JIT support"
         )
     )]
     #[must_use]
@@ -1678,14 +1819,19 @@ impl Compiler {
     ) -> Option<Self> {
         #[cfg(all(
             not(target_family = "wasm"),
-            target_endian = "little",
-            target_pointer_width = "64",
             any(
-                target_arch = "x86_64",
-                target_arch = "aarch64",
-                target_arch = "riscv64"
-            ),
-            not(any(target_os = "dragonfly", target_os = "solaris"))
+                all(
+                    target_endian = "little",
+                    target_pointer_width = "64",
+                    any(
+                        target_arch = "x86_64",
+                        target_arch = "aarch64",
+                        target_arch = "riscv64"
+                    ),
+                    not(any(target_os = "dragonfly", target_os = "solaris"))
+                ),
+                all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+            )
         ))]
         {
             Some(Self {
@@ -1739,14 +1885,19 @@ impl Compiler {
         }
         #[cfg(not(all(
             not(target_family = "wasm"),
-            target_endian = "little",
-            target_pointer_width = "64",
             any(
-                target_arch = "x86_64",
-                target_arch = "aarch64",
-                target_arch = "riscv64"
-            ),
-            not(any(target_os = "dragonfly", target_os = "solaris"))
+                all(
+                    target_endian = "little",
+                    target_pointer_width = "64",
+                    any(
+                        target_arch = "x86_64",
+                        target_arch = "aarch64",
+                        target_arch = "riscv64"
+                    ),
+                    not(any(target_os = "dragonfly", target_os = "solaris"))
+                ),
+                all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+            )
         )))]
         {
             let _ = (batch_compilation, interpreted, metrics);
@@ -1789,15 +1940,18 @@ impl Compiler {
     /// `UnregisterNatives`).
     #[cfg(not(target_family = "wasm"))]
     #[cfg_attr(
-        not(all(
-            target_endian = "little",
-            target_pointer_width = "64",
-            not(any(
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_os = "dragonfly",
-                target_os = "solaris"
-            ))
+        not(any(
+            all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+            all(
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_os = "dragonfly",
+                    target_os = "solaris"
+                ))
+            )
         )),
         expect(
             clippy::unused_self,
@@ -1805,15 +1959,18 @@ impl Compiler {
         )
     )]
     pub(crate) fn invalidate_jni_trampolines_for_class(&self, class_ptr: usize) {
-        #[cfg(all(
-            target_endian = "little",
-            target_pointer_width = "64",
-            not(any(
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_os = "dragonfly",
-                target_os = "solaris"
-            ))
+        #[cfg(any(
+            all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+            all(
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_os = "dragonfly",
+                    target_os = "solaris"
+                ))
+            )
         ))]
         {
             let mut retired = self
@@ -1829,15 +1986,18 @@ impl Compiler {
             }
             self.bump_fast_cache_epoch();
         }
-        #[cfg(not(all(
-            target_endian = "little",
-            target_pointer_width = "64",
-            not(any(
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_os = "dragonfly",
-                target_os = "solaris"
-            ))
+        #[cfg(not(any(
+            all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+            all(
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_os = "dragonfly",
+                    target_os = "solaris"
+                ))
+            )
         )))]
         let _ = class_ptr;
     }
@@ -1845,15 +2005,18 @@ impl Compiler {
     /// Invalidates all compiled JNI trampolines across all classes (on native library unload).
     #[cfg(not(target_family = "wasm"))]
     #[cfg_attr(
-        not(all(
-            target_endian = "little",
-            target_pointer_width = "64",
-            not(any(
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_os = "dragonfly",
-                target_os = "solaris"
-            ))
+        not(any(
+            all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+            all(
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_os = "dragonfly",
+                    target_os = "solaris"
+                ))
+            )
         )),
         expect(
             clippy::unused_self,
@@ -1861,15 +2024,18 @@ impl Compiler {
         )
     )]
     pub(crate) fn invalidate_all_jni_trampolines(&self) {
-        #[cfg(all(
-            target_endian = "little",
-            target_pointer_width = "64",
-            not(any(
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_os = "dragonfly",
-                target_os = "solaris"
-            ))
+        #[cfg(any(
+            all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+            all(
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_os = "dragonfly",
+                    target_os = "solaris"
+                ))
+            )
         ))]
         {
             let class_ptrs: Vec<usize> = self
@@ -1897,14 +2063,19 @@ impl Compiler {
         }
         #[cfg(all(
             not(target_family = "wasm"),
-            target_endian = "little",
-            target_pointer_width = "64",
-            not(any(
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_os = "dragonfly",
-                target_os = "solaris"
-            ))
+            any(
+                all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+                all(
+                    target_endian = "little",
+                    target_pointer_width = "64",
+                    not(any(
+                        target_arch = "mips",
+                        target_arch = "mips64",
+                        target_os = "dragonfly",
+                        target_os = "solaris"
+                    ))
+                )
+            )
         ))]
         if self.batch_compilation_enabled {
             if class.is_vector_support() {
@@ -1932,14 +2103,19 @@ impl Compiler {
         }
         #[cfg(not(all(
             not(target_family = "wasm"),
-            target_endian = "little",
-            target_pointer_width = "64",
-            not(any(
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_os = "dragonfly",
-                target_os = "solaris"
-            ))
+            any(
+                all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+                all(
+                    target_endian = "little",
+                    target_pointer_width = "64",
+                    not(any(
+                        target_arch = "mips",
+                        target_arch = "mips64",
+                        target_os = "dragonfly",
+                        target_os = "solaris"
+                    ))
+                )
+            )
         )))]
         let _ = (class, method);
         true
@@ -1948,6 +2124,7 @@ impl Compiler {
 
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -2118,6 +2295,7 @@ impl Compiler {
     /// and `java/lang/Integer` (`IntegerCache`) once per VM lifetime (lock-free once cached).
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -3090,6 +3268,7 @@ impl Compiler {
 
 #[cfg(not(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -3135,7 +3314,7 @@ impl Compiler {
     /// Releases compiled function caches and cyclic IC owners during `VM::drop`.
     pub(crate) fn release_for_drop(&self) {}
 
-    /// Traces unrooted JIT IC heap references during Young GC (no-op without FastCompiler).
+    /// Traces unrooted JIT IC heap references during Young GC (no-op without `FastCompiler`).
     pub(crate) fn trace_caches_for_young(
         &self,
         _visit: &mut dyn FnMut(*mut ristretto_gc::ObjectHeader),

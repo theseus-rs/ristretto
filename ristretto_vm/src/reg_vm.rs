@@ -30,6 +30,7 @@ use std::sync::{Arc, OnceLock};
 /// Bit flags packed into [`CachedRegMethod::jit_flags`] for zero-string-scan Tier-0 JIT checks.
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -44,6 +45,7 @@ use std::sync::{Arc, OnceLock};
 pub(crate) const JIT_FLAG_JDK: u8 = 1 << 0;
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -58,6 +60,7 @@ pub(crate) const JIT_FLAG_JDK: u8 = 1 << 0;
 pub(crate) const JIT_FLAG_CLINIT: u8 = 1 << 1;
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -72,6 +75,7 @@ pub(crate) const JIT_FLAG_CLINIT: u8 = 1 << 1;
 pub(crate) const JIT_FLAG_VECTOR_SUPPORT: u8 = 1 << 2;
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -107,19 +111,25 @@ pub(crate) struct CachedRegMethod {
     /// Precomputed batch-mode invocation threshold (`0` = eager SIMD, `u32::MAX` = never enqueue).
     #[cfg(all(
         not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+        any(
+            all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+            all(
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_os = "dragonfly",
+                    target_os = "solaris"
+                ))
+            )
+        )
     ))]
     pub(crate) jit_batch_threshold: u32,
     /// Packed `JIT_FLAG_*` bits avoiding per-call string prefix scans.
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -145,6 +155,94 @@ pub(crate) struct CachedRegMethod {
 }
 
 impl CachedRegMethod {
+    fn new(
+        vm: &VM,
+        class: &Arc<Class>,
+        method: &Arc<Method>,
+        program: Arc<RegProgram>,
+        stack_slots: usize,
+        freeze_final_fields: bool,
+    ) -> Arc<Self> {
+        let cf_opt = method.class_file();
+        let method_refs = vm.method_ref_cache().for_class_file(class, cf_opt);
+        let field_refs = vm.field_ref_cache().for_class_file(class, cf_opt);
+        let alloc_refs = vm.alloc_ref_cache().for_class_file(class, cf_opt);
+        let mut ics = Vec::with_capacity(program.call_sites.len());
+        for _ in 0..program.call_sites.len() {
+            ics.push(OnceLock::new());
+        }
+        let mut indy_ics = Vec::with_capacity(program.indy_sites.len());
+        for _ in 0..program.indy_sites.len() {
+            indy_ics.push(OnceLock::new());
+        }
+        #[cfg(all(
+            not(target_family = "wasm"),
+            any(
+                all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+                all(
+                    target_endian = "little",
+                    target_pointer_width = "64",
+                    not(any(
+                        target_arch = "mips",
+                        target_arch = "mips64",
+                        target_os = "dragonfly",
+                        target_os = "solaris"
+                    ))
+                )
+            )
+        ))]
+        let (jit_batch_threshold, jit_flags) = compute_jit_meta(class, method, &program);
+        #[cfg(target_family = "wasm")]
+        let (_, jit_flags) = compute_jit_meta(class, method, &program);
+        Arc::new(Self {
+            class: Arc::clone(class),
+            method: Arc::clone(method),
+            stack_slots,
+            freeze_final_fields,
+            invalidated: std::sync::atomic::AtomicBool::new(false),
+            has_strong_nonleaf_out: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(all(
+                not(target_family = "wasm"),
+                any(
+                    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+                    all(
+                        target_endian = "little",
+                        target_pointer_width = "64",
+                        not(any(
+                            target_arch = "mips",
+                            target_arch = "mips64",
+                            target_os = "dragonfly",
+                            target_os = "solaris"
+                        ))
+                    )
+                )
+            ))]
+            jit_batch_threshold,
+            #[cfg(any(
+                target_family = "wasm",
+                all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+                all(
+                    target_endian = "little",
+                    target_pointer_width = "64",
+                    not(any(
+                        target_arch = "mips",
+                        target_arch = "mips64",
+                        target_os = "dragonfly",
+                        target_os = "solaris"
+                    ))
+                )
+            ))]
+            jit_flags,
+            program,
+            method_refs,
+            field_refs,
+            alloc_refs,
+            resolved_constants: OnceLock::new(),
+            call_ics: ics.into_boxed_slice(),
+            indy_ctor_ics: indy_ics.into_boxed_slice(),
+        })
+    }
+
     #[inline]
     pub(crate) fn is_valid(&self) -> bool {
         !self.invalidated.load(std::sync::atomic::Ordering::Acquire)
@@ -374,73 +472,7 @@ impl RegVmCache {
         let lowered = lower::lower_method_with_freeze(&class_file, method, freeze_final_fields);
         let stack_slots = crate::Frame::stack_slots_for(method).unwrap_or(0);
         let cached = lowered.map(|program| {
-            let cf_opt = method.class_file();
-            let method_refs = vm.method_ref_cache().for_class_file(class, cf_opt);
-            let field_refs = vm.field_ref_cache().for_class_file(class, cf_opt);
-            let alloc_refs = vm.alloc_ref_cache().for_class_file(class, cf_opt);
-            let mut ics = Vec::with_capacity(program.call_sites.len());
-            for _ in 0..program.call_sites.len() {
-                ics.push(OnceLock::new());
-            }
-            let mut indy_ics = Vec::with_capacity(program.indy_sites.len());
-            for _ in 0..program.indy_sites.len() {
-                indy_ics.push(OnceLock::new());
-            }
-            #[cfg(all(
-                not(target_family = "wasm"),
-                target_endian = "little",
-                target_pointer_width = "64",
-                not(any(
-                    target_arch = "mips",
-                    target_arch = "mips64",
-                    target_os = "dragonfly",
-                    target_os = "solaris"
-                ))
-            ))]
-            let (jit_batch_threshold, jit_flags) = compute_jit_meta(class, method, &program);
-            #[cfg(target_family = "wasm")]
-            let (_, jit_flags) = compute_jit_meta(class, method, &program);
-            Arc::new(CachedRegMethod {
-                class: Arc::clone(class),
-                method: Arc::clone(method),
-                stack_slots,
-                freeze_final_fields,
-                invalidated: std::sync::atomic::AtomicBool::new(false),
-                has_strong_nonleaf_out: std::sync::atomic::AtomicBool::new(false),
-                #[cfg(all(
-                    not(target_family = "wasm"),
-                    target_endian = "little",
-                    target_pointer_width = "64",
-                    not(any(
-                        target_arch = "mips",
-                        target_arch = "mips64",
-                        target_os = "dragonfly",
-                        target_os = "solaris"
-                    ))
-                ))]
-                jit_batch_threshold,
-                #[cfg(any(
-                    target_family = "wasm",
-                    all(
-                        target_endian = "little",
-                        target_pointer_width = "64",
-                        not(any(
-                            target_arch = "mips",
-                            target_arch = "mips64",
-                            target_os = "dragonfly",
-                            target_os = "solaris"
-                        ))
-                    )
-                ))]
-                jit_flags,
-                program,
-                method_refs,
-                field_refs,
-                alloc_refs,
-                resolved_constants: OnceLock::new(),
-                call_ics: ics.into_boxed_slice(),
-                indy_ctor_ics: indy_ics.into_boxed_slice(),
-            })
+            CachedRegMethod::new(vm, class, method, program, stack_slots, freeze_final_fields)
         });
         if cached.is_some() {
             method.set_jit_gate_flag(Method::JIT_GATE_REG_VM);
@@ -461,6 +493,7 @@ impl RegVmCache {
     /// during Tier-0 Register-VM execution (used by Stage-4 Tier-2 speculative inlining).
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -724,6 +757,7 @@ fn cached_references_unloaded(
 
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",

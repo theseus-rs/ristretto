@@ -306,14 +306,19 @@ struct InterpretedTarget {
 /// inspection (`Thread::frames`, `current_frame`, `AccessController`, etc.) occurs.
 #[cfg(all(
     not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    ))
+    any(
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    )
 ))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LazyShadowSegment {
@@ -326,14 +331,19 @@ pub(crate) struct LazyShadowSegment {
 /// Undo action returned by `Thread::push_lazy_shadow_segment` and consumed on `Drop`.
 #[cfg(all(
     not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    ))
+    any(
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    )
 ))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum LazyShadowGuardAction {
@@ -347,14 +357,19 @@ pub(crate) struct JavaStack {
     pub(crate) entries: Vec<StackEntry>,
     #[cfg(all(
         not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+        any(
+            all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+            all(
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_os = "dragonfly",
+                    target_os = "solaris"
+                ))
+            )
+        )
     ))]
     pub(crate) lazy_shadows: Vec<LazyShadowSegment>,
     pub(super) free_frames: Vec<Arc<Frame>>,
@@ -385,14 +400,19 @@ impl JavaStack {
             entries: Vec::with_capacity(initial_cap),
             #[cfg(all(
                 not(target_family = "wasm"),
-                target_endian = "little",
-                target_pointer_width = "64",
-                not(any(
-                    target_arch = "mips",
-                    target_arch = "mips64",
-                    target_os = "dragonfly",
-                    target_os = "solaris"
-                ))
+                any(
+                    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+                    all(
+                        target_endian = "little",
+                        target_pointer_width = "64",
+                        not(any(
+                            target_arch = "mips",
+                            target_arch = "mips64",
+                            target_os = "dragonfly",
+                            target_os = "solaris"
+                        ))
+                    )
+                )
             ))]
             lazy_shadows: Vec::new(),
             free_frames: Vec::new(),
@@ -755,14 +775,19 @@ impl JavaStack {
     ) -> Vec<Arc<Frame>> {
         #[cfg(all(
             not(target_family = "wasm"),
-            target_endian = "little",
-            target_pointer_width = "64",
-            not(any(
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_os = "dragonfly",
-                target_os = "solaris"
-            ))
+            any(
+                all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+                all(
+                    target_endian = "little",
+                    target_pointer_width = "64",
+                    not(any(
+                        target_arch = "mips",
+                        target_arch = "mips64",
+                        target_os = "dragonfly",
+                        target_os = "solaris"
+                    ))
+                )
+            )
         ))]
         if !self.lazy_shadows.is_empty() {
             debug_assert!(
@@ -818,14 +843,19 @@ impl JavaStack {
         let entries = self.entries.get(start_depth..).unwrap_or(&[]);
         #[cfg(all(
             not(target_family = "wasm"),
-            target_endian = "little",
-            target_pointer_width = "64",
-            not(any(
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_os = "dragonfly",
-                target_os = "solaris"
-            ))
+            any(
+                all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+                all(
+                    target_endian = "little",
+                    target_pointer_width = "64",
+                    not(any(
+                        target_arch = "mips",
+                        target_arch = "mips64",
+                        target_os = "dragonfly",
+                        target_os = "solaris"
+                    ))
+                )
+            )
         ))]
         if !self.lazy_shadows.is_empty() {
             debug_assert!(
@@ -880,14 +910,19 @@ impl JavaStack {
     pub(super) fn current_frame_materialized(&self, thread: &Weak<Thread>) -> Result<Arc<Frame>> {
         #[cfg(all(
             not(target_family = "wasm"),
-            target_endian = "little",
-            target_pointer_width = "64",
-            not(any(
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_os = "dragonfly",
-                target_os = "solaris"
-            ))
+            any(
+                all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+                all(
+                    target_endian = "little",
+                    target_pointer_width = "64",
+                    not(any(
+                        target_arch = "mips",
+                        target_arch = "mips64",
+                        target_os = "dragonfly",
+                        target_os = "solaris"
+                    ))
+                )
+            )
         ))]
         if let Some(seg) = self.lazy_shadows.last()
             && seg.base_entry_len == self.entries.len()
@@ -916,14 +951,19 @@ impl JavaStack {
     pub(super) fn materialized_frame_count(&self) -> usize {
         #[cfg(all(
             not(target_family = "wasm"),
-            target_endian = "little",
-            target_pointer_width = "64",
-            not(any(
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_os = "dragonfly",
-                target_os = "solaris"
-            ))
+            any(
+                all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+                all(
+                    target_endian = "little",
+                    target_pointer_width = "64",
+                    not(any(
+                        target_arch = "mips",
+                        target_arch = "mips64",
+                        target_os = "dragonfly",
+                        target_os = "solaris"
+                    ))
+                )
+            )
         ))]
         if !self.lazy_shadows.is_empty() {
             let mut extra_total = 0usize;
@@ -1209,6 +1249,7 @@ pub(super) enum DispatchResult {
 /// Reconstructed frame input passed from Tier-2 fast-JIT deoptimization into the Register VM.
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -1236,6 +1277,7 @@ pub(super) enum InterpreterExit {
     Completed(Option<Value>),
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",

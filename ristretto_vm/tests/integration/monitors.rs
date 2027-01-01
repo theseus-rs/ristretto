@@ -415,18 +415,21 @@ async fn virtual_thread_wait_interrupt_caught_and_uncaught_stack_trace() -> Resu
     Ok(())
 }
 
-#[cfg(all(
-    any(
-        target_arch = "x86_64",
-        target_arch = "aarch64",
-        target_arch = "riscv64"
+#[cfg(any(
+    all(
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        ),
+        target_endian = "little",
+        not(any(
+            target_os = "dragonfly",
+            target_os = "solaris",
+            all(target_os = "windows", target_arch = "aarch64")
+        ))
     ),
-    target_endian = "little",
-    not(any(
-        target_os = "dragonfly",
-        target_os = "solaris",
-        all(target_os = "windows", target_arch = "aarch64")
-    ))
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
 ))]
 #[expect(
     clippy::panic_in_result_fn,
@@ -481,18 +484,21 @@ async fn jit_monitor_enter_exit_and_exception_unwind() -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(
-    any(
-        target_arch = "x86_64",
-        target_arch = "aarch64",
-        target_arch = "riscv64"
+#[cfg(any(
+    all(
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        ),
+        target_endian = "little",
+        not(any(
+            target_os = "dragonfly",
+            target_os = "solaris",
+            all(target_os = "windows", target_arch = "aarch64")
+        ))
     ),
-    target_endian = "little",
-    not(any(
-        target_os = "dragonfly",
-        target_os = "solaris",
-        all(target_os = "windows", target_arch = "aarch64")
-    ))
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
 ))]
 #[expect(
     clippy::panic_in_result_fn,

@@ -36,7 +36,7 @@ use std::sync::{Arc, OnceLock};
 #[derive(Clone, Copy, Debug)]
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "four independent synchronous dispatch mode flags"
+    reason = "five independent synchronous dispatch mode flags"
 )]
 pub(crate) struct FastDispatchConfig {
     pub(crate) allow_inline_calls: bool,
@@ -46,6 +46,9 @@ pub(crate) struct FastDispatchConfig {
     /// `FastCode` without lowering to `RegProgram`, promoting hot loops (`>= 2048` ops/frame),
     /// already-lowered/in-flight frames, and user/compiled calls to `reg_vm` / JIT dispatch.
     pub(crate) jit_cold_gate: bool,
+    /// When `true` (either `jit_cold_gate` or post-bootstrap `-Xint`), promote hot frames
+    /// (`>= 2048` ops/frame or already lowered in `reg_vm_cache`) into the register-based VM.
+    pub(crate) promote_hot_to_reg_vm: bool,
 }
 
 /// Control-flow exit returned from [`run_fast_sync_loop`] to `Thread::run_sync_interpreter`.
@@ -1349,32 +1352,69 @@ pub(crate) fn run_fast_sync_loop(
         // Split-borrow top entry state and cached class references cleanly.
         let (top_entry, refs) = stack.top_entry_and_refs_mut(refs_slot)?;
         let frame = &top_entry.frame;
-        #[cfg(all(
-            not(target_family = "wasm"),
-            target_endian = "little",
-            target_pointer_width = "64",
-            not(any(
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_os = "dragonfly",
-                target_os = "solaris"
-            ))
-        ))]
-        if cfg.jit_cold_gate {
+        if cfg.promote_hot_to_reg_vm {
             let method = frame.method();
             let flags = method.jit_gate_flags();
-            let promote = frame.class().is_vector_support()
+            let promote = (cfg.jit_cold_gate && frame.class().is_vector_support())
                 || (flags != 0
                     && (((flags & Method::JIT_GATE_REG_VM) != 0
                         && vm.reg_vm_cache().contains_method(method))
-                        || ((flags
-                            & (Method::JIT_GATE_TIER1_IN_FLIGHT
-                                | Method::JIT_GATE_FAST_COMPILED))
-                            != 0
-                            && vm.compiler().is_some_and(|compiler| {
-                                compiler.is_tier1_in_flight(method)
-                                    || compiler.is_fast_compiled_entry(method)
-                            }))));
+                        || (cfg.jit_cold_gate
+                            && (flags
+                                & (Method::JIT_GATE_TIER1_IN_FLIGHT
+                                    | Method::JIT_GATE_FAST_COMPILED))
+                                != 0
+                            && {
+                                #[cfg(all(
+                                    not(target_family = "wasm"),
+                                    any(
+                                        all(
+                                            target_arch = "powerpc64",
+                                            target_endian = "big",
+                                            target_os = "linux"
+                                        ),
+                                        all(
+                                            target_endian = "little",
+                                            target_pointer_width = "64",
+                                            not(any(
+                                                target_arch = "mips",
+                                                target_arch = "mips64",
+                                                target_os = "dragonfly",
+                                                target_os = "solaris"
+                                            ))
+                                        )
+                                    )
+                                ))]
+                                {
+                                    vm.compiler().is_some_and(|compiler| {
+                                        compiler.is_tier1_in_flight(method)
+                                            || compiler.is_fast_compiled_entry(method)
+                                    })
+                                }
+                                #[cfg(not(all(
+                                    not(target_family = "wasm"),
+                                    any(
+                                        all(
+                                            target_arch = "powerpc64",
+                                            target_endian = "big",
+                                            target_os = "linux"
+                                        ),
+                                        all(
+                                            target_endian = "little",
+                                            target_pointer_width = "64",
+                                            not(any(
+                                                target_arch = "mips",
+                                                target_arch = "mips64",
+                                                target_os = "dragonfly",
+                                                target_os = "solaris"
+                                            ))
+                                        )
+                                    )
+                                )))]
+                                {
+                                    false
+                                }
+                            })));
             if promote {
                 let executed = slice_steps - steps;
                 if executed != 0 {
@@ -1422,7 +1462,7 @@ pub(crate) fn run_fast_sync_loop(
             cursor = outcome.cursor;
             sp = outcome.sp;
             steps = outcome.steps;
-            if cfg.jit_cold_gate {
+            if cfg.promote_hot_to_reg_vm {
                 *batch_executed = batch_executed.saturating_add(before_steps - steps);
             }
             if matches!(outcome.exit, OpsExit::SliceDone) {
@@ -1430,7 +1470,7 @@ pub(crate) fn run_fast_sync_loop(
                     budget.consume(slice_steps);
                     slice_steps = 0;
                 }
-                if cfg.jit_cold_gate && *batch_executed >= 2048 {
+                if cfg.promote_hot_to_reg_vm && *batch_executed >= 2048 {
                     break OpsExit::PromoteToRegVm;
                 }
                 if budget.remaining() > 1 && !thread.has_pending_safepoint_or_control() {

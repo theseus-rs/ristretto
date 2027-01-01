@@ -4,6 +4,7 @@
 use super::super::ir::{InvokeOpKind, RegCallSite, ReturnNarrow, SyncSlot};
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -21,6 +22,7 @@ use super::super::ir::{
 use super::super::{CachedRegMethod, RegFrameEntry};
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -619,6 +621,7 @@ fn try_resolve_receiver_target_sync(
 /// `Compiler::fast_cache` mutates.
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -660,14 +663,19 @@ fn refresh_reg_jit_state(
 /// JIT-mode eligibility check for pushing `method` onto the in-loop Register-VM stack.
 #[cfg(all(
     not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    ))
+    any(
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    )
 ))]
 #[inline]
 fn record_and_enqueue_reg_vm_tier1(
@@ -704,6 +712,7 @@ fn record_and_enqueue_reg_vm_tier1(
 
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -821,6 +830,7 @@ pub(super) fn can_inline_ic_callee_in_reg_vm(
     if track_jit && !in_continuation {
         #[cfg(any(
             target_family = "wasm",
+            all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
             all(
                 target_endian = "little",
                 target_pointer_width = "64",
@@ -835,6 +845,7 @@ pub(super) fn can_inline_ic_callee_in_reg_vm(
         return can_inline_call_in_reg_vm_jit(vm, cached);
         #[cfg(not(any(
             target_family = "wasm",
+            all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
             all(
                 target_endian = "little",
                 target_pointer_width = "64",
@@ -877,6 +888,7 @@ pub(super) fn can_inline_call_in_reg_vm(
     if track_jit && !in_continuation {
         #[cfg(any(
             target_family = "wasm",
+            all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
             all(
                 target_endian = "little",
                 target_pointer_width = "64",
@@ -891,6 +903,7 @@ pub(super) fn can_inline_call_in_reg_vm(
         return can_inline_call_in_reg_vm_jit(vm, cached);
         #[cfg(not(any(
             target_family = "wasm",
+            all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
             all(
                 target_endian = "little",
                 target_pointer_width = "64",

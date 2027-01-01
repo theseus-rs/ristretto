@@ -275,19 +275,16 @@ impl VM {
                     fast_throw_counts: std::array::from_fn(|_| {
                         std::sync::atomic::AtomicU32::new(0)
                     }),
-                    #[cfg(any(
-                        target_family = "wasm",
-                        all(
-                            target_endian = "little",
-                            target_pointer_width = "64",
-                            not(any(
-                                target_arch = "mips",
-                                target_arch = "mips64",
-                                target_os = "dragonfly",
-                                target_os = "solaris"
-                            ))
-                        )
-                    ))]
+                    #[cfg(any(target_family = "wasm", all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"), all(
+    target_endian = "little",
+    target_pointer_width = "64",
+    not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_os = "dragonfly",
+        target_os = "solaris"
+    ))
+)))]
                     vector_type_ids: Box::default(),
                     vector_type_ids_gen: AtomicU64::new(0),
                     vector_type_ids_synced_gen: AtomicU64::new(0),

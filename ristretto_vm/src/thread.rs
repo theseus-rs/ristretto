@@ -20,6 +20,7 @@ mod verification;
 pub(crate) use continuation::clear_registry as clear_continuations;
 #[cfg(any(
     target_family = "wasm",
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -38,14 +39,19 @@ pub(crate) use stack::{
 };
 #[cfg(all(
     not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    ))
+    any(
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    )
 ))]
 pub(crate) use stack::{LazyShadowGuardAction, LazyShadowSegment};
 
@@ -139,14 +145,19 @@ impl Thread {
     /// walking the chain or checking out `Frame` objects from the pool.
     #[cfg(all(
         not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+        any(
+            all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+            all(
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_os = "dragonfly",
+                    target_os = "solaris"
+                ))
+            )
+        )
     ))]
     #[inline]
     pub(crate) fn push_lazy_shadow_segment(
@@ -178,14 +189,19 @@ impl Thread {
     /// Reverts a lazy shadow segment pushed by [`Self::push_lazy_shadow_segment`].
     #[cfg(all(
         not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+        any(
+            all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+            all(
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_os = "dragonfly",
+                    target_os = "solaris"
+                ))
+            )
+        )
     ))]
     #[inline]
     pub(crate) fn pop_lazy_shadow_segment(&self, action: LazyShadowGuardAction) {
@@ -328,6 +344,7 @@ impl Thread {
             let weak_thread = Arc::downgrade(&thread);
             #[cfg(any(
                 target_family = "wasm",
+                all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
                 all(
                     target_endian = "little",
                     target_pointer_width = "64",
@@ -354,6 +371,7 @@ impl Thread {
                 }
                 #[cfg(any(
                     target_family = "wasm",
+                    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
                     all(
                         target_endian = "little",
                         target_pointer_width = "64",
@@ -747,27 +765,37 @@ impl Thread {
         let mut cur_depth = total_entries;
         #[cfg(all(
             not(target_family = "wasm"),
-            target_endian = "little",
-            target_pointer_width = "64",
-            not(any(
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_os = "dragonfly",
-                target_os = "solaris"
-            ))
+            any(
+                all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+                all(
+                    target_endian = "little",
+                    target_pointer_width = "64",
+                    not(any(
+                        target_arch = "mips",
+                        target_arch = "mips64",
+                        target_os = "dragonfly",
+                        target_os = "solaris"
+                    ))
+                )
+            )
         ))]
         let mut seg_end = stack.lazy_shadows.len();
         for (i, entry) in stack.entries.iter().enumerate().rev() {
             #[cfg(all(
                 not(target_family = "wasm"),
-                target_endian = "little",
-                target_pointer_width = "64",
-                not(any(
-                    target_arch = "mips",
-                    target_arch = "mips64",
-                    target_os = "dragonfly",
-                    target_os = "solaris"
-                ))
+                any(
+                    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+                    all(
+                        target_endian = "little",
+                        target_pointer_width = "64",
+                        not(any(
+                            target_arch = "mips",
+                            target_arch = "mips64",
+                            target_os = "dragonfly",
+                            target_os = "solaris"
+                        ))
+                    )
+                )
             ))]
             {
                 let depth_after = i + 1;
@@ -1189,15 +1217,18 @@ impl Thread {
         #[cfg(not(target_family = "wasm"))]
         {
             let _ = was_permitted;
-            #[cfg(all(
-                target_endian = "little",
-                target_pointer_width = "64",
-                not(any(
-                    target_arch = "mips",
-                    target_arch = "mips64",
-                    target_os = "dragonfly",
-                    target_os = "solaris"
-                ))
+            #[cfg(any(
+                all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+                all(
+                    target_endian = "little",
+                    target_pointer_width = "64",
+                    not(any(
+                        target_arch = "mips",
+                        target_arch = "mips64",
+                        target_os = "dragonfly",
+                        target_os = "solaris"
+                    ))
+                )
             ))]
             if self.park_state.parked.load(Ordering::SeqCst)
                 && native_hrtimer::wake_off_worker(Arc::clone(&self.park_state.notify))
@@ -1664,39 +1695,54 @@ impl ristretto_types::Thread for Thread {
             let total = stack.materialized_frame_count();
             #[cfg(all(
                 not(target_family = "wasm"),
-                target_endian = "little",
-                target_pointer_width = "64",
-                not(any(
-                    target_arch = "mips",
-                    target_arch = "mips64",
-                    target_os = "dragonfly",
-                    target_os = "solaris"
-                ))
+                any(
+                    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+                    all(
+                        target_endian = "little",
+                        target_pointer_width = "64",
+                        not(any(
+                            target_arch = "mips",
+                            target_arch = "mips64",
+                            target_os = "dragonfly",
+                            target_os = "solaris"
+                        ))
+                    )
+                )
             ))]
             let (mut extra_shadow_frames, mut seg_idx) = (0usize, 0usize);
             for (idx, entry) in stack.entries.iter().enumerate() {
                 #[cfg(all(
                     not(target_family = "wasm"),
-                    target_endian = "little",
-                    target_pointer_width = "64",
-                    not(any(
-                        target_arch = "mips",
-                        target_arch = "mips64",
-                        target_os = "dragonfly",
-                        target_os = "solaris"
-                    ))
+                    any(
+                        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+                        all(
+                            target_endian = "little",
+                            target_pointer_width = "64",
+                            not(any(
+                                target_arch = "mips",
+                                target_arch = "mips64",
+                                target_os = "dragonfly",
+                                target_os = "solaris"
+                            ))
+                        )
+                    )
                 ))]
                 let depth_from_bottom = idx + extra_shadow_frames;
                 #[cfg(not(all(
                     not(target_family = "wasm"),
-                    target_endian = "little",
-                    target_pointer_width = "64",
-                    not(any(
-                        target_arch = "mips",
-                        target_arch = "mips64",
-                        target_os = "dragonfly",
-                        target_os = "solaris"
-                    ))
+                    any(
+                        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+                        all(
+                            target_endian = "little",
+                            target_pointer_width = "64",
+                            not(any(
+                                target_arch = "mips",
+                                target_arch = "mips64",
+                                target_os = "dragonfly",
+                                target_os = "solaris"
+                            ))
+                        )
+                    )
                 )))]
                 let depth_from_bottom = idx;
                 if let Some((monitor_id, obj)) = entry.monitor.monitor_info() {
@@ -1707,14 +1753,19 @@ impl ristretto_types::Thread for Thread {
                 }
                 #[cfg(all(
                     not(target_family = "wasm"),
-                    target_endian = "little",
-                    target_pointer_width = "64",
-                    not(any(
-                        target_arch = "mips",
-                        target_arch = "mips64",
-                        target_os = "dragonfly",
-                        target_os = "solaris"
-                    ))
+                    any(
+                        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+                        all(
+                            target_endian = "little",
+                            target_pointer_width = "64",
+                            not(any(
+                                target_arch = "mips",
+                                target_arch = "mips64",
+                                target_os = "dragonfly",
+                                target_os = "solaris"
+                            ))
+                        )
+                    )
                 ))]
                 {
                     let depth_after = idx + 1;

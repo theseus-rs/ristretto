@@ -214,6 +214,7 @@ impl Thread {
     /// Returns the current monotonic checkpoint for explicit monitor acquisitions on this thread.
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -232,6 +233,7 @@ impl Thread {
     /// Releases any explicit monitors acquired at or after `checkpoint` (used on host unwind).
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -439,6 +441,7 @@ impl Thread {
     /// and `explicit_monitors` BEFORE publishing `INFLATED_LOCK_BIT` in `mark_word`.
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",

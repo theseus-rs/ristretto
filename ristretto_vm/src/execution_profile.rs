@@ -270,6 +270,7 @@ impl Recorder {
 
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -287,6 +288,7 @@ impl Recorder {
 
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -304,6 +306,7 @@ impl Recorder {
 
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -324,6 +327,7 @@ impl Recorder {
 
     #[cfg(any(
         target_family = "wasm",
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -600,15 +604,20 @@ mod tests {
 
     #[cfg(all(
         not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris",
-            all(target_os = "windows", target_arch = "aarch64")
-        ))
+        any(
+            all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+            all(
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_os = "dragonfly",
+                    target_os = "solaris",
+                    all(target_os = "windows", target_arch = "aarch64")
+                ))
+            )
+        )
     ))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn compilation_is_not_execution_and_failure_is_not_pending() -> Result<()> {
@@ -680,15 +689,20 @@ mod tests {
 
     #[cfg(all(
         not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris",
-            all(target_os = "windows", target_arch = "aarch64")
-        ))
+        any(
+            all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+            all(
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_os = "dragonfly",
+                    target_os = "solaris",
+                    all(target_os = "windows", target_arch = "aarch64")
+                ))
+            )
+        )
     ))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn live_vm_records_compiled_and_interpreted_entries() -> Result<()> {
@@ -747,15 +761,20 @@ mod tests {
 
     #[cfg(all(
         not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris",
-            all(target_os = "windows", target_arch = "aarch64")
-        ))
+        any(
+            all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+            all(
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_os = "dragonfly",
+                    target_os = "solaris",
+                    all(target_os = "windows", target_arch = "aarch64")
+                ))
+            )
+        )
     ))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn intervals_exclude_prior_calls_and_preserve_start_compilation_state() -> Result<()> {
