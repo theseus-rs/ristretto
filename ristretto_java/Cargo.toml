@@ -57,6 +57,9 @@ default = ["audio", "gui", "mimalloc", "tls-rustls-aws-lc-rs"]
 audio = [
     "ristretto_vm/audio",
 ]
+audio-alsa-ioctl = [
+    "ristretto_vm/audio-alsa-ioctl",
+]
 gui = [
     "gui-native",
 ]

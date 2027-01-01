@@ -47,7 +47,7 @@ pub fn n_get_time_stamp<T: ristretto_types::Thread + 'static>(
     Ok(Some(Value::Long(0)))
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(not(target_family = "wasm"), feature = "audio-cpal"))]
 fn register_midi_out<T: ristretto_types::Thread + 'static>(
     thread: &Arc<T>,
     connection: super::audio_state::MidiOutConnection,
@@ -69,14 +69,23 @@ fn register_midi_out<T: ristretto_types::Thread + 'static>(
 }
 
 #[intrinsic_method("com/sun/media/sound/MidiOutDevice.nOpen(I)J", Any)]
-#[cfg_attr(not(target_family = "wasm"), expect(clippy::cast_sign_loss))]
+#[cfg_attr(
+    all(not(target_family = "wasm"), feature = "audio-cpal"),
+    expect(clippy::cast_sign_loss)
+)]
 pub async fn n_open<T: ristretto_types::Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let index = parameters.pop_int()?;
 
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(not(target_family = "wasm"), not(feature = "audio-cpal")))]
+    {
+        let _ = (thread, index);
+        Ok(Some(Value::Long(0)))
+    }
+
+    #[cfg(all(not(target_family = "wasm"), feature = "audio-cpal"))]
     {
         let midi_out = midir::MidiOutput::new("ristretto").ok();
         let index = index as usize;
@@ -208,12 +217,17 @@ pub fn n_send_long_message<T: ristretto_types::Thread + 'static>(
             let end = (length as usize).min(bytes.len());
             if let Some(message) = bytes.get(..end) {
                 match conn {
+                    #[cfg(feature = "audio-cpal")]
                     super::audio_state::MidiOutConnection::Device(connection) => {
                         let _ = connection.send(message);
                     }
-                    #[cfg(target_os = "macos")]
+                    #[cfg(all(target_os = "macos", feature = "audio-cpal"))]
                     super::audio_state::MidiOutConnection::DlsSynth(synth) => {
                         let _ = synth.send_system_exclusive(message);
+                    }
+                    #[cfg(not(feature = "audio-cpal"))]
+                    super::audio_state::MidiOutConnection::None => {
+                        let _ = message;
                     }
                 }
             }
@@ -280,12 +294,17 @@ pub fn n_send_short_message<T: ristretto_types::Thread + 'static>(
             let data2 = ((packed_msg >> 16) & 0xFF) as u8;
             let msg = [status, data1, data2];
             match conn {
+                #[cfg(feature = "audio-cpal")]
                 super::audio_state::MidiOutConnection::Device(connection) => {
                     let _ = connection.send(&msg);
                 }
-                #[cfg(target_os = "macos")]
+                #[cfg(all(target_os = "macos", feature = "audio-cpal"))]
                 super::audio_state::MidiOutConnection::DlsSynth(synth) => {
                     let _ = synth.send_short_message(status, data1, data2);
+                }
+                #[cfg(not(feature = "audio-cpal"))]
+                super::audio_state::MidiOutConnection::None => {
+                    let _ = msg;
                 }
             }
         }

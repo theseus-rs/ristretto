@@ -19,16 +19,14 @@ pub fn n_available<T: ristretto_types::Thread + 'static>(
     let handles = audio.audio_handles();
     let guard = handles.read();
     if let Some(handle) = guard.get(&handle_id) {
-        let buf = handle
-            .buffer
-            .lock()
-            .map_err(|_| ristretto_types::Error::InternalError("buffer lock poisoned".into()))?;
         let available = if handle.is_source {
-            // For source (output): how many bytes can be written
-            handle.buffer_size_bytes.saturating_sub(buf.len())
+            // For source (output): whole-frame aligned bytes that can be written.
+            let raw = handle.buffer.available_write();
+            let frame_align = usize::try_from(handle.frame_size).unwrap_or(1).max(1);
+            (raw / frame_align) * frame_align
         } else {
             // For target (input): how many bytes can be read
-            buf.len()
+            handle.buffer.len()
         };
         return Ok(Some(Value::Int(
             i32::try_from(available).unwrap_or(i32::MAX),
@@ -49,16 +47,22 @@ pub fn n_close<T: ristretto_types::Thread + 'static>(
         .resource_manager()
         .get_or_init(super::audio_state::AudioState::new)?;
     let handles = audio.audio_handles();
-    let mut guard = handles.write();
-    if let Some(handle) = guard.remove(&handle_id) {
-        handle.close_signal.store(true, Ordering::Relaxed);
+    let removed = {
+        let mut guard = handles.write();
+        guard.remove(&handle_id)
+    };
+    if let Some(handle) = removed {
+        handle.close_signal.store(true, Ordering::Release);
         if let Some(bridge) = vm.display_backend().and_then(|b| b.audio_bridge()) {
             bridge.close_stream(handle_id);
         }
         #[cfg(all(target_family = "wasm", target_os = "unknown"))]
-        if let Some(ctx) = handle.audio_context {
+        if let Some(ctx) = &handle.audio_context {
             let _ = ctx.inner().close();
         }
+        // Drop `handle` outside the map lock so its `Drop` implementation unparks and joins the
+        // native worker thread, releasing `/dev/snd/pcmC*D*p` or the `cpal` stream before return.
+        drop(handle);
     }
     Ok(None)
 }
@@ -77,11 +81,11 @@ pub fn n_flush<T: ristretto_types::Thread + 'static>(
     let handles = audio.audio_handles();
     let guard = handles.read();
     if let Some(handle) = guard.get(&handle_id) {
-        let mut buf = handle
-            .buffer
-            .lock()
-            .map_err(|_| ristretto_types::Error::InternalError("buffer lock poisoned".into()))?;
-        buf.clear();
+        handle.buffer.clear();
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(worker) = &handle.worker_thread {
+            worker.thread().unpark();
+        }
     }
     Ok(None)
 }
@@ -154,29 +158,38 @@ pub async fn n_get_formats<T: ristretto_types::Thread + 'static>(
     for &sample_rate in sample_rates {
         for &bits in bit_depths {
             for &channels in channels_list {
-                // AudioFormat(float sampleRate, int sampleSizeInBits, int channels,
-                //             boolean signed, boolean bigEndian)
-                let format = thread
-                    .object(
-                        "javax/sound/sampled/AudioFormat",
-                        "FIIZZ",
-                        &[
-                            Value::Float(sample_rate),
-                            Value::Int(bits),
-                            Value::Int(channels),
-                            Value::Int(1), // signed = true
-                            Value::Int(0), // bigEndian = false
-                        ],
-                    )
-                    .await?;
+                let variants: &[(i32, i32)] = if bits == 16 {
+                    // 16-bit signed PCM in both little-endian and big-endian (`S16_BE` on PS3)
+                    &[(1, 0), (1, 1)]
+                } else {
+                    // 8-bit signed and unsigned PCM
+                    &[(1, 0), (0, 0)]
+                };
+                for &(signed, big_endian) in variants {
+                    // AudioFormat(float sampleRate, int sampleSizeInBits, int channels,
+                    //             boolean signed, boolean bigEndian)
+                    let format = thread
+                        .object(
+                            "javax/sound/sampled/AudioFormat",
+                            "FIIZZ",
+                            &[
+                                Value::Float(sample_rate),
+                                Value::Int(bits),
+                                Value::Int(channels),
+                                Value::Int(signed),
+                                Value::Int(big_endian),
+                            ],
+                        )
+                        .await?;
 
-                thread
-                    .execute(
-                        &add_method.declaring_class,
-                        &add_method.method,
-                        &[vector.clone(), format],
-                    )
-                    .await?;
+                    thread
+                        .execute(
+                            &add_method.declaring_class,
+                            &add_method.method,
+                            &[vector.clone(), format],
+                        )
+                        .await?;
+                }
             }
         }
     }
@@ -210,11 +223,7 @@ pub fn n_is_still_draining<T: ristretto_types::Thread + 'static>(
         {
             return Ok(Some(Value::from(false)));
         }
-        let buf = handle
-            .buffer
-            .lock()
-            .map_err(|_| ristretto_types::Error::InternalError("buffer lock poisoned".into()))?;
-        let draining = handle.is_running.load(Ordering::Relaxed) && !buf.is_empty();
+        let draining = handle.is_running.load(Ordering::Relaxed) && !handle.buffer.is_empty();
         return Ok(Some(Value::from(draining)));
     }
     Ok(Some(Value::from(false)))
@@ -227,8 +236,8 @@ pub fn n_open<T: ristretto_types::Thread + 'static>(
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let buffer_size = parameters.pop_int()?;
-    let _is_big_endian = parameters.pop_int()?; // boolean
-    let _is_signed = parameters.pop_int()?; // boolean
+    let is_big_endian = parameters.pop_int()? != 0; // boolean
+    let is_signed = parameters.pop_int()? != 0; // boolean
     let channels = parameters.pop_int()?;
     let _frame_size = parameters.pop_int()?;
     let sample_size_in_bits = parameters.pop_int()?;
@@ -238,21 +247,18 @@ pub fn n_open<T: ristretto_types::Thread + 'static>(
     let _device_id = parameters.pop_int()?;
     let _mixer_index = parameters.pop_int()?;
 
-    let frame_size = (sample_size_in_bits / 8 * channels) as u32;
+    let frame_size = ((sample_size_in_bits.max(8) / 8) * channels.max(1)).max(1) as u32;
     let buffer_size_bytes = if buffer_size > 0 {
-        buffer_size as usize
+        (buffer_size as usize).max(frame_size as usize)
     } else {
-        (sample_rate as usize) * (frame_size as usize) / 2 // ~0.5 second buffer
+        (sample_rate as usize / 2).max(1) * (frame_size as usize) // ~0.5 second whole-frame buffer
     };
 
     #[cfg(not(target_family = "wasm"))]
     {
-        use std::collections::VecDeque;
-        use std::sync::Mutex;
         use std::sync::atomic::AtomicBool;
 
-        let buffer: Arc<Mutex<VecDeque<u8>>> =
-            Arc::new(Mutex::new(VecDeque::with_capacity(buffer_size_bytes)));
+        let buffer = Arc::new(super::audio_state::AudioRingBuffer::new(buffer_size_bytes));
         let byte_position = Arc::new(portable_atomic::AtomicI64::new(0));
         let is_running = Arc::new(AtomicBool::new(false));
         let close_signal = Arc::new(AtomicBool::new(false));
@@ -274,14 +280,18 @@ pub fn n_open<T: ristretto_types::Thread + 'static>(
             frame_size,
             byte_position,
             is_source: is_source != 0,
+            is_signed,
+            is_big_endian,
             is_running,
             buffer_size_bytes,
             close_signal,
             device_available: has_bridge,
+            worker_thread: None,
         };
 
         if !has_bridge {
-            audio_handle.device_available = start_native_audio_stream(&audio_handle);
+            audio_handle.worker_thread = start_native_audio_stream(&audio_handle);
+            audio_handle.device_available = audio_handle.worker_thread.is_some();
         }
 
         let handles = audio.audio_handles();
@@ -294,8 +304,6 @@ pub fn n_open<T: ristretto_types::Thread + 'static>(
     #[cfg(target_family = "wasm")]
     {
         use portable_atomic::AtomicI64;
-        use std::collections::VecDeque;
-        use std::sync::Mutex;
         use std::sync::atomic::AtomicBool;
 
         let sample_rate_u32 = sample_rate as u32;
@@ -316,8 +324,7 @@ pub fn n_open<T: ristretto_types::Thread + 'static>(
             .get_or_init(super::audio_state::AudioState::new)?;
         let handle_id = audio.next_audio_id();
 
-        let buffer: Arc<Mutex<VecDeque<u8>>> =
-            Arc::new(Mutex::new(VecDeque::with_capacity(buffer_size_bytes)));
+        let buffer = Arc::new(super::audio_state::AudioRingBuffer::new(buffer_size_bytes));
 
         let audio_handle = super::audio_state::AudioStreamHandle {
             buffer,
@@ -327,6 +334,8 @@ pub fn n_open<T: ristretto_types::Thread + 'static>(
             frame_size,
             byte_position: Arc::new(AtomicI64::new(0)),
             is_source: is_source != 0,
+            is_signed,
+            is_big_endian,
             is_running: Arc::new(AtomicBool::new(false)),
             buffer_size_bytes,
             close_signal: Arc::new(AtomicBool::new(false)),
@@ -344,22 +353,187 @@ pub fn n_open<T: ristretto_types::Thread + 'static>(
     }
 }
 
-/// Starts a native stream and waits until device initialization finishes.
-/// Returns `true` if a native audio stream was successfully opened and started.
+/// PCM wire-format descriptor carried by each `AudioStreamHandle`.
+#[derive(Clone, Copy, Debug)]
+struct PcmFormat {
+    bits_per_sample: u32,
+    is_signed: bool,
+    is_big_endian: bool,
+}
+
+impl PcmFormat {
+    #[cfg(all(
+        not(target_family = "wasm"),
+        any(feature = "audio-cpal", target_os = "linux", test)
+    ))]
+    #[inline]
+    const fn bytes_per_sample(self) -> usize {
+        match self.bits_per_sample {
+            24 => 3,
+            16 => 2,
+            _ => 1,
+        }
+    }
+
+    #[cfg(all(
+        not(target_family = "wasm"),
+        any(feature = "audio-cpal", target_os = "linux", test)
+    ))]
+    #[inline]
+    fn decode_sample_f32(
+        self,
+        buffer: &mut super::audio_state::AudioRingBufferGuard<'_>,
+        bytes_consumed: &mut i64,
+    ) -> f32 {
+        match self.bits_per_sample {
+            16 => {
+                let Some([b0, b1]) = buffer.pop_bytes::<2>() else {
+                    return 0.0;
+                };
+                *bytes_consumed += 2;
+                let raw = if self.is_big_endian {
+                    u16::from_be_bytes([b0, b1])
+                } else {
+                    u16::from_le_bytes([b0, b1])
+                };
+                if self.is_signed {
+                    f32::from(raw.cast_signed()) / 32768.0
+                } else {
+                    (f32::from(raw) - 32768.0) / 32768.0
+                }
+            }
+            24 => {
+                let Some([b0, b1, b2]) = buffer.pop_bytes::<3>() else {
+                    return 0.0;
+                };
+                *bytes_consumed += 3;
+                let s = if self.is_big_endian {
+                    i32::from_be_bytes([b0, b1, b2, 0]) >> 8
+                } else {
+                    i32::from_le_bytes([0, b0, b1, b2]) >> 8
+                };
+                #[expect(clippy::cast_precision_loss)]
+                {
+                    s as f32 / 8_388_608.0
+                }
+            }
+            _ => {
+                let Some(byte) = buffer.pop_byte() else {
+                    return 0.0;
+                };
+                *bytes_consumed += 1;
+                if self.is_signed {
+                    f32::from(byte.cast_signed()) / 128.0
+                } else {
+                    (f32::from(byte) - 128.0) / 128.0
+                }
+            }
+        }
+    }
+
+    #[cfg(all(
+        not(target_family = "wasm"),
+        any(feature = "audio-cpal", target_os = "linux", test)
+    ))]
+    #[inline]
+    fn decode_sample_i16(
+        self,
+        buffer: &mut super::audio_state::AudioRingBufferGuard<'_>,
+        bytes_consumed: &mut i64,
+    ) -> i16 {
+        match self.bits_per_sample {
+            16 => {
+                let Some([b0, b1]) = buffer.pop_bytes::<2>() else {
+                    return 0;
+                };
+                *bytes_consumed += 2;
+                let raw = if self.is_big_endian {
+                    u16::from_be_bytes([b0, b1])
+                } else {
+                    u16::from_le_bytes([b0, b1])
+                };
+                if self.is_signed {
+                    raw.cast_signed()
+                } else {
+                    raw.wrapping_sub(32_768).cast_signed()
+                }
+            }
+            24 => {
+                let Some([b0, b1, b2]) = buffer.pop_bytes::<3>() else {
+                    return 0;
+                };
+                *bytes_consumed += 3;
+                if self.is_big_endian {
+                    i16::from_be_bytes([b0, b1])
+                } else {
+                    i16::from_le_bytes([b1, b2])
+                }
+            }
+            _ => {
+                let Some(byte) = buffer.pop_byte() else {
+                    return 0;
+                };
+                *bytes_consumed += 1;
+                if self.is_signed {
+                    i16::from(byte.cast_signed()) << 8
+                } else {
+                    (i16::from(byte) - 128) << 8
+                }
+            }
+        }
+    }
+}
+
+/// Starts a native stream and waits until device initialization finishes, returning the worker
+/// thread handle so `nClose` can join it deterministically and release the audio device.
+///
+/// Prefers `cpal` when `feature = "audio-cpal"` is enabled (with `i16`/`S16_BE` fallback for
+/// `PlayStation` 3 `snd_ps3` and other 16-bit-only ALSA drivers), and falls back to the pure-Rust
+/// Linux kernel ALSA `ioctl` backend (`/dev/snd/pcmC*D*p`) on Linux (used directly on static
+/// `musl` builds without `libasound`).
 #[cfg(not(target_family = "wasm"))]
+fn start_native_audio_stream(
+    handle: &super::audio_state::AudioStreamHandle,
+) -> Option<std::thread::JoinHandle<()>> {
+    #[cfg(feature = "audio-cpal")]
+    if let Some(worker) = start_cpal_audio_stream(handle) {
+        return Some(worker);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if handle.is_source {
+            return start_linux_alsa_ioctl_stream(handle);
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        #[cfg(not(feature = "audio-cpal"))]
+        let _ = handle;
+        None
+    }
+}
+
+#[cfg(all(not(target_family = "wasm"), feature = "audio-cpal"))]
 #[expect(clippy::too_many_lines)]
-fn start_native_audio_stream(handle: &super::audio_state::AudioStreamHandle) -> bool {
+fn start_cpal_audio_stream(
+    handle: &super::audio_state::AudioStreamHandle,
+) -> Option<std::thread::JoinHandle<()>> {
     let buf_clone = Arc::clone(&handle.buffer);
     let pos_clone = Arc::clone(&handle.byte_position);
     let running_clone = Arc::clone(&handle.is_running);
     let close_clone = Arc::clone(&handle.close_signal);
-    let bits_per_sample = handle.sample_size_bits;
+    let pcm_fmt = PcmFormat {
+        bits_per_sample: handle.sample_size_bits,
+        is_signed: handle.is_signed,
+        is_big_endian: handle.is_big_endian,
+    };
     let is_source_bool = handle.is_source;
     let channels_u16 = handle.channels;
     let sample_rate_u32 = handle.sample_rate;
     let (tx, rx) = std::sync::mpsc::channel();
 
-    std::thread::spawn(move || {
+    let join_handle = std::thread::spawn(move || {
         use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
         let host = cpal::default_host();
@@ -375,26 +549,52 @@ fn start_native_audio_stream(handle: &super::audio_state::AudioStreamHandle) -> 
         };
 
         let default_config = device.default_output_config().ok();
-        let supported_config = device
+        let supported_configs: Vec<cpal::SupportedStreamConfigRange> = device
             .supported_output_configs()
             .ok()
-            .and_then(|mut configs| {
-                configs.find(|c| {
-                    c.channels() >= channels_u16
+            .map_or_default(Iterator::collect);
+
+        // Pick a matching config; prefer `I16` if the device only exposes `I16` (e.g. PS3 `snd_ps3`
+        // `S16_BE`), otherwise prefer `F32` -> `I16`.
+        let chosen_range = supported_configs
+            .iter()
+            .find(|c| {
+                c.sample_format() == cpal::SampleFormat::F32
+                    && c.channels() >= channels_u16
+                    && c.min_sample_rate() <= sample_rate_u32
+                    && c.max_sample_rate() >= sample_rate_u32
+            })
+            .or_else(|| {
+                supported_configs.iter().find(|c| {
+                    c.sample_format() == cpal::SampleFormat::I16
+                        && c.channels() >= channels_u16
                         && c.min_sample_rate() <= sample_rate_u32
                         && c.max_sample_rate() >= sample_rate_u32
                 })
+            })
+            .or_else(|| {
+                supported_configs.iter().find(|c| {
+                    matches!(
+                        c.sample_format(),
+                        cpal::SampleFormat::F32 | cpal::SampleFormat::I16
+                    ) && c.channels() >= channels_u16
+                })
             });
 
-        let (actual_channels, actual_sample_rate) = if let Some(sc) = &supported_config {
+        let (actual_channels, actual_sample_rate, prefer_i16) = if let Some(sc) = chosen_range {
             (
                 sc.channels(),
                 sample_rate_u32.clamp(sc.min_sample_rate(), sc.max_sample_rate()),
+                sc.sample_format() == cpal::SampleFormat::I16,
             )
         } else if let Some(dc) = &default_config {
-            (dc.channels(), dc.sample_rate())
+            (
+                dc.channels(),
+                dc.sample_rate(),
+                dc.sample_format() == cpal::SampleFormat::I16,
+            )
         } else {
-            (channels_u16, sample_rate_u32)
+            (channels_u16, sample_rate_u32, cfg!(target_endian = "big"))
         };
 
         let config = cpal::StreamConfig {
@@ -404,38 +604,85 @@ fn start_native_audio_stream(handle: &super::audio_state::AudioStreamHandle) -> 
         };
 
         let source_channels = channels_u16;
-        let mut resampler =
-            LinearResampler::new(source_channels, sample_rate_u32, actual_sample_rate);
         let stream = if is_source_bool {
-            device.build_output_stream(
-                config,
-                move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                    if actual_sample_rate == sample_rate_u32 || sample_rate_u32 == 0 {
-                        write_output_samples(
-                            data,
-                            &buf_clone,
-                            &pos_clone,
-                            &running_clone,
-                            bits_per_sample,
-                            source_channels,
-                            actual_channels,
-                        );
-                    } else {
-                        resampler.write_resampled_output_samples(
-                            data,
-                            &buf_clone,
-                            &pos_clone,
-                            &running_clone,
-                            bits_per_sample,
-                            actual_channels,
-                        );
-                    }
-                },
-                |err| {
-                    tracing::error!("Audio output stream error: {err}");
-                },
-                None,
-            )
+            let build_float_stream = |cfg: cpal::StreamConfig| {
+                let buf = Arc::clone(&buf_clone);
+                let pos = Arc::clone(&pos_clone);
+                let run = Arc::clone(&running_clone);
+                let mut resampler =
+                    LinearResampler::new(source_channels, sample_rate_u32, actual_sample_rate);
+                device.build_output_stream(
+                    cfg,
+                    move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                        if actual_sample_rate == sample_rate_u32 || sample_rate_u32 == 0 {
+                            write_output_samples(
+                                data,
+                                &buf,
+                                &pos,
+                                &run,
+                                pcm_fmt,
+                                source_channels,
+                                actual_channels,
+                            );
+                        } else {
+                            resampler.write_resampled_output_samples(
+                                data,
+                                &buf,
+                                &pos,
+                                &run,
+                                pcm_fmt,
+                                actual_channels,
+                            );
+                        }
+                    },
+                    |err| {
+                        tracing::error!("Audio output stream error: {err}");
+                    },
+                    None,
+                )
+            };
+            let build_pcm16_stream = |cfg: cpal::StreamConfig| {
+                let buf = Arc::clone(&buf_clone);
+                let pos = Arc::clone(&pos_clone);
+                let run = Arc::clone(&running_clone);
+                let mut resampler =
+                    LinearResampler::new(source_channels, sample_rate_u32, actual_sample_rate);
+                device.build_output_stream(
+                    cfg,
+                    move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
+                        if actual_sample_rate == sample_rate_u32 || sample_rate_u32 == 0 {
+                            write_output_samples_i16(
+                                data,
+                                &buf,
+                                &pos,
+                                &run,
+                                pcm_fmt,
+                                source_channels,
+                                actual_channels,
+                            );
+                        } else {
+                            resampler.write_resampled_output_samples_i16(
+                                data,
+                                &buf,
+                                &pos,
+                                &run,
+                                pcm_fmt,
+                                actual_channels,
+                            );
+                        }
+                    },
+                    |err| {
+                        tracing::error!("Audio i16 output stream error: {err}");
+                    },
+                    None,
+                )
+            };
+
+            if prefer_i16 {
+                build_pcm16_stream(config).or_else(|_| build_float_stream(config))
+            } else {
+                build_float_stream(config).or_else(|_| build_pcm16_stream(config))
+            }
         } else {
             device.build_input_stream(
                 config,
@@ -457,30 +704,136 @@ fn start_native_audio_stream(handle: &super::audio_state::AudioStreamHandle) -> 
         let _ = stream.play();
         let _ = tx.send(true);
 
-        while !close_clone.load(Ordering::Relaxed) {
-            std::thread::sleep(std::time::Duration::from_millis(50));
+        while !close_clone.load(Ordering::Acquire) {
+            std::thread::park_timeout(std::time::Duration::from_millis(50));
         }
         drop(stream);
     });
 
-    // Even if the audio device failed, create the handle so Java can proceed.
-    // Audio data will simply be discarded if no device is available.
-    rx.recv().unwrap_or(false)
+    if rx.recv().unwrap_or(false) {
+        Some(join_handle)
+    } else {
+        let _ = join_handle.join();
+        None
+    }
+}
+
+/// Starts a pure-Rust Linux ALSA kernel `ioctl` PCM playback thread (`/dev/snd/pcmC*D*p`,
+/// `S16_BE` native on PS3 `snd_ps3` / `S16_LE` on little-endian Linux).
+#[cfg(target_os = "linux")]
+fn start_linux_alsa_ioctl_stream(
+    handle: &super::audio_state::AudioStreamHandle,
+) -> Option<std::thread::JoinHandle<()>> {
+    let buf_clone = Arc::clone(&handle.buffer);
+    let pos_clone = Arc::clone(&handle.byte_position);
+    let running_clone = Arc::clone(&handle.is_running);
+    let close_clone = Arc::clone(&handle.close_signal);
+    let pcm_fmt = PcmFormat {
+        bits_per_sample: handle.sample_size_bits,
+        is_signed: handle.is_signed,
+        is_big_endian: handle.is_big_endian,
+    };
+    let source_channels = handle.channels;
+    let sample_rate_u32 = handle.sample_rate;
+    let (tx, rx) = std::sync::mpsc::channel();
+
+    let join_handle = std::thread::spawn(move || {
+        let Ok(mut pcm) = super::alsa_ioctl::AlsaIoctlPcm::open(sample_rate_u32, source_channels)
+        else {
+            let _ = tx.send(false);
+            return;
+        };
+        let actual_channels = pcm.channels.max(1);
+        let actual_sample_rate = pcm.sample_rate;
+        let period_frames = pcm.period_frames.max(1);
+        let period_samples = period_frames.saturating_mul(usize::from(actual_channels));
+        let mut period_buf = vec![0i16; period_samples];
+        let mut resampler =
+            LinearResampler::new(source_channels, sample_rate_u32, actual_sample_rate);
+        let mut was_running = false;
+        let mut last_flush_gen = buf_clone.flush_generation();
+        let _ = tx.send(true);
+
+        while !close_clone.load(Ordering::Acquire) {
+            let running = running_clone.load(Ordering::Acquire);
+            if !running {
+                let flush_gen = buf_clone.flush_generation();
+                if was_running || flush_gen != last_flush_gen {
+                    let _ = pcm.drop_and_prepare();
+                    resampler.reset();
+                    was_running = false;
+                    last_flush_gen = flush_gen;
+                }
+                std::thread::park_timeout(std::time::Duration::from_millis(10));
+                continue;
+            }
+            was_running = true;
+            // Verify `flush_generation` under the same ring-buffer lock acquisition used to pop
+            // samples so a concurrent `nFlush()` + `nWrite()` never drops post-flush audio.
+            let rendered = if actual_sample_rate == sample_rate_u32 || sample_rate_u32 == 0 {
+                write_output_samples_i16_if_unflushed(
+                    &mut period_buf,
+                    &buf_clone,
+                    &pos_clone,
+                    &running_clone,
+                    pcm_fmt,
+                    source_channels,
+                    actual_channels,
+                    last_flush_gen,
+                )
+            } else {
+                resampler.write_resampled_output_samples_i16_if_unflushed(
+                    &mut period_buf,
+                    &buf_clone,
+                    &pos_clone,
+                    &running_clone,
+                    pcm_fmt,
+                    actual_channels,
+                    last_flush_gen,
+                )
+            };
+            if let Err(new_flush_gen) = rendered {
+                let _ = pcm.drop_and_prepare();
+                resampler.reset();
+                last_flush_gen = new_flush_gen;
+                continue;
+            }
+            if pcm.write_i16_interleaved(&period_buf).is_err() {
+                std::thread::park_timeout(std::time::Duration::from_millis(10));
+            }
+        }
+    });
+
+    if rx.recv().unwrap_or(false) {
+        Some(join_handle)
+    } else {
+        let _ = join_handle.join();
+        None
+    }
 }
 
 /// Stateful linear resampler used when the host audio output device runs at a different sample
-/// rate than the Java `AudioFormat` (for example, 48 kHz Bluetooth output for a 44.1 kHz stream).
-#[cfg(not(target_family = "wasm"))]
+/// rate than the Java `AudioFormat` (for example, 48 kHz HDMI/PS3 output for a 22.05/44.1 kHz stream).
+#[cfg(all(
+    not(target_family = "wasm"),
+    any(feature = "audio-cpal", target_os = "linux", test)
+))]
 struct LinearResampler {
     source_channels: u16,
     step: f64,
     frac: f64,
     primed: bool,
+    #[cfg(any(feature = "audio-cpal", test))]
+    last_flush_generation: u64,
     prev_frame: Vec<f32>,
     curr_frame: Vec<f32>,
+    scratch_f32: Vec<f32>,
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(
+    not(target_family = "wasm"),
+    any(feature = "audio-cpal", target_os = "linux", test)
+))]
 impl LinearResampler {
     fn new(source_channels: u16, source_rate: u32, actual_rate: u32) -> Self {
         let ch = usize::from(source_channels.max(1));
@@ -494,46 +847,45 @@ impl LinearResampler {
             step,
             frac: 0.0,
             primed: false,
+            #[cfg(any(feature = "audio-cpal", test))]
+            last_flush_generation: 0,
             prev_frame: vec![0.0; ch],
             curr_frame: vec![0.0; ch],
+            scratch_f32: Vec::new(),
         }
     }
 
+    fn reset(&mut self) {
+        self.frac = 0.0;
+        self.primed = false;
+        self.prev_frame.fill(0.0);
+        self.curr_frame.fill(0.0);
+    }
+
     #[expect(clippy::cast_possible_truncation)]
-    fn write_resampled_output_samples(
+    fn write_resampled_output_samples_locked(
         &mut self,
         data: &mut [f32],
-        buffer: &std::sync::Mutex<std::collections::VecDeque<u8>>,
-        byte_position: &portable_atomic::AtomicI64,
-        is_running: &std::sync::atomic::AtomicBool,
-        bits_per_sample: u32,
-        actual_channels: u16,
-    ) {
-        if !is_running.load(Ordering::Relaxed) {
-            data.fill(0.0);
-            return;
-        }
-        let Ok(mut buffer) = buffer.lock() else {
-            data.fill(0.0);
-            return;
-        };
-        let bytes_per_frame =
-            usize::from(self.source_channels) * if bits_per_sample == 16 { 2 } else { 1 };
+        guard: &mut super::audio_state::AudioRingBufferGuard<'_>,
+        fmt: PcmFormat,
+        dst_ch: usize,
+    ) -> i64 {
+        let bytes_per_frame = usize::from(self.source_channels) * fmt.bytes_per_sample();
         let mut bytes_consumed = 0i64;
-        if !self.primed && buffer.len() >= bytes_per_frame {
+        if !self.primed && guard.len() >= bytes_per_frame {
             for sample in &mut self.prev_frame {
-                *sample = decode_sample(&mut buffer, bits_per_sample, &mut bytes_consumed);
+                *sample = fmt.decode_sample_f32(guard, &mut bytes_consumed);
             }
-            if buffer.len() >= bytes_per_frame {
+            if guard.len() >= bytes_per_frame {
                 for sample in &mut self.curr_frame {
-                    *sample = decode_sample(&mut buffer, bits_per_sample, &mut bytes_consumed);
+                    *sample = fmt.decode_sample_f32(guard, &mut bytes_consumed);
                 }
             } else {
                 self.curr_frame.copy_from_slice(&self.prev_frame);
             }
             self.primed = true;
         }
-        for frame in data.chunks_mut(usize::from(actual_channels)) {
+        for frame in data.chunks_mut(dst_ch) {
             #[expect(clippy::cast_sign_loss)]
             let advance = if self.frac >= 1.0 {
                 let n = self.frac.trunc() as usize;
@@ -544,9 +896,9 @@ impl LinearResampler {
             };
             for _ in 0..advance {
                 self.prev_frame.copy_from_slice(&self.curr_frame);
-                if buffer.len() >= bytes_per_frame {
+                if guard.len() >= bytes_per_frame {
                     for sample in &mut self.curr_frame {
-                        *sample = decode_sample(&mut buffer, bits_per_sample, &mut bytes_consumed);
+                        *sample = fmt.decode_sample_f32(guard, &mut bytes_consumed);
                     }
                 } else {
                     self.curr_frame.fill(0.0);
@@ -557,6 +909,14 @@ impl LinearResampler {
                 let p = self.prev_frame.first().copied().unwrap_or(0.0);
                 let c = self.curr_frame.first().copied().unwrap_or(0.0);
                 frame.fill((c - p).mul_add(alpha, p));
+            } else if dst_ch == 1 {
+                let mut sum = 0.0f32;
+                for (&p, &c) in self.prev_frame.iter().zip(self.curr_frame.iter()) {
+                    sum += (c - p).mul_add(alpha, p);
+                }
+                if let Some(out) = frame.first_mut() {
+                    *out = sum / f32::from(self.source_channels);
+                }
             } else {
                 for (ch_idx, out) in frame.iter_mut().enumerate() {
                     if let (Some(&p), Some(&c)) =
@@ -570,79 +930,273 @@ impl LinearResampler {
             }
             self.frac += self.step;
         }
+        bytes_consumed
+    }
+
+    #[cfg(any(feature = "audio-cpal", test))]
+    fn write_resampled_output_samples(
+        &mut self,
+        data: &mut [f32],
+        buffer: &super::audio_state::AudioRingBuffer,
+        byte_position: &portable_atomic::AtomicI64,
+        is_running: &std::sync::atomic::AtomicBool,
+        fmt: PcmFormat,
+        actual_channels: u16,
+    ) {
+        let dst_ch = usize::from(actual_channels);
+        if !is_running.load(Ordering::Acquire) || dst_ch == 0 {
+            data.fill(0.0);
+            return;
+        }
+        let mut guard = buffer.lock();
+        let flush_gen = guard.flush_generation();
+        if flush_gen != self.last_flush_generation {
+            self.reset();
+            self.last_flush_generation = flush_gen;
+        }
+        let bytes_consumed =
+            self.write_resampled_output_samples_locked(data, &mut guard, fmt, dst_ch);
+        drop(guard);
         byte_position.fetch_add(bytes_consumed, Ordering::Relaxed);
     }
-}
 
-/// Decodes one complete PCM sample, leaving incomplete samples buffered.
-#[cfg(not(target_family = "wasm"))]
-fn decode_sample(
-    buffer: &mut std::collections::VecDeque<u8>,
-    bits_per_sample: u32,
-    bytes_consumed: &mut i64,
-) -> f32 {
-    if bits_per_sample == 16 {
-        if buffer.len() < 2 {
-            return 0.0;
+    #[cfg(any(feature = "audio-cpal", test))]
+    #[expect(clippy::cast_possible_truncation)]
+    fn write_resampled_output_samples_i16(
+        &mut self,
+        data: &mut [i16],
+        buffer: &super::audio_state::AudioRingBuffer,
+        byte_position: &portable_atomic::AtomicI64,
+        is_running: &std::sync::atomic::AtomicBool,
+        fmt: PcmFormat,
+        actual_channels: u16,
+    ) {
+        if !is_running.load(Ordering::Acquire) || actual_channels == 0 {
+            data.fill(0);
+            return;
         }
-        let low = buffer.pop_front().unwrap_or(0);
-        let high = buffer.pop_front().unwrap_or(0);
-        *bytes_consumed += 2;
-        return f32::from(i16::from_le_bytes([low, high])) / 32768.0;
+        let mut scratch = std::mem::take(&mut self.scratch_f32);
+        if scratch.len() < data.len() {
+            scratch.resize(data.len(), 0.0);
+        }
+        if let Some(f32_tmp) = scratch.get_mut(..data.len()) {
+            self.write_resampled_output_samples(
+                f32_tmp,
+                buffer,
+                byte_position,
+                is_running,
+                fmt,
+                actual_channels,
+            );
+            for (dst, &s) in data.iter_mut().zip(f32_tmp.iter()) {
+                *dst = (s * 32_768.0).clamp(-32_768.0, 32_767.0) as i16;
+            }
+        }
+        self.scratch_f32 = scratch;
     }
-    let Some(byte) = buffer.pop_front() else {
-        return 0.0;
-    };
-    *bytes_consumed += 1;
-    (f32::from(byte) - 128.0) / 128.0
+
+    #[cfg(target_os = "linux")]
+    #[expect(clippy::cast_possible_truncation, clippy::too_many_arguments)]
+    fn write_resampled_output_samples_i16_if_unflushed(
+        &mut self,
+        data: &mut [i16],
+        buffer: &super::audio_state::AudioRingBuffer,
+        byte_position: &portable_atomic::AtomicI64,
+        is_running: &std::sync::atomic::AtomicBool,
+        fmt: PcmFormat,
+        actual_channels: u16,
+        expected_flush_gen: u64,
+    ) -> std::result::Result<(), u64> {
+        let dst_ch = usize::from(actual_channels);
+        if !is_running.load(Ordering::Acquire) || dst_ch == 0 {
+            data.fill(0);
+            return Ok(());
+        }
+        let mut scratch = std::mem::take(&mut self.scratch_f32);
+        if scratch.len() < data.len() {
+            scratch.resize(data.len(), 0.0);
+        }
+        let result = if let Some(f32_tmp) = scratch.get_mut(..data.len()) {
+            let mut guard = buffer.lock();
+            let flush_gen = guard.flush_generation();
+            if flush_gen == expected_flush_gen {
+                let bytes_consumed =
+                    self.write_resampled_output_samples_locked(f32_tmp, &mut guard, fmt, dst_ch);
+                drop(guard);
+                byte_position.fetch_add(bytes_consumed, Ordering::Relaxed);
+                for (dst, &s) in data.iter_mut().zip(f32_tmp.iter()) {
+                    *dst = (s * 32_768.0).clamp(-32_768.0, 32_767.0) as i16;
+                }
+                Ok(())
+            } else {
+                Err(flush_gen)
+            }
+        } else {
+            Ok(())
+        };
+        self.scratch_f32 = scratch;
+        result
+    }
 }
 
-/// Fills output frames and advances the position by the number of consumed bytes.
-#[cfg(not(target_family = "wasm"))]
+/// Fills `f32` output frames from the synchronized ring buffer with whole-frame atomicity and
+/// advances the byte position.
+#[cfg(all(not(target_family = "wasm"), any(feature = "audio-cpal", test)))]
 fn write_output_samples(
     data: &mut [f32],
-    buffer: &std::sync::Mutex<std::collections::VecDeque<u8>>,
+    buffer: &super::audio_state::AudioRingBuffer,
     byte_position: &portable_atomic::AtomicI64,
     is_running: &std::sync::atomic::AtomicBool,
-    bits_per_sample: u32,
+    fmt: PcmFormat,
     source_channels: u16,
     actual_channels: u16,
 ) {
-    if !is_running.load(Ordering::Relaxed) {
+    let src_ch = usize::from(source_channels);
+    let dst_ch = usize::from(actual_channels);
+    if !is_running.load(Ordering::Acquire) || src_ch == 0 || dst_ch == 0 {
         data.fill(0.0);
         return;
     }
-    let Ok(mut buffer) = buffer.lock() else {
-        data.fill(0.0);
-        return;
-    };
+    let bytes_per_frame = src_ch * fmt.bytes_per_sample();
     let mut bytes_consumed = 0;
-    for frame in data.chunks_mut(usize::from(actual_channels)) {
-        let sample = decode_sample(&mut buffer, bits_per_sample, &mut bytes_consumed);
-        if source_channels == 1 {
-            // Mono source: duplicate to all output channels.
-            frame.fill(sample);
+    let mut guard = buffer.lock();
+    for frame in data.chunks_mut(dst_ch) {
+        if frame.len() < dst_ch || guard.len() < bytes_per_frame {
+            frame.fill(0.0);
             continue;
         }
-        if let Some(first_channel) = frame.first_mut() {
-            *first_channel = sample;
-        }
-        for channel in frame
-            .iter_mut()
-            .skip(1)
-            .take(usize::from(source_channels - 1))
-        {
-            *channel = decode_sample(&mut buffer, bits_per_sample, &mut bytes_consumed);
-        }
-        for channel in frame.iter_mut().skip(usize::from(source_channels)) {
-            *channel = 0.0;
+        if src_ch == 1 {
+            // Mono source: duplicate to all output channels.
+            let sample = fmt.decode_sample_f32(&mut guard, &mut bytes_consumed);
+            frame.fill(sample);
+        } else if dst_ch == 1 {
+            // Multi-channel source on mono hardware: downmix all source channels cleanly.
+            let mut sum = 0.0f32;
+            for _ in 0..src_ch {
+                sum += fmt.decode_sample_f32(&mut guard, &mut bytes_consumed);
+            }
+            if let Some(out) = frame.first_mut() {
+                *out = sum / f32::from(source_channels);
+            }
+        } else {
+            for ch_idx in 0..src_ch {
+                let sample = fmt.decode_sample_f32(&mut guard, &mut bytes_consumed);
+                if let Some(out) = frame.get_mut(ch_idx) {
+                    *out = sample;
+                }
+            }
+            for channel in frame.iter_mut().skip(src_ch) {
+                *channel = 0.0;
+            }
         }
     }
+    drop(guard);
     byte_position.fetch_add(bytes_consumed, Ordering::Relaxed);
 }
 
+#[cfg(all(
+    not(target_family = "wasm"),
+    any(feature = "audio-cpal", target_os = "linux", test)
+))]
+fn write_output_samples_i16_locked(
+    data: &mut [i16],
+    guard: &mut super::audio_state::AudioRingBufferGuard<'_>,
+    fmt: PcmFormat,
+    source_channels: u16,
+    actual_channels: u16,
+) -> i64 {
+    let src_ch = usize::from(source_channels);
+    let dst_ch = usize::from(actual_channels);
+    let bytes_per_frame = src_ch * fmt.bytes_per_sample();
+    let mut bytes_consumed = 0;
+    for frame in data.chunks_mut(dst_ch) {
+        if frame.len() < dst_ch || guard.len() < bytes_per_frame {
+            frame.fill(0);
+            continue;
+        }
+        if src_ch == 1 {
+            let sample = fmt.decode_sample_i16(guard, &mut bytes_consumed);
+            frame.fill(sample);
+        } else if dst_ch == 1 {
+            let mut sum = 0i32;
+            for _ in 0..src_ch {
+                sum += i32::from(fmt.decode_sample_i16(guard, &mut bytes_consumed));
+            }
+            if let Some(out) = frame.first_mut() {
+                #[expect(clippy::cast_possible_truncation)]
+                {
+                    *out = (sum / i32::from(source_channels)) as i16;
+                }
+            }
+        } else {
+            for ch_idx in 0..src_ch {
+                let sample = fmt.decode_sample_i16(guard, &mut bytes_consumed);
+                if let Some(out) = frame.get_mut(ch_idx) {
+                    *out = sample;
+                }
+            }
+            for channel in frame.iter_mut().skip(src_ch) {
+                *channel = 0;
+            }
+        }
+    }
+    bytes_consumed
+}
+
+/// Fills native-endian `i16` output frames (`S16_BE` on big-endian PS3 `snd_ps3`, `S16_LE` on
+/// little-endian hosts) directly from the synchronized ring buffer with whole-frame atomicity
+/// and zero float conversions.
+#[cfg(all(not(target_family = "wasm"), any(feature = "audio-cpal", test)))]
+fn write_output_samples_i16(
+    data: &mut [i16],
+    buffer: &super::audio_state::AudioRingBuffer,
+    byte_position: &portable_atomic::AtomicI64,
+    is_running: &std::sync::atomic::AtomicBool,
+    fmt: PcmFormat,
+    source_channels: u16,
+    actual_channels: u16,
+) {
+    if !is_running.load(Ordering::Acquire) || source_channels == 0 || actual_channels == 0 {
+        data.fill(0);
+        return;
+    }
+    let mut guard = buffer.lock();
+    let bytes_consumed =
+        write_output_samples_i16_locked(data, &mut guard, fmt, source_channels, actual_channels);
+    drop(guard);
+    byte_position.fetch_add(bytes_consumed, Ordering::Relaxed);
+}
+
+#[cfg(target_os = "linux")]
+#[expect(clippy::too_many_arguments)]
+fn write_output_samples_i16_if_unflushed(
+    data: &mut [i16],
+    buffer: &super::audio_state::AudioRingBuffer,
+    byte_position: &portable_atomic::AtomicI64,
+    is_running: &std::sync::atomic::AtomicBool,
+    fmt: PcmFormat,
+    source_channels: u16,
+    actual_channels: u16,
+    expected_flush_gen: u64,
+) -> std::result::Result<(), u64> {
+    if !is_running.load(Ordering::Acquire) || source_channels == 0 || actual_channels == 0 {
+        data.fill(0);
+        return Ok(());
+    }
+    let mut guard = buffer.lock();
+    let flush_gen = guard.flush_generation();
+    if flush_gen != expected_flush_gen {
+        return Err(flush_gen);
+    }
+    let bytes_consumed =
+        write_output_samples_i16_locked(data, &mut guard, fmt, source_channels, actual_channels);
+    drop(guard);
+    byte_position.fetch_add(bytes_consumed, Ordering::Relaxed);
+    Ok(())
+}
+
 /// Buffers captured samples and advances the input byte position.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(not(target_family = "wasm"), any(feature = "audio-cpal", test)))]
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
@@ -650,29 +1204,24 @@ fn write_output_samples(
 )]
 fn read_input_samples(
     data: &[f32],
-    buffer: &std::sync::Mutex<std::collections::VecDeque<u8>>,
+    buffer: &super::audio_state::AudioRingBuffer,
     byte_position: &portable_atomic::AtomicI64,
     is_running: &std::sync::atomic::AtomicBool,
 ) {
     if !is_running.load(Ordering::Relaxed) {
         return;
     }
-    let Ok(mut buffer) = buffer.lock() else {
-        return;
-    };
+    let mut encoded = Vec::with_capacity(data.len());
     for &sample in data {
         let byte = f32::mul_add(sample, 128.0, 128.0).clamp(0.0, 255.0) as u8;
-        buffer.push_back(byte);
+        encoded.push(byte);
     }
+    let _ = buffer.write_slice(&encoded);
     byte_position.fetch_add(data.len() as i64, Ordering::Relaxed);
 }
 
 #[intrinsic_method("com/sun/media/sound/DirectAudioDevice.nRead(J[BIII)I", Any)]
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_possible_wrap
-)]
+#[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
 pub fn n_read<T: ristretto_types::Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
@@ -690,13 +1239,9 @@ pub fn n_read<T: ristretto_types::Thread + 'static>(
     let handles = audio.audio_handles();
     let guard = handles.read();
     if let Some(handle) = guard.get(&handle_id) {
-        let mut buf = handle
-            .buffer
-            .lock()
-            .map_err(|_| ristretto_types::Error::InternalError("buffer lock poisoned".into()))?;
-        let available = buf.len().min(len as usize);
-        let _bytes: Vec<u8> = buf.drain(..available).collect();
-        return Ok(Some(Value::Int(available as i32)));
+        let requested = usize::try_from(len).unwrap_or(0);
+        let drained = handle.buffer.drain_up_to(requested);
+        return Ok(Some(Value::Int(drained.len() as i32)));
     }
     Ok(Some(Value::Int(0)))
 }
@@ -751,7 +1296,11 @@ pub fn n_start<T: ristretto_types::Thread + 'static>(
     let handles = audio.audio_handles();
     let guard = handles.read();
     if let Some(handle) = guard.get(&handle_id) {
-        handle.is_running.store(true, Ordering::Relaxed);
+        handle.is_running.store(true, Ordering::Release);
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(worker) = &handle.worker_thread {
+            worker.thread().unpark();
+        }
         #[cfg(all(target_family = "wasm", target_os = "unknown"))]
         if let Some(ctx) = &handle.audio_context {
             let _ = ctx.inner().resume();
@@ -774,7 +1323,11 @@ pub fn n_stop<T: ristretto_types::Thread + 'static>(
     let handles = audio.audio_handles();
     let guard = handles.read();
     if let Some(handle) = guard.get(&handle_id) {
-        handle.is_running.store(false, Ordering::Relaxed);
+        handle.is_running.store(false, Ordering::Release);
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(worker) = &handle.worker_thread {
+            worker.thread().unpark();
+        }
         #[cfg(all(target_family = "wasm", target_os = "unknown"))]
         if let Some(ctx) = &handle.audio_context {
             let _ = ctx.inner().suspend();
@@ -815,7 +1368,12 @@ pub fn n_write<T: ristretto_types::Thread + 'static>(
                 && let Some(pcm_bytes) = bytes.get(start..end)
             {
                 if let Some(bridge) = vm.display_backend().and_then(|b| b.audio_bridge()) {
-                    let samples = decode_pcm_to_f32(pcm_bytes, handle.sample_size_bits);
+                    let fmt = PcmFormat {
+                        bits_per_sample: handle.sample_size_bits,
+                        is_signed: handle.is_signed,
+                        is_big_endian: handle.is_big_endian,
+                    };
+                    let samples = decode_pcm_to_f32(pcm_bytes, fmt);
                     if !samples.is_empty() {
                         bridge.write_pcm(handle_id, handle.sample_rate, handle.channels, &samples);
                     }
@@ -846,20 +1404,11 @@ pub fn n_write<T: ristretto_types::Thread + 'static>(
                         );
                         return Ok(Some(Value::Int(len)));
                     }
-                    let mut buf = handle.buffer.lock().map_err(|_| {
-                        ristretto_types::Error::InternalError("buffer lock poisoned".into())
-                    })?;
-                    // Limit how much we write to available buffer space to create
-                    // backpressure, matching JDK native nWrite behavior.
-                    let available = handle.buffer_size_bytes.saturating_sub(buf.len());
-                    let to_write = available.min(end - start);
-                    let actual_end = start + to_write;
-                    if let Some(bytes_to_write) = bytes.get(start..actual_end) {
-                        for &byte in bytes_to_write {
-                            buf.push_back(byte);
-                        }
-                        return Ok(Some(Value::Int(i32::try_from(to_write)?)));
-                    }
+                    // Whole-frame aligned write bounded by ring-buffer capacity for JDK
+                    // backpressure, preventing partial-frame writes from inverting channels.
+                    let frame_align = usize::try_from(handle.frame_size).unwrap_or(1).max(1);
+                    let written = handle.buffer.write_slice_aligned(pcm_bytes, frame_align);
+                    return Ok(Some(Value::Int(i32::try_from(written)?)));
                 }
             }
         }
@@ -876,21 +1425,32 @@ pub fn n_write<T: ristretto_types::Thread + 'static>(
     }
 }
 
-/// Converts raw little-endian PCM bytes into interleaved `[-1.0, 1.0]` `f32` samples.
+/// Converts raw PCM bytes (honoring endianness and signedness) into interleaved `[-1.0, 1.0]`
+/// `f32` samples.
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 #[expect(clippy::cast_precision_loss)]
-fn decode_pcm_to_f32(pcm_bytes: &[u8], sample_size_bits: u32) -> Vec<f32> {
-    match sample_size_bits {
+fn decode_pcm_to_f32(pcm_bytes: &[u8], fmt: PcmFormat) -> Vec<f32> {
+    match fmt.bits_per_sample {
         8 => pcm_bytes
             .iter()
-            .map(|&b| (f32::from(b) - 128.0) / 128.0)
+            .map(|&b| {
+                if fmt.is_signed {
+                    f32::from(b.cast_signed()) / 128.0
+                } else {
+                    (f32::from(b) - 128.0) / 128.0
+                }
+            })
             .collect(),
         24 => pcm_bytes
             .as_chunks::<3>()
             .0
             .iter()
             .map(|&[b0, b1, b2]| {
-                let s = i32::from_le_bytes([0, b0, b1, b2]) >> 8;
+                let s = if fmt.is_big_endian {
+                    i32::from_be_bytes([b0, b1, b2, 0]) >> 8
+                } else {
+                    i32::from_le_bytes([0, b0, b1, b2]) >> 8
+                };
                 s as f32 / 8_388_608.0
             })
             .collect(),
@@ -898,9 +1458,84 @@ fn decode_pcm_to_f32(pcm_bytes: &[u8], sample_size_bits: u32) -> Vec<f32> {
             .as_chunks::<2>()
             .0
             .iter()
-            .map(|&[b0, b1]| f32::from(i16::from_le_bytes([b0, b1])) / 32768.0)
+            .map(|&[b0, b1]| {
+                let raw = if fmt.is_big_endian {
+                    u16::from_be_bytes([b0, b1])
+                } else {
+                    u16::from_le_bytes([b0, b1])
+                };
+                if fmt.is_signed {
+                    f32::from(raw.cast_signed()) / 32768.0
+                } else {
+                    (f32::from(raw) - 32768.0) / 32768.0
+                }
+            })
             .collect(),
     }
+}
+
+/// Decodes one channel of interleaved PCM bytes into `[-1.0, 1.0]` `f32` samples for Web Audio.
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+#[expect(clippy::cast_precision_loss)]
+fn decode_wasm_pcm_channel(
+    pcm_bytes: &[u8],
+    num_frames: usize,
+    ch: usize,
+    channels: usize,
+    fmt: PcmFormat,
+) -> Vec<f32> {
+    let mut samples = vec![0.0f32; num_frames];
+    for (i, sample) in samples.iter_mut().enumerate() {
+        *sample = match fmt.bits_per_sample {
+            8 => {
+                let idx = i * channels + ch;
+                let Some(&byte) = pcm_bytes.get(idx) else {
+                    continue;
+                };
+                if fmt.is_signed {
+                    f32::from(byte.cast_signed()) / 128.0
+                } else {
+                    (f32::from(byte) - 128.0) / 128.0
+                }
+            }
+            16 => {
+                let idx = (i * channels + ch) * 2;
+                let Some(bytes) = pcm_bytes.get(idx..idx + 2) else {
+                    continue;
+                };
+                let Ok([first, second]) = <[u8; 2]>::try_from(bytes) else {
+                    continue;
+                };
+                let raw = if fmt.is_big_endian {
+                    u16::from_be_bytes([first, second])
+                } else {
+                    u16::from_le_bytes([first, second])
+                };
+                if fmt.is_signed {
+                    f32::from(raw.cast_signed()) / 32768.0
+                } else {
+                    (f32::from(raw) - 32768.0) / 32768.0
+                }
+            }
+            24 => {
+                let idx = (i * channels + ch) * 3;
+                let Some(bytes) = pcm_bytes.get(idx..idx + 3) else {
+                    continue;
+                };
+                let Ok([first, second, third]) = <[u8; 3]>::try_from(bytes) else {
+                    continue;
+                };
+                let sample = if fmt.is_big_endian {
+                    i32::from_be_bytes([first, second, third, 0]) >> 8
+                } else {
+                    i32::from_le_bytes([0, first, second, third]) >> 8
+                };
+                sample as f32 / 8_388_608.0
+            }
+            _ => 0.0,
+        };
+    }
+    samples
 }
 
 /// Convert PCM bytes to float samples and schedule via Web Audio API.
@@ -928,7 +1563,7 @@ fn wasm_write_audio(
     };
 
     // Get audio format info and audio context from the handle
-    let (sample_rate, channels, sample_size_bits) = {
+    let (sample_rate, channels, fmt) = {
         let handles = audio.audio_handles();
         let guard = handles.read();
         let Some(handle) = guard.get(&handle_id) else {
@@ -937,7 +1572,15 @@ fn wasm_write_audio(
         handle
             .byte_position
             .fetch_add(pcm_bytes.len() as i64, Ordering::Relaxed);
-        (handle.sample_rate, handle.channels, handle.sample_size_bits)
+        (
+            handle.sample_rate,
+            handle.channels,
+            PcmFormat {
+                bits_per_sample: handle.sample_size_bits,
+                is_signed: handle.is_signed,
+                is_big_endian: handle.is_big_endian,
+            },
+        )
     };
 
     let handles = audio.audio_handles();
@@ -950,7 +1593,7 @@ fn wasm_write_audio(
     };
     let ctx = ctx_wrapper.inner();
 
-    let num_frames = match sample_size_bits {
+    let num_frames = match fmt.bits_per_sample {
         8 => pcm_bytes.len() / channels as usize,
         24 => pcm_bytes.len() / (3 * channels as usize),
         _ => pcm_bytes.len() / (2 * channels as usize),
@@ -970,41 +1613,7 @@ fn wasm_write_audio(
 
     // Convert PCM bytes to float samples per channel
     for ch in 0..channels as usize {
-        let mut samples = vec![0.0f32; num_frames];
-        for (i, sample) in samples.iter_mut().enumerate() {
-            *sample = match sample_size_bits {
-                8 => {
-                    let idx = i * channels as usize + ch;
-                    let Some(&byte) = pcm_bytes.get(idx) else {
-                        continue;
-                    };
-                    (f32::from(byte) - 128.0) / 128.0
-                }
-                16 => {
-                    let idx = (i * channels as usize + ch) * 2;
-                    let Some(bytes) = pcm_bytes.get(idx..idx + 2) else {
-                        continue;
-                    };
-                    let Ok([first, second]) = <[u8; 2]>::try_from(bytes) else {
-                        continue;
-                    };
-                    let sample = i16::from_le_bytes([first, second]);
-                    f32::from(sample) / 32768.0
-                }
-                24 => {
-                    let idx = (i * channels as usize + ch) * 3;
-                    let Some(bytes) = pcm_bytes.get(idx..idx + 3) else {
-                        continue;
-                    };
-                    let Ok([first, second, third]) = <[u8; 3]>::try_from(bytes) else {
-                        continue;
-                    };
-                    let sample = i32::from_le_bytes([0, first, second, third]);
-                    sample as f32 / 8_388_608.0
-                }
-                _ => 0.0,
-            };
-        }
+        let samples = decode_wasm_pcm_channel(pcm_bytes, num_frames, ch, channels as usize, fmt);
         let _ = audio_buffer.copy_to_channel(&samples, ch as i32);
     }
 
@@ -1035,21 +1644,86 @@ mod tests {
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn test_output_sample_decoding_and_channels() {
-        use std::collections::VecDeque;
-        use std::sync::Mutex;
+        use crate::com::sun::media::sound::audio_state::AudioRingBuffer;
         use std::sync::atomic::AtomicBool;
 
         let cases = [
-            (vec![0, 128, 0, 64], 16, 2, 2, vec![-1.0, 0.5], 4),
-            (vec![0, 128, 0, 64], 16, 1, 2, vec![-1.0, -1.0, 0.5, 0.5], 4),
-            (vec![0, 192], 8, 2, 3, vec![-1.0, 0.5, 0.0], 2),
-            (vec![0, 128, 42], 16, 2, 2, vec![-1.0, 0.0], 2),
-            (vec![], 16, 1, 2, vec![0.0, 0.0], 0),
-            (vec![192], 8, 1, 2, vec![0.5, 0.5, 0.0, 0.0], 1),
+            (
+                vec![0, 128, 0, 64],
+                16,
+                true,
+                false,
+                2,
+                2,
+                vec![-1.0, 0.5],
+                4,
+            ),
+            (
+                vec![0, 128, 0, 64],
+                16,
+                true,
+                false,
+                1,
+                2,
+                vec![-1.0, -1.0, 0.5, 0.5],
+                4,
+            ),
+            // Big-endian signed 16-bit PCM (`S16_BE`, PS3 native): 0x8000 = -1.0, 0x4000 = +0.5
+            (
+                vec![128, 0, 64, 0],
+                16,
+                true,
+                true,
+                2,
+                2,
+                vec![-1.0, 0.5],
+                4,
+            ),
+            // Unsigned 8-bit PCM
+            (vec![0, 192], 8, false, false, 2, 3, vec![-1.0, 0.5, 0.0], 2),
+            // Signed 8-bit PCM
+            (vec![0x80, 0x40], 8, true, false, 2, 2, vec![-1.0, 0.5], 2),
+            // Partial 4-byte stereo 16-bit frame is left unconsumed to preserve L/R alignment
+            (vec![0, 128, 42], 16, true, false, 2, 2, vec![0.0, 0.0], 0),
+            // Complete mono 16-bit frame is consumed while trailing incomplete byte stays buffered
+            (
+                vec![0, 128, 42],
+                16,
+                true,
+                false,
+                1,
+                2,
+                vec![-1.0, -1.0, 0.0, 0.0],
+                2,
+            ),
+            // Stereo source downmixed cleanly to mono output, consuming all source channels
+            (vec![0, 128, 0, 64], 16, true, false, 2, 1, vec![-0.25], 4),
+            (vec![], 16, true, false, 1, 2, vec![0.0, 0.0], 0),
+            (
+                vec![192],
+                8,
+                false,
+                false,
+                1,
+                2,
+                vec![0.5, 0.5, 0.0, 0.0],
+                1,
+            ),
         ];
-        for (bytes, bits, source_channels, actual_channels, expected, consumed) in cases {
-            let remaining: VecDeque<_> = bytes.iter().skip(consumed).copied().collect();
-            let buffer = Mutex::new(VecDeque::from(bytes));
+        for (
+            bytes,
+            bits,
+            is_signed,
+            is_big_endian,
+            source_channels,
+            actual_channels,
+            expected,
+            consumed,
+        ) in cases
+        {
+            let remaining: Vec<u8> = bytes.iter().skip(consumed).copied().collect();
+            let buffer = AudioRingBuffer::new(bytes.len().max(16));
+            let _ = buffer.write_slice(&bytes);
             let position = portable_atomic::AtomicI64::new(7);
             let mut output = vec![42.0; expected.len()];
             write_output_samples(
@@ -1057,7 +1731,11 @@ mod tests {
                 &buffer,
                 &position,
                 &AtomicBool::new(true),
-                bits,
+                PcmFormat {
+                    bits_per_sample: bits,
+                    is_signed,
+                    is_big_endian,
+                },
                 source_channels,
                 actual_channels,
             );
@@ -1066,36 +1744,343 @@ mod tests {
                 position.load(Ordering::Relaxed),
                 7 + i64::try_from(consumed).unwrap()
             );
-            assert_eq!(*buffer.lock().unwrap(), remaining);
+            assert_eq!(buffer.snapshot(), remaining);
         }
     }
 
     #[cfg(not(target_family = "wasm"))]
     #[test]
-    fn test_paused_audio_preserves_buffer_and_position() {
-        use std::collections::VecDeque;
-        use std::sync::Mutex;
+    fn test_i16_output_and_ring_buffer_wraparound() {
+        use crate::com::sun::media::sound::audio_state::AudioRingBuffer;
         use std::sync::atomic::AtomicBool;
 
-        let buffer = Mutex::new(VecDeque::from([192]));
+        // Ring buffer logical capacity = 8 (backing pow2 = 64); exercise multiple full wraparounds.
+        let buffer = AudioRingBuffer::new(8);
+        let position = portable_atomic::AtomicI64::new(0);
+        let running = AtomicBool::new(true);
+        let fmt_be = PcmFormat {
+            bits_per_sample: 16,
+            is_signed: true,
+            is_big_endian: true,
+        };
+        for round in 0..20i16 {
+            let s0 = round.wrapping_mul(1000);
+            let s1 = -s0;
+            let mut raw = [0u8; 4];
+            raw[0..2].copy_from_slice(&s0.to_be_bytes());
+            raw[2..4].copy_from_slice(&s1.to_be_bytes());
+            assert_eq!(buffer.write_slice(&raw), 4);
+            let mut out = [0i16; 2];
+            write_output_samples_i16(&mut out, &buffer, &position, &running, fmt_be, 2, 2);
+            assert_eq!(out, [s0, s1]);
+        }
+        assert_eq!(position.load(Ordering::Relaxed), 80);
+        assert!(buffer.is_empty());
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn test_i16_downmix_excess_channels_and_whole_frame_alignment() {
+        use crate::com::sun::media::sound::audio_state::AudioRingBuffer;
+        use std::sync::atomic::AtomicBool;
+
+        let fmt_be = PcmFormat {
+            bits_per_sample: 16,
+            is_signed: true,
+            is_big_endian: true,
+        };
+        let running = AtomicBool::new(true);
+
+        // Stereo source -> mono output must consume full 4-byte frames and downmix (L+R)/2.
+        let buffer = AudioRingBuffer::new(16);
+        let pos = portable_atomic::AtomicI64::new(0);
+        let mut raw = Vec::new();
+        for sample in [-10_000i16, 4_000, 20_000, -4_000] {
+            raw.extend_from_slice(&sample.to_be_bytes());
+        }
+        assert_eq!(buffer.write_slice_aligned(&raw, 4), 8);
+        let mut out = [0i16; 2];
+        write_output_samples_i16(&mut out, &buffer, &pos, &running, fmt_be, 2, 1);
+        assert_eq!(out, [-3_000, 8_000]);
+        assert_eq!(pos.load(Ordering::Relaxed), 8);
+        assert!(buffer.is_empty());
+
+        // 4-channel source -> 2-channel output consumes all 4 channels per frame.
+        let buffer4 = AudioRingBuffer::new(16);
+        let pos4 = portable_atomic::AtomicI64::new(0);
+        let mut raw4 = Vec::new();
+        for sample in [100i16, 200, 300, 400, 500, 600, 700, 800] {
+            raw4.extend_from_slice(&sample.to_be_bytes());
+        }
+        assert_eq!(buffer4.write_slice_aligned(&raw4, 8), 16);
+        let mut out2 = [0i16; 4];
+        write_output_samples_i16(&mut out2, &buffer4, &pos4, &running, fmt_be, 4, 2);
+        assert_eq!(out2, [100, 200, 500, 600]);
+        assert_eq!(pos4.load(Ordering::Relaxed), 16);
+        assert!(buffer4.is_empty());
+
+        // Partial capacity (6 bytes with frame_align = 4) writes only 4 bytes, preserving L/R order.
+        let buf_partial = AudioRingBuffer::new(6);
+        assert_eq!(buf_partial.write_slice_aligned(&raw, 4), 4);
+        assert_eq!(buf_partial.len(), 4);
+        // Partial 2-byte stereo frame in ring buffer is NOT popped by consumer.
+        let buf_half = AudioRingBuffer::new(8);
+        assert_eq!(buf_half.write_slice(raw.get(..2).expect("two bytes")), 2);
+        let pos_half = portable_atomic::AtomicI64::new(0);
+        let mut out_half = [99i16; 2];
+        write_output_samples_i16(&mut out_half, &buf_half, &pos_half, &running, fmt_be, 2, 2);
+        assert_eq!(out_half, [0, 0]);
+        assert_eq!(pos_half.load(Ordering::Relaxed), 0);
+        assert_eq!(buf_half.len(), 2);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn test_ring_buffer_concurrent_write_flush_and_consume_invariants() {
+        use crate::com::sun::media::sound::audio_state::AudioRingBuffer;
+        use std::sync::atomic::AtomicBool;
+
+        let buffer = Arc::new(AudioRingBuffer::new(128));
+        let done = Arc::new(AtomicBool::new(false));
+        let position = Arc::new(portable_atomic::AtomicI64::new(0));
+        let running = Arc::new(AtomicBool::new(true));
+        let fmt = PcmFormat {
+            bits_per_sample: 16,
+            is_signed: true,
+            is_big_endian: false,
+        };
+
+        let consumer_buf = Arc::clone(&buffer);
+        let consumer_done = Arc::clone(&done);
+        let consumer_pos = Arc::clone(&position);
+        let consumer_run = Arc::clone(&running);
+        let consumer = std::thread::spawn(move || {
+            let mut out = [0i16; 32];
+            while !consumer_done.load(Ordering::Relaxed) {
+                write_output_samples_i16(
+                    &mut out,
+                    &consumer_buf,
+                    &consumer_pos,
+                    &consumer_run,
+                    fmt,
+                    2,
+                    2,
+                );
+                // Every frame written by producer has L == 0x1234 and R == -0x1234 (or silence 0, 0).
+                for &frame in out.as_chunks::<2>().0 {
+                    assert!(
+                        frame == [0, 0] || frame == [0x1234, -0x1234],
+                        "channel alignment broken: {frame:?}"
+                    );
+                }
+            }
+        });
+
+        let [l0, l1] = 0x1234i16.to_le_bytes();
+        let [r0, r1] = (-0x1234i16).to_le_bytes();
+        let mut stereo_frame = [0u8; 16];
+        for chunk in stereo_frame.as_chunks_mut::<4>().0 {
+            *chunk = [l0, l1, r0, r1];
+        }
+        for i in 0..2_000u32 {
+            let written = buffer.write_slice_aligned(&stereo_frame, 4);
+            assert_eq!(written % 4, 0);
+            assert!(buffer.len() <= 128);
+            if i % 17 == 0 {
+                buffer.clear();
+            }
+        }
+        done.store(true, Ordering::Relaxed);
+        consumer.join().expect("consumer thread");
+        assert!(buffer.len() <= 128);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn test_resampler_resets_on_flush_and_reuses_i16_scratch() {
+        use crate::com::sun::media::sound::audio_state::AudioRingBuffer;
+        use std::sync::atomic::AtomicBool;
+
+        let fmt = PcmFormat {
+            bits_per_sample: 16,
+            is_signed: true,
+            is_big_endian: false,
+        };
+        let buffer = AudioRingBuffer::new(32);
+        let pos = portable_atomic::AtomicI64::new(0);
+        let running = AtomicBool::new(true);
+        let mut resampler = LinearResampler::new(1, 24_000, 48_000);
+
+        let mut raw = Vec::new();
+        for s in [16_384i16, 16_384, 16_384] {
+            raw.extend_from_slice(&s.to_le_bytes());
+        }
+        let _ = buffer.write_slice_aligned(&raw, 2);
+        let mut out = [0i16; 4];
+        resampler.write_resampled_output_samples_i16(&mut out, &buffer, &pos, &running, fmt, 2);
+        assert!(out[0] > 16_000);
+        let cap_before = resampler.scratch_f32.capacity();
+        assert!(cap_before >= 4);
+
+        // Flush empties buffered samples and resets resampler state so stale frames are not output.
+        buffer.clear();
+        resampler.write_resampled_output_samples_i16(&mut out, &buffer, &pos, &running, fmt, 2);
+        assert_eq!(out, [0, 0, 0, 0]);
+        assert_eq!(resampler.scratch_f32.capacity(), cap_before);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_flush_generation_checked_reads_preserve_post_flush_audio() {
+        use crate::com::sun::media::sound::audio_state::AudioRingBuffer;
+        use std::sync::atomic::AtomicBool;
+
+        let fmt = PcmFormat {
+            bits_per_sample: 16,
+            is_signed: true,
+            is_big_endian: false,
+        };
+        let buffer = AudioRingBuffer::new(32);
+        let pos = portable_atomic::AtomicI64::new(0);
+        let running = AtomicBool::new(true);
+        let old_gen = buffer.flush_generation();
+
+        // Simulate Java calling nFlush() then immediately writing fresh post-flush samples.
+        buffer.clear();
+        let mut post_flush = Vec::new();
+        for s in [12_345i16, -12_345] {
+            post_flush.extend_from_slice(&s.to_le_bytes());
+        }
+        assert_eq!(buffer.write_slice_aligned(&post_flush, 4), 4);
+
+        // Direct i16 path must detect the flush without consuming post-flush audio.
+        let mut out = [0i16; 2];
+        let err_gen = write_output_samples_i16_if_unflushed(
+            &mut out, &buffer, &pos, &running, fmt, 2, 2, old_gen,
+        )
+        .expect_err("must report flush generation change");
+        assert_ne!(err_gen, old_gen);
+        assert_eq!(buffer.len(), 4);
+        assert_eq!(pos.load(Ordering::Relaxed), 0);
+
+        // After handling the flush, the retry with the updated generation reads post-flush audio.
+        write_output_samples_i16_if_unflushed(
+            &mut out, &buffer, &pos, &running, fmt, 2, 2, err_gen,
+        )
+        .expect("read after acknowledging flush");
+        assert_eq!(out, [12_345, -12_345]);
+        assert!(buffer.is_empty());
+
+        // Same atomic check on the resampled i16 path.
+        let mut resampler = LinearResampler::new(2, 24_000, 48_000);
+        buffer.clear();
+        assert_eq!(buffer.write_slice_aligned(&post_flush, 4), 4);
+        let err_gen2 = resampler
+            .write_resampled_output_samples_i16_if_unflushed(
+                &mut out, &buffer, &pos, &running, fmt, 2, err_gen,
+            )
+            .expect_err("resampled path must report flush generation change");
+        assert_ne!(err_gen2, err_gen);
+        assert_eq!(buffer.len(), 4);
+        resampler.reset();
+        resampler
+            .write_resampled_output_samples_i16_if_unflushed(
+                &mut out, &buffer, &pos, &running, fmt, 2, err_gen2,
+            )
+            .expect("resampled read after flush");
+        assert!(out[0] > 12_000 && out[1] < -12_000);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_n_close_joins_worker_thread_before_returning() -> Result<()> {
+        use crate::com::sun::media::sound::audio_state::{
+            AudioRingBuffer, AudioState, AudioStreamHandle,
+        };
+        use std::sync::atomic::AtomicBool;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let audio = vm.resource_manager().get_or_init(AudioState::new)?;
+        let id = audio.next_audio_id();
+        let close_signal = Arc::new(AtomicBool::new(false));
+        let worker_exited = Arc::new(AtomicBool::new(false));
+        let close_clone = Arc::clone(&close_signal);
+        let exited_clone = Arc::clone(&worker_exited);
+        let worker = std::thread::spawn(move || {
+            while !close_clone.load(Ordering::Acquire) {
+                std::thread::park_timeout(std::time::Duration::from_secs(5));
+            }
+            exited_clone.store(true, Ordering::Release);
+        });
+
+        audio.audio_handles().write().insert(
+            id,
+            AudioStreamHandle {
+                buffer: Arc::new(AudioRingBuffer::new(16)),
+                sample_rate: 44_100,
+                channels: 2,
+                sample_size_bits: 16,
+                frame_size: 4,
+                byte_position: Arc::default(),
+                is_source: true,
+                is_signed: true,
+                is_big_endian: false,
+                is_running: Arc::default(),
+                buffer_size_bytes: 16,
+                close_signal,
+                device_available: true,
+                worker_thread: Some(worker),
+            },
+        );
+
+        n_close(
+            thread,
+            Parameters::new(vec![Value::Long(id), Value::Int(1)]),
+        )?;
+        assert!(
+            worker_exited.load(Ordering::Acquire),
+            "n_close must join worker thread before returning"
+        );
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn test_paused_audio_preserves_buffer_and_position() {
+        use crate::com::sun::media::sound::audio_state::AudioRingBuffer;
+        use std::sync::atomic::AtomicBool;
+
+        let buffer = AudioRingBuffer::new(16);
+        let _ = buffer.write_slice(&[192]);
         let position = portable_atomic::AtomicI64::new(7);
         let running = AtomicBool::new(false);
         let mut output = [42.0; 2];
-        write_output_samples(&mut output, &buffer, &position, &running, 8, 1, 2);
+        write_output_samples(
+            &mut output,
+            &buffer,
+            &position,
+            &running,
+            PcmFormat {
+                bits_per_sample: 8,
+                is_signed: false,
+                is_big_endian: false,
+            },
+            1,
+            2,
+        );
         read_input_samples(&[0.5], &buffer, &position, &running);
         assert_eq!(output, [0.0; 2]);
-        assert_eq!(*buffer.lock().unwrap(), VecDeque::from([192]));
+        assert_eq!(buffer.snapshot(), vec![192]);
         assert_eq!(position.load(Ordering::Relaxed), 7);
     }
 
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn test_input_samples_clamp_and_advance_position() {
-        use std::collections::VecDeque;
-        use std::sync::Mutex;
+        use crate::com::sun::media::sound::audio_state::AudioRingBuffer;
         use std::sync::atomic::AtomicBool;
 
-        let buffer = Mutex::new(VecDeque::new());
+        let buffer = AudioRingBuffer::new(16);
         let position = portable_atomic::AtomicI64::new(7);
         read_input_samples(
             &[-2.0, -1.0, 0.0, 0.5, 1.0, 2.0],
@@ -1103,10 +2088,7 @@ mod tests {
             &position,
             &AtomicBool::new(true),
         );
-        assert_eq!(
-            *buffer.lock().unwrap(),
-            VecDeque::from([0, 0, 128, 192, 255, 255])
-        );
+        assert_eq!(buffer.snapshot(), vec![0, 0, 128, 192, 255, 255]);
         assert_eq!(position.load(Ordering::Relaxed), 13);
     }
 
@@ -1135,17 +2117,24 @@ mod tests {
             let rate = format.value("sampleRate")?.as_f32()?.to_bits();
             let bits = format.value("sampleSizeInBits")?.as_i32()?;
             let channels = format.value("channels")?.as_i32()?;
+            let big_endian = format.value("bigEndian")?.as_i32()?;
+            let encoding_name = format
+                .value("encoding")?
+                .as_object_ref()?
+                .value("name")?
+                .as_string()?;
+            let signed = i32::from(encoding_name == "PCM_SIGNED");
             assert_eq!(format.value("frameSize")?.as_i32()?, bits / 8 * channels);
             assert_eq!(format.value("frameRate")?.as_f32()?.to_bits(), rate);
-            assert_eq!(format.value("bigEndian")?.as_i32()?, 0);
-            assert!(actual.insert((rate, bits, channels)));
+            assert!(actual.insert((rate, bits, channels, signed, big_endian)));
         }
-        assert_eq!(count, 24);
+        assert_eq!(count, 48);
         for rate in [8000.0f32, 11025.0, 16000.0, 22050.0, 44100.0, 48000.0] {
-            for bits in [8, 16] {
-                for channels in [1, 2] {
-                    assert!(actual.contains(&(rate.to_bits(), bits, channels)));
-                }
+            for channels in [1, 2] {
+                assert!(actual.contains(&(rate.to_bits(), 8, channels, 1, 0)));
+                assert!(actual.contains(&(rate.to_bits(), 8, channels, 0, 0)));
+                assert!(actual.contains(&(rate.to_bits(), 16, channels, 1, 0)));
+                assert!(actual.contains(&(rate.to_bits(), 16, channels, 1, 1)));
             }
         }
         Ok(())
@@ -1154,16 +2143,16 @@ mod tests {
     #[cfg(not(target_family = "wasm"))]
     #[tokio::test]
     async fn playback_write_and_flush_respect_the_queue_capacity() -> Result<()> {
-        use crate::com::sun::media::sound::audio_state::{AudioState, AudioStreamHandle};
+        use crate::com::sun::media::sound::audio_state::{
+            AudioRingBuffer, AudioState, AudioStreamHandle,
+        };
         use ristretto_classloader::Reference;
-        use std::collections::VecDeque;
-        use std::sync::Mutex;
         use std::sync::atomic::AtomicBool;
 
         let (vm, thread) = crate::test::thread().await?;
         let audio = vm.resource_manager().get_or_init(AudioState::new)?;
         let id = audio.next_audio_id();
-        let buffer = Arc::new(Mutex::new(VecDeque::new()));
+        let buffer = Arc::new(AudioRingBuffer::new(3));
         let closed = Arc::new(AtomicBool::new(false));
         audio.audio_handles().write().insert(
             id,
@@ -1175,10 +2164,13 @@ mod tests {
                 frame_size: 1,
                 byte_position: Arc::default(),
                 is_source: true,
+                is_signed: false,
+                is_big_endian: false,
                 is_running: Arc::default(),
                 buffer_size_bytes: 3,
                 close_signal: closed.clone(),
                 device_available: true,
+                worker_thread: None,
             },
         );
         let params = || Parameters::new(vec![Value::Long(id), Value::Int(1)]);
@@ -1203,7 +2195,7 @@ mod tests {
             Some(Value::Int(3))
         );
         assert_eq!(n_write(thread.clone(), write())?, Some(Value::Int(3)));
-        assert_eq!(*buffer.lock().unwrap(), VecDeque::from([2, 3, 255]));
+        assert_eq!(buffer.snapshot(), vec![2, 3, 255]);
         assert_eq!(n_available(thread.clone(), params())?, Some(Value::Int(0)));
         assert_eq!(n_write(thread.clone(), write())?, Some(Value::Int(0)));
         assert_eq!(
@@ -1221,7 +2213,7 @@ mod tests {
             Some(Value::from(false))
         );
         n_flush(thread.clone(), params())?;
-        assert!(buffer.lock().unwrap().is_empty());
+        assert!(buffer.is_empty());
         assert_eq!(n_available(thread.clone(), params())?, Some(Value::Int(3)));
         n_close(thread, params())?;
         assert!(closed.load(Ordering::Relaxed));
@@ -1232,8 +2224,7 @@ mod tests {
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn test_linear_resampler_upsamples_without_overflow() {
-        use std::collections::VecDeque;
-        use std::sync::Mutex;
+        use crate::com::sun::media::sound::audio_state::AudioRingBuffer;
         use std::sync::atomic::AtomicBool;
 
         // 4 mono 16-bit samples: 0, 16384 (0.5), 32767 (~1.0), 16384 (0.5)
@@ -1241,12 +2232,24 @@ mod tests {
         for s in [0i16, 16_384, 32_767, 16_384] {
             raw.extend_from_slice(&s.to_le_bytes());
         }
-        let buffer = Mutex::new(VecDeque::from(raw));
+        let buffer = AudioRingBuffer::new(raw.len());
+        let _ = buffer.write_slice(&raw);
         let position = portable_atomic::AtomicI64::new(0);
         let running = AtomicBool::new(true);
         let mut resampler = LinearResampler::new(1, 24_000, 48_000);
         let mut out = vec![0.0f32; 8]; // 4 stereo frames at 2x rate
-        resampler.write_resampled_output_samples(&mut out, &buffer, &position, &running, 16, 2);
+        resampler.write_resampled_output_samples(
+            &mut out,
+            &buffer,
+            &position,
+            &running,
+            PcmFormat {
+                bits_per_sample: 16,
+                is_signed: true,
+                is_big_endian: false,
+            },
+            2,
+        );
         assert!((out.first().copied().unwrap_or(f32::NAN) - 0.0).abs() < 1e-4);
         assert!((out.get(1).copied().unwrap_or(f32::NAN) - 0.0).abs() < 1e-4);
         assert!((out.get(2).copied().unwrap_or(f32::NAN) - 0.25).abs() < 1e-3);
@@ -1258,16 +2261,16 @@ mod tests {
     #[cfg(not(target_family = "wasm"))]
     #[tokio::test]
     async fn headless_no_device_discards_writes_without_blocking() -> Result<()> {
-        use crate::com::sun::media::sound::audio_state::{AudioState, AudioStreamHandle};
+        use crate::com::sun::media::sound::audio_state::{
+            AudioRingBuffer, AudioState, AudioStreamHandle,
+        };
         use ristretto_classloader::Reference;
-        use std::collections::VecDeque;
-        use std::sync::Mutex;
         use std::sync::atomic::AtomicBool;
 
         let (vm, thread) = crate::test::thread().await?;
         let audio = vm.resource_manager().get_or_init(AudioState::new)?;
         let id = audio.next_audio_id();
-        let buffer = Arc::new(Mutex::new(VecDeque::new()));
+        let buffer = Arc::new(AudioRingBuffer::new(4));
         audio.audio_handles().write().insert(
             id,
             AudioStreamHandle {
@@ -1278,10 +2281,13 @@ mod tests {
                 frame_size: 4,
                 byte_position: Arc::default(),
                 is_source: true,
+                is_signed: true,
+                is_big_endian: false,
                 is_running: Arc::new(AtomicBool::new(true)),
                 buffer_size_bytes: 4,
                 close_signal: Arc::default(),
                 device_available: false,
+                worker_thread: None,
             },
         );
         let data = Value::try_new_object_async(
@@ -1299,7 +2305,7 @@ mod tests {
             Value::Float(1.0),
         ]);
         assert_eq!(n_write(thread.clone(), write_params)?, Some(Value::Int(8)));
-        assert!(buffer.lock().unwrap().is_empty());
+        assert!(buffer.is_empty());
         assert_eq!(
             n_is_still_draining(
                 thread.clone(),
@@ -1474,20 +2480,35 @@ mod tests {
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn test_decode_pcm_and_resampler_variants() {
-        use std::collections::VecDeque;
-        use std::sync::Mutex;
+        use crate::com::sun::media::sound::audio_state::AudioRingBuffer;
         use std::sync::atomic::AtomicBool;
 
+        let fmt_u8 = PcmFormat {
+            bits_per_sample: 8,
+            is_signed: false,
+            is_big_endian: false,
+        };
+        let fmt_s16_le = PcmFormat {
+            bits_per_sample: 16,
+            is_signed: true,
+            is_big_endian: false,
+        };
+        let fmt_s24_le = PcmFormat {
+            bits_per_sample: 24,
+            is_signed: true,
+            is_big_endian: false,
+        };
+
         // decode_pcm_to_f32 for 8-bit, 16-bit, 24-bit
-        let f8 = decode_pcm_to_f32(&[0, 128, 255], 8);
+        let f8 = decode_pcm_to_f32(&[0, 128, 255], fmt_u8);
         assert_eq!(f8.len(), 3);
         assert!((f8.first().copied().unwrap_or_default() - (-1.0)).abs() < 1e-4);
         assert!((f8.get(1).copied().unwrap_or_default() - 0.0).abs() < 1e-4);
 
-        let f16 = decode_pcm_to_f32(&[0, 128, 0, 64], 16);
+        let f16 = decode_pcm_to_f32(&[0, 128, 0, 64], fmt_s16_le);
         assert_eq!(f16, vec![-1.0, 0.5]);
 
-        let f24 = decode_pcm_to_f32(&[0, 0, 64, 0, 0, 128], 24);
+        let f24 = decode_pcm_to_f32(&[0, 0, 64, 0, 0, 128], fmt_s24_le);
         assert_eq!(f24.len(), 2);
         assert!((f24.first().copied().unwrap_or_default() - 0.5).abs() < 1e-4);
         assert!((f24.get(1).copied().unwrap_or_default() - (-1.0)).abs() < 1e-4);
@@ -1497,22 +2518,24 @@ mod tests {
         let paused = AtomicBool::new(false);
         let running = AtomicBool::new(true);
         let pos = portable_atomic::AtomicI64::new(0);
-        let buf = Mutex::new(VecDeque::from(vec![128u8, 255, 64, 192, 128, 128]));
+        let buf = AudioRingBuffer::new(32);
+        assert_eq!(buf.write_slice(&[128u8, 255, 64, 192, 128, 128]), 6);
         let mut out = vec![1.0f32; 9];
-        r0.write_resampled_output_samples(&mut out, &buf, &pos, &paused, 8, 3);
+        r0.write_resampled_output_samples(&mut out, &buf, &pos, &paused, fmt_u8, 3);
         assert_eq!(out, vec![0.0; 9]);
 
         // Stereo source into 3-channel output (actual_channels > source_channels) and underrun
         let mut r_stereo = LinearResampler::new(2, 48_000, 24_000);
-        r_stereo.write_resampled_output_samples(&mut out, &buf, &pos, &running, 8, 3);
+        r_stereo.write_resampled_output_samples(&mut out, &buf, &pos, &running, fmt_u8, 3);
         assert_eq!(out.get(2).copied(), Some(0.0));
         assert!(pos.load(Ordering::Relaxed) >= 4);
 
         // Single-frame prime branch (buffer has only 1 frame)
-        let buf_one = Mutex::new(VecDeque::from(vec![192u8]));
+        let buf_one = AudioRingBuffer::new(16);
+        assert_eq!(buf_one.write_slice(&[192u8]), 1);
         let mut r_one = LinearResampler::new(1, 24_000, 48_000);
         let mut out_one = vec![0.0f32; 4];
-        r_one.write_resampled_output_samples(&mut out_one, &buf_one, &pos, &running, 8, 1);
+        r_one.write_resampled_output_samples(&mut out_one, &buf_one, &pos, &running, fmt_u8, 1);
         assert!((out_one.first().copied().unwrap_or_default() - 0.5).abs() < 1e-4);
     }
 
@@ -1800,13 +2823,12 @@ mod tests {
         let audio = vm.resource_manager().get_or_init(AudioState::new)?;
         {
             let guard = audio.audio_handles().read();
-            let mut b = guard
+            let written = guard
                 .get(&tgt_id)
                 .expect("tgt")
                 .buffer
-                .lock()
-                .expect("lock");
-            b.extend([1u8, 2, 3, 4]);
+                .write_slice(&[1u8, 2, 3, 4]);
+            assert_eq!(written, 4);
         }
         assert_eq!(
             n_available(
@@ -1892,8 +2914,6 @@ mod tests {
     async fn test_native_audio_open_write_and_poisoned_buffer() -> Result<()> {
         use crate::com::sun::media::sound::audio_state::{AudioState, AudioStreamHandle};
         use ristretto_classloader::Reference;
-        use std::collections::VecDeque;
-        use std::sync::Mutex;
         use std::sync::atomic::AtomicBool;
 
         let (vm, thread) = crate::test::thread().await?;
@@ -1956,17 +2976,22 @@ mod tests {
         audio.audio_handles().write().insert(
             dev_id,
             AudioStreamHandle {
-                buffer: Arc::new(Mutex::new(VecDeque::new())),
+                buffer: Arc::new(
+                    crate::com::sun::media::sound::audio_state::AudioRingBuffer::new(8),
+                ),
                 sample_rate: 44_100,
                 channels: 2,
                 sample_size_bits: 16,
                 frame_size: 4,
                 byte_position: Arc::new(portable_atomic::AtomicI64::new(0)),
                 is_source: true,
+                is_signed: true,
+                is_big_endian: false,
                 is_running: Arc::new(AtomicBool::new(true)),
                 buffer_size_bytes: 8,
                 close_signal: Arc::new(AtomicBool::new(false)),
                 device_available: true,
+                worker_thread: None,
             },
         );
         assert_eq!(
@@ -2007,91 +3032,18 @@ mod tests {
             )?,
             Some(Value::from(true))
         );
-
-        // Poisoned mutex covers all buffer lock poison error branches
-        let poisoned_buf: Arc<Mutex<VecDeque<u8>>> = Arc::new(Mutex::new(VecDeque::new()));
-        let poison_clone = Arc::clone(&poisoned_buf);
-        let _ = std::thread::spawn(move || {
-            let _guard = poison_clone.lock();
-            panic!("intentional poison");
-        })
-        .join();
-        let pos = portable_atomic::AtomicI64::new(0);
-        let running = AtomicBool::new(true);
-        let mut out = vec![1.0f32; 4];
-        let mut resampler = LinearResampler::new(1, 44_100, 48_000);
-        resampler.write_resampled_output_samples(&mut out, &poisoned_buf, &pos, &running, 16, 1);
-        assert_eq!(out, vec![0.0; 4]);
-        out.fill(1.0);
-        write_output_samples(&mut out, &poisoned_buf, &pos, &running, 16, 1, 1);
-        assert_eq!(out, vec![0.0; 4]);
-        read_input_samples(&[0.5, -0.5], &poisoned_buf, &pos, &running);
-
-        let poison_id = audio.next_audio_id();
-        audio.audio_handles().write().insert(
-            poison_id,
-            AudioStreamHandle {
-                buffer: poisoned_buf,
-                sample_rate: 44_100,
-                channels: 1,
-                sample_size_bits: 16,
-                frame_size: 2,
-                byte_position: Arc::new(portable_atomic::AtomicI64::new(0)),
-                is_source: true,
-                is_running: Arc::new(AtomicBool::new(true)),
-                buffer_size_bytes: 16,
-                close_signal: Arc::new(AtomicBool::new(false)),
-                device_available: true,
-            },
-        );
-        assert!(
-            n_available(
-                thread.clone(),
-                Parameters::new(vec![Value::Long(poison_id), Value::Int(1)]),
-            )
-            .is_err()
-        );
-        assert!(
-            n_flush(
-                thread.clone(),
-                Parameters::new(vec![Value::Long(poison_id), Value::Int(1)]),
-            )
-            .is_err()
-        );
-        assert!(
-            n_is_still_draining(
-                thread.clone(),
-                Parameters::new(vec![Value::Long(poison_id), Value::Int(1)]),
-            )
-            .is_err()
-        );
-        assert!(
+        assert_eq!(
             n_read(
                 thread.clone(),
                 Parameters::new(vec![
-                    Value::Long(poison_id),
-                    pcm.clone(),
-                    Value::Int(0),
-                    Value::Int(2),
-                    Value::Int(0),
-                ]),
-            )
-            .is_err()
-        );
-        assert!(
-            n_write(
-                thread,
-                Parameters::new(vec![
-                    Value::Long(poison_id),
+                    Value::Long(dev_id),
                     pcm,
                     Value::Int(0),
-                    Value::Int(2),
+                    Value::Int(4),
                     Value::Int(0),
-                    Value::Float(1.0),
-                    Value::Float(1.0),
                 ]),
-            )
-            .is_err()
+            )?,
+            Some(Value::Int(4))
         );
         Ok(())
     }

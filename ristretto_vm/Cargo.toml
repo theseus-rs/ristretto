@@ -83,6 +83,10 @@ wasmtime-wasi-http = { workspace = true }
 default = ["audio", "gui", "tls-rustls-aws-lc-rs"]
 audio = [
     "ristretto_intrinsics/audio",
+    "ristretto_intrinsics/audio-cpal",
+]
+audio-alsa-ioctl = [
+    "ristretto_intrinsics/audio",
 ]
 gui = [
     "gui-native",
