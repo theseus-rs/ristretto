@@ -82,6 +82,28 @@ fn emit_compare_string_to_const_ascii(
     builder.switch_to_block(len_ok);
 
     let hdr = emit.heap.header_size as i32;
+    let is_be = emit.isa.is_big_endian();
+    let short_imm = |bytes: [u8; 2]| {
+        if is_be {
+            u16::from_be_bytes(bytes)
+        } else {
+            u16::from_le_bytes(bytes)
+        }
+    };
+    let int_imm = |bytes: [u8; 4]| {
+        if is_be {
+            i32::from_be_bytes(bytes)
+        } else {
+            i32::from_le_bytes(bytes)
+        }
+    };
+    let long_imm = |bytes: [u8; 8]| {
+        if is_be {
+            i64::from_be_bytes(bytes)
+        } else {
+            i64::from_le_bytes(bytes)
+        }
+    };
     let b = &ascii.bytes;
     let eq = match ascii.len {
         0 => {
@@ -98,7 +120,7 @@ fn emit_compare_string_to_const_ascii(
             let v0 = builder
                 .ins()
                 .uload16(types::I32, MemFlagsData::trusted(), val, hdr);
-            let want = u16::from_ne_bytes([b[0], b[1]]);
+            let want = short_imm([b[0], b[1]]);
             builder.ins().icmp_imm_s(IntCC::Equal, v0, i64::from(want))
         }
         3 => {
@@ -108,7 +130,7 @@ fn emit_compare_string_to_const_ascii(
             let v2 = builder
                 .ins()
                 .uload8(types::I32, MemFlagsData::trusted(), val, hdr + 2);
-            let want0 = u16::from_ne_bytes([b[0], b[1]]);
+            let want0 = short_imm([b[0], b[1]]);
             let x0 = builder.ins().bxor_imm_s(v0, i64::from(want0));
             let x2 = builder.ins().bxor_imm_s(v2, i64::from(b[2]));
             let diff = builder.ins().bor(x0, x2);
@@ -118,7 +140,7 @@ fn emit_compare_string_to_const_ascii(
             let v0 = builder
                 .ins()
                 .load(types::I32, MemFlagsData::trusted(), val, hdr);
-            let want = i32::from_ne_bytes([b[0], b[1], b[2], b[3]]);
+            let want = int_imm([b[0], b[1], b[2], b[3]]);
             builder.ins().icmp_imm_s(IntCC::Equal, v0, i64::from(want))
         }
         5..=7 => {
@@ -130,8 +152,8 @@ fn emit_compare_string_to_const_ascii(
             let v1 = builder
                 .ins()
                 .load(types::I32, MemFlagsData::trusted(), val, hdr + tail_off);
-            let want0 = i32::from_ne_bytes([b[0], b[1], b[2], b[3]]);
-            let want1 = i32::from_ne_bytes([b[t], b[t + 1], b[t + 2], b[t + 3]]);
+            let want0 = int_imm([b[0], b[1], b[2], b[3]]);
+            let want1 = int_imm([b[t], b[t + 1], b[t + 2], b[t + 3]]);
             let x0 = builder.ins().bxor_imm_s(v0, i64::from(want0));
             let x1 = builder.ins().bxor_imm_s(v1, i64::from(want1));
             let diff = builder.ins().bor(x0, x1);
@@ -141,7 +163,7 @@ fn emit_compare_string_to_const_ascii(
             let v0 = builder
                 .ins()
                 .load(types::I64, MemFlagsData::trusted(), val, hdr);
-            let want = i64::from_ne_bytes(*b);
+            let want = long_imm(*b);
             builder.ins().icmp_imm_s(IntCC::Equal, v0, want)
         }
     };
@@ -881,9 +903,11 @@ pub(super) fn emit_reference_refers_to0_fast_path(
             emit.abi.ctx_satb_active,
         )
     });
-    let satb_flag = builder
-        .ins()
-        .atomic_load(types::I8, MemFlagsData::trusted(), satb_active_ptr);
+    let satb_flag = builder.ins().atomic_load(
+        types::I8,
+        MemFlagsData::trusted().with_volatile(true),
+        satb_active_ptr,
+    );
     let fast_load = builder.create_block();
     builder
         .ins()

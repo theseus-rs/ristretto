@@ -1780,3 +1780,235 @@ fn emit_ldc_skips_interned_string_folding_when_constant_pool_is_patched() -> Res
     );
     Ok(())
 }
+
+#[test]
+fn satb_cold_path_and_call_ic_tables_and_refers_to_preserve_acquire_loads() -> Result<()> {
+    struct RefFieldAndRefersToInliner;
+    impl InlineProvider for RefFieldAndRefersToInliner {
+        fn with_inline_callee(
+            &self,
+            _: usize,
+            _: u32,
+            _: u16,
+            _: &mut crate::fast::InlineCalleeCallback<'_>,
+        ) -> bool {
+            false
+        }
+        fn resolve_instance_field(
+            &self,
+            _caller_class_ptr: usize,
+            _cp_index: u16,
+        ) -> Option<crate::fast::ResolvedInstanceField> {
+            Some(crate::fast::ResolvedInstanceField {
+                byte_offset: 16,
+                field_kind: FastFieldKind::Reference,
+                is_volatile: false,
+                is_final: false,
+                trust_final: false,
+                in_arena: true,
+                declaring_class_ptr: 0x1000,
+                owner: None,
+            })
+        }
+        fn resolve_reference_referent_offset(&self) -> Option<u32> {
+            Some(16)
+        }
+    }
+
+    let compiler = FastCompiler::new()?;
+    let isa = compiler.target_isa.as_ref();
+    let helpers = HelperDecls::for_target(CompileTarget::Native(isa))?;
+    let mut heap = TEST_HEAP;
+    heap.mark_bitmap_offset = 128;
+
+    // 1. Reference `putfield` must poll `satb_active` via volatile byte load on the hot path and
+    //    acquire-reload `satb_active` via `atomic_load.i8` on the cold path before `mark_bitmap`.
+    {
+        let mut pool = ConstantPool::default();
+        let this_class = pool.add_class("SatbHolder")?;
+        let fld = pool.add_field_ref(this_class, "next", "Ljava/lang/Object;")?;
+        let code_idx = pool.add_utf8("Code")?;
+        let name_idx = pool.add_utf8("setNext")?;
+        let desc_idx = pool.add_utf8("(LSatbHolder;Ljava/lang/Object;)V")?;
+        let instructions = vec![
+            Instruction::Aload_0,
+            Instruction::Aload_1,
+            Instruction::Putfield(fld),
+            Instruction::Return,
+        ];
+        let max_stack = instructions.max_stack(&pool)?;
+        let method = Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            name_index: name_idx,
+            descriptor_index: desc_idx,
+            attributes: vec![Attribute::Code {
+                name_index: code_idx,
+                max_stack,
+                max_locals: 2,
+                code: instructions,
+                exception_table: vec![],
+                attributes: vec![],
+            }],
+        };
+        let cf = ClassFile {
+            access_flags: ClassAccessFlags::PUBLIC,
+            constant_pool: pool,
+            this_class,
+            methods: vec![method],
+            ..Default::default()
+        };
+        let built = compile_to_ir_and_code(
+            isa,
+            &helpers,
+            &cf,
+            &cf.methods[0],
+            0x1000,
+            0x2000,
+            heap,
+            &RefFieldAndRefersToInliner,
+            None,
+        )?;
+        let ir = built.module_ctx.func.display().to_string();
+        let lines: Vec<&str> = ir.lines().collect();
+        let fast_poll_idx = lines
+            .iter()
+            .position(|line| line.contains("load.i8 notrap aligned volatile"))
+            .ok_or_else(|| {
+                InternalError(format!(
+                    "missing fast-path volatile satb_active load:\n{ir}"
+                ))
+            })?;
+        let acquire_reload_idx = lines
+            .iter()
+            .position(|line| line.contains("atomic_load.i8 notrap aligned volatile"))
+            .ok_or_else(|| {
+                InternalError(format!(
+                    "missing cold-path acquire atomic_load.i8 of satb_active:\n{ir}"
+                ))
+            })?;
+        let bitmap_load_idx = lines
+            .iter()
+            .position(|line| line.contains("load.i64 notrap aligned ") && line.contains("+128"))
+            .ok_or_else(|| {
+                InternalError(format!("missing mark_bitmap load in SATB cold path:\n{ir}"))
+            })?;
+        assert!(
+            fast_poll_idx < acquire_reload_idx && acquire_reload_idx < bitmap_load_idx,
+            "expected hot volatile load < cold acquire atomic_load.i8 < mark_bitmap load:\n{ir}"
+        );
+    }
+
+    // 2. Virtual `invokevirtual` IC dispatch must use `atomic_load` for `fn_ptr`, `pic_ptr`,
+    //    and `mega_ptr` so weak-memory-model targets establish Release-Acquire with published code.
+    {
+        let mut pool = ConstantPool::default();
+        let this_class = pool.add_class("VirtualCaller")?;
+        let obj_class = pool.add_class("java/lang/Object")?;
+        let hash_m = pool.add_method_ref(obj_class, "hashCode", "()I")?;
+        let code_idx = pool.add_utf8("Code")?;
+        let name_idx = pool.add_utf8("callHash")?;
+        let desc_idx = pool.add_utf8("(Ljava/lang/Object;)I")?;
+        let instructions = vec![
+            Instruction::Aload_0,
+            Instruction::Invokevirtual(hash_m),
+            Instruction::Ireturn,
+        ];
+        let max_stack = instructions.max_stack(&pool)?;
+        let method = Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            name_index: name_idx,
+            descriptor_index: desc_idx,
+            attributes: vec![Attribute::Code {
+                name_index: code_idx,
+                max_stack,
+                max_locals: 1,
+                code: instructions,
+                exception_table: vec![],
+                attributes: vec![],
+            }],
+        };
+        let cf = ClassFile {
+            access_flags: ClassAccessFlags::PUBLIC,
+            constant_pool: pool,
+            this_class,
+            methods: vec![method],
+            ..Default::default()
+        };
+        let built = compile_to_ir_and_code(
+            isa,
+            &helpers,
+            &cf,
+            &cf.methods[0],
+            0x1000,
+            0x2000,
+            heap,
+            &NoInline,
+            None,
+        )?;
+        let ir = built.module_ctx.func.display().to_string();
+        let atomic_ptr_loads = ir
+            .matches("atomic_load.i64 notrap aligned volatile")
+            .count();
+        assert!(
+            atomic_ptr_loads >= 3,
+            "expected atomic_load.i64 for CallIc::fn_ptr, pic_ptr, and mega_ptr (got {atomic_ptr_loads}):\n{ir}"
+        );
+    }
+
+    // 3. `java/lang/ref/Reference.refersTo` fast path must acquire-load `satb_active` via
+    //    `atomic_load.i8` before bypassing `reference_lock` to load `Reference.referent`.
+    {
+        let mut pool = ConstantPool::default();
+        let this_class = pool.add_class("RefCaller")?;
+        let ref_class = pool.add_class("java/lang/ref/Reference")?;
+        let refers_to = pool.add_method_ref(ref_class, "refersTo", "(Ljava/lang/Object;)Z")?;
+        let code_idx = pool.add_utf8("Code")?;
+        let name_idx = pool.add_utf8("check")?;
+        let desc_idx = pool.add_utf8("(Ljava/lang/ref/Reference;Ljava/lang/Object;)Z")?;
+        let instructions = vec![
+            Instruction::Aload_0,
+            Instruction::Aload_1,
+            Instruction::Invokevirtual(refers_to),
+            Instruction::Ireturn,
+        ];
+        let max_stack = instructions.max_stack(&pool)?;
+        let method = Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            name_index: name_idx,
+            descriptor_index: desc_idx,
+            attributes: vec![Attribute::Code {
+                name_index: code_idx,
+                max_stack,
+                max_locals: 2,
+                code: instructions,
+                exception_table: vec![],
+                attributes: vec![],
+            }],
+        };
+        let cf = ClassFile {
+            access_flags: ClassAccessFlags::PUBLIC,
+            constant_pool: pool,
+            this_class,
+            methods: vec![method],
+            ..Default::default()
+        };
+        let built = compile_to_ir_and_code(
+            isa,
+            &helpers,
+            &cf,
+            &cf.methods[0],
+            0x1000,
+            0x2000,
+            heap,
+            &RefFieldAndRefersToInliner,
+            None,
+        )?;
+        let ir = built.module_ctx.func.display().to_string();
+        assert!(
+            ir.contains("atomic_load.i8 notrap aligned volatile"),
+            "Reference.refersTo0 fast path must acquire-load satb_active via atomic_load.i8:\n{ir}"
+        );
+    }
+
+    Ok(())
+}

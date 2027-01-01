@@ -636,6 +636,7 @@ pub(crate) fn build_fast_ir(
     let mut shadow = ShadowState {
         ptr_type,
         abi,
+        is_big_endian: target_isa.is_big_endian(),
         liveness,
         frame_slot,
         roots_slot,

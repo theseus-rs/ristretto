@@ -327,10 +327,12 @@ pub(super) fn emit_invoke(
                         emit.abi.ctx_safepoint_flag,
                     )
                 });
-                let flag =
-                    builder
-                        .ins()
-                        .atomic_load(types::I8, MemFlagsData::trusted(), sp_flag_ptr);
+                let flag = builder.ins().load(
+                    types::I8,
+                    MemFlagsData::trusted().with_volatile(true),
+                    sp_flag_ptr,
+                    0,
+                );
                 builder.ins().brif(flag, cold_poll, &[], loop_block, &[]);
             }
 

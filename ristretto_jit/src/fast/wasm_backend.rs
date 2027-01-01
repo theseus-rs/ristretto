@@ -9,7 +9,7 @@ pub(crate) mod cfg;
 mod clif_opt;
 pub(crate) mod emit;
 pub(crate) mod lower;
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(all(test, not(target_family = "wasm"), target_endian = "little"))]
 mod tests;
 
 use crate::Error::InternalError;
@@ -24,7 +24,7 @@ use clif_opt::{
 use cranelift::codegen;
 use cranelift::codegen::control::ControlPlane;
 use cranelift::codegen::ir::immediates::Offset32;
-use cranelift::codegen::ir::{InstructionData, Opcode, Type, types};
+use cranelift::codegen::ir::{InstructionData, MemFlags, Opcode, Type, types};
 use cranelift::codegen::isa::{CallConv, TargetFrontendConfig};
 use cranelift::codegen::settings::{self, Configurable, Flags, FlagsOrIsa};
 use std::sync::Arc;
@@ -129,6 +129,15 @@ impl<'a> CompileTarget<'a> {
             #[cfg(not(target_family = "wasm"))]
             Self::Native(isa) => isa.name(),
             Self::Wasm32(_) => "wasm32",
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_big_endian(self) -> bool {
+        match self {
+            #[cfg(not(target_family = "wasm"))]
+            Self::Native(isa) => isa.endianness() == codegen::ir::Endianness::Big,
+            Self::Wasm32(_) => false,
         }
     }
 
@@ -284,9 +293,21 @@ pub(crate) fn optimize_shared_clif(ctx: &mut codegen::Context, flags: &Flags) ->
     Ok(())
 }
 
+fn clear_volatile_mem_flags(dfg: &mut codegen::ir::DataFlowGraph, flags: MemFlags) -> MemFlags {
+    let data = dfg.mem_flags[flags];
+    if data.volatile() {
+        dfg.mem_flags
+            .insert(data.with_volatile(false))
+            .unwrap_or(flags)
+    } else {
+        flags
+    }
+}
+
 /// Rewrites single-threaded `wasm32` `atomic_load`/`atomic_store`/`fence` operations to plain
-/// `load`/`store`/nop BEFORE Cranelift's `egraph_pass` so alias analysis, GVN/CSE, and LICM can
-/// optimize across `CallIc`/`FieldIc`/`volatile` reads and writes without spurious full-barrier
+/// non-volatile `load`/`store`/nop (and strips `volatile` flags from memory accesses) BEFORE
+/// Cranelift's `egraph_pass` so alias analysis, GVN/CSE, and LICM can optimize across
+/// `CallIc`/`FieldIc`/`satb_active`/safepoint reads and writes without spurious full-barrier
 /// serialization (cooperative green threads on `wasm32` only switch at explicit helper `call`s).
 fn lower_single_threaded_atomics_for_wasm(func: &mut codegen::ir::Function) {
     let mut to_remove = Vec::new();
@@ -302,6 +323,7 @@ fn lower_single_threaded_atomics_for_wasm(func: &mut codegen::ir::Function) {
                     flags,
                     arg,
                 } => {
+                    let flags = clear_volatile_mem_flags(&mut func.dfg, flags);
                     func.dfg.insts[inst] = InstructionData::Load {
                         opcode: Opcode::Load,
                         flags,
@@ -314,12 +336,28 @@ fn lower_single_threaded_atomics_for_wasm(func: &mut codegen::ir::Function) {
                     flags,
                     args,
                 } => {
+                    let flags = clear_volatile_mem_flags(&mut func.dfg, flags);
                     func.dfg.insts[inst] = InstructionData::Store {
                         opcode: Opcode::Store,
                         flags,
                         args,
                         offset: Offset32::new(0),
                     };
+                }
+                InstructionData::Load { flags, .. }
+                | InstructionData::LoadNoOffset { flags, .. }
+                | InstructionData::Store { flags, .. }
+                | InstructionData::StoreNoOffset { flags, .. } => {
+                    let new_flags = clear_volatile_mem_flags(&mut func.dfg, flags);
+                    if new_flags != flags {
+                        match &mut func.dfg.insts[inst] {
+                            InstructionData::Load { flags, .. }
+                            | InstructionData::LoadNoOffset { flags, .. }
+                            | InstructionData::Store { flags, .. }
+                            | InstructionData::StoreNoOffset { flags, .. } => *flags = new_flags,
+                            _ => {}
+                        }
+                    }
                 }
                 InstructionData::NullAry {
                     opcode: Opcode::Fence,

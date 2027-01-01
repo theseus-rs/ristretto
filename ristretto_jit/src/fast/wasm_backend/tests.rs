@@ -2751,3 +2751,51 @@ fn lower_control_flow_bundles_emit_and_clif_opt_paths() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn optimize_clif_strips_volatile_so_wasm_egraph_cse_deduplicates_loads() -> Result<()> {
+    let target = Wasm32Target::for_tier(true)?;
+    let mut sig = Signature::new(CallConv::SystemV);
+    sig.params.push(AbiParam::new(types::I32));
+    sig.returns.push(AbiParam::new(types::I32));
+
+    let mut ctx = codegen::Context::new();
+    ctx.func.signature = sig;
+    ctx.func.name = UserFuncName::default();
+    {
+        let mut fbc = FunctionBuilderContext::new();
+        let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let addr = param(&b, entry, 0)?;
+        let v1 = b.ins().load(
+            types::I32,
+            MemFlagsData::trusted().with_volatile(true),
+            addr,
+            0,
+        );
+        let v2 = b.ins().atomic_load(
+            types::I32,
+            MemFlagsData::trusted().with_volatile(true),
+            addr,
+        );
+        let sum = b.ins().iadd(v1, v2);
+        b.ins().return_(&[sum]);
+        b.seal_all_blocks();
+        b.finalize(Wasm32Target::frontend_config());
+    }
+
+    super::optimize_clif(&mut ctx, &target)?;
+    let ir = ctx.func.display().to_string();
+    assert!(
+        !ir.contains("volatile"),
+        "single-threaded wasm32 lowering must clear volatile flags before egraph:\n{ir}"
+    );
+    assert_eq!(
+        ir.matches("load.i32").count(),
+        1,
+        "redundant volatile/atomic loads to the same address should CSE into a single load:\n{ir}"
+    );
+    Ok(())
+}

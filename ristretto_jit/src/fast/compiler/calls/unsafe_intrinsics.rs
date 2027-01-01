@@ -1868,10 +1868,10 @@ pub(super) fn emit_unsafe_inline_fast_path(
             };
             let val = if unaligned_big_endian_arg {
                 let be_i32 = builder.ins().ireduce(types::I32, op_args[3]);
-                let need_swap = if cfg!(target_endian = "little") {
-                    builder.ins().icmp_imm_s(IntCC::NotEqual, be_i32, 0)
-                } else {
+                let need_swap = if emit.isa.is_big_endian() {
                     builder.ins().icmp_imm_s(IntCC::Equal, be_i32, 0)
+                } else {
+                    builder.ins().icmp_imm_s(IntCC::NotEqual, be_i32, 0)
                 };
                 let swapped = builder.ins().bswap(raw);
                 builder.ins().select(need_swap, swapped, raw)
@@ -1909,10 +1909,10 @@ pub(super) fn emit_unsafe_inline_fast_path(
             };
             let val = if unaligned_big_endian_arg {
                 let be_i32 = builder.ins().ireduce(types::I32, op_args[4]);
-                let need_swap = if cfg!(target_endian = "little") {
-                    builder.ins().icmp_imm_s(IntCC::NotEqual, be_i32, 0)
-                } else {
+                let need_swap = if emit.isa.is_big_endian() {
                     builder.ins().icmp_imm_s(IntCC::Equal, be_i32, 0)
+                } else {
+                    builder.ins().icmp_imm_s(IntCC::NotEqual, be_i32, 0)
                 };
                 let swapped = builder.ins().bswap(narrowed);
                 builder.ins().select(need_swap, swapped, narrowed)

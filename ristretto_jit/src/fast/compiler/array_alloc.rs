@@ -578,9 +578,12 @@ pub(super) fn emit_aastore(
     let arr_hi = builder.ins().ishl_imm_s(arr_tid64, 32);
     let val_tid64 = builder.ins().uextend(types::I64, val_tid);
     let packed = builder.ins().bor(arr_hi, val_tid64);
-    let pair0 = builder
-        .ins()
-        .atomic_load(types::I64, MemFlagsData::trusted(), ic_ptr);
+    let pair0 = builder.ins().load(
+        types::I64,
+        MemFlagsData::trusted().with_volatile(true),
+        ic_ptr,
+        0,
+    );
     let hit0 = builder.ins().icmp(IntCC::Equal, packed, pair0);
     builder.ins().brif(hit0, store_fast, &[], ic_check_1, &[]);
 
@@ -588,9 +591,12 @@ pub(super) fn emit_aastore(
     let pair1_addr = builder
         .ins()
         .iadd_imm_s(ic_ptr, i64::from(AastoreIc::PAIR1_OFFSET));
-    let pair1 = builder
-        .ins()
-        .atomic_load(types::I64, MemFlagsData::trusted(), pair1_addr);
+    let pair1 = builder.ins().load(
+        types::I64,
+        MemFlagsData::trusted().with_volatile(true),
+        pair1_addr,
+        0,
+    );
     let hit1 = builder.ins().icmp(IntCC::Equal, packed, pair1);
     builder.ins().brif(hit1, store_fast, &[], slow_block, &[]);
 
@@ -773,9 +779,11 @@ pub(super) fn emit_new(
             .and_then(|info| (info.type_id != 0).then_some(info.type_id))
     };
 
-    let state = builder
-        .ins()
-        .atomic_load(types::I32, MemFlagsData::trusted(), ic_ptr);
+    let state = builder.ins().atomic_load(
+        types::I32,
+        MemFlagsData::trusted().with_volatile(true),
+        ic_ptr,
+    );
     let ready = builder
         .ins()
         .icmp_imm_s(IntCC::Equal, state, i64::from(AllocIc::READY));
@@ -1067,9 +1075,11 @@ pub(super) fn emit_anewarray(
             );
         }
     } else {
-        let state = builder
-            .ins()
-            .atomic_load(types::I32, MemFlagsData::trusted(), ic_ptr);
+        let state = builder.ins().atomic_load(
+            types::I32,
+            MemFlagsData::trusted().with_volatile(true),
+            ic_ptr,
+        );
         let ready = builder
             .ins()
             .icmp_imm_s(IntCC::Equal, state, i64::from(AllocIc::READY));

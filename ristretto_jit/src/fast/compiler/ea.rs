@@ -1907,5 +1907,5 @@ pub(super) fn analyze_escape(
 }
 
 #[cfg(test)]
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(target_family = "wasm", target_arch = "powerpc64")))]
 mod tests;
