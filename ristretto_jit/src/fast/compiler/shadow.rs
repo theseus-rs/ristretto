@@ -89,7 +89,7 @@ impl ShadowState {
         frame_slot: StackSlot,
         bci: usize,
     ) {
-        if self.abi.is_wasm32 || self.is_big_endian || self.abi.is_32bit() {
+        if self.abi.is_32bit() || self.is_big_endian {
             // Emit two 32-bit stores on 32-bit targets (avoiding 64-bit constant packing/hoisting)
             // and on big-endian targets (keeping `current_bci` at `sf_current_bci` and
             // `inline_frame_id` at `sf_inline_frame_id` without endian byte reversal).

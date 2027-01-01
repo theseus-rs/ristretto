@@ -148,7 +148,13 @@ impl<'a> CompileTarget<'a> {
                 target_family = "wasm",
                 all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
             )))]
-            Self::Native(_) => crate::fast::abi::AbiLayout::NATIVE64,
+            Self::Native(isa) => {
+                if isa.pointer_type() == types::I32 {
+                    crate::fast::abi::AbiLayout::NATIVE32
+                } else {
+                    crate::fast::abi::AbiLayout::NATIVE64
+                }
+            }
             Self::Ppc64Be(_) => crate::fast::abi::AbiLayout::NATIVE64,
             Self::Wasm32(_) => crate::fast::abi::AbiLayout::WASM32,
         }

@@ -594,7 +594,7 @@ pub(super) fn emit_invoke(
         } else {
             obj_raw
         };
-        let mark_word = if emit.ptr_type == types::I32 && !emit.abi.is_wasm32 {
+        let mark_word = if emit.abi.is_32bit() && !emit.abi.is_wasm32 {
             // On 32-bit native targets (e.g. MIPS32/R5900), `ObjectHeader::mark_word` is a
             // `portable_atomic::AtomicU64`; a non-atomic `I64` load lowers to two 32-bit `lw`
             // instructions and can tear between `HASH_BIT` and upper `ObjectId` bits.

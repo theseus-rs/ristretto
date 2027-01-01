@@ -1365,7 +1365,7 @@ pub(super) fn emit_unsafe_inline_fast_path(
 
     // On 32-bit targets (`wasm32` and 32-bit native MIPS O32), off-heap-only overloads delegate
     // directly to the Rust helper so 64-bit raw addresses never truncate to `I32`.
-    if !has_base && (emit.abi.is_wasm32 || emit.abi.is_32bit()) {
+    if !has_base && emit.abi.is_32bit() {
         builder.ins().jump(call_ic_fallback, &[]);
         return;
     }
@@ -1638,7 +1638,7 @@ pub(super) fn emit_unsafe_inline_fast_path(
     if has_base {
         let base_ptr = i64_to_ptr(builder, emit.ptr_type, op_args[1]);
         let heap_blk = builder.create_block();
-        if emit.abi.is_wasm32 || emit.abi.is_32bit() {
+        if emit.abi.is_32bit() {
             builder
                 .ins()
                 .brif(base_ptr, heap_blk, &[], call_ic_fallback, &[]);

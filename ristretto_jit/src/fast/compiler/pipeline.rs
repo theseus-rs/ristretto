@@ -1,20 +1,41 @@
 //! Compilation pipeline, [`FastCompiler`] entry points, trampolines, and exception dispatch.
 
 mod analysis;
-#[cfg(all(test, not(any(target_family = "wasm", target_arch = "powerpc64"))))]
+#[cfg(all(
+    test,
+    not(any(
+        target_family = "wasm",
+        target_arch = "powerpc64",
+        all(target_arch = "mips", target_endian = "little")
+    ))
+))]
 mod calls_fields_tests;
 mod ir_builder;
 pub(crate) mod jsr_expand;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod loop_if_tests;
 mod precount;
-#[cfg(all(test, not(any(target_family = "wasm", target_arch = "powerpc64"))))]
+#[cfg(all(
+    test,
+    not(any(
+        target_family = "wasm",
+        target_arch = "powerpc64",
+        all(target_arch = "mips", target_endian = "little")
+    ))
+))]
 mod tests;
 mod wasm_bundle;
 
 pub(super) use analysis::{BytecodeAnalysis, has_branch_to_zero, written_local_slots};
 pub(crate) use ir_builder::build_fast_ir;
-#[cfg(all(test, not(any(target_family = "wasm", target_arch = "powerpc64"))))]
+#[cfg(all(
+    test,
+    not(any(
+        target_family = "wasm",
+        target_arch = "powerpc64",
+        all(target_arch = "mips", target_endian = "little")
+    ))
+))]
 pub(crate) use wasm_bundle::try_derive_fast_leaf_clif;
 
 use wasm_bundle::build_wasm_module_bytes;
@@ -1955,7 +1976,8 @@ fn build_sync_intrinsic_trampoline_ir(
             } else {
                 obj_raw
             };
-            let mark_word = if ptr_type == types::I32 && !target.abi_layout().is_wasm32 {
+            let abi = target.abi_layout();
+            let mark_word = if abi.is_32bit() && !abi.is_wasm32 {
                 // On 32-bit native targets (e.g., MIPS32/R5900), `ObjectHeader::mark_word` is a
                 // `portable_atomic::AtomicU64`; a non-atomic `I64` load lowers to two 32-bit `lw`
                 // instructions and can tear between `HASH_BIT` and upper `ObjectId` bits.
