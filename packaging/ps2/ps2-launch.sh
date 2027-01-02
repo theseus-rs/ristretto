@@ -39,25 +39,25 @@ while [ "$ORIG_COUNT" -gt 0 ]; do
     ORIG_COUNT=$((ORIG_COUNT - 1))
     case "$ARG" in
         --xmx)
-            [ "$ORIG_COUNT" -ge 1 ] || { echo "[error] --xmx requires a value" >&2; exit 2; }
+            [ "$ORIG_COUNT" -ge 1 ] && [ -n "$1" ] || { echo "[error] --xmx requires a value" >&2; exit 2; }
             XMX="$1"
             shift
             ORIG_COUNT=$((ORIG_COUNT - 1))
             ;;
         -ram|--ram)
-            [ "$ORIG_COUNT" -ge 1 ] || { echo "[error] $ARG requires a value" >&2; exit 2; }
+            [ "$ORIG_COUNT" -ge 1 ] && [ -n "$1" ] || { echo "[error] $ARG requires a value" >&2; exit 2; }
             GUEST_RAM="$1"
             shift
             ORIG_COUNT=$((ORIG_COUNT - 1))
             ;;
         --audio-rate)
-            [ "$ORIG_COUNT" -ge 1 ] || { echo "[error] --audio-rate requires a value" >&2; exit 2; }
+            [ "$ORIG_COUNT" -ge 1 ] && [ -n "$1" ] || { echo "[error] --audio-rate requires a value" >&2; exit 2; }
             AUDIO_RATE="$1"
             shift
             ORIG_COUNT=$((ORIG_COUNT - 1))
             ;;
         --disk-dir)
-            [ "$ORIG_COUNT" -ge 1 ] || { echo "[error] --disk-dir requires a value" >&2; exit 2; }
+            [ "$ORIG_COUNT" -ge 1 ] && [ -n "$1" ] || { echo "[error] --disk-dir requires a value" >&2; exit 2; }
             DISK_DIR="$1"
             shift
             ORIG_COUNT=$((ORIG_COUNT - 1))
@@ -98,9 +98,10 @@ fi
 
 JAR="${RISTRETTO_JPC_JAR:-}"
 if [ -z "$JAR" ]; then
+    CACHE_DIR="${RISTRETTO_JPC_CACHE_DIR:-${HOME:-/root}/.ristretto/jpc}"
     for candidate in \
         "$SCRIPT_DIR/jpc-doom.jar" \
-        "${HOME:-/root}/.ristretto/jpc"/jpc-doom-*.jar; do
+        "$CACHE_DIR"/jpc-doom-*.jar; do
         if [ -f "$candidate" ]; then
             JAR="$candidate"
             break
@@ -112,7 +113,7 @@ if [ -z "$JAR" ] || [ ! -f "$JAR" ]; then
     exit 1
 fi
 
-JDK="${JAVA_HOME:-}"
+JDK="${JAVA_HOME:-${RISTRETTO_JDK_HOME:-}}"
 if [ -z "$JDK" ]; then
     for candidate in \
         "$SCRIPT_DIR/jdk25" \

@@ -47,9 +47,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Using `-march=mips2 -mabi=32 -msoft-float` ensures musl automatically selects `SUBARCH=-sf`
 # (zero FPU instructions in setjmp/longjmp/fenv) and emits zero MIPS32 SPECIAL2/SPECIAL3/rotr.
 ARG MUSL_VERSION=1.2.5
+ARG MUSL_SHA256=a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4
 RUN set -eux; \
     mkdir -p /tmp/musl-build /opt/mipsel-musl; \
-    curl -fsSL "https://musl.libc.org/releases/musl-${MUSL_VERSION}.tar.gz" -o /tmp/musl.tar.gz; \
+    curl --proto '=https' --tlsv1.2 -fsSL "https://musl.libc.org/releases/musl-${MUSL_VERSION}.tar.gz" -o /tmp/musl.tar.gz; \
+    echo "${MUSL_SHA256}  /tmp/musl.tar.gz" | sha256sum -c -; \
     tar -xzf /tmp/musl.tar.gz -C /tmp/musl-build; \
     cd "/tmp/musl-build/musl-${MUSL_VERSION}"; \
     CC="clang --target=mipsel-unknown-linux-musl -march=mips2 -mabi=32 -msoft-float -mllvm -disable-mips-delay-filler -fuse-ld=lld" \
@@ -72,6 +74,20 @@ RUN cat <<'EOF' > /usr/local/bin/mipsel-musl-cc
 #!/usr/bin/env bash
 set -euo pipefail
 RES_DIR="$(clang -print-resource-dir)"
+LINK_FLAGS=(-B/opt/mipsel-musl/lib -L/opt/mipsel-musl/lib -fuse-ld=lld)
+STATIC_FLAGS=(-static -no-pie)
+for arg in "$@"; do
+    case "$arg" in
+        -c|-S|-E|-M|-MM)
+            LINK_FLAGS=()
+            STATIC_FLAGS=()
+            break
+            ;;
+        -shared|-pie)
+            STATIC_FLAGS=()
+            ;;
+    esac
+done
 exec clang \
     --target=mipsel-unknown-linux-musl \
     --gcc-toolchain=/nonexistent \
@@ -79,18 +95,16 @@ exec clang \
     -mabi=32 \
     -msoft-float \
     -mllvm -disable-mips-delay-filler \
-    -fuse-ld=lld \
     --sysroot=/opt/mipsel-musl \
     -isystem /opt/mipsel-musl/include \
     -isystem "${RES_DIR}/include" \
-    -B/opt/mipsel-musl/lib \
-    -L/opt/mipsel-musl/lib \
-    -static \
-    -no-pie \
+    "${LINK_FLAGS[@]}" \
+    "${STATIC_FLAGS[@]}" \
     -Wno-unused-command-line-argument \
     "$@"
 EOF
 RUN chmod +x /usr/local/bin/mipsel-musl-cc && \
+    ln -sf /usr/local/bin/mipsel-musl-cc /usr/local/bin/mipsel-unknown-linux-musl-gcc && \
     ln -sf /usr/bin/llvm-ar /usr/local/bin/mipsel-unknown-linux-musl-ar && \
     ln -sf /usr/bin/llvm-ranlib /usr/local/bin/mipsel-unknown-linux-musl-ranlib && \
     clang --target=mipsel-unknown-linux-musl -march=mips2 -mabi=32 -msoft-float -c -x c /dev/null -o /opt/mipsel-musl/lib/crtbeginT.o && \
@@ -133,6 +147,7 @@ SCRIPT
 # Install Rust 1.101.0 matching rust-toolchain.toml + rust-src & llvm-tools-preview.
 ENV RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/usr/local/cargo \
+    RUSTUP_TOOLCHAIN=1.101.0 \
     PATH=/usr/local/cargo/bin:$PATH
 
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- \
@@ -187,10 +202,11 @@ int main(void) {
     return (old == 41 && atomic_load(&x) == 42 && d == 35.0) ? 0 : 1;
 }
 EOF
-mipsel-musl-cc -O2 /tmp/r5900_smoke.c -o /tmp/r5900_smoke
+mipsel-musl-cc -O2 -Wunused-command-line-argument -Werror -c /tmp/r5900_smoke.c -o /tmp/r5900_smoke.o
+mipsel-musl-cc /tmp/r5900_smoke.o -o /tmp/r5900_smoke
 file /tmp/r5900_smoke
 qemu-mipsel -cpu 4Km /tmp/r5900_smoke
-rm -f /tmp/r5900_smoke.c /tmp/r5900_smoke
+rm -f /tmp/r5900_smoke.c /tmp/r5900_smoke.o /tmp/r5900_smoke
 SCRIPT
 
 ENV QEMU_CPU=4Km \
@@ -199,6 +215,11 @@ ENV QEMU_CPU=4Km \
     AR_mipsel_unknown_linux_musl=llvm-ar \
     RANLIB_mipsel_unknown_linux_musl=llvm-ranlib \
     CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_LINKER=mipsel-musl-cc \
-    CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_RUNNER="qemu-mipsel -cpu 4Km"
+    CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_RUNNER="qemu-mipsel -cpu 4Km" \
+    CC_mipsel_ps2_linux_musl=mipsel-musl-cc \
+    AR_mipsel_ps2_linux_musl=llvm-ar \
+    RANLIB_mipsel_ps2_linux_musl=llvm-ranlib \
+    CARGO_TARGET_MIPSEL_PS2_LINUX_MUSL_LINKER=mipsel-musl-cc \
+    CARGO_TARGET_MIPSEL_PS2_LINUX_MUSL_RUNNER="qemu-mipsel -cpu 4Km"
 
 WORKDIR /workspace

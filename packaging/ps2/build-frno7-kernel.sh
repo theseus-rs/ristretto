@@ -7,6 +7,16 @@
 #   PS2_KERNEL_COMMIT=<sha> ./packaging/ps2/build-frno7-kernel.sh
 set -euo pipefail
 
+if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
+    cat <<'EOF'
+Usage: build-frno7-kernel.sh [output-vmlinux-path]
+
+Environment overrides:
+  PS2_KERNEL_COMMIT   Pinned frno7/linux commit SHA (default: 82c5894db8469566d45c7f45bf4d3f230ce3da3f)
+EOF
+    exit 0
+fi
+
 OUT_ARG="${1:-dist/ps2/vmlinux}"
 KERNEL_COMMIT="${PS2_KERNEL_COMMIT:-82c5894db8469566d45c7f45bf4d3f230ce3da3f}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -22,7 +32,8 @@ OUT_FILE_NAME="$(basename "$OUT_ABS")"
 mkdir -p "$OUT_HOST_DIR"
 
 exec docker run --rm \
-    -v "$REPO_ROOT:/workspace" \
+    --user "$(id -u):$(id -g)" \
+    -e HOME=/tmp \
     -v "$OUT_HOST_DIR:/out" \
     -e "PS2_KERNEL_COMMIT=$KERNEL_COMMIT" \
     -e "PS2_OUT_FILE=$OUT_FILE_NAME" \
@@ -36,7 +47,7 @@ exec docker run --rm \
         git fetch --depth 1 origin "$PS2_KERNEL_COMMIT"
         git checkout -q FETCH_HEAD
         echo "[ps2-kernel] Commit: $(git rev-parse --short HEAD) ($(git log -1 --format=%cs))"
-        mipsel-linux-gnu-gcc --version | head -n 1
+        mipsel-linux-gnu-gcc --version | sed -n "1p"
         ARCH=mips CROSS_COMPILE=mipsel-linux-gnu- make ps2_defconfig
         # ps2_defconfig defaults CONFIG_INITRAMFS_SOURCE="../initramfs"; clear it so
         # vmlinux builds standalone and accepts our external dist/ps2/initrd.gz via kloader/PCSX2.

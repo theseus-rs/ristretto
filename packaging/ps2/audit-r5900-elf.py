@@ -113,6 +113,8 @@ def classify_word(word: int) -> str:
         return "R5900_LQ"
     if op in (0x11, 0x13, 0x31, 0x35, 0x39, 0x3D):
         return "FORBIDDEN_COP1_FPU"
+    if op == 0x00 and funct in (0x08, 0x09) and sa != 0:
+        return "FORBIDDEN_JR_HB"
     if op == 0x00 and funct == 0x01:
         return "FORBIDDEN_MOVCI"
     if op == 0x00 and funct in (0x1C, 0x1D, 0x1E, 0x1F):
@@ -129,14 +131,38 @@ def classify_word(word: int) -> str:
 
 
 def audit_elf(elf_path: str) -> int:
-    data = open(elf_path, "rb").read()
-    if data[:4] != b"\x7fELF" or data[4] != 1 or data[5] != 1:
+    with open(elf_path, "rb") as f:
+        data = f.read()
+    if len(data) < 52 or data[:4] != b"\x7fELF" or data[4] != 1 or data[5] != 1:
         print(f"[error] {elf_path}: not a 32-bit little-endian ELF", file=sys.stderr)
+        return 2
+    e_machine = struct.unpack_from("<H", data, 18)[0]
+    if e_machine != 8:  # EM_MIPS
+        print(
+            f"[error] {elf_path}: unexpected e_machine={e_machine} (expected EM_MIPS=8)",
+            file=sys.stderr,
+        )
         return 2
 
     e_shoff = struct.unpack_from("<I", data, 32)[0]
     e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", data, 46)
+    if (
+        e_shoff == 0
+        or e_shnum == 0
+        or e_shentsize < 40
+        or e_shoff + e_shnum * e_shentsize > len(data)
+        or e_shstrndx >= e_shnum
+    ):
+        print(
+            f"[error] {elf_path}: missing or malformed ELF section headers "
+            f"(shoff={e_shoff}, shnum={e_shnum}, shentsize={e_shentsize}, shstrndx={e_shstrndx})",
+            file=sys.stderr,
+        )
+        return 2
     shstr_off = struct.unpack_from("<I", data, e_shoff + e_shstrndx * e_shentsize + 16)[0]
+    if shstr_off >= len(data):
+        print(f"[error] {elf_path}: malformed section string table offset {shstr_off}", file=sys.stderr)
+        return 2
 
     mmi_ranges = load_mmi_ranges(elf_path)
     counts = Counter()
@@ -158,6 +184,12 @@ def audit_elf(elf_path: str) -> int:
         sec_name = data[shstr_off + sh_name : end_name].decode("ascii", errors="replace")
 
         sec_len = sh_size & ~3
+        if sh_offset + sec_len > len(data):
+            print(
+                f"[error] {elf_path}: executable section '{sec_name}' exceeds file bounds",
+                file=sys.stderr,
+            )
+            return 2
         sec_bytes = data[sh_offset : sh_offset + sec_len]
         words = [
             struct.unpack_from("<I", sec_bytes, rel)[0] for rel in range(0, sec_len, 4)
@@ -230,6 +262,9 @@ def audit_elf(elf_path: str) -> int:
         print(
             f"    short-loop 0x{vaddr:08x} ({sec}): br=0x{word:08x} delay=0x{delay_word:08x} disp={disp}"
         )
+    if total_insns == 0:
+        print(f"[error] {elf_path}: scanned 0 executable instructions", file=sys.stderr)
+        return 1
     return 0 if (illegal == 0 and unmitigated_short_loops == 0) else 1
 
 

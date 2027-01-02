@@ -886,7 +886,12 @@ public final class RistrettoJpcLauncher {
             } else if ("--audio-rate".equals(arg) && i + 1 < args.length) {
                 audioRateOverride = Integer.valueOf(args[++i]);
             } else if (("--ram".equals(arg) || "-ram".equals(arg)) && i + 1 < args.length) {
-                ramOverride = Integer.valueOf(args[++i]);
+                int mib = Integer.parseInt(args[++i]);
+                if (mib < 1 || mib > 1024) {
+                    throw new IllegalArgumentException(
+                        "Invalid " + arg + " value: " + mib + " (expected integer MiB in 1..1024)");
+                }
+                ramOverride = Integer.valueOf(mib);
             } else if ("--fda".equals(arg) && i + 1 < args.length) {
                 fda = args[++i];
             } else if ("--hda".equals(arg) && i + 1 < args.length) {

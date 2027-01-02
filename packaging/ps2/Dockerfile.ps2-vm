@@ -11,33 +11,78 @@ SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 
 RUN apt-get update && apt-get install -y --no-install-recommends kmod bzip2 && rm -rf /var/lib/apt/lists/*
 
+ARG BUSYBOX_VERSION=1.36.1
+ARG BUSYBOX_SHA256=b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314
+
 RUN <<'SCRIPT'
 set -eux
 mkdir -p /opt/ps2-vm/initrd /opt/ps2-vm/debs /opt/ps2-vm/kernel-pkg
 
-curl -fsSL https://deb.debian.org/debian/dists/bookworm/main/binary-mipsel/Packages.xz \
-    | xz -dc > /opt/ps2-vm/debs/Packages
+curl --proto '=https' --tlsv1.2 -fsSL \
+    https://deb.debian.org/debian/dists/bookworm/InRelease \
+    -o /opt/ps2-vm/debs/InRelease
+curl --proto '=https' --tlsv1.2 -fsSL \
+    https://deb.debian.org/debian/dists/bookworm/main/binary-mipsel/Packages.xz \
+    -o /opt/ps2-vm/debs/Packages.xz
 
 python3 - <<'PY'
-import pathlib, subprocess, urllib.request
+import hashlib, pathlib, re, subprocess
 
 base = "https://deb.debian.org/debian/"
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+expected_pkg_xz = None
+in_sha256 = False
+for line in pathlib.Path("/opt/ps2-vm/debs/InRelease").read_text(errors="replace").splitlines():
+    if line.startswith("SHA256:"):
+        in_sha256 = True
+        continue
+    if in_sha256:
+        if not line.startswith(" "):
+            in_sha256 = False
+            continue
+        parts = line.split()
+        if len(parts) == 3 and parts[2] == "main/binary-mipsel/Packages.xz":
+            expected_pkg_xz = parts[0]
+            break
+if not expected_pkg_xz:
+    raise SystemExit("Missing main/binary-mipsel/Packages.xz SHA256 in InRelease")
+actual_pkg_xz = sha256_file("/opt/ps2-vm/debs/Packages.xz")
+if actual_pkg_xz != expected_pkg_xz:
+    raise SystemExit(f"Packages.xz SHA256 mismatch: expected {expected_pkg_xz}, got {actual_pkg_xz}")
+
+with open("/opt/ps2-vm/debs/Packages", "wb") as out_f:
+    subprocess.run(["xz", "-dc", "/opt/ps2-vm/debs/Packages.xz"], stdout=out_f, check=True)
+
 pkgs = {}
 cur = {}
 for line in pathlib.Path("/opt/ps2-vm/debs/Packages").read_text(errors="replace").splitlines():
     if not line:
-        if "Package" in cur and "Filename" in cur:
-            pkgs[cur["Package"]] = cur["Filename"]
+        if "Package" in cur and "Filename" in cur and "SHA256" in cur:
+            pkgs[cur["Package"]] = (cur["Filename"], cur["SHA256"])
         cur = {}
     elif ":" in line and not line[0].isspace():
         k, v = line.split(":", 1)
         cur[k.strip()] = v.strip()
-if "Package" in cur and "Filename" in cur:
-    pkgs[cur["Package"]] = cur["Filename"]
+if "Package" in cur and "Filename" in cur and "SHA256" in cur:
+    pkgs[cur["Package"]] = (cur["Filename"], cur["SHA256"])
+
+def version_key(pkg_name):
+    tokens = re.split(r"(\d+)", pkg_name)
+    return [(0, int(t)) if t.isdigit() else (1, t) for t in tokens if t]
 
 kcands = sorted(
-    k for k in pkgs
-    if k.startswith("linux-image-6.") and k.endswith("-4kc-malta") and not k.endswith("-dbg")
+    (
+        k for k in pkgs
+        if k.startswith("linux-image-6.") and k.endswith("-4kc-malta") and not k.endswith("-dbg")
+    ),
+    key=version_key,
 )
 if not kcands:
     raise SystemExit("Missing linux-image-6.*-4kc-malta package")
@@ -45,10 +90,21 @@ kpkg = kcands[-1]
 print(f"Selected MIPS32 Malta kernel package: {kpkg}")
 
 def fetch_extract(pkg_name, dest):
-    fn = pkgs[pkg_name]
+    entry = pkgs.get(pkg_name)
+    if not entry:
+        raise SystemExit(f"Missing Debian mipsel package: {pkg_name}")
+    fn, expected_sha = entry
+    if fn.startswith("/") or ".." in pathlib.PurePosixPath(fn).parts:
+        raise SystemExit(f"Unsafe Debian path for {pkg_name}: {fn}")
     out = f"/opt/ps2-vm/debs/{pkg_name}.deb"
     print(f"Fetching {pkg_name} -> {out}")
-    urllib.request.urlretrieve(base + fn, out)
+    subprocess.run(
+        ["curl", "--proto", "=https", "--tlsv1.2", "-fsSL", base + fn, "-o", out],
+        check=True,
+    )
+    actual_sha = sha256_file(out)
+    if actual_sha != expected_sha:
+        raise SystemExit(f"SHA256 mismatch for {pkg_name}: expected {expected_sha}, got {actual_sha}")
     subprocess.run(["dpkg-deb", "-x", out, dest], check=True)
 
 fetch_extract(kpkg, "/opt/ps2-vm/kernel-pkg")
@@ -66,11 +122,12 @@ mkdir -p "$ROOT"/{bin,sbin,etc,proc,sys,dev,tmp,mnt/ws,usr/bin,usr/sbin,lib/modu
 if [ -x "$ROOT/usr/bin/busybox" ] && [ ! -e "$ROOT/bin/busybox" ]; then
     ln -sf /usr/bin/busybox "$ROOT/bin/busybox"
 fi
-for applet in sh ash mount umount mkdir ls cat echo grep awk sed head tail cut tr wc od dd sleep \
+for applet in sh ash env mount umount mkdir ls cat echo grep awk sed head tail cut tr wc od dd sleep \
               chmod chown ln rm cp mv touch mknod mdev dmesg uname free ps kill poweroff reboot \
               insmod lsmod modprobe depmod seq printf basename dirname xargs sort uniq stat df du sync; do
     ln -sf /bin/busybox "$ROOT/bin/$applet"
 done
+ln -sf /bin/busybox "$ROOT/usr/bin/env"
 
 # Run depmod on the extracted kernel package, resolve the exact transitive dependency closure
 # for Malta VM modules (virtio-9p, bochs/cirrus fbdev, evdev/uinput, ALSA snd-aloop + OSS
@@ -153,8 +210,11 @@ int main(int argc, char **argv) {
             close(fd);
             return 10;
         }
-        ioctl(fd, FBIOGET_FSCREENINFO, &finfo);
-        ioctl(fd, FBIOGET_VSCREENINFO, &vinfo);
+        if (ioctl(fd, FBIOGET_FSCREENINFO, &finfo) < 0 || ioctl(fd, FBIOGET_VSCREENINFO, &vinfo) < 0) {
+            perror("fb readback 16bpp");
+            close(fd);
+            return 10;
+        }
         printf("FB0_SET16: %ux%u bpp=%u R=%u/%u G=%u/%u B=%u/%u line_length=%u\n",
                vinfo.xres, vinfo.yres, vinfo.bits_per_pixel,
                vinfo.red.offset, vinfo.red.length,
@@ -162,7 +222,7 @@ int main(int argc, char **argv) {
                vinfo.blue.offset, vinfo.blue.length,
                finfo.line_length);
         close(fd);
-        return 0;
+        return vinfo.bits_per_pixel == 16 ? 0 : 10;
     }
     if (mode32) {
         vinfo.bits_per_pixel = 32;
@@ -171,8 +231,11 @@ int main(int argc, char **argv) {
             close(fd);
             return 11;
         }
-        ioctl(fd, FBIOGET_FSCREENINFO, &finfo);
-        ioctl(fd, FBIOGET_VSCREENINFO, &vinfo);
+        if (ioctl(fd, FBIOGET_FSCREENINFO, &finfo) < 0 || ioctl(fd, FBIOGET_VSCREENINFO, &vinfo) < 0) {
+            perror("fb readback 32bpp");
+            close(fd);
+            return 11;
+        }
         printf("FB0_SET32: %ux%u bpp=%u R=%u/%u G=%u/%u B=%u/%u line_length=%u\n",
                vinfo.xres, vinfo.yres, vinfo.bits_per_pixel,
                vinfo.red.offset, vinfo.red.length,
@@ -180,7 +243,7 @@ int main(int argc, char **argv) {
                vinfo.blue.offset, vinfo.blue.length,
                finfo.line_length);
         close(fd);
-        return 0;
+        return vinfo.bits_per_pixel == 32 ? 0 : 11;
     }
     size_t map_len = finfo.smem_len ? finfo.smem_len : (size_t)finfo.line_length * vinfo.yres;
     uint8_t *fb = mmap(NULL, map_len, PROT_READ, MAP_SHARED, fd, 0);
@@ -218,10 +281,18 @@ cat <<'EOF' > /tmp/ps2_uinput_probe.c
 #include <fcntl.h>
 #include <linux/input.h>
 #include <linux/uinput.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+
+static volatile sig_atomic_t stop_requested = 0;
+
+static void handle_signal(int sig) {
+    (void)sig;
+    stop_requested = 1;
+}
 
 /* Explicit 16-byte 32-bit MIPS kernel `struct input_event` layout (immune to musl 1.2.5's
  * 64-bit `time_t` inflating `struct timeval` to 16 bytes). */
@@ -243,6 +314,9 @@ static void emit(int fd, uint16_t type, uint16_t code, int32_t val) {
 }
 
 int main(void) {
+    signal(SIGTERM, handle_signal);
+    signal(SIGINT, handle_signal);
+
     int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
     if (fd < 0) { perror("open /dev/uinput"); return 1; }
     ioctl(fd, UI_SET_EVBIT, EV_KEY);
@@ -268,8 +342,12 @@ int main(void) {
     }
     puts("UINPUT_DS2_READY");
     fflush(stdout);
-    for (int i = 0; i < 6; i++) {
+    /* Send periodic Enter/Cross taps until terminated by the guest test script. */
+    for (int i = 0; i < 300 && !stop_requested; i++) {
         sleep(2);
+        if (stop_requested) {
+            break;
+        }
         emit(fd, EV_KEY, KEY_ENTER, 1); emit(fd, EV_SYN, SYN_REPORT, 0);
         usleep(50000);
         emit(fd, EV_KEY, KEY_ENTER, 0); emit(fd, EV_SYN, SYN_REPORT, 0);
@@ -330,9 +408,10 @@ chmod +x "$ROOT/init"
 (cd "$ROOT" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | gzip -9 > /opt/ps2-vm/initrd.cpio.gz)
 
 mkdir -p /tmp/bb-build /opt/ps2-vm/ps2-initrd/{bin,sbin,etc,proc,sys,dev,tmp,mnt,root}
-curl -fsSL https://busybox.net/downloads/busybox-1.36.1.tar.bz2 -o /tmp/bb-build/busybox.tar.bz2
+curl --proto '=https' --tlsv1.2 -fsSL "https://busybox.net/downloads/busybox-${BUSYBOX_VERSION}.tar.bz2" -o /tmp/bb-build/busybox.tar.bz2
+echo "${BUSYBOX_SHA256}  /tmp/bb-build/busybox.tar.bz2" | sha256sum -c -
 tar -xjf /tmp/bb-build/busybox.tar.bz2 -C /tmp/bb-build
-cd /tmp/bb-build/busybox-1.36.1
+cd "/tmp/bb-build/busybox-${BUSYBOX_VERSION}"
 make defconfig
 sed -i 's/^# CONFIG_STATIC is not set/CONFIG_STATIC=y/' .config
 # Disable tc (uses removed kernel CBQ headers in Linux 6.8+ headers) and sha1/sha256 hwaccel
@@ -401,5 +480,6 @@ exec /bin/sh
 EOF
 chmod +x /opt/ps2-vm/ps2-initrd/init
 (cd /opt/ps2-vm/ps2-initrd && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | gzip -9 > /opt/ps2-vm/ps2-busybox-initrd.gz)
+rm -rf /opt/ps2-vm/initrd /opt/ps2-vm/ps2-initrd
 ls -lh /opt/ps2-vm/vmlinux /opt/ps2-vm/initrd.cpio.gz /opt/ps2-vm/ps2-busybox-initrd.gz
 SCRIPT

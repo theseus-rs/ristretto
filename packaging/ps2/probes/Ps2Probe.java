@@ -59,7 +59,7 @@ public final class Ps2Probe {
         float f = 0.5f;
         for (int i = 1; i <= n; i++) {
             d = (d * 1.0001) + ((double) i * 0.001) - (f * 0.25);
-            f = (float) (f + 0.125f - (d > 100.0 ? 0.5f : 0.0f));
+            f = f + 0.125f - (d > 100.0 ? 0.5f : 0.0f);
             if (d > 1000.0) d = d / 3.0;
         }
         return d + f;
