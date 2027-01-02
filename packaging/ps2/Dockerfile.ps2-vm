@@ -1,0 +1,485 @@
+# PlayStation 2 Linux hardware-approximation VM image (`qemu-system-mipsel -M malta`,
+# 4 KiB pages, real `/dev/fb0`, `/dev/input/event*` + `uinput`, ALSA `snd-aloop` + OSS
+# `snd-pcm-oss` `/dev/dsp`, and `virtio-9p`), tested at both 128 MiB (PCSX2 TOOL) and 32 MiB.
+#
+# Built on top of `ristretto-ps2-dev:latest`.
+FROM ristretto-ps2-dev:latest
+
+COPY packaging/ps2/audit-r5900-elf.py /usr/local/bin/audit-r5900-elf.py
+
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+
+RUN apt-get update && apt-get install -y --no-install-recommends kmod bzip2 && rm -rf /var/lib/apt/lists/*
+
+ARG BUSYBOX_VERSION=1.36.1
+ARG BUSYBOX_SHA256=b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314
+
+RUN <<'SCRIPT'
+set -eux
+mkdir -p /opt/ps2-vm/initrd /opt/ps2-vm/debs /opt/ps2-vm/kernel-pkg
+
+curl --proto '=https' --tlsv1.2 -fsSL \
+    https://deb.debian.org/debian/dists/bookworm/InRelease \
+    -o /opt/ps2-vm/debs/InRelease
+curl --proto '=https' --tlsv1.2 -fsSL \
+    https://deb.debian.org/debian/dists/bookworm/main/binary-mipsel/Packages.xz \
+    -o /opt/ps2-vm/debs/Packages.xz
+
+python3 - <<'PY'
+import hashlib, pathlib, re, subprocess
+
+base = "https://deb.debian.org/debian/"
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+expected_pkg_xz = None
+in_sha256 = False
+for line in pathlib.Path("/opt/ps2-vm/debs/InRelease").read_text(errors="replace").splitlines():
+    if line.startswith("SHA256:"):
+        in_sha256 = True
+        continue
+    if in_sha256:
+        if not line.startswith(" "):
+            in_sha256 = False
+            continue
+        parts = line.split()
+        if len(parts) == 3 and parts[2] == "main/binary-mipsel/Packages.xz":
+            expected_pkg_xz = parts[0]
+            break
+if not expected_pkg_xz:
+    raise SystemExit("Missing main/binary-mipsel/Packages.xz SHA256 in InRelease")
+actual_pkg_xz = sha256_file("/opt/ps2-vm/debs/Packages.xz")
+if actual_pkg_xz != expected_pkg_xz:
+    raise SystemExit(f"Packages.xz SHA256 mismatch: expected {expected_pkg_xz}, got {actual_pkg_xz}")
+
+with open("/opt/ps2-vm/debs/Packages", "wb") as out_f:
+    subprocess.run(["xz", "-dc", "/opt/ps2-vm/debs/Packages.xz"], stdout=out_f, check=True)
+
+pkgs = {}
+cur = {}
+for line in pathlib.Path("/opt/ps2-vm/debs/Packages").read_text(errors="replace").splitlines():
+    if not line:
+        if "Package" in cur and "Filename" in cur and "SHA256" in cur:
+            pkgs[cur["Package"]] = (cur["Filename"], cur["SHA256"])
+        cur = {}
+    elif ":" in line and not line[0].isspace():
+        k, v = line.split(":", 1)
+        cur[k.strip()] = v.strip()
+if "Package" in cur and "Filename" in cur and "SHA256" in cur:
+    pkgs[cur["Package"]] = (cur["Filename"], cur["SHA256"])
+
+def version_key(pkg_name):
+    tokens = re.split(r"(\d+)", pkg_name)
+    return [(0, int(t)) if t.isdigit() else (1, t) for t in tokens if t]
+
+kcands = sorted(
+    (
+        k for k in pkgs
+        if k.startswith("linux-image-6.") and k.endswith("-4kc-malta") and not k.endswith("-dbg")
+    ),
+    key=version_key,
+)
+if not kcands:
+    raise SystemExit("Missing linux-image-6.*-4kc-malta package")
+kpkg = kcands[-1]
+print(f"Selected MIPS32 Malta kernel package: {kpkg}")
+
+def fetch_extract(pkg_name, dest):
+    entry = pkgs.get(pkg_name)
+    if not entry:
+        raise SystemExit(f"Missing Debian mipsel package: {pkg_name}")
+    fn, expected_sha = entry
+    if fn.startswith("/") or ".." in pathlib.PurePosixPath(fn).parts:
+        raise SystemExit(f"Unsafe Debian path for {pkg_name}: {fn}")
+    out = f"/opt/ps2-vm/debs/{pkg_name}.deb"
+    print(f"Fetching {pkg_name} -> {out}")
+    subprocess.run(
+        ["curl", "--proto", "=https", "--tlsv1.2", "-fsSL", base + fn, "-o", out],
+        check=True,
+    )
+    actual_sha = sha256_file(out)
+    if actual_sha != expected_sha:
+        raise SystemExit(f"SHA256 mismatch for {pkg_name}: expected {expected_sha}, got {actual_sha}")
+    subprocess.run(["dpkg-deb", "-x", out, dest], check=True)
+
+fetch_extract(kpkg, "/opt/ps2-vm/kernel-pkg")
+fetch_extract("busybox-static", "/opt/ps2-vm/initrd")
+PY
+
+VMLINUX="$(find /opt/ps2-vm/kernel-pkg/boot \( -name 'vmlinuz-*' -o -name 'vmlinux-*' \) | head -n 1)"
+cp "$VMLINUX" /opt/ps2-vm/vmlinux
+KVER="$(basename "$VMLINUX" | sed 's/^vmlinu[xz]-//')"
+echo "$KVER" > /opt/ps2-vm/kver.txt
+echo "Kernel: $VMLINUX ($KVER)"
+
+ROOT=/opt/ps2-vm/initrd
+mkdir -p "$ROOT"/{bin,sbin,etc,proc,sys,dev,tmp,mnt/ws,usr/bin,usr/sbin,lib/modules/"$KVER"}
+if [ -x "$ROOT/usr/bin/busybox" ] && [ ! -e "$ROOT/bin/busybox" ]; then
+    ln -sf /usr/bin/busybox "$ROOT/bin/busybox"
+fi
+for applet in sh ash env mount umount mkdir ls cat echo grep awk sed head tail cut tr wc od dd sleep \
+              chmod chown ln rm cp mv touch mknod mdev dmesg uname free ps kill poweroff reboot \
+              insmod lsmod modprobe depmod seq printf basename dirname xargs sort uniq stat df du sync; do
+    ln -sf /bin/busybox "$ROOT/bin/$applet"
+done
+ln -sf /bin/busybox "$ROOT/usr/bin/env"
+
+# Run depmod on the extracted kernel package, resolve the exact transitive dependency closure
+# for Malta VM modules (virtio-9p, bochs/cirrus fbdev, evdev/uinput, ALSA snd-aloop + OSS
+# snd-pcm-oss), copy only those modules, and generate a clean `modules.dep` inside the initramfs.
+MODBASE="/opt/ps2-vm/kernel-pkg"
+[ -d "$MODBASE/lib/modules/$KVER" ] || ln -s /opt/ps2-vm/kernel-pkg/usr/lib "$MODBASE/lib"
+MODSRC="$MODBASE/lib/modules/$KVER"
+find "$MODSRC" -name '*.ko.xz' -exec sh -c 'xz -d "$1"' _ {} \;
+depmod -b "$MODBASE" "$KVER"
+MODDST="$ROOT/lib/modules/$KVER"
+for meta in modules.order modules.builtin modules.builtin.modinfo; do
+    [ -f "$MODSRC/$meta" ] && cp -a "$MODSRC/$meta" "$MODDST/"
+done
+python3 - "$MODSRC" "$MODDST" <<'PY'
+import pathlib, shutil, sys
+src, dst = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+deps = {}
+for line in (src / "modules.dep").read_text().splitlines():
+    if ":" in line:
+        k, v = line.split(":", 1)
+        deps[k.strip()] = v.split()
+wanted_names = {
+    "virtio.ko", "virtio_ring.ko", "virtio_pci.ko", "virtio_pci_modern_dev.ko",
+    "virtio_pci_legacy_dev.ko", "virtio_console.ko",
+    "9pnet.ko", "9pnet_virtio.ko", "netfs.ko", "9p.ko",
+    "bochs.ko", "bochs-drm.ko", "cirrus.ko", "cirrusfb.ko", "drm.ko", "drm_kms_helper.ko",
+    "fb.ko", "evdev.ko", "uinput.ko",
+    "soundcore.ko", "snd.ko", "snd-pcm.ko", "snd-aloop.ko", "snd-dummy.ko",
+    "snd-mixer-oss.ko", "snd-pcm-oss.ko",
+}
+selected = set()
+def add(mod):
+    if mod in selected:
+        return
+    if (src / mod).exists():
+        selected.add(mod)
+        for d in deps.get(mod, []):
+            add(d)
+for mod in deps:
+    if pathlib.Path(mod).name in wanted_names:
+        add(mod)
+for mod in sorted(selected):
+    out = dst / mod
+    out.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src / mod, out)
+print(f"Copied {len(selected)} Malta VM kernel modules (exact transitive closure)")
+PY
+depmod -b "$ROOT" "$KVER"
+rm -rf "$ROOT/usr/share" /opt/ps2-vm/kernel-pkg /opt/ps2-vm/debs
+
+# Compile two static MIPS II soft-float C verification helpers for inside the PS2 VM:
+#   1. /usr/bin/ps2_fb_check: checks `/dev/fb0` via FBIOGET_VSCREENINFO/FSCREENINFO & counts pixels
+#      (supports both 32-bpp XRGB8888/ABGR8888 and 16-bpp RGB565/RGBA5551, plus optional `--set16`)
+#   2. /usr/bin/ps2_uinput_probe: creates a virtual DualShock 2 (BTN_JOYSTICK 0x120..0x12B) +
+#      USB keyboard via `/dev/uinput` and injects live events.
+cat <<'EOF' > /tmp/ps2_fb_check.c
+#include <fcntl.h>
+#include <linux/fb.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+    int mode16 = (argc > 1 && strcmp(argv[1], "--set16") == 0);
+    int mode32 = (argc > 1 && strcmp(argv[1], "--set32") == 0);
+    int fd = open("/dev/fb0", (mode16 || mode32) ? O_RDWR : O_RDONLY);
+    if (fd < 0) { perror("open /dev/fb0"); return 1; }
+    struct fb_fix_screeninfo finfo;
+    struct fb_var_screeninfo vinfo;
+    if (ioctl(fd, FBIOGET_FSCREENINFO, &finfo) < 0 || ioctl(fd, FBIOGET_VSCREENINFO, &vinfo) < 0) {
+        perror("fb ioctl"); close(fd); return 2;
+    }
+    if (mode16) {
+        vinfo.bits_per_pixel = 16;
+        if (ioctl(fd, FBIOPUT_VSCREENINFO, &vinfo) < 0) {
+            perror("FBIOPUT_VSCREENINFO 16bpp");
+            close(fd);
+            return 10;
+        }
+        if (ioctl(fd, FBIOGET_FSCREENINFO, &finfo) < 0 || ioctl(fd, FBIOGET_VSCREENINFO, &vinfo) < 0) {
+            perror("fb readback 16bpp");
+            close(fd);
+            return 10;
+        }
+        printf("FB0_SET16: %ux%u bpp=%u R=%u/%u G=%u/%u B=%u/%u line_length=%u\n",
+               vinfo.xres, vinfo.yres, vinfo.bits_per_pixel,
+               vinfo.red.offset, vinfo.red.length,
+               vinfo.green.offset, vinfo.green.length,
+               vinfo.blue.offset, vinfo.blue.length,
+               finfo.line_length);
+        close(fd);
+        return vinfo.bits_per_pixel == 16 ? 0 : 10;
+    }
+    if (mode32) {
+        vinfo.bits_per_pixel = 32;
+        if (ioctl(fd, FBIOPUT_VSCREENINFO, &vinfo) < 0) {
+            perror("FBIOPUT_VSCREENINFO 32bpp");
+            close(fd);
+            return 11;
+        }
+        if (ioctl(fd, FBIOGET_FSCREENINFO, &finfo) < 0 || ioctl(fd, FBIOGET_VSCREENINFO, &vinfo) < 0) {
+            perror("fb readback 32bpp");
+            close(fd);
+            return 11;
+        }
+        printf("FB0_SET32: %ux%u bpp=%u R=%u/%u G=%u/%u B=%u/%u line_length=%u\n",
+               vinfo.xres, vinfo.yres, vinfo.bits_per_pixel,
+               vinfo.red.offset, vinfo.red.length,
+               vinfo.green.offset, vinfo.green.length,
+               vinfo.blue.offset, vinfo.blue.length,
+               finfo.line_length);
+        close(fd);
+        return vinfo.bits_per_pixel == 32 ? 0 : 11;
+    }
+    size_t map_len = finfo.smem_len ? finfo.smem_len : (size_t)finfo.line_length * vinfo.yres;
+    uint8_t *fb = mmap(NULL, map_len, PROT_READ, MAP_SHARED, fd, 0);
+    if (fb == MAP_FAILED) { perror("mmap /dev/fb0"); close(fd); return 3; }
+    size_t non_black = 0, colorful = 0;
+    size_t bpp = vinfo.bits_per_pixel / 8;
+    for (uint32_t y = 0; y < vinfo.yres; y++) {
+        const uint8_t *row = fb + (size_t)y * finfo.line_length;
+        for (uint32_t x = 0; x < vinfo.xres; x++) {
+            if (bpp == 4) {
+                const uint8_t *p = row + x * 4;
+                uint32_t px = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+                if ((px & 0x00FFFFFFu) != 0) non_black++;
+                if ((p[0] > 30) || (p[1] > 30) || (p[2] > 30)) colorful++;
+            } else if (bpp == 2) {
+                uint16_t v = (uint16_t)row[x * 2] | ((uint16_t)row[x * 2 + 1] << 8);
+                if (v != 0) { non_black++; colorful++; }
+            }
+        }
+    }
+    printf("FB0: %ux%u bpp=%u R=%u/%u G=%u/%u B=%u/%u line_length=%u non_black=%zu colorful=%zu\n",
+           vinfo.xres, vinfo.yres, vinfo.bits_per_pixel,
+           vinfo.red.offset, vinfo.red.length,
+           vinfo.green.offset, vinfo.green.length,
+           vinfo.blue.offset, vinfo.blue.length,
+           finfo.line_length, non_black, colorful);
+    munmap(fb, map_len);
+    close(fd);
+    return non_black > 0 ? 0 : 4;
+}
+EOF
+mipsel-musl-cc -O2 -isystem /usr/mipsel-linux-gnu/include /tmp/ps2_fb_check.c -o "$ROOT/usr/bin/ps2_fb_check"
+
+cat <<'EOF' > /tmp/ps2_uinput_probe.c
+#include <fcntl.h>
+#include <linux/input.h>
+#include <linux/uinput.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+static volatile sig_atomic_t stop_requested = 0;
+
+static void handle_signal(int sig) {
+    (void)sig;
+    stop_requested = 1;
+}
+
+/* Explicit 16-byte 32-bit MIPS kernel `struct input_event` layout (immune to musl 1.2.5's
+ * 64-bit `time_t` inflating `struct timeval` to 16 bytes). */
+struct k_input_event {
+    uint32_t tv_sec;
+    uint32_t tv_usec;
+    uint16_t type;
+    uint16_t code;
+    int32_t value;
+};
+
+static void emit(int fd, uint16_t type, uint16_t code, int32_t val) {
+    struct k_input_event ie;
+    memset(&ie, 0, sizeof(ie));
+    ie.type = type;
+    ie.code = code;
+    ie.value = val;
+    (void)write(fd, &ie, sizeof(ie));
+}
+
+int main(void) {
+    signal(SIGTERM, handle_signal);
+    signal(SIGINT, handle_signal);
+
+    int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
+    if (fd < 0) { perror("open /dev/uinput"); return 1; }
+    ioctl(fd, UI_SET_EVBIT, EV_KEY);
+    ioctl(fd, UI_SET_EVBIT, EV_SYN);
+    ioctl(fd, UI_SET_KEYBIT, KEY_ENTER);
+    ioctl(fd, UI_SET_KEYBIT, KEY_SPACE);
+    ioctl(fd, UI_SET_KEYBIT, KEY_UP);
+    /* DualShock 2 PS2 pad BTN_JOYSTICK range (0x120..0x12B) */
+    ioctl(fd, UI_SET_KEYBIT, BTN_TRIGGER); /* 0x120 Triangle */
+    ioctl(fd, UI_SET_KEYBIT, BTN_THUMB);   /* 0x121 Circle */
+    ioctl(fd, UI_SET_KEYBIT, BTN_THUMB2);  /* 0x122 Cross */
+    ioctl(fd, UI_SET_KEYBIT, BTN_TOP);     /* 0x123 Square */
+    ioctl(fd, UI_SET_KEYBIT, BTN_BASE4);   /* 0x129 Start */
+
+    struct uinput_user_dev uud;
+    memset(&uud, 0, sizeof(uud));
+    snprintf(uud.name, UINPUT_MAX_NAME_SIZE, "PS2 Virtual DualShock2+Kbd");
+    uud.id.bustype = BUS_USB;
+    uud.id.vendor = 0x054c;
+    uud.id.product = 0x0268;
+    if (write(fd, &uud, sizeof(uud)) < 0 || ioctl(fd, UI_DEV_CREATE) < 0) {
+        perror("uinput create"); close(fd); return 2;
+    }
+    puts("UINPUT_DS2_READY");
+    fflush(stdout);
+    /* Send periodic Enter/Cross taps until terminated by the guest test script. */
+    for (int i = 0; i < 300 && !stop_requested; i++) {
+        sleep(2);
+        if (stop_requested) {
+            break;
+        }
+        emit(fd, EV_KEY, KEY_ENTER, 1); emit(fd, EV_SYN, SYN_REPORT, 0);
+        usleep(50000);
+        emit(fd, EV_KEY, KEY_ENTER, 0); emit(fd, EV_SYN, SYN_REPORT, 0);
+        emit(fd, EV_KEY, BTN_THUMB2, 1); emit(fd, EV_SYN, SYN_REPORT, 0);
+        usleep(50000);
+        emit(fd, EV_KEY, BTN_THUMB2, 0); emit(fd, EV_SYN, SYN_REPORT, 0);
+    }
+    ioctl(fd, UI_DEV_DESTROY);
+    close(fd);
+    return 0;
+}
+EOF
+mipsel-musl-cc -O2 -isystem /usr/mipsel-linux-gnu/include /tmp/ps2_uinput_probe.c -o "$ROOT/usr/bin/ps2_uinput_probe"
+rm -f /tmp/ps2_fb_check.c /tmp/ps2_uinput_probe.c
+
+cat <<'EOF' > "$ROOT/init"
+#!/bin/sh
+export PATH=/usr/bin:/usr/sbin:/bin:/sbin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/pts /dev/shm /tmp /mnt/ws
+mount -t tmpfs tmpfs /tmp
+mount -t tmpfs tmpfs /dev/shm
+
+echo "=== PS2 MIPS32 4K-page Linux VM Booted ==="
+uname -a
+free -m
+
+# Load virtio-9p, bochs/cirrus fbdev, evdev/uinput, ALSA snd-aloop, and OSS snd-pcm-oss (/dev/dsp).
+for mod in virtio virtio_ring virtio_pci 9pnet 9pnet_virtio netfs 9p \
+           fb sysfillrect syscopyarea sysimgblt fb_sys_fops cfbcopyarea cfbfillrect cfbimgblt \
+           drm drm_kms_helper drm_shmem_helper ttm drm_ttm_helper drm_vram_helper bochs bochs-drm cirrus cirrusfb \
+           evdev uinput \
+           soundcore snd snd-timer snd-pcm snd-aloop snd-dummy snd-mixer-oss snd-pcm-oss; do
+    modprobe "$mod" 2>/dev/null || true
+done
+sleep 1
+
+ls -la /dev/fb* /dev/uinput /dev/input/event* /dev/snd/* /dev/dsp* 2>/dev/null || true
+
+mount -t 9p -o trans=virtio,version=9p2000.u,msize=262144,cache=loose ws /mnt/ws
+RC=0
+if [ -x /mnt/ws/packaging/ps2/vm-guest-test.sh ]; then
+    /mnt/ws/packaging/ps2/vm-guest-test.sh || RC=$?
+else
+    echo "[error] /mnt/ws/packaging/ps2/vm-guest-test.sh not found"
+    RC=1
+fi
+echo "=== PS2_VM_EXIT_CODE=$RC ==="
+sync
+poweroff -f
+EOF
+chmod +x "$ROOT/init"
+
+# Pack the full Malta VM initramfs AND build a 100% pure MIPS II soft-float static musl BusyBox
+# (strict R5900 Emotion Engine compatible — zero MIPS32r2/COP1 instructions!) for `dist/ps2/initrd.gz`.
+(cd "$ROOT" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | gzip -9 > /opt/ps2-vm/initrd.cpio.gz)
+
+mkdir -p /tmp/bb-build /opt/ps2-vm/ps2-initrd/{bin,sbin,etc,proc,sys,dev,tmp,mnt,root}
+curl --proto '=https' --tlsv1.2 -fsSL "https://busybox.net/downloads/busybox-${BUSYBOX_VERSION}.tar.bz2" -o /tmp/bb-build/busybox.tar.bz2
+echo "${BUSYBOX_SHA256}  /tmp/bb-build/busybox.tar.bz2" | sha256sum -c -
+tar -xjf /tmp/bb-build/busybox.tar.bz2 -C /tmp/bb-build
+cd "/tmp/bb-build/busybox-${BUSYBOX_VERSION}"
+make defconfig
+sed -i 's/^# CONFIG_STATIC is not set/CONFIG_STATIC=y/' .config
+# Disable tc (uses removed kernel CBQ headers in Linux 6.8+ headers) and sha1/sha256 hwaccel
+sed -i 's/^CONFIG_TC=y/# CONFIG_TC is not set/' .config
+sed -i 's/^CONFIG_SHA1_HWACCEL=y/# CONFIG_SHA1_HWACCEL is not set/' .config
+sed -i 's/^CONFIG_SHA256_HWACCEL=y/# CONFIG_SHA256_HWACCEL is not set/' .config
+set +o pipefail
+yes "" | make oldconfig >/dev/null || true
+set -o pipefail
+make -j"$(nproc)" \
+    ARCH=mips \
+    CC=mipsel-musl-cc \
+    AR=llvm-ar \
+    LD=ld.lld \
+    STRIP=mipsel-linux-gnu-strip \
+    HOSTCC=gcc \
+    CFLAGS="-O2 -isystem /usr/mipsel-linux-gnu/include" \
+    busybox
+python3 /usr/local/bin/audit-r5900-elf.py busybox
+mipsel-linux-gnu-strip busybox
+file busybox
+qemu-mipsel -cpu 4Km ./busybox echo "R5900-SAFE-BUSYBOX-OK"
+cp busybox /opt/ps2-vm/ps2-initrd/bin/busybox
+cd /
+rm -rf /tmp/bb-build
+mkdir -p /opt/ps2-vm/ps2-initrd/usr/bin /opt/ps2-vm/ps2-initrd/usr/sbin
+for applet in sh ash env id mount umount mkdir ls cat echo grep awk sed head tail cut tr wc od dd sleep \
+              chmod chown ln rm cp mv touch mknod mdev dmesg uname free ps kill poweroff reboot \
+              insmod lsmod seq printf basename dirname xargs sort uniq stat df du sync; do
+    ln -sf /bin/busybox "/opt/ps2-vm/ps2-initrd/bin/$applet"
+done
+ln -sf /bin/busybox /opt/ps2-vm/ps2-initrd/usr/bin/env
+cat <<'EOF' > /opt/ps2-vm/ps2-initrd/init
+#!/bin/sh
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || mdev -s
+mkdir -p /tmp /mnt/usb
+mount -t tmpfs tmpfs /tmp
+echo "=== Ristretto PlayStation 2 Linux Initramfs ==="
+uname -a
+free -m
+# Auto-mount USB/HDD partition containing `ps2-launch.sh` if present.
+# Wait up to 5 seconds for PS2 OHCI USB 1.1 mass-storage devices to enumerate.
+FOUND_LAUNCH=0
+for attempt in 1 2 3 4 5; do
+    mdev -s 2>/dev/null || true
+    for dev in /dev/sda1 /dev/sda /dev/hda1 /dev/mmcblk0p1; do
+        if [ -b "$dev" ]; then
+            if mount "$dev" /mnt/usb 2>/dev/null || mount -o ro "$dev" /mnt/usb 2>/dev/null; then
+                if [ -f /mnt/usb/ps2-launch.sh ]; then
+                    echo "[ps2-init] Found /mnt/usb/ps2-launch.sh on $dev"
+                    FOUND_LAUNCH=1
+                    /bin/sh /mnt/usb/ps2-launch.sh || echo "[ps2-init] ps2-launch.sh exited with status $?"
+                    break
+                fi
+                umount /mnt/usb 2>/dev/null || true
+            fi
+        fi
+    done
+    [ "$FOUND_LAUNCH" -eq 1 ] && break
+    sleep 1
+done
+exec /bin/sh
+EOF
+chmod +x /opt/ps2-vm/ps2-initrd/init
+(cd /opt/ps2-vm/ps2-initrd && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | gzip -9 > /opt/ps2-vm/ps2-busybox-initrd.gz)
+rm -rf /opt/ps2-vm/initrd /opt/ps2-vm/ps2-initrd
+ls -lh /opt/ps2-vm/vmlinux /opt/ps2-vm/initrd.cpio.gz /opt/ps2-vm/ps2-busybox-initrd.gz
+SCRIPT

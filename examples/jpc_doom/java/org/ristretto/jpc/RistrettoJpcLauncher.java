@@ -207,9 +207,18 @@ public final class RistrettoJpcLauncher {
         return arch.equals("ppc64") || arch.equals("powerpc64");
     }
 
+    private static boolean isMips() {
+        String arch = System.getProperty("os.arch", "");
+        return arch.startsWith("mips");
+    }
+
     private static void configureSoundOptions(
-            boolean soundEnabled, Integer ipsOverride, Integer audioRateOverride) {
+            boolean soundEnabled, Integer ipsOverride, Integer audioRateOverride, Integer ramOverride) {
         List<String> opts = new ArrayList<String>();
+        if (ramOverride != null && ramOverride.intValue() > 0) {
+            opts.add("-ram");
+            opts.add(String.valueOf(ramOverride.intValue()));
+        }
         if (ipsOverride != null && ipsOverride.intValue() > 0) {
             opts.add("-ips");
             opts.add(String.valueOf(ipsOverride.intValue()));
@@ -220,9 +229,9 @@ public final class RistrettoJpcLauncher {
             opts.add("none");
             int rate = (audioRateOverride != null && audioRateOverride.intValue() > 0)
                 ? audioRateOverride.intValue()
-                : ((isWasm() || isPpc64()) ? 22050 : 0);
+                : ((isWasm() || isPpc64() || isMips()) ? 22050 : 0);
             if (rate > 0) {
-                // 22.05 kHz halves OPL3 FM synthesis and mixer work on WASM and PS3 Cell PPE
+                // 22.05 kHz halves OPL3 FM synthesis and mixer work on WASM, PS3, and PS2
                 // while preserving full DOOM Sound Blaster (11 kHz) and AdLib fidelity.
                 String rateStr = String.valueOf(rate);
                 opts.add("-mixer_rate");
@@ -244,6 +253,7 @@ public final class RistrettoJpcLauncher {
             boolean soundEnabled,
             Integer ipsOverride,
             Integer audioRateOverride,
+            Integer ramOverride,
             boolean borderless,
             boolean fileBackedDisks,
             File diskDir)
@@ -252,9 +262,11 @@ public final class RistrettoJpcLauncher {
         this.doomRequested = (mode == Mode.DOOM);
         this.doomStage = 0;
 
-        configureSoundOptions(soundEnabled, ipsOverride, audioRateOverride);
+        configureSoundOptions(soundEnabled, ipsOverride, audioRateOverride, ramOverride);
         String[] jpcArgs = buildJpcArgs(mode, fda, hda, boot, fileBackedDisks, diskDir);
-        this.pc = new PC(new VirtualClock(), jpcArgs, Calendar.getInstance());
+        this.pc = (ramOverride != null && ramOverride.intValue() > 0)
+            ? new PC(new VirtualClock(), jpcArgs, ramOverride.intValue() * 1024 * 1024)
+            : new PC(new VirtualClock(), jpcArgs, Calendar.getInstance());
         this.vga = (DefaultVGACard) pc.getComponent(VGACard.class);
         this.keyboard = (Keyboard) pc.getComponent(Keyboard.class);
         this.monitor = new PCMonitor(pc) {
@@ -292,7 +304,7 @@ public final class RistrettoJpcLauncher {
         };
         // DefaultVGACard already renders into a complete offscreen buffer; skip Swing's extra copy.
         this.monitor.setDoubleBuffered(false);
-        if (isWasm() || isPpc64() || borderless) {
+        if (isWasm() || isPpc64() || isMips() || borderless) {
             this.monitor.setMouseCaptureEnabled(false);
         }
 
@@ -671,14 +683,17 @@ public final class RistrettoJpcLauncher {
             boolean soundEnabled,
             Integer ipsOverride,
             Integer audioRateOverride,
+            Integer ramOverride,
             boolean fileBackedDisks,
             File diskDir)
             throws Exception {
         long t0 = System.currentTimeMillis();
         long lastPoll = t0;
-        configureSoundOptions(soundEnabled, ipsOverride, audioRateOverride);
+        configureSoundOptions(soundEnabled, ipsOverride, audioRateOverride, ramOverride);
         String[] jpcArgs = buildJpcArgs(mode, fda, hda, boot, fileBackedDisks, diskDir);
-        PC pc = new PC(new VirtualClock(), jpcArgs, Calendar.getInstance());
+        PC pc = (ramOverride != null && ramOverride.intValue() > 0)
+            ? new PC(new VirtualClock(), jpcArgs, ramOverride.intValue() * 1024 * 1024)
+            : new PC(new VirtualClock(), jpcArgs, Calendar.getInstance());
         DefaultVGACard vga = (DefaultVGACard) pc.getComponent(VGACard.class);
         Keyboard kbd = (Keyboard) pc.getComponent(Keyboard.class);
         PCMonitor monitor = new PCMonitor(pc);
@@ -834,12 +849,13 @@ public final class RistrettoJpcLauncher {
         String boot = null;
         String screenshotPath = null;
         boolean headlessTest = false;
-        boolean borderless = false;
+        Boolean borderlessOverride = null;
         Boolean fileBackedOverride = null;
         File diskDir = null;
         Boolean soundOverride = null;
         Integer ipsOverride = null;
         Integer audioRateOverride = null;
+        Integer ramOverride = null;
 
         for (int i = 0; i < args.length; i++) {
             String arg = args[i];
@@ -852,7 +868,9 @@ public final class RistrettoJpcLauncher {
             } else if ("--headless-test".equals(arg)) {
                 headlessTest = true;
             } else if ("--borderless".equals(arg)) {
-                borderless = true;
+                borderlessOverride = Boolean.TRUE;
+            } else if ("--windowed".equals(arg)) {
+                borderlessOverride = Boolean.FALSE;
             } else if ("--file-backed-disks".equals(arg)) {
                 fileBackedOverride = Boolean.TRUE;
             } else if ("--mem-disks".equals(arg)) {
@@ -867,6 +885,13 @@ public final class RistrettoJpcLauncher {
                 ipsOverride = Integer.valueOf(args[++i]);
             } else if ("--audio-rate".equals(arg) && i + 1 < args.length) {
                 audioRateOverride = Integer.valueOf(args[++i]);
+            } else if (("--ram".equals(arg) || "-ram".equals(arg)) && i + 1 < args.length) {
+                int mib = Integer.parseInt(args[++i]);
+                if (mib < 1 || mib > 1024) {
+                    throw new IllegalArgumentException(
+                        "Invalid " + arg + " value: " + mib + " (expected integer MiB in 1..1024)");
+                }
+                ramOverride = Integer.valueOf(mib);
             } else if ("--fda".equals(arg) && i + 1 < args.length) {
                 fda = args[++i];
             } else if ("--hda".equals(arg) && i + 1 < args.length) {
@@ -881,18 +906,26 @@ public final class RistrettoJpcLauncher {
         boolean soundEnabled = (soundOverride != null) ? soundOverride.booleanValue() : (mode == Mode.DOOM);
         boolean fileBackedDisks = (fileBackedOverride != null)
             ? fileBackedOverride.booleanValue()
-            : isPpc64();
+            : (isPpc64() || isMips());
+        boolean borderless = (borderlessOverride != null)
+            ? borderlessOverride.booleanValue()
+            : isMips();
+        if (ramOverride == null && isMips()) {
+            // 6 MiB guest x86 RAM runs Shareware DOOM v1.9 + DOS/4GW cleanly while saving 10 MiB
+            // of Java heap compared to JPC's 16 MiB default on 32/128 MiB PS2 Linux.
+            ramOverride = Integer.valueOf(6);
+        }
 
         if (headlessTest) {
             System.exit(runHeadlessTest(
                 mode, fda, hda, boot, screenshotPath, soundEnabled, ipsOverride,
-                audioRateOverride, fileBackedDisks, diskDir));
+                audioRateOverride, ramOverride, fileBackedDisks, diskDir));
             return;
         }
 
         RistrettoJpcLauncher launcher = new RistrettoJpcLauncher(
             mode, fda, hda, boot, soundEnabled, ipsOverride, audioRateOverride,
-            borderless, fileBackedDisks, diskDir);
+            ramOverride, borderless, fileBackedDisks, diskDir);
         launcher.start();
     }
 }

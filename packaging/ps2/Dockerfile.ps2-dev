@@ -1,0 +1,225 @@
+# Cross-compilation and strict R5900 / MIPS32 verification container for Ristretto PS2.
+# Provides:
+#   - Pure soft-float MIPS II O32 little-endian static musl 1.2.5 sysroot (`/opt/mipsel-musl`)
+#     built with `clang --target=mipsel-unknown-linux-musl -march=mips2 -mabi=32 -msoft-float`
+#     (zero MIPS32 SPECIAL2 `mul`/`clz`, zero MIPS32r2 SPECIAL3 `seb`/`seh`, zero `rotr`,
+#     zero COP1/FPU instructions — strictly R5900 Emotion Engine & MIPS32 Malta compatible)
+#   - Pure soft-float MIPS II `libgcc.a` extracted from Rust 1.101.0 `compiler_builtins`
+#   - `gcc-mipsel-linux-gnu` & `binutils-mipsel-linux-gnu` (including `objdump -m mips:5900`
+#     and `-march=r5900` kernel build support for `frno7/linux`)
+#   - `qemu-mipsel` (user-mode with `-cpu R5900` strict Emotion Engine validation)
+#   - `qemu-system-mipsel` (full-system Malta Linux emulation at 128 MiB and 32 MiB RAM)
+#   - Rust 1.101.0 with `rust-src` & `llvm-tools-preview` (for `-Z build-std=std,panic_abort`)
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    git \
+    make \
+    pkg-config \
+    python3 \
+    xz-utils \
+    file \
+    gcc \
+    g++ \
+    libc6-dev \
+    gcc-mipsel-linux-gnu \
+    g++-mipsel-linux-gnu \
+    binutils-mipsel-linux-gnu \
+    libc6-dev-mipsel-cross \
+    clang \
+    lld \
+    llvm \
+    qemu-user \
+    qemu-system-mips \
+    cpio \
+    bc \
+    bison \
+    flex \
+    libssl-dev \
+    libelf-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# Build a clean MIPS II O32 soft-float musl 1.2.5 sysroot for static `mipsel-unknown-linux-musl`.
+# Using `-march=mips2 -mabi=32 -msoft-float` ensures musl automatically selects `SUBARCH=-sf`
+# (zero FPU instructions in setjmp/longjmp/fenv) and emits zero MIPS32 SPECIAL2/SPECIAL3/rotr.
+ARG MUSL_VERSION=1.2.5
+ARG MUSL_SHA256=a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4
+RUN set -eux; \
+    mkdir -p /tmp/musl-build /opt/mipsel-musl; \
+    curl --proto '=https' --tlsv1.2 -fsSL "https://musl.libc.org/releases/musl-${MUSL_VERSION}.tar.gz" -o /tmp/musl.tar.gz; \
+    echo "${MUSL_SHA256}  /tmp/musl.tar.gz" | sha256sum -c -; \
+    tar -xzf /tmp/musl.tar.gz -C /tmp/musl-build; \
+    cd "/tmp/musl-build/musl-${MUSL_VERSION}"; \
+    CC="clang --target=mipsel-unknown-linux-musl -march=mips2 -mabi=32 -msoft-float -mllvm -disable-mips-delay-filler -fuse-ld=lld" \
+    AR=llvm-ar \
+    RANLIB=llvm-ranlib \
+    CFLAGS="-O2" \
+    LDFLAGS="-fuse-ld=lld" \
+    ./configure \
+        --target=mipsel-unknown-linux-musl \
+        --prefix=/opt/mipsel-musl \
+        --disable-shared \
+        --enable-static; \
+    make -j"$(nproc)" AR=llvm-ar RANLIB=llvm-ranlib; \
+    make install AR=llvm-ar RANLIB=llvm-ranlib; \
+    rm -rf /tmp/musl-build /tmp/musl.tar.gz
+
+# Install a thin clang+lld wrapper for Cargo's `mipsel-unknown-linux-musl` linker and `cc` crate.
+# Completely isolates from Ubuntu's hard-float mips32r2 glibc cross-toolchain.
+RUN cat <<'EOF' > /usr/local/bin/mipsel-musl-cc
+#!/usr/bin/env bash
+set -euo pipefail
+RES_DIR="$(clang -print-resource-dir)"
+LINK_FLAGS=(-B/opt/mipsel-musl/lib -L/opt/mipsel-musl/lib -fuse-ld=lld)
+STATIC_FLAGS=(-static -no-pie)
+for arg in "$@"; do
+    case "$arg" in
+        -c|-S|-E|-M|-MM)
+            LINK_FLAGS=()
+            STATIC_FLAGS=()
+            break
+            ;;
+        -shared|-pie)
+            STATIC_FLAGS=()
+            ;;
+    esac
+done
+exec clang \
+    --target=mipsel-unknown-linux-musl \
+    --gcc-toolchain=/nonexistent \
+    -march=mips2 \
+    -mabi=32 \
+    -msoft-float \
+    -mllvm -disable-mips-delay-filler \
+    --sysroot=/opt/mipsel-musl \
+    -isystem /opt/mipsel-musl/include \
+    -isystem "${RES_DIR}/include" \
+    "${LINK_FLAGS[@]}" \
+    "${STATIC_FLAGS[@]}" \
+    -Wno-unused-command-line-argument \
+    "$@"
+EOF
+RUN chmod +x /usr/local/bin/mipsel-musl-cc && \
+    ln -sf /usr/local/bin/mipsel-musl-cc /usr/local/bin/mipsel-unknown-linux-musl-gcc && \
+    ln -sf /usr/bin/llvm-ar /usr/local/bin/mipsel-unknown-linux-musl-ar && \
+    ln -sf /usr/bin/llvm-ranlib /usr/local/bin/mipsel-unknown-linux-musl-ranlib && \
+    clang --target=mipsel-unknown-linux-musl -march=mips2 -mabi=32 -msoft-float -c -x c /dev/null -o /opt/mipsel-musl/lib/crtbeginT.o && \
+    cp /opt/mipsel-musl/lib/crtbeginT.o /opt/mipsel-musl/lib/crtbegin.o && \
+    cp /opt/mipsel-musl/lib/crtbeginT.o /opt/mipsel-musl/lib/crtbeginS.o && \
+    cp /opt/mipsel-musl/lib/crtbeginT.o /opt/mipsel-musl/lib/crtend.o && \
+    cp /opt/mipsel-musl/lib/crtbeginT.o /opt/mipsel-musl/lib/crtendS.o && \
+    llvm-ar rcs /opt/mipsel-musl/lib/libgcc_eh.a /opt/mipsel-musl/lib/crtbeginT.o && \
+    llvm-ar rcs /opt/mipsel-musl/lib/libgcc.a /opt/mipsel-musl/lib/crtbeginT.o
+
+# Provide static libunwind.a stub for panic=abort static musl links (-lunwind).
+RUN <<'SCRIPT'
+set -eux
+cat <<'EOF' > /tmp/unwind_stub.c
+#include <stdint.h>
+typedef int (*_Unwind_Trace_Fn)(void *, void *);
+int _Unwind_Backtrace(_Unwind_Trace_Fn fn, void *arg) { (void)fn; (void)arg; return 5; }
+uintptr_t _Unwind_GetIP(void *ctx) { (void)ctx; return 0; }
+uintptr_t _Unwind_GetIPInfo(void *ctx, int *ip_before_insn) { (void)ctx; if (ip_before_insn) *ip_before_insn = 0; return 0; }
+uintptr_t _Unwind_GetRegionStart(void *ctx) { (void)ctx; return 0; }
+uintptr_t _Unwind_GetCFA(void *ctx) { (void)ctx; return 0; }
+void *_Unwind_FindEnclosingFunction(void *pc) { (void)pc; return 0; }
+void _Unwind_Resume(void *exc) { (void)exc; __builtin_trap(); }
+int _Unwind_RaiseException(void *exc) { (void)exc; __builtin_trap(); }
+void _Unwind_DeleteException(void *exc) { (void)exc; }
+uintptr_t _Unwind_GetGR(void *ctx, int reg) { (void)ctx; (void)reg; return 0; }
+void _Unwind_SetGR(void *ctx, int reg, uintptr_t val) { (void)ctx; (void)reg; (void)val; }
+void _Unwind_SetIP(void *ctx, uintptr_t val) { (void)ctx; (void)val; }
+uintptr_t _Unwind_GetLanguageSpecificData(void *ctx) { (void)ctx; return 0; }
+uintptr_t _Unwind_GetDataRelBase(void *ctx) { (void)ctx; return 0; }
+uintptr_t _Unwind_GetTextRelBase(void *ctx) { (void)ctx; return 0; }
+EOF
+clang --target=mipsel-unknown-linux-musl --gcc-toolchain=/nonexistent \
+    -march=mips2 -mabi=32 -msoft-float -mllvm -disable-mips-delay-filler \
+    -isystem /opt/mipsel-musl/include -O2 -c /tmp/unwind_stub.c -o /tmp/unwind_stub.o
+llvm-ar rcs /opt/mipsel-musl/lib/libunwind.a /tmp/unwind_stub.o
+rm -f /tmp/unwind_stub.c /tmp/unwind_stub.o
+SCRIPT
+
+# Install Rust 1.101.0 matching rust-toolchain.toml + rust-src & llvm-tools-preview.
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    RUSTUP_TOOLCHAIN=1.101.0 \
+    PATH=/usr/local/cargo/bin:$PATH
+
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- \
+    -y --profile minimal --default-toolchain 1.101.0 \
+    --component rust-src,llvm-tools-preview
+
+# Build a 100% pure MIPS II soft-float `libgcc.a` directly from Rust's own `compiler_builtins`
+# so standalone C binaries (`ps2_fb_check`, `ps2_uinput_probe`, musl `printf`) link soft-float
+# and 64-bit integer helpers with zero MIPS32r2 / COP1 instructions!
+RUN <<'SCRIPT'
+set -eux
+mkdir -p /tmp/mklibgcc/src
+cat <<'EOF' > /tmp/mklibgcc/Cargo.toml
+[package]
+name = "mklibgcc"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["rlib"]
+EOF
+cat <<'EOF' > /tmp/mklibgcc/src/lib.rs
+#![no_std]
+pub fn dummy(a: f64, b: f64) -> f64 { a + b }
+EOF
+cd /tmp/mklibgcc
+RUSTC_BOOTSTRAP=1 \
+RUSTFLAGS="-C target-cpu=mips2 -C target-feature=-mips32r2,-mips32 -C llvm-args=-disable-mips-delay-filler -C panic=abort" \
+cargo build --release --target mipsel-unknown-linux-musl -Z build-std=core
+mkdir -p /tmp/mklibgcc/objs
+cd /tmp/mklibgcc/objs
+CB_RLIB="$(find /tmp/mklibgcc/target -name 'libcompiler_builtins*.rlib' | head -n 1)"
+test -n "$CB_RLIB"
+llvm-ar x "$CB_RLIB"
+rm -f lib.rmeta
+llvm-ar rcs /opt/mipsel-musl/lib/libgcc.a /tmp/mklibgcc/objs/*.o
+rm -rf /tmp/mklibgcc
+SCRIPT
+
+# Smoke-test static MIPS II soft-float musl C binary (soft-float printf + atomic ll/sc)
+# under STRICT `qemu-mipsel -cpu 4Km` (MIPS32r1, NO FPU) AND `mipsel-linux-gnu-objdump`!
+RUN <<'SCRIPT'
+set -eux
+cat <<'EOF' > /tmp/r5900_smoke.c
+#include <stdatomic.h>
+#include <stdio.h>
+int main(void) {
+    _Atomic int x = 41;
+    int old = atomic_fetch_add(&x, 1);
+    double d = 3.5 * 10.0;
+    printf("mipsel-musl-r5900-ok old=%d new=%d fps=%.1f\n", old, atomic_load(&x), d);
+    return (old == 41 && atomic_load(&x) == 42 && d == 35.0) ? 0 : 1;
+}
+EOF
+mipsel-musl-cc -O2 -Wunused-command-line-argument -Werror -c /tmp/r5900_smoke.c -o /tmp/r5900_smoke.o
+mipsel-musl-cc /tmp/r5900_smoke.o -o /tmp/r5900_smoke
+file /tmp/r5900_smoke
+qemu-mipsel -cpu 4Km /tmp/r5900_smoke
+rm -f /tmp/r5900_smoke.c /tmp/r5900_smoke.o /tmp/r5900_smoke
+SCRIPT
+
+ENV QEMU_CPU=4Km \
+    PKG_CONFIG_ALLOW_CROSS=1 \
+    CC_mipsel_unknown_linux_musl=mipsel-musl-cc \
+    AR_mipsel_unknown_linux_musl=llvm-ar \
+    RANLIB_mipsel_unknown_linux_musl=llvm-ranlib \
+    CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_LINKER=mipsel-musl-cc \
+    CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_RUNNER="qemu-mipsel -cpu 4Km" \
+    CC_mipsel_ps2_linux_musl=mipsel-musl-cc \
+    AR_mipsel_ps2_linux_musl=llvm-ar \
+    RANLIB_mipsel_ps2_linux_musl=llvm-ranlib \
+    CARGO_TARGET_MIPSEL_PS2_LINUX_MUSL_LINKER=mipsel-musl-cc \
+    CARGO_TARGET_MIPSEL_PS2_LINUX_MUSL_RUNNER="qemu-mipsel -cpu 4Km"
+
+WORKDIR /workspace
