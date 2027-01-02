@@ -27,8 +27,8 @@ workspace = true
 [dependencies]
 ahash = { workspace = true }
 anstyle = { workspace = true }
-ristretto_gc = { path = "../ristretto_gc", version = "0.37.0" }
-ristretto_vm = { path = "../ristretto_vm", version = "0.37.0", default-features = false }
+ristretto_gc = { path = "../ristretto_gc", version = "0.38.0" }
+ristretto_vm = { path = "../ristretto_vm", version = "0.38.0", default-features = false }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 

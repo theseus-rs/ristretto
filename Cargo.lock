@@ -677,7 +677,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "class_loader"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "ristretto_classloader",
  "tokio",
@@ -739,7 +739,7 @@ checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 
 [[package]]
 name = "compiler"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "ristretto_javac",
  "ristretto_vm",
@@ -1288,7 +1288,7 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "custom_intrinsics"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "ristretto_javac",
  "ristretto_vm",
@@ -1513,7 +1513,7 @@ checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
 
 [[package]]
 name = "embedded_jvm"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "ristretto_vm",
  "tokio",
@@ -2426,7 +2426,7 @@ dependencies = [
 
 [[package]]
 name = "in_memory_compiler"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "ristretto_javac",
  "ristretto_vm",
@@ -2657,14 +2657,14 @@ dependencies = [
 
 [[package]]
 name = "jni_native"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "jni",
 ]
 
 [[package]]
 name = "jni_rs"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "jni",
  "jni_native",
@@ -2686,7 +2686,7 @@ dependencies = [
 
 [[package]]
 name = "jpc_doom"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "dirs 7.0.0",
  "mimalloc",
@@ -2702,7 +2702,7 @@ dependencies = [
 
 [[package]]
 name = "jpc_linux"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "dirs 7.0.0",
  "flate2",
@@ -3036,7 +3036,7 @@ dependencies = [
 
 [[package]]
 name = "minecraft"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "apple-native-keyring-store",
  "dirs 7.0.0",
@@ -4630,7 +4630,7 @@ dependencies = [
 
 [[package]]
 name = "read_class"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "ristretto_classfile",
 ]
@@ -4839,7 +4839,7 @@ dependencies = [
 
 [[package]]
 name = "resolver"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "ristretto_resolver",
  "tokio",
@@ -4899,7 +4899,7 @@ dependencies = [
 
 [[package]]
 name = "ristretto_appletviewer"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "indexmap",
  "parking_lot 0.13.0",
@@ -4919,7 +4919,7 @@ dependencies = [
 
 [[package]]
 name = "ristretto_classfile"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "ahash",
  "bitflags 2.13.2",
@@ -4939,7 +4939,7 @@ dependencies = [
 
 [[package]]
 name = "ristretto_classloader"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -4974,7 +4974,7 @@ dependencies = [
 
 [[package]]
 name = "ristretto_compiler"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "ahash",
  "anstyle",
@@ -5003,7 +5003,7 @@ dependencies = [
 
 [[package]]
 name = "ristretto_gc"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "criterion",
  "libc",
@@ -5017,7 +5017,7 @@ dependencies = [
 
 [[package]]
 name = "ristretto_gui"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "ahash",
  "arboard",
@@ -5039,7 +5039,7 @@ dependencies = [
 
 [[package]]
 name = "ristretto_interpreter_bench"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "jiff",
  "nix 0.32.0",
@@ -5054,7 +5054,7 @@ dependencies = [
 
 [[package]]
 name = "ristretto_intrinsics"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "ahash",
  "async-recursion",
@@ -5111,7 +5111,7 @@ dependencies = [
 
 [[package]]
 name = "ristretto_jar"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "criterion",
  "indexmap",
@@ -5129,7 +5129,7 @@ dependencies = [
 
 [[package]]
 name = "ristretto_jarsigner"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "ristretto_classfile",
  "ristretto_classloader",
@@ -5146,7 +5146,7 @@ dependencies = [
 
 [[package]]
 name = "ristretto_java"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "ahash",
  "anstyle",
@@ -5164,7 +5164,7 @@ dependencies = [
 
 [[package]]
 name = "ristretto_javac"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "criterion",
  "mimalloc",
@@ -5180,7 +5180,7 @@ dependencies = [
 
 [[package]]
 name = "ristretto_javadoc"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "ristretto_classfile",
  "ristretto_classloader",
@@ -5197,7 +5197,7 @@ dependencies = [
 
 [[package]]
 name = "ristretto_javap"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "indexmap",
  "indoc",
@@ -5214,7 +5214,7 @@ dependencies = [
 
 [[package]]
 name = "ristretto_javaws"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "async-recursion",
  "dirs 7.0.0",
@@ -5240,7 +5240,7 @@ dependencies = [
 
 [[package]]
 name = "ristretto_jdb"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "ristretto_test_util",
  "tempfile",
@@ -5249,7 +5249,7 @@ dependencies = [
 
 [[package]]
 name = "ristretto_jdeprscan"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "ristretto_classfile",
  "ristretto_jar",
@@ -5262,7 +5262,7 @@ dependencies = [
 
 [[package]]
 name = "ristretto_jdeps"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "indexmap",
  "indoc",
@@ -5279,7 +5279,7 @@ dependencies = [
 
 [[package]]
 name = "ristretto_jfr"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "criterion",
  "indexmap",
@@ -5293,7 +5293,7 @@ dependencies = [
 
 [[package]]
 name = "ristretto_jimage"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "byteorder",
  "criterion",
@@ -5309,7 +5309,7 @@ dependencies = [
 
 [[package]]
 name = "ristretto_jit"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "ahash",
  "cranelift",
@@ -5330,7 +5330,7 @@ dependencies = [
 
 [[package]]
 name = "ristretto_jlink"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "indexmap",
  "regex",
@@ -5350,7 +5350,7 @@ dependencies = [
 
 [[package]]
 name = "ristretto_jmod"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "indexmap",
  "jiff",
@@ -5366,7 +5366,7 @@ dependencies = [
 
 [[package]]
 name = "ristretto_jnativescan"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "ristretto_classfile",
  "ristretto_jar",
@@ -5379,7 +5379,7 @@ dependencies = [
 
 [[package]]
 name = "ristretto_jshell"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "libc",
  "ristretto_javac",
@@ -5393,7 +5393,7 @@ dependencies = [
 
 [[package]]
 name = "ristretto_keytool"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "ristretto_classfile",
  "ristretto_classloader",
@@ -5409,7 +5409,7 @@ dependencies = [
 
 [[package]]
 name = "ristretto_lsp"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "ahash",
  "criterion",
@@ -5432,7 +5432,7 @@ dependencies = [
 
 [[package]]
 name = "ristretto_macros"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "async-recursion",
  "proc-macro2",
@@ -5443,7 +5443,7 @@ dependencies = [
 
 [[package]]
 name = "ristretto_playground"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "ristretto_appletviewer",
  "ristretto_classfile",
@@ -5468,7 +5468,7 @@ dependencies = [
 
 [[package]]
 name = "ristretto_pom"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "criterion",
  "quick-xml 0.43.0",
@@ -5479,7 +5479,7 @@ dependencies = [
 
 [[package]]
 name = "ristretto_resolver"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "bytes",
  "criterion",
@@ -5504,7 +5504,7 @@ dependencies = [
 
 [[package]]
 name = "ristretto_serialver"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "ristretto_classfile",
  "ristretto_jimage",
@@ -5517,7 +5517,7 @@ dependencies = [
 
 [[package]]
 name = "ristretto_test_util"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "serde",
  "tempfile",
@@ -5525,7 +5525,7 @@ dependencies = [
 
 [[package]]
 name = "ristretto_types"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "ahash",
  "bitflags 2.13.2",
@@ -5546,7 +5546,7 @@ dependencies = [
 
 [[package]]
 name = "ristretto_vm"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "ahash",
  "async-recursion",
@@ -5591,7 +5591,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_class_loader"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "ristretto_classloader",
  "tokio",
@@ -6094,7 +6094,7 @@ dependencies = [
 
 [[package]]
 name = "sound_midi"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "ristretto_vm",
  "tokio",
@@ -6102,7 +6102,7 @@ dependencies = [
 
 [[package]]
 name = "sound_wav"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "ristretto_vm",
  "tokio",
@@ -6119,7 +6119,7 @@ dependencies = [
 
 [[package]]
 name = "spring_boot"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "dirs 7.0.0",
  "postgresql_embedded",
@@ -6133,7 +6133,7 @@ dependencies = [
 
 [[package]]
 name = "sqlite_jdbc"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "dirs 7.0.0",
  "ristretto_javac",
@@ -6323,7 +6323,7 @@ dependencies = [
 
 [[package]]
 name = "swingset"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "ristretto_appletviewer",
  "ristretto_classloader",
@@ -8219,7 +8219,7 @@ dependencies = [
 
 [[package]]
 name = "write_class"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "ristretto_classfile",
 ]
