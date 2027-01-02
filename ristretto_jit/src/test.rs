@@ -1,24 +1,24 @@
 #[cfg(not(any(
     all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
-    all(target_arch = "mips", target_endian = "little")
+    all(target_arch = "mips", target_endian = "little", target_os = "linux")
 )))]
 use crate::Error::UnsupportedTargetISA;
 use crate::Result;
 use cranelift::codegen::Context;
 #[cfg(not(any(
     all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
-    all(target_arch = "mips", target_endian = "little")
+    all(target_arch = "mips", target_endian = "little", target_os = "linux")
 )))]
 use cranelift::codegen::settings::{self, Flags};
 use cranelift::frontend::FunctionBuilderContext;
 #[cfg(not(any(
     all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
-    all(target_arch = "mips", target_endian = "little")
+    all(target_arch = "mips", target_endian = "little", target_os = "linux")
 )))]
 use cranelift::jit::{JITBuilder, JITModule};
 #[cfg(not(any(
     all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
-    all(target_arch = "mips", target_endian = "little")
+    all(target_arch = "mips", target_endian = "little", target_os = "linux")
 )))]
 use cranelift::module::{Module, default_libcall_names};
 
@@ -26,7 +26,7 @@ use cranelift::module::{Module, default_libcall_names};
 pub(crate) fn create_function_builder_contexts() -> Result<(Context, FunctionBuilderContext)> {
     #[cfg(not(any(
         all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
-        all(target_arch = "mips", target_endian = "little")
+        all(target_arch = "mips", target_endian = "little", target_os = "linux")
     )))]
     {
         let isa_builder = cranelift::native::builder().map_err(UnsupportedTargetISA)?;
@@ -41,7 +41,7 @@ pub(crate) fn create_function_builder_contexts() -> Result<(Context, FunctionBui
     }
     #[cfg(any(
         all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
-        all(target_arch = "mips", target_endian = "little")
+        all(target_arch = "mips", target_endian = "little", target_os = "linux")
     ))]
     {
         Ok((Context::new(), FunctionBuilderContext::new()))

@@ -123,10 +123,14 @@ fn decode_mips(word: u32) -> DecodedMips {
                 reads_hi_lo: false,
                 writes_hi_lo: false,
             },
-            // sync / teq
-            0x0F | 0x34 => DecodedMips {
+            // sync / teq / tne
+            0x0F | 0x34 | 0x36 => DecodedMips {
                 unit: EeUnit::Sync,
-                reads_mask: if funct == 0x34 { bit(rs) | bit(rt) } else { 0 },
+                reads_mask: if matches!(funct, 0x34 | 0x36) {
+                    bit(rs) | bit(rt)
+                } else {
+                    0
+                },
                 writes_mask: 0,
                 is_load: false,
                 is_store: false,
@@ -388,13 +392,18 @@ pub(crate) fn schedule_straight_line_run(words: &mut [u32]) {
         } else {
             1
         };
-        let issue_c = cycle.max(ready_cycle[pick]);
-        let paired = issue_c == cycle
-            && matches!(
-                (last_unit, dec[pick].unit),
-                (Some(EeUnit::Alu), EeUnit::Alu | EeUnit::Lsu | EeUnit::Mac)
-                    | (Some(EeUnit::Lsu), EeUnit::Alu)
-            );
+        let can_pair = matches!(
+            (last_unit, dec[pick].unit),
+            (Some(EeUnit::Alu), EeUnit::Alu | EeUnit::Lsu | EeUnit::Mac)
+                | (Some(EeUnit::Lsu), EeUnit::Alu)
+        );
+        let min_c = if can_pair || last_unit.is_none() {
+            cycle
+        } else {
+            cycle + 1
+        };
+        let issue_c = min_c.max(ready_cycle[pick]);
+        let paired = can_pair && issue_c == cycle;
         if paired {
             last_unit = None;
             cycle = issue_c + 1;
@@ -403,7 +412,10 @@ pub(crate) fn schedule_straight_line_run(words: &mut [u32]) {
             cycle = issue_c;
         }
         for k in (pick + 1)..n {
-            if (deps[k] & (1u64 << pick)) != 0 && (dec[pick].writes_mask & dec[k].reads_mask) != 0 {
+            if (deps[k] & (1u64 << pick)) != 0
+                && ((dec[pick].writes_mask & dec[k].reads_mask) != 0
+                    || (dec[pick].writes_hi_lo && dec[k].reads_hi_lo))
+            {
                 ready_cycle[k] = ready_cycle[k].max(issue_c + lat);
             }
         }

@@ -533,22 +533,22 @@ unsafe extern "C" fn mips_atomic_rmw64(addr: *const AtomicU64, op: u32, val: u64
 
 // ---- Integer-bit O32 wrappers for runtime float helpers (hard-float & soft-float MIPS32 safe) ----
 
-#[cfg(all(target_arch = "mips", target_endian = "little"))]
+#[cfg(all(target_arch = "mips", target_endian = "little", target_os = "linux"))]
 pub(crate) extern "C" fn mips_frem(a: u32, b: u32) -> u32 {
     crate::fast::compiler::jit_frem(f32::from_bits(a), f32::from_bits(b)).to_bits()
 }
 
-#[cfg(all(target_arch = "mips", target_endian = "little"))]
+#[cfg(all(target_arch = "mips", target_endian = "little", target_os = "linux"))]
 pub(crate) extern "C" fn mips_drem(a: u64, b: u64) -> u64 {
     crate::fast::compiler::jit_drem(f64::from_bits(a), f64::from_bits(b)).to_bits()
 }
 
-#[cfg(all(target_arch = "mips", target_endian = "little"))]
+#[cfg(all(target_arch = "mips", target_endian = "little", target_os = "linux"))]
 pub(crate) extern "C" fn mips_sin(a: u64) -> u64 {
     crate::fast::compiler::jit_sin(f64::from_bits(a)).to_bits()
 }
 
-#[cfg(all(target_arch = "mips", target_endian = "little"))]
+#[cfg(all(target_arch = "mips", target_endian = "little", target_os = "linux"))]
 pub(crate) extern "C" fn mips_cos(a: u64) -> u64 {
     crate::fast::compiler::jit_cos(f64::from_bits(a)).to_bits()
 }

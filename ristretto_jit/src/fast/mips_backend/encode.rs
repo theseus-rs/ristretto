@@ -238,9 +238,17 @@ impl CodeSink {
         self.emit_u32(enc_r(rs, rt, rd, 0, 0x2B));
     }
     #[inline]
+    pub(crate) fn teq(&mut self, rs: Gpr, rt: Gpr) {
+        self.emit_u32(enc_r(rs, rt, Gpr::ZERO, 0, 0x34));
+    }
+    #[inline]
+    pub(crate) fn tne(&mut self, rs: Gpr, rt: Gpr) {
+        self.emit_u32(enc_r(rs, rt, Gpr::ZERO, 0, 0x36));
+    }
+    #[inline]
     pub(crate) fn teq_zero(&mut self) {
         // `teq $0, $0` (MIPS II/III trap; raises SIGTRAP)
-        self.emit_u32(enc_r(Gpr::ZERO, Gpr::ZERO, Gpr::ZERO, 0, 0x34));
+        self.teq(Gpr::ZERO, Gpr::ZERO);
     }
     #[inline]
     pub(crate) fn mov(&mut self, dst: Gpr, src: Gpr) {
@@ -408,14 +416,20 @@ pub const fn is_strict_r5900_insn(word: u32) -> bool {
         0x00 => match funct {
             0x00 | 0x02 | 0x03 => rs == 0, // sll/srl/sra (srl with rs==1 is MIPS32r2 rotr!)
             0x0F => matches!(sa, 0 | 16),  // sync / sync.p
-            0x08 | 0x09 | 0x10 | 0x12 | 0x18..=0x1B | 0x34 => true,
-            0x04 | 0x06 | 0x07 | 0x0A | 0x0B | 0x21 | 0x23..=0x27 | 0x2A | 0x2B => sa == 0,
+            0x04 | 0x06 | 0x07 | 0x08 | 0x09 | 0x0A | 0x0B | 0x21 | 0x23..=0x27 | 0x2A | 0x2B => {
+                sa == 0
+            } // shifts/ALU/movz/movn/jr/jalr (reject jr.hb/jalr.hb)
+            0x10 | 0x12 | 0x18..=0x1B | 0x34 | 0x36 => true, // mfhi/mflo/mult/div/teq/tne
             _ => false,
         },
         // REGIMM: bltz, bgez, bgezal
         0x01 => matches!(rt, 0x00 | 0x01 | 0x11),
+        // blez / bgtz require rt == 0
+        0x06 | 0x07 => rt == 0,
+        // lui requires rs == 0
+        0x0F => rs == 0,
         // Branches, ALU immediates, scalar/unaligned loads & stores, and MIPS II ll/sc
-        0x04..=0x07 | 0x09..=0x0F | 0x20..=0x26 | 0x28..=0x2B | 0x2E | 0x30 | 0x38 => true,
+        0x04 | 0x05 | 0x09..=0x0E | 0x20..=0x26 | 0x28..=0x2B | 0x2E | 0x30 | 0x38 => true,
         // Everything else (SPECIAL2=0x1C, SPECIAL3=0x1F, COP1=0x11/0x31/0x39, etc.) rejected!
         _ => false,
     }

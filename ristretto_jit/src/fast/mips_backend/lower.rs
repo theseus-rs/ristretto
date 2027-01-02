@@ -77,8 +77,18 @@ impl ValRegs {
 }
 
 #[inline]
+fn validate_mips_type(ty: Type) -> Result<()> {
+    match ty {
+        types::I8 | types::I16 | types::I32 | types::I64 | types::F32 | types::F64 => Ok(()),
+        _ => Err(InternalError(format!(
+            "mips backend: unsupported CLIF type {ty}"
+        ))),
+    }
+}
+
+#[inline]
 fn is_64bit_type(ty: Type) -> bool {
-    ty.bits() == 64
+    matches!(ty, types::I64 | types::F64)
 }
 
 const fn map_int_cc(cc: IntCC) -> IntCmpKind {
@@ -217,12 +227,28 @@ struct Lowerer<'a> {
     use_counts: AHashMap<ir::Value, u32>,
     fused_insts: AHashSet<ir::Inst>,
     clif_pred_counts: AHashMap<ir::Block, usize>,
+    /// `true` when the CLIF entry block has incoming branch edges, requiring a synthetic
+    /// once-only pre-entry `RaBlock(0)` for `ArgDef` / `LoadIncomingStackArg`.
+    has_pre_entry: bool,
     /// Deferred trampoline blocks created to split critical edges: `(tramp_blk, real_target, args, is_cold)`.
     trampolines: Vec<(RaBlock, RaBlock, Vec<VReg>, bool)>,
 }
 
 impl<'a> Lowerer<'a> {
-    fn new(func: &'a Function, reachable: &[ir::Block]) -> Self {
+    fn new(func: &'a Function, reachable: &[ir::Block]) -> Result<Self> {
+        if func.signature.returns.len() > 1 {
+            return Err(InternalError(format!(
+                "mips backend: multi-value function return ({}) unsupported",
+                func.signature.returns.len()
+            )));
+        }
+        for p in &func.signature.params {
+            validate_mips_type(p.value_type)?;
+        }
+        for r in &func.signature.returns {
+            validate_mips_type(r.value_type)?;
+        }
+
         let mut vcode = MipsVCode::new();
         let mut slot_map = AHashMap::with_capacity(func.sized_stack_slots.len());
         for (slot, data) in &func.sized_stack_slots {
@@ -234,23 +260,48 @@ impl<'a> Lowerer<'a> {
             });
         }
 
-        let mut blk_map = AHashMap::with_capacity(reachable.len());
-        for (idx, &blk) in reachable.iter().enumerate() {
-            blk_map.insert(blk, RaBlock::new(idx));
-            vcode.blocks.push(BlockInfo {
-                inst_start: 0,
-                inst_end: 0,
-                params: Vec::new(),
-                succs: Vec::new(),
-                preds: Vec::new(),
-                is_cold: func.layout.is_cold(blk),
-            });
-            vcode.branch_args.push(Vec::new());
-        }
-
         let mut clif_pred_counts: AHashMap<ir::Block, usize> =
             AHashMap::with_capacity(reachable.len());
         for &blk in reachable {
+            for inst in func.layout.block_insts(blk) {
+                for &arg in func.dfg.inst_args(inst) {
+                    let v = func.dfg.resolve_aliases(arg);
+                    validate_mips_type(func.dfg.value_type(v))?;
+                }
+                for &res in func.dfg.inst_results(inst) {
+                    validate_mips_type(func.dfg.value_type(res))?;
+                }
+                match func.dfg.insts[inst] {
+                    InstructionData::Jump { destination, .. } => {
+                        for v in block_call_values(func, destination) {
+                            let v = func.dfg.resolve_aliases(v);
+                            validate_mips_type(func.dfg.value_type(v))?;
+                        }
+                    }
+                    InstructionData::Brif { blocks, .. } => {
+                        for bc in blocks {
+                            for v in block_call_values(func, bc) {
+                                let v = func.dfg.resolve_aliases(v);
+                                validate_mips_type(func.dfg.value_type(v))?;
+                            }
+                        }
+                    }
+                    InstructionData::BranchTable { table, .. } => {
+                        let jt = &func.stencil.dfg.jump_tables[table];
+                        for v in block_call_values(func, jt.default_block()) {
+                            let v = func.dfg.resolve_aliases(v);
+                            validate_mips_type(func.dfg.value_type(v))?;
+                        }
+                        for &bc in jt.as_slice() {
+                            for v in block_call_values(func, bc) {
+                                let v = func.dfg.resolve_aliases(v);
+                                validate_mips_type(func.dfg.value_type(v))?;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
             if let Some(term) = func.layout.last_inst(blk) {
                 match func.dfg.insts[term] {
                     InstructionData::Jump { destination, .. } => {
@@ -281,6 +332,39 @@ impl<'a> Lowerer<'a> {
             }
         }
 
+        let has_pre_entry = reachable
+            .first()
+            .is_some_and(|entry| clif_pred_counts.get(entry).copied().unwrap_or(0) > 0);
+        if has_pre_entry {
+            vcode.blocks.push(BlockInfo {
+                inst_start: 0,
+                inst_end: 0,
+                params: Vec::new(),
+                succs: Vec::new(),
+                preds: Vec::new(),
+                is_cold: false,
+            });
+            vcode.branch_args.push(Vec::new());
+            // Count the synthetic pre-entry -> CLIF entry edge so multi-successor branches back
+            // to the CLIF entry block are split as critical edges for `regalloc2`.
+            *clif_pred_counts.entry(reachable[0]).or_insert(0) += 1;
+        }
+
+        let mut blk_map = AHashMap::with_capacity(reachable.len());
+        for &blk in reachable {
+            let ra_idx = vcode.blocks.len();
+            blk_map.insert(blk, RaBlock::new(ra_idx));
+            vcode.blocks.push(BlockInfo {
+                inst_start: 0,
+                inst_end: 0,
+                params: Vec::new(),
+                succs: Vec::new(),
+                preds: Vec::new(),
+                is_cold: func.layout.is_cold(blk),
+            });
+            vcode.branch_args.push(Vec::new());
+        }
+
         let use_counts = count_value_uses(func, reachable);
         let mut lowerer = Self {
             func,
@@ -291,15 +375,20 @@ impl<'a> Lowerer<'a> {
             use_counts,
             fused_insts: AHashSet::new(),
             clif_pred_counts,
+            has_pre_entry,
             trampolines: Vec::new(),
         };
 
         // Pre-allocate VRegs for all block parameters (64-bit params expand to `(lo, hi)`).
-        for (idx, &blk) in reachable.iter().enumerate() {
+        // `RaBlock(0)` never carries `block_params` (forbidden by `regalloc2`); when
+        // `has_pre_entry` is true, the CLIF entry block lives at `RaBlock(1)` with normal params.
+        for &blk in reachable {
+            let ra_idx = lowerer.blk_map[&blk].index();
             let params = func.dfg.block_params(blk);
             let mut ra_params = Vec::with_capacity(params.len() * 2);
             for &val in params {
                 let ty = func.dfg.value_type(val);
+                validate_mips_type(ty)?;
                 let regs = if is_64bit_type(ty) {
                     let (lo, hi) = lowerer.vcode.alloc_vreg_pair();
                     ValRegs::Pair(lo, hi)
@@ -307,16 +396,16 @@ impl<'a> Lowerer<'a> {
                     ValRegs::Single(lowerer.vcode.alloc_vreg())
                 };
                 lowerer.val_regs.insert(val, regs);
-                if idx != 0 {
+                if ra_idx != 0 {
                     regs.push_into(&mut ra_params);
                 }
             }
-            if idx != 0 {
-                lowerer.vcode.blocks[idx].params = ra_params;
+            if ra_idx != 0 {
+                lowerer.vcode.blocks[ra_idx].params = ra_params;
             }
         }
 
-        lowerer
+        Ok(lowerer)
     }
 
     #[inline]
@@ -425,11 +514,20 @@ impl<'a> Lowerer<'a> {
         sig_ref: ir::SigRef,
         arg_vals: &[ir::Value],
     ) -> Result<Vec<ValRegs>> {
-        let param_exts: Vec<ArgumentExtension> = self.func.dfg.signatures[sig_ref]
-            .params
-            .iter()
-            .map(|p| p.extension)
-            .collect();
+        let sig = &self.func.dfg.signatures[sig_ref];
+        if sig.returns.len() > 1 {
+            return Err(InternalError(format!(
+                "mips backend: multi-value call signature return ({}) unsupported",
+                sig.returns.len()
+            )));
+        }
+        for p in &sig.params {
+            validate_mips_type(p.value_type)?;
+        }
+        for r in &sig.returns {
+            validate_mips_type(r.value_type)?;
+        }
+        let param_exts: Vec<ArgumentExtension> = sig.params.iter().map(|p| p.extension).collect();
         let mut arg_regs = Vec::with_capacity(arg_vals.len());
         for (i, &val) in arg_vals.iter().enumerate() {
             let ty = self.val_type(val);
@@ -559,14 +657,36 @@ impl<'a> Lowerer<'a> {
     /// All incoming register arguments (`$a0..$a3`) MUST be defined simultaneously by a single
     /// [`MipsInst::ArgDef`] at instruction 0 so `regalloc2` models them as concurrently live from
     /// function entry and never emits an `Edit::Move` that clobbers an unread `$a1..$a3` register.
-    fn lower_entry_params(&mut self, entry_clif: ir::Block, entry_ra: RaBlock) {
+    ///
+    /// When `fresh_regs` is `true` (pre-entry block mode), allocates fresh incoming `VReg`s and
+    /// returns them in block-parameter order to pass as `branch_args` into the CLIF entry block.
+    fn lower_entry_params(
+        &mut self,
+        entry_clif: ir::Block,
+        entry_ra: RaBlock,
+        fresh_regs: bool,
+    ) -> Vec<VReg> {
         let params: Vec<ir::Value> = self.func.dfg.block_params(entry_clif).to_vec();
         let mut word_slot: usize = 0;
         let mut reg_arg_ops: Vec<Operand> = Vec::with_capacity(4);
         let mut stack_loads: Vec<(i32, VReg)> = Vec::new();
+        let mut branch_args: Vec<VReg> = Vec::with_capacity(params.len() * 2);
 
         for val in params {
-            let regs = self.regs_of(val);
+            let regs = if fresh_regs {
+                let ty = self.val_type(val);
+                if is_64bit_type(ty) {
+                    let (lo, hi) = self.vcode.alloc_vreg_pair();
+                    ValRegs::Pair(lo, hi)
+                } else {
+                    ValRegs::Single(self.vcode.alloc_vreg())
+                }
+            } else {
+                self.regs_of(val)
+            };
+            if fresh_regs {
+                regs.push_into(&mut branch_args);
+            }
             match regs {
                 ValRegs::Single(v) => {
                     if word_slot < 4 {
@@ -605,6 +725,7 @@ impl<'a> Lowerer<'a> {
                 &[Operand::reg_def(v)],
             );
         }
+        branch_args
     }
 
     /// Resolves a branch edge, inserting a critical-edge trampoline block when required by `regalloc2`.
@@ -657,11 +778,24 @@ impl<'a> Lowerer<'a> {
             ));
         }
 
+        if self.has_pre_entry {
+            let pre_entry = RaBlock::new(0);
+            let clif_entry = reachable[0];
+            let entry_ra = self.blk_map[&clif_entry];
+            self.vcode.blocks[0].inst_start = self.vcode.insts.len() as u32;
+            let incoming_args = self.lower_entry_params(clif_entry, pre_entry, true);
+            self.vcode
+                .push_inst(pre_entry, MipsInst::Jump { target: entry_ra }, &[]);
+            self.vcode.blocks[0].succs.push(entry_ra);
+            self.vcode.branch_args[0].push(incoming_args);
+            self.vcode.blocks[0].inst_end = self.vcode.insts.len() as u32;
+        }
+
         for (idx, &clif_blk) in reachable.iter().enumerate() {
             let ra_blk = self.blk_map[&clif_blk];
             self.vcode.blocks[ra_blk.index()].inst_start = self.vcode.insts.len() as u32;
-            if idx == 0 {
-                self.lower_entry_params(clif_blk, ra_blk);
+            if idx == 0 && !self.has_pre_entry {
+                let _ = self.lower_entry_params(clif_blk, ra_blk, false);
             }
 
             // Detect single-use 32-bit `icmp` + `brif` fusion inside the same block.
@@ -749,7 +883,7 @@ impl<'a> Lowerer<'a> {
                     self.vcode.push_inst(blk, MipsInst::Fence, &[]);
                 }
                 Opcode::Debugtrap => {
-                    self.vcode.push_inst(blk, MipsInst::Trap, &[]);
+                    self.vcode.push_inst(blk, MipsInst::DebugTrap, &[]);
                 }
                 _ => {
                     return Err(InternalError(format!(
@@ -760,6 +894,31 @@ impl<'a> Lowerer<'a> {
 
             InstructionData::Trap { .. } => {
                 self.vcode.push_inst(blk, MipsInst::Trap, &[]);
+            }
+
+            InstructionData::CondTrap { opcode, arg, .. } => {
+                let trap_if_zero = match opcode {
+                    Opcode::Trapz => true,
+                    Opcode::Trapnz => false,
+                    _ => {
+                        return Err(InternalError(format!(
+                            "mips backend: unsupported CondTrap opcode {opcode}"
+                        )));
+                    }
+                };
+                let cond_ty = self.val_type(arg);
+                let cond_v = if is_64bit_type(cond_ty) {
+                    let (lo, hi) = self.regs_of(arg).pair()?;
+                    self.emit_alu32_bin(blk, Alu32BinOp::Or, lo, hi)
+                } else {
+                    let c0 = self.regs_of(arg).single()?;
+                    self.normalize_narrow(blk, cond_ty, c0, false)
+                };
+                self.vcode.push_inst(
+                    blk,
+                    MipsInst::CondTrap { trap_if_zero },
+                    &[Operand::reg_use(cond_v)],
+                );
             }
 
             InstructionData::UnaryImm { opcode, imm } => {
@@ -867,8 +1026,9 @@ impl<'a> Lowerer<'a> {
                     } = self.func.dfg.insts[def_inst]
                 {
                     let slot = self.slot_map[&stack_slot];
-                    let off = i32::from(slot_off) + i32::from(offset);
-                    if off.trailing_zeros() >= 2 {
+                    if let Some(off) = i32::from(slot_off).checked_add(i32::from(offset))
+                        && off.trailing_zeros() >= 2
+                    {
                         if is_64bit_type(ty) {
                             let (lo, hi) = self.regs_of(dst_val).pair()?;
                             self.vcode.push_inst(
@@ -877,7 +1037,7 @@ impl<'a> Lowerer<'a> {
                                 &[Operand::reg_def(lo), Operand::reg_def(hi)],
                             );
                             return Ok(());
-                        } else if ty.bits() == 32 {
+                        } else if matches!(ty, types::I32 | types::F32) {
                             let dst = self.regs_of(dst_val).single()?;
                             self.vcode.push_inst(
                                 blk,
@@ -907,10 +1067,15 @@ impl<'a> Lowerer<'a> {
                                 ],
                             );
                         } else {
-                            let kind = match ty.bits() {
-                                8 => LoadKind32::U8,
-                                16 => LoadKind32::U16,
-                                _ => LoadKind32::I32,
+                            let kind = match ty {
+                                types::I8 => LoadKind32::U8,
+                                types::I16 => LoadKind32::U16,
+                                types::I32 | types::F32 => LoadKind32::I32,
+                                _ => {
+                                    return Err(InternalError(format!(
+                                        "mips backend: unsupported Load type {ty}"
+                                    )));
+                                }
                             };
                             let dst = self.regs_of(dst_val).single()?;
                             self.vcode.push_inst(
@@ -1006,8 +1171,9 @@ impl<'a> Lowerer<'a> {
                     } = self.func.dfg.insts[def_inst]
                 {
                     let slot = self.slot_map[&stack_slot];
-                    let off = i32::from(slot_off) + i32::from(offset);
-                    if off.trailing_zeros() >= 2 {
+                    if let Some(off) = i32::from(slot_off).checked_add(i32::from(offset))
+                        && off.trailing_zeros() >= 2
+                    {
                         if is_64bit_type(ty) {
                             let (lo, hi) = self.regs_of(val).pair()?;
                             self.vcode.push_inst(
@@ -1016,7 +1182,7 @@ impl<'a> Lowerer<'a> {
                                 &[Operand::reg_use(lo), Operand::reg_use(hi)],
                             );
                             return Ok(());
-                        } else if ty.bits() == 32 {
+                        } else if matches!(ty, types::I32 | types::F32) {
                             let src = self.regs_of(val).single()?;
                             self.vcode.push_inst(
                                 blk,
@@ -1046,10 +1212,15 @@ impl<'a> Lowerer<'a> {
                                 ],
                             );
                         } else {
-                            let kind = match ty.bits() {
-                                8 => StoreKind32::I8,
-                                16 => StoreKind32::I16,
-                                _ => StoreKind32::I32,
+                            let kind = match ty {
+                                types::I8 => StoreKind32::I8,
+                                types::I16 => StoreKind32::I16,
+                                types::I32 | types::F32 => StoreKind32::I32,
+                                _ => {
+                                    return Err(InternalError(format!(
+                                        "mips backend: unsupported Store type {ty}"
+                                    )));
+                                }
                             };
                             let src = self.regs_of(val).single()?;
                             self.vcode.push_inst(
@@ -1128,7 +1299,7 @@ impl<'a> Lowerer<'a> {
                         res0.ok_or_else(|| InternalError("AtomicLoad missing result".into()))?;
                     let ty = self.val_type(dst_val);
                     let addr = self.regs_of(arg).single()?;
-                    if is_64bit_type(ty) {
+                    if ty == types::I64 {
                         let dst = self.regs_of(dst_val);
                         self.emit_builtin_call(
                             blk,
@@ -1137,8 +1308,17 @@ impl<'a> Lowerer<'a> {
                             Some(dst),
                         );
                     } else {
+                        let bytes = match ty {
+                            types::I8 => 1,
+                            types::I16 => 2,
+                            types::I32 => 4,
+                            _ => {
+                                return Err(InternalError(format!(
+                                    "mips backend: unsupported AtomicLoad type {ty}"
+                                )));
+                            }
+                        };
                         let dst = self.regs_of(dst_val).single()?;
-                        let bytes = (ty.bits() / 8).max(1) as u8;
                         // VM-internal IC Acquire loads set `MemFlags::volatile(true)` (matching
                         // PPC64 backend) to omit the leading heavyweight `sync` while keeping the
                         // trailing Acquire `sync`. Java `volatile` loads retain full SeqCst fences.
@@ -1168,7 +1348,7 @@ impl<'a> Lowerer<'a> {
                 Opcode::AtomicStore => {
                     let ty = self.val_type(val);
                     let addr_v = self.regs_of(addr).single()?;
-                    if is_64bit_type(ty) {
+                    if ty == types::I64 {
                         let val_r = self.regs_of(val);
                         self.emit_builtin_call(
                             blk,
@@ -1177,8 +1357,17 @@ impl<'a> Lowerer<'a> {
                             None,
                         );
                     } else {
+                        let bytes = match ty {
+                            types::I8 => 1,
+                            types::I16 => 2,
+                            types::I32 => 4,
+                            _ => {
+                                return Err(InternalError(format!(
+                                    "mips backend: unsupported AtomicStore type {ty}"
+                                )));
+                            }
+                        };
                         let src = self.regs_of(val).single()?;
-                        let bytes = (ty.bits() / 8).max(1) as u8;
                         self.vcode.push_inst(
                             blk,
                             MipsInst::AtomicStore32 { bytes },
@@ -1329,7 +1518,7 @@ impl<'a> Lowerer<'a> {
                     res0.ok_or_else(|| InternalError("AtomicCas missing result".into()))?;
                 let ty = self.val_type(dst_val);
                 let addr_v = self.regs_of(addr).single()?;
-                if is_64bit_type(ty) {
+                if ty == types::I64 {
                     let exp_r = self.regs_of(expected);
                     let des_r = self.regs_of(desired);
                     let dst_r = self.regs_of(dst_val);
@@ -1340,10 +1529,19 @@ impl<'a> Lowerer<'a> {
                         Some(dst_r),
                     );
                 } else {
+                    let bytes = match ty {
+                        types::I8 => 1,
+                        types::I16 => 2,
+                        types::I32 => 4,
+                        _ => {
+                            return Err(InternalError(format!(
+                                "mips backend: unsupported AtomicCas type {ty}"
+                            )));
+                        }
+                    };
                     let dst = self.regs_of(dst_val).single()?;
                     let exp = self.regs_of(expected).single()?;
                     let des = self.regs_of(desired).single()?;
-                    let bytes = (ty.bits() / 8).max(1) as u8;
                     self.vcode.push_inst(
                         blk,
                         MipsInst::AtomicCas32 { bytes },
@@ -1379,7 +1577,7 @@ impl<'a> Lowerer<'a> {
                         )));
                     }
                 };
-                if is_64bit_type(ty) {
+                if ty == types::I64 {
                     let op_v = self.emit_imm32(blk, code as u32);
                     let val_r = self.regs_of(val);
                     let dst_r = self.regs_of(dst_val);
@@ -1390,9 +1588,18 @@ impl<'a> Lowerer<'a> {
                         Some(dst_r),
                     );
                 } else {
+                    let bytes = match ty {
+                        types::I8 => 1,
+                        types::I16 => 2,
+                        types::I32 => 4,
+                        _ => {
+                            return Err(InternalError(format!(
+                                "mips backend: unsupported AtomicRmw type {ty}"
+                            )));
+                        }
+                    };
                     let dst = self.regs_of(dst_val).single()?;
                     let src = self.regs_of(val).single()?;
-                    let bytes = (ty.bits() / 8).max(1) as u8;
                     if bytes < 4 {
                         // Sub-word `ll`/`sc` requires register-only temporaries so zero memory
                         // accesses occur between `ll` and `sc`.
@@ -1502,15 +1709,26 @@ impl<'a> Lowerer<'a> {
             }
 
             InstructionData::Call { func_ref, args, .. } => {
+                if results.len() > 1 {
+                    return Err(InternalError(format!(
+                        "mips backend: multi-value Call return ({}) unsupported",
+                        results.len()
+                    )));
+                }
                 let ext_data = &self.func.dfg.ext_funcs[func_ref];
                 let sig_ref = ext_data.signature;
                 let target = match &ext_data.name {
                     ExternalName::User(uref) => {
                         let uname = &self.func.params.user_named_funcs()[*uref];
-                        if uname.namespace == SELF_CALL_NAMESPACE {
+                        if uname.namespace == SELF_CALL_NAMESPACE && uname.index == 0 {
                             CallTargetKind::SelfCall
-                        } else {
+                        } else if uname.namespace == 0 {
                             CallTargetKind::Helper(uname.index)
+                        } else {
+                            return Err(InternalError(format!(
+                                "mips backend: unsupported UserExternalName ({}:{})",
+                                uname.namespace, uname.index
+                            )));
                         }
                     }
                     other => {
@@ -1526,6 +1744,12 @@ impl<'a> Lowerer<'a> {
             }
 
             InstructionData::CallIndirect { sig_ref, args, .. } => {
+                if results.len() > 1 {
+                    return Err(InternalError(format!(
+                        "mips backend: multi-value CallIndirect return ({}) unsupported",
+                        results.len()
+                    )));
+                }
                 let all_vals: Vec<ir::Value> = args.as_slice(&self.func.dfg.value_lists).to_vec();
                 let (&callee_val, call_args) = all_vals
                     .split_first()
@@ -1650,6 +1874,12 @@ impl<'a> Lowerer<'a> {
                 args,
             } => {
                 let ret_vals: Vec<ir::Value> = args.as_slice(&self.func.dfg.value_lists).to_vec();
+                if ret_vals.len() > 1 {
+                    return Err(InternalError(format!(
+                        "mips backend: multi-value Return ({}) unsupported",
+                        ret_vals.len()
+                    )));
+                }
                 let mut ops = Vec::with_capacity(2);
                 if let Some(&rv) = ret_vals.first() {
                     let ret_ty = self.val_type(rv);
@@ -2672,6 +2902,6 @@ impl<'a> Lowerer<'a> {
 /// Returns an error if an unsupported CLIF opcode or type is encountered.
 pub(crate) fn lower_clif_to_vcode(func: &Function) -> Result<MipsVCode> {
     let reachable = collect_reachable_blocks(func);
-    let lowerer = Lowerer::new(func, &reachable);
+    let lowerer = Lowerer::new(func, &reachable)?;
     lowerer.lower_all(&reachable)
 }

@@ -51,7 +51,7 @@ use cranelift::codegen::ir::{AtomicRmwOp, FuncRef, MemFlagsData};
 #[cfg(not(any(
     target_family = "wasm",
     all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
-    all(target_arch = "mips", target_endian = "little")
+    all(target_arch = "mips", target_endian = "little", target_os = "linux")
 )))]
 use cranelift::codegen::isa::OwnedTargetIsa;
 use cranelift::prelude::*;
@@ -65,7 +65,7 @@ use std::sync::{Arc, Mutex, Weak};
     not(any(
         target_family = "wasm",
         all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
-        all(target_arch = "mips", target_endian = "little")
+        all(target_arch = "mips", target_endian = "little", target_os = "linux")
     ))
 ))]
 const ENABLE_VERIFIER: &str = "true";
@@ -74,7 +74,7 @@ const ENABLE_VERIFIER: &str = "true";
     not(any(
         target_family = "wasm",
         all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
-        all(target_arch = "mips", target_endian = "little")
+        all(target_arch = "mips", target_endian = "little", target_os = "linux")
     ))
 ))]
 const ENABLE_VERIFIER: &str = "false";
@@ -792,22 +792,22 @@ pub struct FastCompiler {
     #[cfg(not(any(
         target_family = "wasm",
         all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
-        all(target_arch = "mips", target_endian = "little")
+        all(target_arch = "mips", target_endian = "little", target_os = "linux")
     )))]
     target_isa: OwnedTargetIsa,
     #[cfg(not(any(
         target_family = "wasm",
         all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
-        all(target_arch = "mips", target_endian = "little")
+        all(target_arch = "mips", target_endian = "little", target_os = "linux")
     )))]
     tier1_isa: OwnedTargetIsa,
     #[cfg(all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"))]
     tier1_target: crate::fast::ppc64_backend::Ppc64BeTarget,
     #[cfg(all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"))]
     tier2_target: crate::fast::ppc64_backend::Ppc64BeTarget,
-    #[cfg(all(target_arch = "mips", target_endian = "little"))]
+    #[cfg(all(target_arch = "mips", target_endian = "little", target_os = "linux"))]
     tier1_target: crate::fast::mips_backend::Mips32Target,
-    #[cfg(all(target_arch = "mips", target_endian = "little"))]
+    #[cfg(all(target_arch = "mips", target_endian = "little", target_os = "linux"))]
     tier2_target: crate::fast::mips_backend::Mips32Target,
     #[cfg(not(target_family = "wasm"))]
     arena_slot: Arc<Mutex<Option<Arc<SharedJitArena>>>>,
@@ -832,12 +832,12 @@ impl std::fmt::Debug for FastCompiler {
         #[cfg(not(any(
             target_family = "wasm",
             all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
-            all(target_arch = "mips", target_endian = "little")
+            all(target_arch = "mips", target_endian = "little", target_os = "linux")
         )))]
         s.field("target_isa", &self.target_isa.to_string());
         #[cfg(any(
             all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
-            all(target_arch = "mips", target_endian = "little")
+            all(target_arch = "mips", target_endian = "little", target_os = "linux")
         ))]
         s.field("target_isa", &self.tier2_target);
         #[cfg(target_family = "wasm")]

@@ -259,7 +259,11 @@ pub(crate) enum MipsInst {
     },
     /// Return (`uses` = fixed `$v0` / `$v1` when returning 32-bit / 64-bit).
     Ret,
-    /// Unconditional hardware trap (`teq $0, $0`).
+    /// Conditional hardware trap (`teq cond, $0` when `trap_if_zero`, `tne cond, $0` otherwise) (`use(cond)`).
+    CondTrap { trap_if_zero: bool },
+    /// Non-terminating debug breakpoint trap (`teq $0, $0`).
+    DebugTrap,
+    /// Unconditional terminating hardware trap (`teq $0, $0`).
     Trap,
 }
 

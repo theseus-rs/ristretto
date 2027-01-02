@@ -19,7 +19,7 @@ portable-atomic = { workspace = true }
 ristretto_classfile = { path = "../ristretto_classfile", version = "0.37.0" }
 thiserror = { workspace = true }
 
-[target.'cfg(any(target_family = "wasm", all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"), all(target_arch = "mips", target_endian = "little"), all(target_endian = "little", target_pointer_width = "64", not(any(target_arch = "mips", target_arch = "mips64", target_os = "dragonfly", target_os = "solaris")))))'.dependencies]
+[target.'cfg(any(target_family = "wasm", all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"), all(target_arch = "mips", target_endian = "little", target_os = "linux"), all(target_endian = "little", target_pointer_width = "64", not(any(target_arch = "mips", target_arch = "mips64", target_os = "dragonfly", target_os = "solaris")))))'.dependencies]
 cranelift = { workspace = true }
 libm = { workspace = true }
 regalloc2 = { workspace = true }

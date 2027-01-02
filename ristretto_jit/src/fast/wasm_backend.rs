@@ -9,7 +9,18 @@ pub(crate) mod cfg;
 mod clif_opt;
 pub(crate) mod emit;
 pub(crate) mod lower;
-#[cfg(all(test, not(target_family = "wasm"), target_endian = "little"))]
+#[cfg(all(
+    test,
+    not(target_family = "wasm"),
+    target_endian = "little",
+    target_pointer_width = "64",
+    not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_os = "dragonfly",
+        target_os = "solaris"
+    ))
+))]
 mod tests;
 
 use crate::Error::InternalError;
@@ -121,7 +132,7 @@ pub(crate) enum CompileTarget<'a> {
     #[cfg(not(any(
         target_family = "wasm",
         all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
-        all(target_arch = "mips", target_endian = "little")
+        all(target_arch = "mips", target_endian = "little", target_os = "linux")
     )))]
     Native(&'a dyn codegen::isa::TargetIsa),
     Ppc64Be(&'a crate::fast::ppc64_backend::Ppc64BeTarget),
@@ -136,7 +147,7 @@ impl<'a> CompileTarget<'a> {
             #[cfg(not(any(
                 target_family = "wasm",
                 all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
-                all(target_arch = "mips", target_endian = "little")
+                all(target_arch = "mips", target_endian = "little", target_os = "linux")
             )))]
             Self::Native(isa) => isa.name(),
             Self::Ppc64Be(_) => "ppc64",
@@ -151,7 +162,7 @@ impl<'a> CompileTarget<'a> {
             #[cfg(not(any(
                 target_family = "wasm",
                 all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
-                all(target_arch = "mips", target_endian = "little")
+                all(target_arch = "mips", target_endian = "little", target_os = "linux")
             )))]
             Self::Native(isa) => {
                 if isa.pointer_type() == types::I32 {
@@ -177,7 +188,7 @@ impl<'a> CompileTarget<'a> {
             #[cfg(not(any(
                 target_family = "wasm",
                 all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
-                all(target_arch = "mips", target_endian = "little")
+                all(target_arch = "mips", target_endian = "little", target_os = "linux")
             )))]
             Self::Native(isa) => isa.pointer_type(),
             Self::Ppc64Be(_) => types::I64,
@@ -191,7 +202,7 @@ impl<'a> CompileTarget<'a> {
             #[cfg(not(any(
                 target_family = "wasm",
                 all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
-                all(target_arch = "mips", target_endian = "little")
+                all(target_arch = "mips", target_endian = "little", target_os = "linux")
             )))]
             Self::Native(isa) => isa.default_call_conv(),
             Self::Ppc64Be(_) | Self::Mips32Le(_) | Self::Wasm32(_) => CallConv::SystemV,
@@ -204,7 +215,7 @@ impl<'a> CompileTarget<'a> {
             #[cfg(not(any(
                 target_family = "wasm",
                 all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
-                all(target_arch = "mips", target_endian = "little")
+                all(target_arch = "mips", target_endian = "little", target_os = "linux")
             )))]
             Self::Native(isa) => isa.frontend_config(),
             Self::Ppc64Be(_) => crate::fast::ppc64_backend::Ppc64BeTarget::frontend_config(),
@@ -219,7 +230,7 @@ impl<'a> CompileTarget<'a> {
             #[cfg(not(any(
                 target_family = "wasm",
                 all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
-                all(target_arch = "mips", target_endian = "little")
+                all(target_arch = "mips", target_endian = "little", target_os = "linux")
             )))]
             Self::Native(isa) => isa.has_native_fma(),
             Self::Ppc64Be(_) => true,
@@ -233,7 +244,7 @@ impl<'a> CompileTarget<'a> {
             #[cfg(not(any(
                 target_family = "wasm",
                 all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
-                all(target_arch = "mips", target_endian = "little")
+                all(target_arch = "mips", target_endian = "little", target_os = "linux")
             )))]
             Self::Native(isa) => FlagsOrIsa::from(isa),
             Self::Ppc64Be(ppc) => FlagsOrIsa::from(ppc.flags()),
@@ -249,7 +260,7 @@ impl<'a> CompileTarget<'a> {
             #[cfg(not(any(
                 target_family = "wasm",
                 all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
-                all(target_arch = "mips", target_endian = "little")
+                all(target_arch = "mips", target_endian = "little", target_os = "linux")
             )))]
             Self::Native(isa) => isa.flags().opt_level() == settings::OptLevel::None,
             Self::Ppc64Be(ppc) => !ppc.is_tier2(),
@@ -264,7 +275,7 @@ impl<'a> CompileTarget<'a> {
             #[cfg(not(any(
                 target_family = "wasm",
                 all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
-                all(target_arch = "mips", target_endian = "little")
+                all(target_arch = "mips", target_endian = "little", target_os = "linux")
             )))]
             Self::Native(isa) => match isa.name() {
                 "aarch64" | "x64" => true,

@@ -601,7 +601,13 @@ impl<'a> Emitter<'a> {
 
             MipsInst::LoadIncomingStackArg { byte_off } => {
                 let dst = alloc_gpr(allocs[0]);
-                let off = self.frame.frame_size + *byte_off;
+                let off = self
+                    .frame
+                    .frame_size
+                    .checked_add(*byte_off)
+                    .ok_or_else(|| {
+                        InternalError("mips backend: incoming stack arg offset overflow".into())
+                    })?;
                 self.emit_load_offset(LoadKind32::I32, dst, Gpr::SP, off);
             }
 
@@ -624,7 +630,11 @@ impl<'a> Emitter<'a> {
 
             MipsInst::StackAddr { slot, offset } => {
                 let dst = alloc_gpr(allocs[0]);
-                let total = self.frame.slot_offsets[*slot as usize] + *offset;
+                let total = self.frame.slot_offsets[*slot as usize]
+                    .checked_add(*offset)
+                    .ok_or_else(|| {
+                        InternalError("mips backend: stack slot address offset overflow".into())
+                    })?;
                 self.emit_add_imm(dst, Gpr::SP, total);
             }
 
@@ -1017,13 +1027,14 @@ impl<'a> Emitter<'a> {
                 let dl = alloc_gpr(allocs[0]);
                 let dh = alloc_gpr(allocs[1]);
                 let base = alloc_gpr(allocs[2]);
+                let hi_off = offset.wrapping_add(4);
                 if dl == base {
                     // Load `hi` first before overwriting `base` (`dl`)!
-                    self.emit_load_offset_aligned(LoadKind32::I32, dh, base, *offset + 4, *aligned);
+                    self.emit_load_offset_aligned(LoadKind32::I32, dh, base, hi_off, *aligned);
                     self.emit_load_offset_aligned(LoadKind32::I32, dl, base, *offset, *aligned);
                 } else {
                     self.emit_load_offset_aligned(LoadKind32::I32, dl, base, *offset, *aligned);
-                    self.emit_load_offset_aligned(LoadKind32::I32, dh, base, *offset + 4, *aligned);
+                    self.emit_load_offset_aligned(LoadKind32::I32, dh, base, hi_off, *aligned);
                 }
             }
 
@@ -1031,36 +1042,59 @@ impl<'a> Emitter<'a> {
                 let vl = alloc_gpr(allocs[0]);
                 let vh = alloc_gpr(allocs[1]);
                 let base = alloc_gpr(allocs[2]);
+                let hi_off = offset.wrapping_add(4);
                 self.emit_store_offset_aligned(StoreKind32::I32, vl, base, *offset, *aligned);
-                self.emit_store_offset_aligned(StoreKind32::I32, vh, base, *offset + 4, *aligned);
+                self.emit_store_offset_aligned(StoreKind32::I32, vh, base, hi_off, *aligned);
             }
 
             MipsInst::StackLoad32 { slot, offset } => {
                 let dst = alloc_gpr(allocs[0]);
-                let off = self.frame.slot_offsets[*slot as usize] + *offset;
+                let off = self.frame.slot_offsets[*slot as usize]
+                    .checked_add(*offset)
+                    .ok_or_else(|| {
+                        InternalError("mips backend: StackLoad32 offset overflow".into())
+                    })?;
                 self.emit_load_offset(LoadKind32::I32, dst, Gpr::SP, off);
             }
 
             MipsInst::StackStore32 { slot, offset } => {
                 let val = alloc_gpr(allocs[0]);
-                let off = self.frame.slot_offsets[*slot as usize] + *offset;
+                let off = self.frame.slot_offsets[*slot as usize]
+                    .checked_add(*offset)
+                    .ok_or_else(|| {
+                        InternalError("mips backend: StackStore32 offset overflow".into())
+                    })?;
                 self.emit_store_offset(StoreKind32::I32, val, Gpr::SP, off);
             }
 
             MipsInst::StackLoad64 { slot, offset } => {
                 let dl = alloc_gpr(allocs[0]);
                 let dh = alloc_gpr(allocs[1]);
-                let off = self.frame.slot_offsets[*slot as usize] + *offset;
+                let off = self.frame.slot_offsets[*slot as usize]
+                    .checked_add(*offset)
+                    .ok_or_else(|| {
+                        InternalError("mips backend: StackLoad64 offset overflow".into())
+                    })?;
+                let hi_off = off.checked_add(4).ok_or_else(|| {
+                    InternalError("mips backend: StackLoad64 high offset overflow".into())
+                })?;
                 self.emit_load_offset(LoadKind32::I32, dl, Gpr::SP, off);
-                self.emit_load_offset(LoadKind32::I32, dh, Gpr::SP, off + 4);
+                self.emit_load_offset(LoadKind32::I32, dh, Gpr::SP, hi_off);
             }
 
             MipsInst::StackStore64 { slot, offset } => {
                 let vl = alloc_gpr(allocs[0]);
                 let vh = alloc_gpr(allocs[1]);
-                let off = self.frame.slot_offsets[*slot as usize] + *offset;
+                let off = self.frame.slot_offsets[*slot as usize]
+                    .checked_add(*offset)
+                    .ok_or_else(|| {
+                        InternalError("mips backend: StackStore64 offset overflow".into())
+                    })?;
+                let hi_off = off.checked_add(4).ok_or_else(|| {
+                    InternalError("mips backend: StackStore64 high offset overflow".into())
+                })?;
                 self.emit_store_offset(StoreKind32::I32, vl, Gpr::SP, off);
-                self.emit_store_offset(StoreKind32::I32, vh, Gpr::SP, off + 4);
+                self.emit_store_offset(StoreKind32::I32, vh, Gpr::SP, hi_off);
             }
 
             MipsInst::Fence => {
@@ -1321,7 +1355,18 @@ impl<'a> Emitter<'a> {
                 self.emit_epilogue_and_ret();
             }
 
-            MipsInst::Trap => {
+            MipsInst::CondTrap { trap_if_zero } => {
+                let cond = alloc_gpr(allocs[0]);
+                self.flush_sched_run();
+                if *trap_if_zero {
+                    self.sink.teq(cond, Gpr::ZERO);
+                } else {
+                    self.sink.tne(cond, Gpr::ZERO);
+                }
+                self.sched_run_start = self.sink.len();
+            }
+
+            MipsInst::DebugTrap | MipsInst::Trap => {
                 self.flush_sched_run();
                 self.sink.teq_zero();
                 self.sched_run_start = self.sink.len();
@@ -1661,15 +1706,16 @@ impl<'a> Emitter<'a> {
             }
         }
 
+        // Emit the function prologue at byte offset 0 (the callable entry point targeted by
+        // `MipsRelocKind::SelfAddr32`) BEFORE recording `block_offsets[0]` so any intra-function
+        // branch targeting `Block(0)` lands strictly after stack allocation and callee-saved saves.
+        self.emit_prologue();
+
         for (pos, &block) in order.iter().enumerate() {
             let next_block = order.get(pos + 1).copied();
             self.block_offsets[block.index()] = self.sink.len();
             self.block_emitted[block.index()] = true;
             self.sched_run_start = self.sink.len();
-
-            if block.index() == 0 {
-                self.emit_prologue();
-            }
 
             // Emit all regalloc2 edits and instructions in exact scheduled order for `block`.
             let items: Vec<InstOrEdit<'_>> = self
