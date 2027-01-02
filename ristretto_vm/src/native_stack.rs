@@ -12,12 +12,12 @@ use std::task::{Context, Poll};
 /// A suspended call owns a boxed future, never a native stack segment. Polling
 /// and recursive cancellation each obtain temporary stack room when needed.
 /// Java frame/slot limits remain the bound on logical recursion.
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, target_os = "linux", not(target_arch = "mips")))]
 pub(crate) struct CallFuture<F> {
     future: Option<Pin<Box<F>>>,
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, target_os = "linux", not(target_arch = "mips")))]
 impl<F> CallFuture<F> {
     pub(crate) fn new(future: F) -> Self {
         Self {
@@ -26,7 +26,7 @@ impl<F> CallFuture<F> {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, target_os = "linux", not(target_arch = "mips")))]
 impl<F: Future<Output = Result<T>>, T> Future for CallFuture<F> {
     type Output = Result<T>;
     #[expect(
@@ -51,7 +51,7 @@ impl<F: Future<Output = Result<T>>, T> Future for CallFuture<F> {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, target_os = "linux", not(target_arch = "mips")))]
 impl<F> Drop for CallFuture<F> {
     fn drop(&mut self) {
         let future = self.future.take();
@@ -65,10 +65,10 @@ thread_local! {
     static COMPILED_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, target_os = "linux", not(target_arch = "mips")))]
 struct CompiledEntry(usize);
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, target_os = "linux", not(target_arch = "mips")))]
 impl Drop for CompiledEntry {
     fn drop(&mut self) {
         COMPILED_DEPTH.set(self.0);
@@ -77,17 +77,25 @@ impl Drop for CompiledEntry {
 
 #[cfg(not(target_family = "wasm"))]
 const ENTRY_RED_ZONE: usize = 256 * 1024;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(not(target_family = "wasm"), not(target_arch = "mips")))]
 const EXCEPTION_RED_ZONE: usize = 2 * ENTRY_RED_ZONE;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(not(target_family = "wasm"), not(target_arch = "mips")))]
 const EXCEPTION_STACK_BYTES: usize = 1024 * 1024;
-#[cfg(all(not(target_family = "wasm"), not(target_os = "solaris")))]
+#[cfg(all(
+    not(target_family = "wasm"),
+    not(target_os = "solaris"),
+    not(target_arch = "mips")
+))]
 const INTERPRETER_RED_ZONE: usize = if cfg!(debug_assertions) {
     1536 * 1024
 } else {
     768 * 1024
 };
-#[cfg(all(not(target_family = "wasm"), not(target_os = "solaris")))]
+#[cfg(all(
+    not(target_family = "wasm"),
+    not(target_os = "solaris"),
+    not(target_arch = "mips")
+))]
 const INTERPRETER_STACK_BYTES: usize = if cfg!(debug_assertions) {
     4 * 1024 * 1024
 } else {
@@ -125,7 +133,11 @@ impl<F: Future<Output = T>, T> Future for InterpreterFuture<F> {
             .future
             .as_mut()
             .expect("interpreter future remains owned until drop");
-        #[cfg(all(not(target_family = "wasm"), not(target_os = "solaris")))]
+        #[cfg(all(
+            not(target_family = "wasm"),
+            not(target_os = "solaris"),
+            not(target_arch = "mips")
+        ))]
         if COMPILED_DEPTH.get() == 0 {
             return stacker::maybe_grow(INTERPRETER_RED_ZONE, INTERPRETER_STACK_BYTES, || {
                 future.as_mut().poll(cx)
@@ -138,11 +150,15 @@ impl<F: Future<Output = T>, T> Future for InterpreterFuture<F> {
 impl<F> Drop for InterpreterFuture<F> {
     fn drop(&mut self) {
         let future = self.future.take();
-        #[cfg(all(not(target_family = "wasm"), not(target_os = "solaris")))]
+        #[cfg(all(
+            not(target_family = "wasm"),
+            not(target_os = "solaris"),
+            not(target_arch = "mips")
+        ))]
         stacker::maybe_grow(INTERPRETER_RED_ZONE, INTERPRETER_STACK_BYTES, || {
             drop(future);
         });
-        #[cfg(any(target_family = "wasm", target_os = "solaris"))]
+        #[cfg(any(target_family = "wasm", target_os = "solaris", target_arch = "mips"))]
         drop(future);
     }
 }
@@ -176,7 +192,7 @@ pub(crate) fn check_entry() -> Result<()> {
 
 /// Give the outermost compiled entry room even when entered from deep bootstrap
 /// code. Nested entries consume this bounded segment and reject low capacity.
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, target_os = "linux", not(target_arch = "mips")))]
 pub(crate) fn with_compiled_stack<T>(
     frame_bytes: usize,
     execute: impl FnOnce() -> Result<T>,
@@ -210,7 +226,7 @@ pub(crate) fn with_compiled_stack<T>(
 /// space, on the same OS thread (and therefore the same GC context). The segment
 /// is released before returning `Pending`; the pinned future retains its state.
 pub(crate) async fn with_exception_stack<F: Future>(future: F) -> F::Output {
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(not(target_family = "wasm"), not(target_arch = "mips")))]
     {
         let mut future = std::pin::pin!(future);
         std::future::poll_fn(|cx| {
@@ -220,11 +236,11 @@ pub(crate) async fn with_exception_stack<F: Future>(future: F) -> F::Output {
         })
         .await
     }
-    #[cfg(target_family = "wasm")]
+    #[cfg(any(target_family = "wasm", target_arch = "mips"))]
     future.await
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, target_os = "linux", not(target_arch = "mips")))]
 mod tests {
     use super::*;
     use std::task::{Context, Poll, Waker};

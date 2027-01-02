@@ -232,7 +232,10 @@ fn test_compiler_debug() {
 #[test]
 fn test_bg_worker_config_matches_target_budget() {
     let (workers, stack_bytes) = Compiler::bg_worker_config();
-    if cfg!(all(target_arch = "powerpc64", target_endian = "big")) {
+    if cfg!(all(target_arch = "mips", target_endian = "little")) {
+        assert_eq!(workers, 1);
+        assert_eq!(stack_bytes, 2 * 1024 * 1024);
+    } else if cfg!(all(target_arch = "powerpc64", target_endian = "big")) {
         assert_eq!(workers, 1);
         assert_eq!(stack_bytes, 4 * 1024 * 1024);
     } else {
@@ -424,6 +427,7 @@ async fn test_policy_helpers_and_logging() -> crate::Result<()> {
 #[cfg(any(
     target_family = "wasm",
     all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -530,6 +534,7 @@ fn test_poll_reopt_activity_and_merge_mega_profile() {
 #[cfg(any(
     target_family = "wasm",
     all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",

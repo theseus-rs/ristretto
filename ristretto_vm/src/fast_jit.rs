@@ -42,9 +42,9 @@ use async_bridge::{
     tlab_sync_out,
 };
 use async_bridge::{
-    run_async_gc_safe, run_async_gc_safe_coop, run_async_gc_safe_coop_prologue,
-    run_async_gc_safe_coop_then, run_async_gc_safe_deopt_coop, tlab_sync_in,
-    with_fast_jit_leaf_stack, with_fast_jit_stack,
+    initial_fast_call_depth, run_async_gc_safe, run_async_gc_safe_coop,
+    run_async_gc_safe_coop_prologue, run_async_gc_safe_coop_then, run_async_gc_safe_deopt_coop,
+    tlab_sync_in, with_fast_jit_leaf_stack, with_fast_jit_reentry_stack, with_fast_jit_stack,
 };
 #[cfg(not(target_family = "wasm"))]
 use ristretto_classfile::JavaStr;
@@ -743,7 +743,7 @@ pub(crate) async fn execute_fast(
         pending_exception: 0,
         vm_ctx: (&raw mut vm_ctx).cast::<u8>(),
         object_array_type_id,
-        call_depth: 0,
+        call_depth: initial_fast_call_depth(thread),
         vector_tids,
         thin_lock_obj: 0,
         thin_lock_depth: 0,
@@ -1034,7 +1034,7 @@ pub(crate) async fn execute_fast_osr_outcome(
         pending_exception: 0,
         vm_ctx: (&raw mut vm_ctx).cast::<u8>(),
         object_array_type_id,
-        call_depth: 0,
+        call_depth: initial_fast_call_depth(thread),
         vector_tids,
         thin_lock_obj: 0,
         thin_lock_depth: 0,

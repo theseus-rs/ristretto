@@ -4,7 +4,7 @@ use super::mh_compile::{self, LoweredMh};
 use super::{
     CompiledClassOwner, arc_method_from_ptr, arc_owner_from_ptr, ctx_and_vm, decode_field_bits,
     encode_opt_value, field_type_to_fast_kind, guard_ffi, run_async_gc_safe_coop_then,
-    with_fast_jit_stack,
+    with_fast_jit_reentry_stack,
 };
 use crate::JavaError::NullPointerException;
 use crate::Thread;
@@ -777,10 +777,12 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                         record_error(jit_ctx, vm_ctx, bci, NullPointerException(None).into());
                         return 0;
                     }
-                    let ret = with_fast_jit_stack(|| {
-                        // SAFETY: `jit_ctx` is live and synced in, and caller's ShadowFrame roots args.
-                        unsafe { callee_fn.call_raw(jit_ctx, &raw_args) }
-                    });
+                    // SAFETY: `jit_ctx` is live and synced in, and caller's ShadowFrame roots args.
+                    let ret = unsafe {
+                        with_fast_jit_reentry_stack(jit_ctx, vm_ctx.thread, |ctx| {
+                            callee_fn.call_raw(ctx, &raw_args)
+                        })
+                    };
                     ret as i64
                 }
                 Ok(IndySlowOutcome::Executed {
@@ -937,10 +939,13 @@ unsafe fn execute_construct_fast(
     };
 
     // Root the newly allocated instance across the constructor call in case `<init>` triggers GC.
-    let new_obj_root = {
+    let (new_obj_root, thread) = {
         // SAFETY: `vm_ctx` outlives `jit_ctx` and we take only a shared reference to clone `gc`.
         let vm_ctx = unsafe { &*(*ctx).vm_ctx.cast::<super::FastVmContext<'_>>() };
-        GcObject::from_live_header_rooted(vm_ctx.gc, href.0)
+        (
+            GcObject::from_live_header_rooted(vm_ctx.gc, href.0),
+            vm_ctx.thread,
+        )
     };
     let new_obj_bits = href.0 as usize as u64;
     let mut stack_buf = [0u64; 8];
@@ -958,12 +963,14 @@ unsafe fn execute_construct_fast(
         &heap_buf
     };
 
-    let _ = with_fast_jit_stack(|| {
-        // SAFETY: `ctor_fn_addr` is owned by `ic_table` (or the caller's `Arc<FastFunction>`),
-        // `ctx` is live and synced in, `new_obj_root` roots `this`, and the caller's
-        // `ShadowFrame` roots all reference entries in `raw_args`.
-        unsafe { FastFunction::call_raw_addr(ctor_fn_addr, ctx, ctor_args) }
-    });
+    // SAFETY: `ctor_fn_addr` is owned by `ic_table` (or the caller's `Arc<FastFunction>`),
+    // `ctx` is live and synced in, `new_obj_root` roots `this`, and the caller's
+    // `ShadowFrame` roots all reference entries in `raw_args`.
+    let _ = unsafe {
+        with_fast_jit_reentry_stack(ctx, thread, |jit_ctx| {
+            FastFunction::call_raw_addr(ctor_fn_addr, jit_ctx, ctor_args)
+        })
+    };
     // SAFETY: `call_raw_addr` has returned.
     let result = if unsafe { (*ctx).pending_exception } != 0 {
         0

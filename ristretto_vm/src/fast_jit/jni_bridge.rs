@@ -378,6 +378,7 @@ fn record_jni_pending_exception(
 #[cfg(test)]
 mod tests {
     use crate::Result;
+    use crate::java_object::JavaObject;
     use crate::jni::types::{
         JNIEnv, jboolean, jbyte, jchar, jclass, jdouble, jfloat, jint, jlong, jshort,
     };
@@ -391,6 +392,12 @@ mod tests {
 
     static DIRECT_CALL_COUNT: AtomicUsize = AtomicUsize::new(0);
 
+    #[cfg(not(all(target_arch = "mips", target_endian = "little", target_os = "linux")))]
+    const MIX_DESC: &str = "(ZBSCIJFD)J";
+    #[cfg(all(target_arch = "mips", target_endian = "little", target_os = "linux"))]
+    const MIX_DESC: &str = "(ZBSCIJ)J";
+
+    #[cfg(not(all(target_arch = "mips", target_endian = "little", target_os = "linux")))]
     unsafe extern "system" fn native_mix_v1(
         env: *mut JNIEnv,
         clazz: jclass,
@@ -416,6 +423,29 @@ mod tests {
             + (double_val as i64)
     }
 
+    #[cfg(all(target_arch = "mips", target_endian = "little", target_os = "linux"))]
+    unsafe extern "system" fn native_mix_v1(
+        env: *mut JNIEnv,
+        clazz: jclass,
+        flag: jboolean,
+        byte_val: jbyte,
+        short_val: jshort,
+        char_val: jchar,
+        int_val: jint,
+        long_val: jlong,
+    ) -> jlong {
+        assert!(!env.is_null());
+        assert!(!clazz.is_null());
+        DIRECT_CALL_COUNT.fetch_add(1, Ordering::Relaxed);
+        i64::from(flag)
+            + i64::from(byte_val)
+            + i64::from(short_val)
+            + i64::from(char_val)
+            + i64::from(int_val)
+            + long_val
+    }
+
+    #[cfg(not(all(target_arch = "mips", target_endian = "little", target_os = "linux")))]
     unsafe extern "system" fn native_mix_v2(
         _env: *mut JNIEnv,
         _clazz: jclass,
@@ -429,6 +459,29 @@ mod tests {
         _double_val: jdouble,
     ) -> jlong {
         long_val.wrapping_mul(1000)
+    }
+
+    #[cfg(all(target_arch = "mips", target_endian = "little", target_os = "linux"))]
+    unsafe extern "system" fn native_mix_v2(
+        _env: *mut JNIEnv,
+        _clazz: jclass,
+        _flag: jboolean,
+        _byte_val: jbyte,
+        _short_val: jshort,
+        _char_val: jchar,
+        _int_val: jint,
+        long_val: jlong,
+    ) -> jlong {
+        long_val.wrapping_mul(1000)
+    }
+
+    unsafe extern "system" fn native_fp_mix(
+        _env: *mut JNIEnv,
+        _clazz: jclass,
+        float_val: jfloat,
+        double_val: jdouble,
+    ) -> jdouble {
+        f64::from(float_val) + double_val
     }
 
     unsafe extern "system" fn native_throw_iae(env: *mut JNIEnv, _clazz: jclass) -> jint {
@@ -457,8 +510,10 @@ mod tests {
         let this_cls = cp.add_class("DirectJniTest")?;
         let super_cls = cp.add_class("java/lang/Object")?;
         let mix_name = cp.add_utf8("mix")?;
-        let mix_desc = cp.add_utf8("(ZBSCIJFD)J")?;
-        let mix_ref = cp.add_method_ref(this_cls, "mix", "(ZBSCIJFD)J")?;
+        let mix_desc = cp.add_utf8(MIX_DESC)?;
+        let mix_ref = cp.add_method_ref(this_cls, "mix", MIX_DESC)?;
+        let fp_mix_name = cp.add_utf8("fpMix")?;
+        let fp_mix_desc = cp.add_utf8("(FD)D")?;
         let throw_name = cp.add_utf8("throwNative")?;
         let throw_desc = cp.add_utf8("()I")?;
         let throw_ref = cp.add_method_ref(this_cls, "throwNative", "()I")?;
@@ -467,20 +522,27 @@ mod tests {
         let call_throw_name = cp.add_utf8("callThrow")?;
         let call_throw_desc = cp.add_utf8("()I")?;
         let code_utf8 = cp.add_utf8("Code")?;
+        #[cfg(not(all(target_arch = "mips", target_endian = "little", target_os = "linux")))]
         let f_const = cp.add_float(11.0)?;
+        #[cfg(not(all(target_arch = "mips", target_endian = "little", target_os = "linux")))]
         let d_const = cp.add_double(13.0)?;
 
         // Call `mix` twice back-to-back inside a single compiled Java frame so the 1st call pins
         // `FastJniPin` and the 2nd call runs the 100% inline lock-free CAS detach/reattach path.
-        let call_mix_code = vec![
+        let mut call_mix_code = vec![
             Instruction::Iconst_1,    // z = true (1)
             Instruction::Bipush(-2),  // b = -2
             Instruction::Sipush(300), // s = 300
             Instruction::Sipush(40),  // c = 40
             Instruction::Bipush(50),  // i = 50
             Instruction::Lload_0,     // j = arg0
+        ];
+        #[cfg(not(all(target_arch = "mips", target_endian = "little", target_os = "linux")))]
+        call_mix_code.extend([
             Instruction::Ldc(u8::try_from(f_const)?),
             Instruction::Ldc2_w(d_const),
+        ]);
+        call_mix_code.extend([
             Instruction::Invokestatic(mix_ref),
             Instruction::Pop2,
             Instruction::Iconst_1, // 2nd back-to-back direct JNI call (inline fast path!)
@@ -489,27 +551,31 @@ mod tests {
             Instruction::Sipush(40),
             Instruction::Bipush(50),
             Instruction::Lload_0,
+        ]);
+        #[cfg(not(all(target_arch = "mips", target_endian = "little", target_os = "linux")))]
+        call_mix_code.extend([
             Instruction::Ldc(u8::try_from(f_const)?),
             Instruction::Ldc2_w(d_const),
-            Instruction::Invokestatic(mix_ref),
-            Instruction::Lreturn,
-        ];
+        ]);
+        call_mix_code.extend([Instruction::Invokestatic(mix_ref), Instruction::Lreturn]);
         // Prime `FastJniPin` via `mix`, then invoke `throwNative` via the inline fast path so
         // `ThrowNew` exercises `jit_fast_jni_inline_exit_slow`!
-        let call_throw_code = vec![
+        let mut call_throw_code = vec![
             Instruction::Iconst_0,
             Instruction::Iconst_0,
             Instruction::Iconst_0,
             Instruction::Iconst_0,
             Instruction::Iconst_0,
             Instruction::Lconst_0,
-            Instruction::Fconst_0,
-            Instruction::Dconst_0,
+        ];
+        #[cfg(not(all(target_arch = "mips", target_endian = "little", target_os = "linux")))]
+        call_throw_code.extend([Instruction::Fconst_0, Instruction::Dconst_0]);
+        call_throw_code.extend([
             Instruction::Invokestatic(mix_ref),
             Instruction::Pop2,
             Instruction::Invokestatic(throw_ref),
             Instruction::Ireturn,
-        ];
+        ]);
 
         let cf = ClassFile {
             version: Version::Java21 { minor: 0 },
@@ -524,6 +590,14 @@ mod tests {
                         | MethodAccessFlags::NATIVE,
                     name_index: mix_name,
                     descriptor_index: mix_desc,
+                    attributes: vec![],
+                },
+                Method {
+                    access_flags: MethodAccessFlags::PUBLIC
+                        | MethodAccessFlags::STATIC
+                        | MethodAccessFlags::NATIVE,
+                    name_index: fp_mix_name,
+                    descriptor_index: fp_mix_desc,
                     attributes: vec![],
                 },
                 Method {
@@ -571,14 +645,39 @@ mod tests {
         vm.jni_runtime().register_native(
             &class,
             "mix".to_owned(),
-            "(ZBSCIJFD)J".to_owned(),
+            MIX_DESC.to_owned(),
             native_mix_v1 as *const () as usize,
+        );
+        vm.jni_runtime().register_native(
+            &class,
+            "fpMix".to_owned(),
+            "(FD)D".to_owned(),
+            native_fp_mix as *const () as usize,
         );
         vm.jni_runtime().register_native(
             &class,
             "throwNative".to_owned(),
             "()I".to_owned(),
             native_throw_iae as *const () as usize,
+        );
+
+        // Float/double static JNI must always compile (direct on 64-bit, JniSync fallback on MIPS32).
+        let fp_mix_m = class.try_get_method("fpMix", "(FD)D")?;
+        let mirror = Some(class.to_object(&thread).await?);
+        assert!(matches!(mirror, Some(Value::Object(Some(_)))));
+        assert!(
+            compiler
+                .compile_jni_trampoline(
+                    &vm,
+                    &thread,
+                    &class,
+                    &fp_mix_m,
+                    native_fp_mix as *const () as usize,
+                    mirror,
+                    vm.jni_runtime().native_cache_epoch(),
+                )
+                .is_some(),
+            "compile_jni_trampoline must succeed (or fall back to JniSync) for float/double JNI"
         );
 
         let call_mix_m = class.try_get_method("callMix", "(J)J")?;
@@ -594,13 +693,23 @@ mod tests {
 
         // Warm up twice: 1st call populates `CallIc::DIRECT_FAST` with direct C-ABI JNI stub;
         // 2nd+ calls jump straight into native machine code without touching `jit_fast_invoke_slow`.
+        let expected_base: i64 = if cfg!(all(
+            target_arch = "mips",
+            target_endian = "little",
+            target_os = "linux"
+        )) {
+            // 1 - 2 + 300 + 40 + 50 + 100 = 489
+            489
+        } else {
+            // 1 - 2 + 300 + 40 + 50 + 100 + 11 + 13 = 513
+            513
+        };
         let before = DIRECT_CALL_COUNT.load(Ordering::Relaxed);
         for k in 0..8i64 {
             let res = thread
                 .execute(&class, &call_mix_m, &[Value::Long(100 + k)])
                 .await?;
-            // 1 - 2 + 300 + 40 + 50 + (100 + k) + 11 + 13 = 513 + k
-            assert_eq!(res, Some(Value::Long(513 + k)));
+            assert_eq!(res, Some(Value::Long(expected_base + k)));
         }
         assert!(DIRECT_CALL_COUNT.load(Ordering::Relaxed) >= before + 16);
 
@@ -608,7 +717,7 @@ mod tests {
         vm.jni_runtime().register_native(
             &class,
             "mix".to_owned(),
-            "(ZBSCIJFD)J".to_owned(),
+            MIX_DESC.to_owned(),
             native_mix_v2 as *const () as usize,
         );
         let res2 = thread
@@ -660,8 +769,8 @@ mod tests {
         let init_name = cp.add_utf8("<init>")?;
         let init_desc = cp.add_utf8("()V")?;
         let mix_name = cp.add_utf8("mix")?;
-        let mix_desc = cp.add_utf8("(ZBSCIJFD)J")?;
-        let mix_ref = cp.add_method_ref(this_cls, "mix", "(ZBSCIJFD)J")?;
+        let mix_desc = cp.add_utf8(MIX_DESC)?;
+        let mix_ref = cp.add_method_ref(this_cls, "mix", MIX_DESC)?;
         let throw_name = cp.add_utf8("throwNative")?;
         let throw_desc = cp.add_utf8("()I")?;
         let throw_ref = cp.add_method_ref(this_cls, "throwNative", "()I")?;
@@ -754,24 +863,33 @@ mod tests {
                         name_index: code_utf8,
                         max_stack: 16,
                         max_locals: 5,
-                        code: vec![
-                            Instruction::Aload_0,
-                            Instruction::Monitorenter,
-                            Instruction::Iconst_1,
-                            Instruction::Iconst_0,
-                            Instruction::Iconst_0,
-                            Instruction::Iconst_0,
-                            Instruction::Iconst_0,
-                            Instruction::Lload_1,
-                            Instruction::Fconst_0,
-                            Instruction::Dconst_0,
-                            Instruction::Invokestatic(mix_ref),
-                            Instruction::Lstore_3,
-                            Instruction::Aload_0,
-                            Instruction::Monitorexit,
-                            Instruction::Lload_3,
-                            Instruction::Lreturn,
-                        ],
+                        code: {
+                            let mut code = vec![
+                                Instruction::Aload_0,
+                                Instruction::Monitorenter,
+                                Instruction::Iconst_1,
+                                Instruction::Iconst_0,
+                                Instruction::Iconst_0,
+                                Instruction::Iconst_0,
+                                Instruction::Iconst_0,
+                                Instruction::Lload_1,
+                            ];
+                            #[cfg(not(all(
+                                target_arch = "mips",
+                                target_endian = "little",
+                                target_os = "linux"
+                            )))]
+                            code.extend([Instruction::Fconst_0, Instruction::Dconst_0]);
+                            code.extend([
+                                Instruction::Invokestatic(mix_ref),
+                                Instruction::Lstore_3,
+                                Instruction::Aload_0,
+                                Instruction::Monitorexit,
+                                Instruction::Lload_3,
+                                Instruction::Lreturn,
+                            ]);
+                            code
+                        },
                         exception_table: vec![],
                         attributes: vec![],
                     }],
@@ -822,7 +940,7 @@ mod tests {
         rt.register_native(
             &class,
             "mix".to_owned(),
-            "(ZBSCIJFD)J".to_owned(),
+            MIX_DESC.to_owned(),
             native_mix_v1 as *const () as usize,
         );
         rt.register_native(
@@ -914,13 +1032,16 @@ mod tests {
 
         // 3. Instance native + Object-returning static native -> compiles & executes
         //    `SyncTrampolineIntrinsic::JniSync` in `compile_jni_trampoline` and
-        //    `dispatch_trampoline_intrinsic`!
-        let inst = thread.object(class.name(), "", &[] as &[Value]).await?;
-        for _ in 0..4 {
-            let sum = thread
-                .execute(&class, &inst_call_m, &[inst.clone(), lock_obj.clone()])
-                .await?;
-            assert_eq!(sum, Some(Value::Int(42)));
+        //    `dispatch_trampoline_intrinsic` (execution requires FFM raw downcall support).
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        {
+            let inst = thread.object(class.name(), "", &[] as &[Value]).await?;
+            for _ in 0..4 {
+                let sum = thread
+                    .execute(&class, &inst_call_m, &[inst.clone(), lock_obj.clone()])
+                    .await?;
+                assert_eq!(sum, Some(Value::Int(42)));
+            }
         }
 
         Ok(())

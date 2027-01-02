@@ -48,6 +48,7 @@ pub(crate) const REG_VM_BATCH_TICKS: usize = 4096;
     not(target_family = "wasm"),
     any(
         all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+        all(target_arch = "mips", target_endian = "little", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -70,6 +71,7 @@ const OSR_BACKEDGE_THRESHOLD: u32 = 4096;
     not(target_family = "wasm"),
     any(
         all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+        all(target_arch = "mips", target_endian = "little", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -108,6 +110,7 @@ pub(crate) enum RegBatchOutcome {
     #[cfg(any(
         target_family = "wasm",
         all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+        all(target_arch = "mips", target_endian = "little", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -223,6 +226,7 @@ fn exit_yield_cold(
 #[cfg(any(
     target_family = "wasm",
     all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -463,6 +467,7 @@ enum FrameStep {
     #[cfg(any(
         target_family = "wasm",
         all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+        all(target_arch = "mips", target_endian = "little", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -495,6 +500,7 @@ fn execute_reg_batch_inner<const ACCOUNT: bool>(
     #[cfg(any(
         target_family = "wasm",
         all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+        all(target_arch = "mips", target_endian = "little", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -513,6 +519,7 @@ fn execute_reg_batch_inner<const ACCOUNT: bool>(
     #[cfg(not(any(
         target_family = "wasm",
         all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+        all(target_arch = "mips", target_endian = "little", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -613,6 +620,11 @@ fn execute_reg_batch_inner<const ACCOUNT: bool>(
                             all(
                                 target_arch = "powerpc64",
                                 target_endian = "big",
+                                target_os = "linux"
+                            ),
+                            all(
+                                target_arch = "mips",
+                                target_endian = "little",
                                 target_os = "linux"
                             ),
                             all(
@@ -2488,6 +2500,7 @@ fn execute_reg_batch_inner<const ACCOUNT: bool>(
             #[cfg(any(
                 target_family = "wasm",
                 all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+                all(target_arch = "mips", target_endian = "little", target_os = "linux"),
                 all(
                     target_endian = "little",
                     target_pointer_width = "64",

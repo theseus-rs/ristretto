@@ -308,6 +308,7 @@ struct InterpretedTarget {
     not(target_family = "wasm"),
     any(
         all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+        all(target_arch = "mips", target_endian = "little", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -333,6 +334,7 @@ pub(crate) struct LazyShadowSegment {
     not(target_family = "wasm"),
     any(
         all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+        all(target_arch = "mips", target_endian = "little", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -359,6 +361,7 @@ pub(crate) struct JavaStack {
         not(target_family = "wasm"),
         any(
             all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+            all(target_arch = "mips", target_endian = "little", target_os = "linux"),
             all(
                 target_endian = "little",
                 target_pointer_width = "64",
@@ -391,7 +394,7 @@ impl JavaStack {
         // Reserve modest initial Vec capacity so idle JVM/AWT/audio threads do not eagerly commit
         // ~13 MiB each for `max_slots` empty `StackEntry` slots (critical on 256 MiB PS3 Linux).
         let max_entries = max_slots.saturating_add(STACK_OVERFLOW_RESERVE_SLOTS);
-        let initial_cap = if cfg!(target_arch = "powerpc64") {
+        let initial_cap = if cfg!(any(target_arch = "powerpc64", target_arch = "mips")) {
             max_entries.min(64)
         } else {
             max_entries.min(4_096)
@@ -402,6 +405,7 @@ impl JavaStack {
                 not(target_family = "wasm"),
                 any(
                     all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+                    all(target_arch = "mips", target_endian = "little", target_os = "linux"),
                     all(
                         target_endian = "little",
                         target_pointer_width = "64",
@@ -777,6 +781,7 @@ impl JavaStack {
             not(target_family = "wasm"),
             any(
                 all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+                all(target_arch = "mips", target_endian = "little", target_os = "linux"),
                 all(
                     target_endian = "little",
                     target_pointer_width = "64",
@@ -845,6 +850,7 @@ impl JavaStack {
             not(target_family = "wasm"),
             any(
                 all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+                all(target_arch = "mips", target_endian = "little", target_os = "linux"),
                 all(
                     target_endian = "little",
                     target_pointer_width = "64",
@@ -912,6 +918,7 @@ impl JavaStack {
             not(target_family = "wasm"),
             any(
                 all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+                all(target_arch = "mips", target_endian = "little", target_os = "linux"),
                 all(
                     target_endian = "little",
                     target_pointer_width = "64",
@@ -953,6 +960,7 @@ impl JavaStack {
             not(target_family = "wasm"),
             any(
                 all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+                all(target_arch = "mips", target_endian = "little", target_os = "linux"),
                 all(
                     target_endian = "little",
                     target_pointer_width = "64",
@@ -1250,6 +1258,7 @@ pub(super) enum DispatchResult {
 #[cfg(any(
     target_family = "wasm",
     all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -1278,6 +1287,7 @@ pub(super) enum InterpreterExit {
     #[cfg(any(
         target_family = "wasm",
         all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+        all(target_arch = "mips", target_endian = "little", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -1778,7 +1788,7 @@ mod tests {
         let max_slots = crate::configuration::DEFAULT_MAX_JAVA_STACK_SIZE
             / crate::configuration::JAVA_STACK_SLOT_SIZE;
         let max_entries = max_slots.saturating_add(STACK_OVERFLOW_RESERVE_SLOTS);
-        let expected_cap = if cfg!(target_arch = "powerpc64") {
+        let expected_cap = if cfg!(any(target_arch = "powerpc64", target_arch = "mips")) {
             max_entries.min(64)
         } else {
             max_entries.min(4_096)
@@ -1789,7 +1799,7 @@ mod tests {
 
         let small_stack = JavaStack::new(16);
         let small_max_entries = 16 + STACK_OVERFLOW_RESERVE_SLOTS;
-        let expected_small_cap = if cfg!(target_arch = "powerpc64") {
+        let expected_small_cap = if cfg!(any(target_arch = "powerpc64", target_arch = "mips")) {
             small_max_entries.min(64)
         } else {
             small_max_entries.min(4_096)

@@ -21,6 +21,7 @@ pub(crate) use continuation::clear_registry as clear_continuations;
 #[cfg(any(
     target_family = "wasm",
     all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -41,6 +42,7 @@ pub(crate) use stack::{
     not(target_family = "wasm"),
     any(
         all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+        all(target_arch = "mips", target_endian = "little", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -147,6 +149,7 @@ impl Thread {
         not(target_family = "wasm"),
         any(
             all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+            all(target_arch = "mips", target_endian = "little", target_os = "linux"),
             all(
                 target_endian = "little",
                 target_pointer_width = "64",
@@ -191,6 +194,7 @@ impl Thread {
         not(target_family = "wasm"),
         any(
             all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+            all(target_arch = "mips", target_endian = "little", target_os = "linux"),
             all(
                 target_endian = "little",
                 target_pointer_width = "64",
@@ -345,6 +349,7 @@ impl Thread {
             #[cfg(any(
                 target_family = "wasm",
                 all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+                all(target_arch = "mips", target_endian = "little", target_os = "linux"),
                 all(
                     target_endian = "little",
                     target_pointer_width = "64",
@@ -372,6 +377,7 @@ impl Thread {
                 #[cfg(any(
                     target_family = "wasm",
                     all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+                    all(target_arch = "mips", target_endian = "little", target_os = "linux"),
                     all(
                         target_endian = "little",
                         target_pointer_width = "64",
@@ -767,6 +773,7 @@ impl Thread {
             not(target_family = "wasm"),
             any(
                 all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+                all(target_arch = "mips", target_endian = "little", target_os = "linux"),
                 all(
                     target_endian = "little",
                     target_pointer_width = "64",
@@ -785,6 +792,7 @@ impl Thread {
                 not(target_family = "wasm"),
                 any(
                     all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+                    all(target_arch = "mips", target_endian = "little", target_os = "linux"),
                     all(
                         target_endian = "little",
                         target_pointer_width = "64",
@@ -884,6 +892,11 @@ impl Thread {
     pub(crate) fn stack_overflow_reserve(&self) -> StackOverflowReserve<'_> {
         self.stack.write().overflow_reserve_depth += 1;
         StackOverflowReserve { thread: self }
+    }
+
+    #[cfg(all(not(target_family = "wasm"), not(target_os = "solaris")))]
+    pub(crate) fn in_stack_overflow_reserve(&self) -> bool {
+        self.stack.read().overflow_reserve_depth > 0
     }
 
     /// Request asynchronous delivery of `throwable` on this thread (`Thread.stop0`).
@@ -1219,6 +1232,7 @@ impl Thread {
             let _ = was_permitted;
             #[cfg(any(
                 all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+                all(target_arch = "mips", target_endian = "little", target_os = "linux"),
                 all(
                     target_endian = "little",
                     target_pointer_width = "64",
@@ -1693,101 +1707,85 @@ impl ristretto_types::Thread for Thread {
         {
             let stack = self.stack.read();
             let total = stack.materialized_frame_count();
-            #[cfg(all(
-                not(target_family = "wasm"),
-                any(
-                    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
-                    all(
-                        target_endian = "little",
-                        target_pointer_width = "64",
-                        not(any(
-                            target_arch = "mips",
-                            target_arch = "mips64",
-                            target_os = "dragonfly",
-                            target_os = "solaris"
-                        ))
-                    )
-                )
-            ))]
             let (mut extra_shadow_frames, mut seg_idx) = (0usize, 0usize);
             for (idx, entry) in stack.entries.iter().enumerate() {
-                #[cfg(all(
-                    not(target_family = "wasm"),
-                    any(
-                        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
-                        all(
-                            target_endian = "little",
-                            target_pointer_width = "64",
-                            not(any(
-                                target_arch = "mips",
-                                target_arch = "mips64",
-                                target_os = "dragonfly",
-                                target_os = "solaris"
-                            ))
-                        )
-                    )
-                ))]
                 let depth_from_bottom = idx + extra_shadow_frames;
-                #[cfg(not(all(
-                    not(target_family = "wasm"),
-                    any(
-                        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
-                        all(
-                            target_endian = "little",
-                            target_pointer_width = "64",
-                            not(any(
-                                target_arch = "mips",
-                                target_arch = "mips64",
-                                target_os = "dragonfly",
-                                target_os = "solaris"
-                            ))
-                        )
-                    )
-                )))]
-                let depth_from_bottom = idx;
                 if let Some((monitor_id, obj)) = entry.monitor.monitor_info() {
                     let depth =
                         i32::try_from(total.saturating_sub(1).saturating_sub(depth_from_bottom))
                             .unwrap_or(-1);
                     result.push((monitor_id, obj, depth));
                 }
-                #[cfg(all(
-                    not(target_family = "wasm"),
-                    any(
-                        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
-                        all(
-                            target_endian = "little",
-                            target_pointer_width = "64",
-                            not(any(
-                                target_arch = "mips",
-                                target_arch = "mips64",
-                                target_os = "dragonfly",
-                                target_os = "solaris"
-                            ))
-                        )
-                    )
-                ))]
-                {
-                    let depth_after = idx + 1;
-                    while let Some(seg) = stack.lazy_shadows.get(seg_idx) {
-                        if seg.base_entry_len < depth_after {
-                            seg_idx += 1;
-                            continue;
-                        }
-                        if seg.base_entry_len > depth_after {
-                            break;
-                        }
-                        seg_idx += 1;
-                        let (_, extra) = crate::fast_jit::expand_lazy_shadow_segment(seg);
-                        extra_shadow_frames += extra.len();
-                    }
-                }
+                extra_shadow_frames += count_lazy_shadow_frames_at(&stack, idx + 1, &mut seg_idx);
             }
         }
         let gc = self.vm().ok().map(|vm| vm.garbage_collector().clone());
         result.extend(self.explicit_monitors.snapshot_held(gc.as_ref()));
         result
     }
+}
+
+#[cfg(all(
+    not(target_family = "wasm"),
+    any(
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+        all(target_arch = "mips", target_endian = "little", target_os = "linux"),
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    )
+))]
+fn count_lazy_shadow_frames_at(
+    stack: &JavaStack,
+    depth_after: usize,
+    seg_idx: &mut usize,
+) -> usize {
+    let mut added = 0;
+    while let Some(seg) = stack.lazy_shadows.get(*seg_idx) {
+        if seg.base_entry_len < depth_after {
+            *seg_idx += 1;
+            continue;
+        }
+        if seg.base_entry_len > depth_after {
+            break;
+        }
+        *seg_idx += 1;
+        let (_, extra) = crate::fast_jit::expand_lazy_shadow_segment(seg);
+        added += extra.len();
+    }
+    added
+}
+
+#[cfg(not(all(
+    not(target_family = "wasm"),
+    any(
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+        all(target_arch = "mips", target_endian = "little", target_os = "linux"),
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    )
+)))]
+fn count_lazy_shadow_frames_at(
+    _stack: &JavaStack,
+    _depth_after: usize,
+    _seg_idx: &mut usize,
+) -> usize {
+    0
 }
 
 #[cfg(test)]
