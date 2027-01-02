@@ -19,6 +19,7 @@
 //! - `aarch64` (Linux, macOS, Windows, BSD) — native Cranelift machine code
 //! - `riscv64` (Linux) — native Cranelift machine code
 //! - `powerpc64` big-endian (Linux) — custom Power ISA 2.02 + VMX/`AltiVec` machine code
+//! - `mips` little-endian (Linux) — custom MIPS32 O32 (`PlayStation` 2 R5900-compatible) machine code
 //! - `wasm32` (`wasm32-unknown-unknown`, `wasm32-wasip3`) — Cranelift CLIF
 //!   mid-end with structured WebAssembly lowering and dynamic module instantiation
 //!
@@ -39,6 +40,7 @@
         any(
             target_family = "wasm",
             all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+            all(target_arch = "mips", target_endian = "little", target_os = "linux"),
             all(
                 target_endian = "little",
                 target_pointer_width = "64",
@@ -60,6 +62,7 @@
 #[cfg(any(
     target_family = "wasm",
     all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -76,6 +79,7 @@ mod error;
 #[cfg(any(
     target_family = "wasm",
     all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -91,6 +95,7 @@ pub mod fast;
 #[cfg(any(
     target_family = "wasm",
     all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -106,6 +111,7 @@ mod instruction;
 #[cfg(any(
     target_family = "wasm",
     all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -121,6 +127,7 @@ mod local_type;
 #[cfg(any(
     target_family = "wasm",
     all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -136,6 +143,7 @@ mod local_variables;
 #[cfg(any(
     target_family = "wasm",
     all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -151,6 +159,7 @@ mod operand_stack;
 #[cfg(any(
     target_family = "wasm",
     all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little", target_os = "linux"),
     all(
         target_endian = "little",
         target_pointer_width = "64",
@@ -168,6 +177,7 @@ mod reference_liveness;
     not(target_family = "wasm"),
     any(
         all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+        all(target_arch = "mips", target_endian = "little", target_os = "linux"),
         all(
             target_endian = "little",
             target_pointer_width = "64",
@@ -216,6 +226,11 @@ pub const HUGE_METHOD_BYTECODE_LIMIT: usize = 8000;
 pub fn rejection_in(class_file: &ClassFile<'_>, method: &Method) -> Option<CompilationRejection> {
     if cfg!(not(any(
         target_family = "wasm",
+        all(
+            target_arch = "mips",
+            target_endian = "little",
+            target_os = "linux"
+        ),
         all(
             target_arch = "powerpc64",
             target_endian = "big",
@@ -270,6 +285,7 @@ pub fn rejection_in(class_file: &ClassFile<'_>, method: &Method) -> Option<Compi
         not(target_family = "wasm"),
         any(
             all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+            all(target_arch = "mips", target_endian = "little", target_os = "linux"),
             all(
                 target_endian = "little",
                 target_pointer_width = "64",
@@ -329,6 +345,7 @@ pub fn rejection_in(class_file: &ClassFile<'_>, method: &Method) -> Option<Compi
                 not(target_family = "wasm"),
                 any(
                     all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+                    all(target_arch = "mips", target_endian = "little", target_os = "linux"),
                     all(
                         target_endian = "little",
                         target_pointer_width = "64",

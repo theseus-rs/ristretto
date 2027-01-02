@@ -35,8 +35,19 @@ use crate::Error::InternalError;
 use crate::Result;
 use crate::fast::abi::symbols;
 use crate::fast::compiler::FastHelpers;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(
+    target_family = "wasm",
+    all(target_arch = "mips", target_endian = "little", target_os = "linux")
+)))]
 use crate::fast::compiler::{jit_cos, jit_drem, jit_frem, jit_sin};
+#[cfg(all(target_arch = "mips", target_endian = "little", target_os = "linux"))]
+use crate::fast::mips_backend::encode::CodeSink as MipsCodeSink;
+#[cfg(all(target_arch = "mips", target_endian = "little", target_os = "linux"))]
+use crate::fast::mips_backend::regs::Gpr as MipsGpr;
+#[cfg(all(target_arch = "mips", target_endian = "little", target_os = "linux"))]
+use crate::fast::mips_backend::softfloat::{mips_cos, mips_drem, mips_frem, mips_sin};
+#[cfg(all(target_arch = "mips", target_endian = "little", target_os = "linux"))]
+use crate::fast::mips_backend::{CompiledMipsCode, Mips32Target, MipsRelocKind};
 #[cfg(all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"))]
 use crate::fast::ppc64_backend::encode::CodeSink;
 #[cfg(all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"))]
@@ -46,7 +57,8 @@ use crate::fast::ppc64_backend::{CompiledPpc64Code, Ppc64BeTarget, Ppc64RelocKin
 use crate::fast::wasm_backend::CompileTarget;
 #[cfg(not(any(
     target_family = "wasm",
-    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little", target_os = "linux")
 )))]
 use cranelift::codegen::MachReloc;
 #[cfg(all(
@@ -59,19 +71,22 @@ use cranelift::codegen::ir::{
 };
 #[cfg(not(any(
     target_family = "wasm",
-    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little", target_os = "linux")
 )))]
 use cranelift::codegen::isa::OwnedTargetIsa;
 #[cfg(not(any(
     target_family = "wasm",
-    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little", target_os = "linux")
 )))]
 use cranelift::jit::{
     ArenaMemoryProvider, BranchProtection, JITBuilder, JITMemoryKind, JITMemoryProvider, JITModule,
 };
 #[cfg(not(any(
     target_family = "wasm",
-    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little", target_os = "linux")
 )))]
 use cranelift::module::{
     Linkage, Module, ModuleReloc, ModuleRelocTarget, ModuleResult, default_libcall_names,
@@ -119,7 +134,8 @@ pub(crate) struct ArenaStats {
 /// Growable multi-chunk [`JITMemoryProvider`] built on Cranelift's [`ArenaMemoryProvider`].
 #[cfg(not(any(
     target_family = "wasm",
-    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little", target_os = "linux")
 )))]
 struct ChunkedArenaProvider {
     chunks: Vec<ArenaMemoryProvider>,
@@ -132,7 +148,8 @@ struct ChunkedArenaProvider {
 
 #[cfg(not(any(
     target_family = "wasm",
-    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little", target_os = "linux")
 )))]
 impl ChunkedArenaProvider {
     fn new(live_chunks: Arc<AtomicUsize>, allocated_chunks: Arc<AtomicUsize>) -> Self {
@@ -158,7 +175,8 @@ impl ChunkedArenaProvider {
 
 #[cfg(not(any(
     target_family = "wasm",
-    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little", target_os = "linux")
 )))]
 impl JITMemoryProvider for ChunkedArenaProvider {
     fn allocate(&mut self, size: usize, align: u64, kind: JITMemoryKind) -> io::Result<*mut u8> {
@@ -665,13 +683,53 @@ fn current_toc_r2() -> u64 {
     toc
 }
 
+/// Flushes data and/or instruction caches on Linux MIPS (including `PlayStation` 2 R5900) via
+/// `SYS_cacheflush(addr, len, flags)`.
+#[cfg(all(target_os = "linux", target_arch = "mips", target_endian = "little"))]
+unsafe fn flush_mips_cache(ptr: *const u8, len: usize, cache: libc::c_int) {
+    if len == 0 {
+        return;
+    }
+    // SAFETY: `SYS_cacheflush` is the standard Linux MIPS cache-coherency syscall on mapped memory.
+    let _ = unsafe {
+        libc::syscall(
+            libc::SYS_cacheflush,
+            ptr.cast::<libc::c_void>(),
+            libc::c_int::try_from(len).unwrap_or(libc::c_int::MAX),
+            cache,
+        )
+    };
+}
+
+/// Flushes both data and instruction caches (`BCACHE`) on Linux MIPS.
+#[cfg(all(target_os = "linux", target_arch = "mips", target_endian = "little"))]
+unsafe fn flush_mips_icache(ptr: *const u8, len: usize) {
+    const BCACHE: libc::c_int = 3;
+    // SAFETY: caller guarantees `[ptr, ptr + len)` is a mapped region.
+    unsafe {
+        flush_mips_cache(ptr, len, BCACHE);
+    }
+}
+
+/// Writes back dirty data-cache lines (`DCACHE`) on Linux MIPS (used on the RW alias before
+/// invalidating the distinct RX alias on VIPT/write-back caches such as R5900).
+#[cfg(all(target_os = "linux", target_arch = "mips", target_endian = "little"))]
+unsafe fn flush_mips_dcache(ptr: *const u8, len: usize) {
+    const DCACHE: libc::c_int = 2;
+    // SAFETY: caller guarantees `[ptr, ptr + len)` is a mapped region.
+    unsafe {
+        flush_mips_cache(ptr, len, DCACHE);
+    }
+}
+
 /// Returns the runtime OS page size (4 KiB or 64 KiB on Linux PPC64/PS3 kernels).
 #[cfg(all(
     target_os = "linux",
     any(
         target_arch = "x86_64",
         target_arch = "aarch64",
-        all(target_arch = "powerpc64", target_endian = "big")
+        all(target_arch = "powerpc64", target_endian = "big"),
+        all(target_arch = "mips", target_endian = "little")
     )
 ))]
 fn linux_page_size() -> usize {
@@ -693,7 +751,8 @@ fn linux_page_size() -> usize {
     any(
         target_arch = "x86_64",
         target_arch = "aarch64",
-        all(target_arch = "powerpc64", target_endian = "big")
+        all(target_arch = "powerpc64", target_endian = "big"),
+        all(target_arch = "mips", target_endian = "little")
     )
 ))]
 struct DualMapChunk {
@@ -708,7 +767,8 @@ struct DualMapChunk {
     any(
         target_arch = "x86_64",
         target_arch = "aarch64",
-        all(target_arch = "powerpc64", target_endian = "big")
+        all(target_arch = "powerpc64", target_endian = "big"),
+        all(target_arch = "mips", target_endian = "little")
     )
 ))]
 // SAFETY: `DualMapChunk` owns exclusive `mmap` regions synchronized by `SharedJitArena::state`.
@@ -719,7 +779,8 @@ unsafe impl Send for DualMapChunk {}
     any(
         target_arch = "x86_64",
         target_arch = "aarch64",
-        all(target_arch = "powerpc64", target_endian = "big")
+        all(target_arch = "powerpc64", target_endian = "big"),
+        all(target_arch = "mips", target_endian = "little")
     )
 ))]
 impl DualMapChunk {
@@ -865,7 +926,8 @@ impl DualMapChunk {
     any(
         target_arch = "x86_64",
         target_arch = "aarch64",
-        all(target_arch = "powerpc64", target_endian = "big")
+        all(target_arch = "powerpc64", target_endian = "big"),
+        all(target_arch = "mips", target_endian = "little")
     )
 ))]
 impl Drop for DualMapChunk {
@@ -883,7 +945,8 @@ impl Drop for DualMapChunk {
     any(
         target_arch = "x86_64",
         target_arch = "aarch64",
-        all(target_arch = "powerpc64", target_endian = "big")
+        all(target_arch = "powerpc64", target_endian = "big"),
+        all(target_arch = "mips", target_endian = "little")
     )
 ))]
 struct DualMapArena {
@@ -899,7 +962,8 @@ struct DualMapArena {
     any(
         target_arch = "x86_64",
         target_arch = "aarch64",
-        all(target_arch = "powerpc64", target_endian = "big")
+        all(target_arch = "powerpc64", target_endian = "big"),
+        all(target_arch = "mips", target_endian = "little")
     )
 ))]
 impl DualMapArena {
@@ -967,7 +1031,8 @@ struct ArenaPublishState {
 #[cfg(all(
     not(any(
         target_family = "wasm",
-        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+        all(target_arch = "mips", target_endian = "little", target_os = "linux")
     )),
     not(all(
         target_os = "linux",
@@ -981,7 +1046,8 @@ struct ArenaPublishState {
 /// [`FastFunction`](super::abi::FastFunction)s published into it.
 #[cfg(not(any(
     target_family = "wasm",
-    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little", target_os = "linux")
 )))]
 pub(crate) struct SharedJitArena {
     helper_symbols: Vec<(String, usize)>,
@@ -1002,7 +1068,8 @@ pub(crate) struct SharedJitArena {
 
 #[cfg(not(any(
     target_family = "wasm",
-    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little", target_os = "linux")
 )))]
 impl Debug for SharedJitArena {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
@@ -1014,7 +1081,8 @@ impl Debug for SharedJitArena {
 
 #[cfg(not(any(
     target_family = "wasm",
-    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little", target_os = "linux")
 )))]
 impl SharedJitArena {
     pub(crate) fn new(
@@ -1339,7 +1407,8 @@ impl SharedJitArena {
 
 #[cfg(not(any(
     target_family = "wasm",
-    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little", target_os = "linux")
 )))]
 impl Drop for SharedJitArena {
     fn drop(&mut self) {
@@ -1362,18 +1431,27 @@ impl Drop for SharedJitArena {
     }
 }
 
-/// Fallback W^X `mmap`/`mprotect` chunk on older Linux PPC64 kernels lacking `SYS_memfd_create`.
-#[cfg(all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"))]
+/// Fallback W^X `mmap`/`mprotect` chunk on Linux kernels lacking `SYS_memfd_create`.
+#[cfg(any(
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little", target_os = "linux")
+))]
 struct MprotectChunk {
     ptr: *mut u8,
     len: usize,
 }
 
-#[cfg(all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"))]
+#[cfg(any(
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little", target_os = "linux")
+))]
 // SAFETY: `MprotectChunk` owns an exclusive anonymous `mmap` synchronized by `SharedJitArena::state`.
 unsafe impl Send for MprotectChunk {}
 
-#[cfg(all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"))]
+#[cfg(any(
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little", target_os = "linux")
+))]
 impl Drop for MprotectChunk {
     fn drop(&mut self) {
         // SAFETY: `SharedJitArena::drop` guarantees no executing code references this mapping.
@@ -1383,8 +1461,11 @@ impl Drop for MprotectChunk {
     }
 }
 
-#[cfg(all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"))]
-struct Ppc64ArenaState {
+#[cfg(any(
+    all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+    all(target_arch = "mips", target_endian = "little", target_os = "linux")
+))]
+struct CustomArenaState {
     dual_map: DualMapArena,
     fallback_chunks: Vec<MprotectChunk>,
 }
@@ -1395,7 +1476,7 @@ pub(crate) struct SharedJitArena {
     helper_symbols: Vec<(String, usize)>,
     helper_addrs: Vec<usize>,
     helper_decls: HelperDecls,
-    state: Mutex<Ppc64ArenaState>,
+    state: Mutex<CustomArenaState>,
     stats: Arc<ArenaStats>,
 }
 
@@ -1440,7 +1521,7 @@ impl SharedJitArena {
             helper_symbols: snapshot,
             helper_addrs,
             helper_decls,
-            state: Mutex::new(Ppc64ArenaState {
+            state: Mutex::new(CustomArenaState {
                 dual_map: DualMapArena::new(
                     Arc::clone(&stats.live_chunks),
                     Arc::clone(&stats.allocated_chunks),
@@ -1608,6 +1689,230 @@ impl SharedJitArena {
 }
 
 #[cfg(all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"))]
+impl Drop for SharedJitArena {
+    fn drop(&mut self) {
+        let state = match self.state.get_mut() {
+            Ok(s) => s,
+            Err(e) => e.into_inner(),
+        };
+        state.dual_map.free_all();
+        let fallback_count = state.fallback_chunks.len();
+        state.fallback_chunks.clear();
+        if fallback_count > 0 {
+            self.stats
+                .live_chunks
+                .fetch_sub(fallback_count, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Executable W^X code arena for the MIPS32 O32 LE (`PlayStation` 2 R5900) JIT backend.
+#[cfg(all(target_arch = "mips", target_endian = "little", target_os = "linux"))]
+pub(crate) struct SharedJitArena {
+    helper_symbols: Vec<(String, usize)>,
+    helper_addrs: Vec<usize>,
+    helper_decls: HelperDecls,
+    state: Mutex<CustomArenaState>,
+    stats: Arc<ArenaStats>,
+}
+
+#[cfg(all(target_arch = "mips", target_endian = "little", target_os = "linux"))]
+impl Debug for SharedJitArena {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedJitArena")
+            .field("target", &"mips32-le-r5900")
+            .field("helper_count", &self.helper_symbols.len())
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(all(target_arch = "mips", target_endian = "little", target_os = "linux"))]
+impl SharedJitArena {
+    pub(crate) fn new_mips(
+        target: &Mips32Target,
+        helper_symbols: &[(&str, *const u8)],
+        stats: Arc<ArenaStats>,
+    ) -> Result<Self> {
+        let mut snapshot = Vec::with_capacity(helper_symbols.len());
+        let mut name_to_addr: ahash::AHashMap<&str, usize> =
+            ahash::AHashMap::with_capacity(helper_symbols.len() + 4);
+        for &(name, ptr) in helper_symbols {
+            snapshot.push((name.to_owned(), ptr as usize));
+            name_to_addr.insert(name, ptr as usize);
+        }
+        // Always bind raw integer-bit (`u32`/`u64`) O32 wrappers for `frem`/`drem`/`sin`/`cos`
+        // after caller `helper_symbols` so our soft-float GPR calling convention is enforced on
+        // both soft-float `musl` and hard-float `gnu`.
+        name_to_addr.insert(symbols::FREM, mips_frem as *const () as usize);
+        name_to_addr.insert(symbols::DREM, mips_drem as *const () as usize);
+        name_to_addr.insert(symbols::SIN, mips_sin as *const () as usize);
+        name_to_addr.insert(symbols::COS, mips_cos as *const () as usize);
+        let helper_decls = HelperDecls::for_target(CompileTarget::Mips32Le(target))?;
+        let mut helper_addrs = Vec::new();
+        for idx in 0u32.. {
+            let Some(sym_name) = helper_decls.symbol_name(idx) else {
+                break;
+            };
+            helper_addrs.push(name_to_addr.get(sym_name).copied().unwrap_or(0));
+        }
+        stats.module_count.fetch_add(1, Ordering::Relaxed);
+        Ok(Self {
+            helper_symbols: snapshot,
+            helper_addrs,
+            helper_decls,
+            state: Mutex::new(CustomArenaState {
+                dual_map: DualMapArena::new(
+                    Arc::clone(&stats.live_chunks),
+                    Arc::clone(&stats.allocated_chunks),
+                ),
+                fallback_chunks: Vec::new(),
+            }),
+            stats,
+        })
+    }
+
+    pub(crate) fn matches_symbols(&self, helper_symbols: &[(&str, *const u8)]) -> bool {
+        if self.helper_symbols.len() != helper_symbols.len() {
+            return false;
+        }
+        self.helper_symbols.iter().zip(helper_symbols.iter()).all(
+            |((stored_name, stored_ptr), &(name, ptr))| {
+                stored_name == name && *stored_ptr == ptr as usize
+            },
+        )
+    }
+
+    pub(crate) const fn helper_decls(&self) -> &HelperDecls {
+        &self.helper_decls
+    }
+
+    /// Patches relocations, publishes `compiled` into W^X executable memory, flushes MIPS
+    /// caches via `SYS_cacheflush`, and returns the callable O32 entry pointer.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "relocation patching, dual-map publish, mprotect fallback, and cacheflush"
+    )]
+    pub(crate) fn publish_mips_function(&self, compiled: &CompiledMipsCode) -> Result<*const u8> {
+        let mut patched = compiled.code.clone();
+        let mut self_relocs = Vec::new();
+        for reloc in &compiled.relocs {
+            if reloc.offset.saturating_add(8) > patched.len() {
+                return Err(InternalError(format!(
+                    "MIPS32 relocation out of bounds at offset {}",
+                    reloc.offset
+                )));
+            }
+            match reloc.kind {
+                MipsRelocKind::HelperAddr32 { index } => {
+                    let addr = usize::try_from(index)
+                        .ok()
+                        .and_then(|i| self.helper_addrs.get(i).copied())
+                        .unwrap_or(0);
+                    if addr == 0 {
+                        let sym = self.helper_decls.symbol_name(index).unwrap_or("<unknown>");
+                        return Err(InternalError(format!(
+                            "missing MIPS32 JIT helper symbol '{sym}' (index {index})"
+                        )));
+                    }
+                    MipsCodeSink::patch_imm32_at(
+                        &mut patched,
+                        reloc.offset,
+                        MipsGpr::T9,
+                        u32::try_from(addr)?,
+                    );
+                }
+                MipsRelocKind::BuiltinAddr32 { builtin } => {
+                    MipsCodeSink::patch_imm32_at(
+                        &mut patched,
+                        reloc.offset,
+                        MipsGpr::T9,
+                        u32::try_from(builtin.addr())?,
+                    );
+                }
+                MipsRelocKind::SelfAddr32 => {
+                    self_relocs.push(reloc.offset);
+                }
+            }
+        }
+
+        let total_len = patched.len();
+        let align = usize::try_from(compiled.alignment).unwrap_or(16).max(16);
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let entry_ptr =
+            if let Some((_, write_ptr, exec_ptr)) = guard.dual_map.alloc(total_len, align, &[]) {
+                let exec_addr = u32::try_from(exec_ptr.addr())?;
+                for off in &self_relocs {
+                    MipsCodeSink::patch_imm32_at(&mut patched, *off, MipsGpr::T9, exec_addr);
+                }
+                // SAFETY: `write_ptr` points to a fresh exclusively-owned writable region of
+                // `total_len` bytes inside our `memfd_create` RW alias; flush D-cache on `write_ptr`
+                // (covering both machine code and trailing jump tables) before invalidating `exec_ptr`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(patched.as_ptr(), write_ptr, total_len);
+                    std::sync::atomic::fence(Ordering::Release);
+                    flush_mips_dcache(write_ptr.cast_const(), total_len);
+                    flush_mips_icache(exec_ptr, total_len);
+                }
+                exec_ptr
+            } else {
+                let page_size = linux_page_size();
+                let page_mask = page_size - 1;
+                let map_len = (total_len.max(page_size) + page_mask) & !page_mask;
+                // SAFETY: anonymous private RW mapping for W^X JIT code publication.
+                let raw = unsafe {
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        map_len,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                        -1,
+                        0,
+                    )
+                };
+                if raw == libc::MAP_FAILED || raw.is_null() {
+                    return Err(InternalError(format!(
+                        "MIPS32 JIT mmap fallback failed: {}",
+                        io::Error::last_os_error()
+                    )));
+                }
+                let ptr = raw.cast::<u8>();
+                let ptr_addr = u32::try_from(ptr.addr())?;
+                for off in &self_relocs {
+                    MipsCodeSink::patch_imm32_at(&mut patched, *off, MipsGpr::T9, ptr_addr);
+                }
+                // SAFETY: `ptr` owns `map_len >= total_len` writable bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(patched.as_ptr(), ptr, total_len);
+                    if libc::mprotect(raw, map_len, libc::PROT_READ | libc::PROT_EXEC) != 0 {
+                        let err = io::Error::last_os_error();
+                        libc::munmap(raw, map_len);
+                        return Err(InternalError(format!(
+                            "MIPS32 JIT mprotect(RX) failed: {err}"
+                        )));
+                    }
+                    std::sync::atomic::fence(Ordering::Release);
+                    flush_mips_icache(ptr, total_len);
+                }
+                guard
+                    .fallback_chunks
+                    .push(MprotectChunk { ptr, len: map_len });
+                self.stats.live_chunks.fetch_add(1, Ordering::Relaxed);
+                self.stats.allocated_chunks.fetch_add(1, Ordering::Relaxed);
+                ptr.cast_const()
+            };
+
+        self.stats
+            .compiled_functions
+            .fetch_add(1, Ordering::Relaxed);
+        Ok(entry_ptr)
+    }
+}
+
+#[cfg(all(target_arch = "mips", target_endian = "little", target_os = "linux"))]
 impl Drop for SharedJitArena {
     fn drop(&mut self) {
         let state = match self.state.get_mut() {
@@ -2059,7 +2364,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(all(target_arch = "powerpc64", target_endian = "big", target_os = "linux")))]
+    #[cfg(not(any(
+        all(target_arch = "powerpc64", target_endian = "big", target_os = "linux"),
+        all(target_arch = "mips", target_endian = "little", target_os = "linux")
+    )))]
     #[expect(
         clippy::too_many_lines,
         reason = "exercises ChunkedArenaProvider and SharedJitArena fallback publish/free"
