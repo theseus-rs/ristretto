@@ -31,12 +31,12 @@ async-recursion = { workspace = true }
 indexmap = { workspace = true }
 parking_lot = { workspace = true }
 quick-xml = { workspace = true }
-ristretto_appletviewer = { path = "../ristretto_appletviewer", version = "0.37.0", default-features = false }
-ristretto_classfile = { path = "../ristretto_classfile", version = "0.37.0" }
-ristretto_classloader = { path = "../ristretto_classloader", version = "0.37.0", default-features = false }
-ristretto_compiler = { path = "../ristretto_compiler", version = "0.37.0" }
-ristretto_types = { path = "../ristretto_types", version = "0.37.0" }
-ristretto_vm = { path = "../ristretto_vm", version = "0.37.0", default-features = false }
+ristretto_appletviewer = { path = "../ristretto_appletviewer", version = "0.38.0", default-features = false }
+ristretto_classfile = { path = "../ristretto_classfile", version = "0.38.0" }
+ristretto_classloader = { path = "../ristretto_classloader", version = "0.38.0", default-features = false }
+ristretto_compiler = { path = "../ristretto_compiler", version = "0.38.0" }
+ristretto_types = { path = "../ristretto_types", version = "0.38.0" }
+ristretto_vm = { path = "../ristretto_vm", version = "0.38.0", default-features = false }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
@@ -46,7 +46,7 @@ zip = { workspace = true, features = ["deflate"] }
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 dirs = { workspace = true }
 reqwest = { workspace = true, optional = true }
-ristretto_jarsigner = { path = "../ristretto_jarsigner", version = "0.37.0", default-features = false }
+ristretto_jarsigner = { path = "../ristretto_jarsigner", version = "0.38.0", default-features = false }
 
 [target.'cfg(all(not(target_family = "wasm"), target_endian = "little", not(target_os = "dragonfly"), not(any(target_arch = "mips", target_arch = "mips64"))))'.dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "time"] }

@@ -7,6 +7,91 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## `ristretto_java` - [0.38.0](https://github.com/theseus-rs/ristretto/compare/v0.37.0...v0.38.0) - 2027-01-02
+
+### Added
+- *(gc,types,intrinsics,java)* add 32-bit MIPS runtime limits, os.arch, and opt-in R5900 MMI GC helpers
+- *(intrinsics)* add S16_BE audio formats and pure-Rust Linux ALSA ioctl backend
+- *(gui)* add Linux fbdev (VMX 2x), software X11, and evdev input backends
+- *(gc,intrinsics,jimage,java)* add PowerPC64 big-endian, 64 KiB page, and VMX GC support
+- *(examples,vm,java)* add Minecraft Java Edition example with VM and JNI fixes
+- *(release)* package unified ristretto bundles and prepare Homebrew formula
+- *(gui,jit,vm)* add native/web desktop GUI, JPC/DOOM examples, JIT optimizations, and JVMS 5.4.4 protected conformance
+- *(conformance)* burn down all xfails, expand JIT/Wasm/JNI/FFM/CLI/SE suites, and add self-hosting javac CI mode
+- add public API for runtime-registered custom native intrinsics
+- *(jit,vm,web)* add WebAssembly JIT backend and optimize browser DOOM frame pacing
+- *(test,bench,ci)* expand functional, fuzz, sanitizer, and perf suites across Java LTS 8-25
+- *(compiler,lsp,conformance,ci)* add IntelliJ/Eclipse-grade diagnostics, quick fixes, inspections, and clean-room conformance verification
+- *(gui)* add PS2 GS 32/16-bpp fbdev, 16-bpp software X11, and DualShock 2 evdev support
+- *(intrinsics)* add MIPS32 ALSA ioctl layouts and pure-Rust OSS /dev/dsp fallback
+- *(jit)* add MIPS32 O32 LE (PlayStation 2 R5900) JIT backend and cycle model
+- *(jit)* add PowerPC64 big-endian (Power ISA 2.02 + VMX) JIT backend and Cell PPE model
+- *(vm)* enable MIPS32 little-endian tiered JIT and 32-bit worker budgets
+- *(vm)* enable PowerPC64 tiered JIT and optimize megamorphic dispatch and reg_vm
+
+### Fixed
+- *(gc,types,java)* resolve mips clippy lints, quarantine test budget, and musl stack size
+- *(gui,vm,java)* address PR #1384 review findings
+- *(ci,packaging,lsp,fuzz,docs)* fix workflow matrices, bundle features, LSP formatter, fuzz targets, and release docs
+- *(ci)* restore cross-platform tests, release builds and ARM benchmarks
+- *(gc,intrinsics,classloader,jimage)* address review findings on VMX asm, ppc64le os.arch, and jimage repacking
+- *(jit,vm,gc,types,intrinsics)* address PR #1381 review findings
+- *(gc,jit,vm,intrinsics)* fix Minecraft GC/JIT heap corruption and foreign-memory NIO I/O
+- *(gc,classloader,types,vm)* eliminate remaining weak lock inversions and add regression tests
+- *(gc,types)* keep young class-unloading trace lock-free
+- *(gc,classloader)* keep class-unloading hook weak checks lock-free
+- *(ci)* restore platform builds, Java conformance, compiler checks and GC endurance
+- *(release,jit,vm)* resolve 0.38.0 cross-platform, Fast-JIT IR, and conformance blockers
+- *(gui)* guard >32-bpp fbdev bitfield mask shift and apply alpha fill on 32-depth X11 ARGB8888
+- *(intrinsics)* use Linux SPARC _SIO/_SIOWR encoding for OSS /dev/dsp ioctls
+- *(intrinsics)* address PR #1385 review findings
+- *(vm,intrinsics)* address PR #1382 review findings
+- *(jit)* harden MIPS32 Linux gating, CondTrap, type validation, and entry-block loops
+- *(jit)* align mipsel test cfg gates, resolve Native abi_layout pointer width, and enforce StaticFieldStorage 64-bit atomics
+- *(jit)* address PR #1387 review findings for PPC64BE backend
+- *(jit)* preserve acquire barriers, target endianness, and wasm32 alias optimization
+- *(jit,vm,gc,types,intrinsics)* address PR #1381 review findings
+- *(vm)* bound MIPS32 JIT stack/call depth without psm::on_stack and fall back to JniSync for float/double JNI
+- *(vm)* align PowerPC64 BE Linux JIT cfg gates and enable runtime compiler
+
+### Other
+- *(cli)* remove clap usage from workspace
+- Merge pull request #1376 from theseus-rs/test/coverage-cli-runtime-diagnostics
+- *(cli)* expand runtime and diagnostics CLI tool coverage
+- *(vm,classloader,compiler,cli,benchmarks)* optimize JVM cold startup without pure-Java intrinsics
+- *(jit,vm,gc,intrinsics,classloader,types,java)* optimize JIT, JNI, Unsafe, subtype checks, and GC
+- *(ci,vm,tests)* optimize compilation, nextest, conformance, and PR workflows
+- *(vm,classfile,classloader,intrinsics)* reduce peak memory and allocation churn
+- *(gui,types,classfile)* expand GUI, types, and classfile line coverage
+- *(jit,vm,gc,intrinsics)* optimize JIT, GC, monitors, and intrinsics for DaCapo and Renaissance
+- *(gc,classloader)* expand GC and classloader line coverage
+- Merge branch 'main' into fix/gc-unloading-hook-reference-lock
+- *(jit,vm,gc,gui,web)* optimize JVM throughput and 35 fps frame pacing across native, WASI, and browser WASM
+- *(compiler,lsp,resolver,pom,macros)* expand compiler and tooling library coverage
+- Merge pull request #1368 from theseus-rs/test/coverage-gc-classloader
+- Merge pull request #1365 from theseus-rs/fix/release-0.38.0-core-blockers
+- *(conformance,vm,gc)* add conformance and regression tests for foreign direct buffers and JIT/GC barriers
+- Merge pull request #1363 from theseus-rs/feat/expand-functional-and-perf-tests
+- Merge pull request #1359 from icefery/fix/gc-unloading-hook-reference-lock
+- Merge pull request #1375 from theseus-rs/test/coverage-intrinsics-lang-unsafe-jfr
+- Merge pull request #1374 from theseus-rs/test/coverage-intrinsics-nio-security-net
+- Merge pull request #1373 from theseus-rs/test/coverage-intrinsics-graphics
+- *(intrinsics)* expand java.lang, Unsafe, FFM, JFR, and management coverage
+- *(intrinsics)* expand NIO, SCTP, security, networking, and I/O coverage
+- *(intrinsics)* expand Java2D, AWT, Font, and GUI bridge coverage
+- update dependencies and fix clippy errors
+- Merge pull request #1377 from theseus-rs/test/coverage-cli-archive-module-security
+- *(cli)* expand archive, module, analysis, and security CLI tool coverage
+- *(release)* fix v0.37.0 crate metadata, site docs, and advisory ignores
+- Merge pull request #1366 from theseus-rs/fix/release-0.38.0-ci-lsp-fuzz-docs
+- *(jit)* decouple 32-bit native ABI from wasm32 and enforce 64-bit atomic coherence
+- *(jit)* make FastCompiler IR lowering endian-aware and backend-pluggable
+- *(jit,vm,gc,intrinsics)* optimize JIT, GC, monitors, and intrinsics for DaCapo and Renaissance
+- Merge pull request #1370 from theseus-rs/test/coverage-jit
+- *(jit)* expand Fast-JIT, Wasm backend, and instruction compiler coverage
+- Merge pull request #1369 from theseus-rs/test/coverage-gui-types-classfile
+- *(vm)* expand VM execution, JIT, JNI, JVMTI, and JDWP coverage
+
 ## `ristretto_java` - [0.37.0](https://github.com/theseus-rs/ristretto/compare/v0.36.0...v0.37.0) - 2026-12-18
 
 ### Added
