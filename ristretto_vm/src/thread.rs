@@ -894,6 +894,11 @@ impl Thread {
         StackOverflowReserve { thread: self }
     }
 
+    #[cfg(all(not(target_family = "wasm"), not(target_os = "solaris")))]
+    pub(crate) fn in_stack_overflow_reserve(&self) -> bool {
+        self.stack.read().overflow_reserve_depth > 0
+    }
+
     /// Request asynchronous delivery of `throwable` on this thread (`Thread.stop0`).
     pub fn request_stop(&self, throwable: Value) {
         if let Ok(mut slot) = self.thread_control.pending_stop.lock() {

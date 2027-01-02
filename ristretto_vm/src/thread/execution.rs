@@ -406,7 +406,7 @@ impl Thread {
 
     #[cfg(all(not(target_family = "wasm"), not(target_os = "solaris")))]
     fn check_native_stack(&self, class: &Class, method: &Method) -> Result<()> {
-        let red_zone = if self.stack.read().overflow_reserve_depth > 0 {
+        let red_zone = if self.in_stack_overflow_reserve() {
             NATIVE_STACK_RESERVE_RED_ZONE
         } else {
             NATIVE_STACK_RED_ZONE

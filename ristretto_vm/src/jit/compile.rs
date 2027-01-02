@@ -16,13 +16,17 @@ use crate::{Thread, VM};
 use ristretto_classloader::{Class, Method};
 use std::sync::Arc;
 
-#[cfg(not(target_family = "wasm"))]
+// On MIPS32 Linux (`target_arch = "mips"`), `psm 0.1.32` links `mips_eabi.s` whose
+// `rust_psm_on_stack` lacks the 16-byte O32 outgoing argument home area, and MIPS32 workers run
+// with a 2 MiB stack (matching `Mips32Le`'s lighter non-ISLE lowering), so stay on the caller
+// stack instead of calling `stacker::maybe_grow`.
+#[cfg(all(not(target_family = "wasm"), not(target_arch = "mips")))]
 #[inline]
 pub(super) fn with_compile_stack<R>(f: impl FnOnce() -> R) -> R {
     stacker::maybe_grow(2 * 1024 * 1024, 4 * 1024 * 1024, f)
 }
 
-#[cfg(target_family = "wasm")]
+#[cfg(any(target_family = "wasm", target_arch = "mips"))]
 #[inline]
 pub(super) fn with_compile_stack<R>(f: impl FnOnce() -> R) -> R {
     f()
@@ -1357,7 +1361,28 @@ impl Compiler {
 
         let fast_compiler = self.fast_compiler()?;
         let symbols = crate::fast_jit::fast_helper_symbols();
-        let compiled_fn = if let (
+        let mips_fp_declined =
+            |params: &[ristretto_jit::fast::JniPrimitiveKind],
+             ret: Option<ristretto_jit::fast::JniPrimitiveKind>| {
+                cfg!(all(
+                    target_arch = "mips",
+                    target_endian = "little",
+                    target_os = "linux"
+                )) && (params.iter().any(|k| {
+                    matches!(
+                        k,
+                        ristretto_jit::fast::JniPrimitiveKind::Float
+                            | ristretto_jit::fast::JniPrimitiveKind::Double
+                    )
+                }) || matches!(
+                    ret,
+                    Some(
+                        ristretto_jit::fast::JniPrimitiveKind::Float
+                            | ristretto_jit::fast::JniPrimitiveKind::Double
+                    )
+                ))
+            };
+        let direct_compiled = if let (
             Some(jni_params),
             Some(jni_ret),
             Some(ristretto_classloader::Value::Object(Some(mirror_obj))),
@@ -1365,7 +1390,8 @@ impl Compiler {
             direct_prim_params,
             direct_prim_ret,
             static_class_mirror.clone(),
-        ) {
+        ) && !mips_fp_declined(&jni_params, jni_ret)
+        {
             let jni_runtime = Arc::clone(vm.jni_runtime());
             let jclass_handle = jni_runtime.global_refs.add(mirror_obj);
             if jclass_handle.is_null() {
@@ -1411,7 +1437,12 @@ impl Compiler {
             } else {
                 compile()
             }
-            .ok()?
+            .ok()
+        } else {
+            None
+        };
+        let compiled_fn = if let Some(direct) = direct_compiled {
+            direct
         } else {
             let mut arg_kinds =
                 Vec::with_capacity(param_types.len() + usize::from(!method.is_static()));

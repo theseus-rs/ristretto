@@ -954,7 +954,11 @@ async fn test_print_stack_trace() -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(not(target_family = "wasm"), not(target_os = "solaris")))]
+#[cfg(all(
+    not(target_family = "wasm"),
+    not(target_os = "solaris"),
+    not(target_arch = "mips")
+))]
 #[test]
 fn test_execute_grows_native_stack_on_small_thread() -> Result<()> {
     std::thread::Builder::new()

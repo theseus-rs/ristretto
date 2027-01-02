@@ -3,7 +3,7 @@ use super::mh_compile::{self, LoweredMh};
 use super::{
     arc_method_from_ptr, arc_owner_from_ptr, ctx_and_vm, decode_field_bits, encode_opt_value,
     field_type_to_fast_kind, guard_ffi, refresh_vector_type_ids, run_async_gc_safe_coop_then,
-    with_fast_jit_stack,
+    with_fast_jit_reentry_stack,
 };
 use crate::Error::InternalError;
 use crate::instruction::method_resolver::resolve_method_ref_for_class_file;
@@ -126,11 +126,14 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                     if (entry.flags & MhDispatchEntry::FLAG_IS_CONSTANT) != 0 {
                         return entry.constant_bits as i64;
                     }
-                    let ret = with_fast_jit_stack(|| {
-                        // SAFETY: `entry.fn_ptr` is retained in `ic_table.owners` for the caller's
-                        // lifetime, `jit_ctx` is live, and the caller's ShadowFrame roots args.
-                        unsafe { FastFunction::call_raw_addr(entry.fn_ptr, jit_ctx, forwarded) }
-                    });
+                    // SAFETY: `entry.fn_ptr` is retained in `ic_table.owners` for the caller's
+                    // lifetime, `jit_ctx` is live and exclusively accessible, and the caller's
+                    // ShadowFrame roots args.
+                    let ret = unsafe {
+                        with_fast_jit_reentry_stack(jit_ctx, vm_ctx.thread, |ctx| {
+                            FastFunction::call_raw_addr(entry.fn_ptr, ctx, forwarded)
+                        })
+                    };
                     return ret as i64;
                 }
             }
@@ -148,11 +151,14 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                 if recv_tid != 0
                     && let Some(fn_ptr) = ic_table.lookup_megamorphic(ic_ptr as usize, recv_tid)
                 {
-                    let ret = with_fast_jit_stack(|| {
-                        // SAFETY: `fn_ptr` is retained in `ic_table.owners` for the caller's
-                        // lifetime, `jit_ctx` is live, and the caller's ShadowFrame roots args.
-                        unsafe { FastFunction::call_raw_addr(fn_ptr, jit_ctx, raw_args_slice) }
-                    });
+                    // SAFETY: `fn_ptr` is retained in `ic_table.owners` for the caller's
+                    // lifetime, `jit_ctx` is live and exclusively accessible, and the caller's
+                    // ShadowFrame roots args.
+                    let ret = unsafe {
+                        with_fast_jit_reentry_stack(jit_ctx, vm_ctx.thread, |ctx| {
+                            FastFunction::call_raw_addr(fn_ptr, ctx, raw_args_slice)
+                        })
+                    };
                     return ret as i64;
                 }
             }
@@ -843,10 +849,12 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                         }
                     }
                     // Immediately invoke the compiled callee directly on this thread!
-                    let ret = with_fast_jit_stack(|| {
-                        // SAFETY: `jit_ctx` is live and synced in, and caller's ShadowFrame roots args.
-                        unsafe { callee_fn.call_raw(jit_ctx, raw_args_slice) }
-                    });
+                    // SAFETY: `jit_ctx` is live and synced in, and caller's ShadowFrame roots args.
+                    let ret = unsafe {
+                        with_fast_jit_reentry_stack(jit_ctx, vm_ctx.thread, |ctx| {
+                            callee_fn.call_raw(ctx, raw_args_slice)
+                        })
+                    };
                     ret as i64
                 }
                 Ok(InvokeSlowOutcome::MhFast {
@@ -879,10 +887,12 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                     let Some(callee_fn) = callee_fn else {
                         return 0;
                     };
-                    let ret = with_fast_jit_stack(|| {
-                        // SAFETY: `jit_ctx` is live and synced in, and caller's ShadowFrame roots args.
-                        unsafe { callee_fn.call_raw(jit_ctx, forwarded) }
-                    });
+                    // SAFETY: `jit_ctx` is live and synced in, and caller's ShadowFrame roots args.
+                    let ret = unsafe {
+                        with_fast_jit_reentry_stack(jit_ctx, vm_ctx.thread, |ctx| {
+                            callee_fn.call_raw(ctx, forwarded)
+                        })
+                    };
                     ret as i64
                 }
                 Ok(InvokeSlowOutcome::Executed {

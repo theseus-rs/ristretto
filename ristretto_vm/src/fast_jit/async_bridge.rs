@@ -9,7 +9,6 @@ use super::wasm_rt;
 #[cfg(target_family = "wasm")]
 use crate::Error::InternalError;
 use crate::Result;
-#[cfg(target_family = "wasm")]
 use crate::Thread;
 use ristretto_classloader::Value;
 #[cfg(target_family = "wasm")]
@@ -227,36 +226,151 @@ pub(super) fn tlab_sync_in(jit_ctx: &mut FastJitContext, vm_ctx: &FastVmContext<
 /// Sized above the maximum bounded direct-JIT recursion footprint (`MAX_FAST_CALL_DEPTH = 1536`
 /// with frame-weighted depth costs) so Windows' 1 MiB main-thread and 2 MiB worker-thread stacks
 /// transparently grow to a fresh 6 MiB fiber segment rather than hitting `STATUS_STACK_OVERFLOW`.
-#[cfg(not(target_family = "wasm"))]
+///
+/// On MIPS32 (`target_arch = "mips"`), `psm 0.1.32` links `mips_eabi.s` (whose `rust_psm_on_stack`
+/// omits the 16-byte Linux O32 outgoing argument home area) and threads run on a 2 MiB PS2 RAM
+/// budget. Instead of switching stacks via `stacker::maybe_grow`, MIPS32 executes on the current
+/// thread stack and dynamically bounds `FastJitContext::call_depth` via
+/// [`initial_fast_call_depth`] and [`with_fast_jit_reentry_stack`].
+#[cfg(all(not(target_family = "wasm"), not(target_arch = "mips")))]
 const FAST_JIT_RED_ZONE: usize = 3 * 1024 * 1024 + 512 * 1024;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(not(target_family = "wasm"), not(target_arch = "mips")))]
 const FAST_JIT_STACK_BYTES: usize = 6 * 1024 * 1024;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(not(target_family = "wasm"), not(target_arch = "mips")))]
 const FAST_JIT_LEAF_RED_ZONE: usize = 768 * 1024;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(not(target_family = "wasm"), not(target_arch = "mips")))]
 const FAST_JIT_LEAF_STACK_BYTES: usize = 2 * 1024 * 1024;
 
-#[cfg(not(target_family = "wasm"))]
+/// Computes the minimum `FastJitContext::call_depth` required on MIPS32 so direct JIT recursion
+/// throws `StackOverflowError` well before exhausting the current thread's native stack.
+///
+/// Mirrors `Thread::check_native_stack`: reserves `512 KiB` during normal execution and lowers
+/// the reserve to `128 KiB` while `in_overflow_reserve` is active so compiled `Throwable`/`Error`
+/// constructors can run when constructing `StackOverflowError` on the remaining stack.
+#[cfg(any(test, target_arch = "mips"))]
+#[must_use]
+pub(super) fn mips_min_call_depth_for_remaining_stack(
+    remaining_bytes: Option<usize>,
+    in_overflow_reserve: bool,
+) -> u32 {
+    use ristretto_jit::fast::MAX_FAST_CALL_DEPTH;
+
+    // Match `NATIVE_STACK_RED_ZONE` (512 KiB) during normal execution and
+    // `NATIVE_STACK_RESERVE_RED_ZONE` (128 KiB) while constructing/unwinding `StackOverflowError`.
+    const NORMAL_STACK_RESERVE_BYTES: usize = 512 * 1024;
+    const OVERFLOW_STACK_RESERVE_BYTES: usize = 128 * 1024;
+    // Conservative per-depth-unit native stack footprint on MIPS32 O32: `frame_depth_cost`
+    // charges 1 unit per 2 KiB of frame slots, plus saved GPRs, spills, and O32 outgoing args.
+    const BYTES_PER_DEPTH_UNIT: usize = if cfg!(debug_assertions) { 8192 } else { 4096 };
+    // Fallback thread stack size when `stacker::remaining_stack()` returns `None` (2 MiB PS2 stack).
+    const FALLBACK_STACK_BYTES: usize = 2 * 1024 * 1024;
+
+    let reserve = if in_overflow_reserve {
+        OVERFLOW_STACK_RESERVE_BYTES
+    } else {
+        NORMAL_STACK_RESERVE_BYTES
+    };
+    let usable = remaining_bytes
+        .unwrap_or(FALLBACK_STACK_BYTES)
+        .saturating_sub(reserve);
+    let allowed = u32::try_from(usable / BYTES_PER_DEPTH_UNIT).unwrap_or(MAX_FAST_CALL_DEPTH);
+    MAX_FAST_CALL_DEPTH.saturating_sub(allowed.min(MAX_FAST_CALL_DEPTH))
+}
+
+/// Returns the initial `FastJitContext::call_depth` for a fresh JIT or OSR entry on the current
+/// thread.
+#[inline]
+#[must_use]
+pub(super) fn initial_fast_call_depth(thread: &Thread) -> u32 {
+    #[cfg(target_arch = "mips")]
+    {
+        mips_min_call_depth_for_remaining_stack(
+            stacker::remaining_stack(),
+            thread.in_stack_overflow_reserve(),
+        )
+    }
+    #[cfg(not(target_arch = "mips"))]
+    {
+        let _ = thread;
+        0
+    }
+}
+
+#[cfg(all(not(target_family = "wasm"), not(target_arch = "mips")))]
 #[inline]
 pub(super) fn with_fast_jit_stack<R>(f: impl FnOnce() -> R) -> R {
     stacker::maybe_grow(FAST_JIT_RED_ZONE, FAST_JIT_STACK_BYTES, f)
 }
 
-#[cfg(target_family = "wasm")]
+#[cfg(any(target_family = "wasm", target_arch = "mips"))]
 #[inline]
 pub(super) fn with_fast_jit_stack<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Executes a nested fast-JIT callee invoked from a Rust slow-path helper (`invoke`/`indy`).
+///
+/// On non-MIPS targets, delegates to [`with_fast_jit_stack`]. On MIPS32 (no segmented stack
+/// growth), raises `jit_ctx.call_depth` to at least the floor required by the current remaining
+/// native stack for the duration of the call and restores the prior depth on return.
+///
+/// # Safety
+/// `jit_ctx` must point to a valid, exclusively accessible [`FastJitContext`] for the duration of
+/// the call.
+#[inline]
+pub(super) unsafe fn with_fast_jit_reentry_stack<R>(
+    jit_ctx: *mut FastJitContext,
+    thread: &Thread,
+    f: impl FnOnce(*mut FastJitContext) -> R,
+) -> R {
+    #[cfg(target_arch = "mips")]
+    {
+        struct DepthRestoreGuard {
+            jit_ctx: *mut FastJitContext,
+            prev_depth: u32,
+        }
+        impl Drop for DepthRestoreGuard {
+            fn drop(&mut self) {
+                // SAFETY: `jit_ctx` outlives `DepthRestoreGuard` per caller contract and `f` returned.
+                unsafe {
+                    (*self.jit_ctx).call_depth = self.prev_depth;
+                }
+            }
+        }
+        // SAFETY: caller guarantees exclusive access to `jit_ctx` before invoking `f`.
+        let prev_depth = unsafe { (*jit_ctx).call_depth };
+        let floor = mips_min_call_depth_for_remaining_stack(
+            stacker::remaining_stack(),
+            thread.in_stack_overflow_reserve(),
+        );
+        if floor > prev_depth {
+            // SAFETY: exclusive access before `f` runs.
+            unsafe {
+                (*jit_ctx).call_depth = floor;
+            }
+        }
+        let _restore = DepthRestoreGuard {
+            jit_ctx,
+            prev_depth,
+        };
+        f(jit_ctx)
+    }
+    #[cfg(not(target_arch = "mips"))]
+    {
+        let _ = thread;
+        with_fast_jit_stack(|| f(jit_ctx))
+    }
+}
+
 /// Lighter stack-growth guard for leaf compiled functions (zero outgoing call/indy sites) and
 /// async host slow-path re-entries that cannot recurse `MAX_FAST_CALL_DEPTH` native JIT frames.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(not(target_family = "wasm"), not(target_arch = "mips")))]
 #[inline]
 pub(super) fn with_fast_jit_leaf_stack<R>(f: impl FnOnce() -> R) -> R {
     stacker::maybe_grow(FAST_JIT_LEAF_RED_ZONE, FAST_JIT_LEAF_STACK_BYTES, f)
 }
 
-#[cfg(target_family = "wasm")]
+#[cfg(any(target_family = "wasm", target_arch = "mips"))]
 #[inline]
 pub(super) fn with_fast_jit_leaf_stack<R>(f: impl FnOnce() -> R) -> R {
     f()
@@ -655,4 +769,50 @@ where
     };
     tlab_sync_in(jit_ctx, vm_ctx);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mips_min_call_depth_for_remaining_stack;
+    use ristretto_jit::fast::MAX_FAST_CALL_DEPTH;
+
+    #[test]
+    fn mips_call_depth_budget_bounds_recursion_inside_two_mib_stack() {
+        let low = mips_min_call_depth_for_remaining_stack(Some(512 * 1024), false);
+        assert_eq!(low, MAX_FAST_CALL_DEPTH);
+        assert_eq!(
+            mips_min_call_depth_for_remaining_stack(Some(0), false),
+            MAX_FAST_CALL_DEPTH
+        );
+
+        // Inside the overflow reserve (constructing `StackOverflowError` on remaining stack),
+        // compiled `Throwable`/`Error` constructors must still be allowed between 128 KiB and 512 KiB,
+        // while `<= 128 KiB` saturates at `MAX_FAST_CALL_DEPTH`.
+        let reserve_384 = mips_min_call_depth_for_remaining_stack(Some(384 * 1024), true);
+        assert!(reserve_384 < MAX_FAST_CALL_DEPTH);
+        assert_eq!(
+            mips_min_call_depth_for_remaining_stack(Some(128 * 1024), true),
+            MAX_FAST_CALL_DEPTH
+        );
+
+        let two_mib = mips_min_call_depth_for_remaining_stack(Some(2 * 1024 * 1024), false);
+        let one_mib = mips_min_call_depth_for_remaining_stack(Some(1024 * 1024), false);
+        assert!(two_mib < one_mib);
+        assert!(one_mib < MAX_FAST_CALL_DEPTH);
+        // Remaining budget on a 2 MiB stack must stay well below full 64-bit `MAX_FAST_CALL_DEPTH`.
+        let allowed_on_two_mib = MAX_FAST_CALL_DEPTH - two_mib;
+        assert!((128..=512).contains(&allowed_on_two_mib));
+
+        // Fallback (`None`) assumes a 2 MiB stack.
+        assert_eq!(
+            mips_min_call_depth_for_remaining_stack(None, false),
+            two_mib
+        );
+
+        // Very large stacks saturate at 0 (full `MAX_FAST_CALL_DEPTH` available).
+        assert_eq!(
+            mips_min_call_depth_for_remaining_stack(Some(32 * 1024 * 1024), false),
+            0
+        );
+    }
 }
